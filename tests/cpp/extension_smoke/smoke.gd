@@ -3,37 +3,584 @@ extends SceneTree
 const EXPECTED_COMMIT := "714c9e2c165db2dcb7e6ea57e62a04204d3cfbfa"
 const EXPECTED_LABELS := ["decoded", "oracle-measured", "native", "fallback", "unknown"]
 
+# Synthetic RBMDL fixtures (docs/decoding-reference.md sections 2.1/2.2/2.4);
+# no original assets. The unit cube is outward CCW (positive signed volume);
+# the flat quad sheet has zero volume.
+const CUBE_POSITIONS := [
+	[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0],
+	[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0],
+]
+const CUBE_OUTWARD := [
+	0, 3, 2, 0, 2, 1, 4, 5, 6, 4, 6, 7, 0, 4, 7, 0, 7, 3,
+	1, 2, 6, 1, 6, 5, 0, 1, 5, 0, 5, 4, 3, 7, 6, 3, 6, 2,
+]
+const QUAD_POSITIONS := [
+	[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0],
+]
+const QUAD_INDICES := [0, 1, 2, 0, 2, 3]
+# FacadeBump COLOR0/1/2 words (D3DCOLOR B,G,R,A): Z/normal, X/tangent and
+# Y/bitangent bases, decoded (2c/255-1). With e = 2*128/255-1 the decoded
+# frame is (e,e,1), (1,e,e), (e,1,e): clearly right-handed, so the tangent
+# hand sign is +1.
+const BUMP_BASIS_WORDS := [
+	[255, 128, 128, 0],
+	[128, 128, 255, 0],
+	[128, 255, 128, 0],
+]
+
 
 func _fail(message: String) -> void:
 	push_error("JC_EXTENSION_SMOKE_FAIL: " + message)
 	quit(1)
 
 
-func _initialize() -> void:
+func _check(condition: bool, message: String) -> bool:
+	if not condition:
+		_fail(message)
+		return false
+	return true
+
+
+# --- little-endian fixture writers -------------------------------------------
+
+func _f32_bits(value: float) -> int:
+	match value:
+		0.0:
+			return 0x00000000
+		1.0:
+			return 0x3F800000
+		-1.0:
+			return 0xBF800000
+		0.25:
+			return 0x3E800000
+		0.5:
+			return 0x3F000000
+		0.75:
+			return 0x3F400000
+	_fail("fixture float not in the bit table: %f" % value)
+	return 0
+
+
+func _put_u8(bytes: PackedByteArray, value: int) -> void:
+	bytes.push_back(value & 0xFF)
+
+
+func _put_u16(bytes: PackedByteArray, value: int) -> void:
+	_put_u8(bytes, value)
+	_put_u8(bytes, (value >> 8) & 0xFF)
+
+
+func _put_u32(bytes: PackedByteArray, value: int) -> void:
+	for shift in range(0, 32, 8):
+		_put_u8(bytes, (value >> shift) & 0xFF)
+
+
+func _put_f32(bytes: PackedByteArray, value: float) -> void:
+	_put_u32(bytes, _f32_bits(value))
+
+
+func _put_str(bytes: PackedByteArray, text: String) -> void:
+	_put_u32(bytes, text.length())
+	bytes.append_array(text.to_utf8_buffer())
+
+
+func _put_header(bytes: PackedByteArray, material_count: int) -> void:
+	_put_u32(bytes, 5)  # format version
+	bytes.append_array("RBMDL".to_utf8_buffer())
+	_put_u32(bytes, 1)  # lod
+	_put_u32(bytes, 3)  # flags
+	_put_u32(bytes, 1)  # unknown_11
+	for axis in range(3):
+		_put_f32(bytes, -1.0)  # bounds min
+	for axis in range(3):
+		_put_f32(bytes, 1.0)  # bounds max
+	_put_u32(bytes, material_count)
+
+
+func _put_material_prefix(bytes: PackedByteArray, material_name: String) -> void:
+	_put_str(bytes, material_name)
+	_put_str(bytes, "a.dds")
+	_put_str(bytes, "")
+	_put_str(bytes, "")
+	_put_str(bytes, "")
+	for i in range(12):
+		_put_f32(bytes, 1.0)
+	for i in range(4):
+		_put_f32(bytes, 0.0)
+	_put_f32(bytes, 1.0)  # opacity
+
+
+# GenericInterleaved24 cube: pos@0, encoded normal@12, uv@16, tail, indices.
+func _put_cube_block(bytes: PackedByteArray, reversed_winding: bool) -> void:
+	_put_u32(bytes, 3)  # primitive: triangle list
+	_put_u32(bytes, 8)  # vertex count
+	for position in CUBE_POSITIONS:
+		_put_f32(bytes, position[0])
+		_put_f32(bytes, position[1])
+		_put_f32(bytes, position[2])
+		bytes.append_array(PackedByteArray([255, 128, 0, 0]))  # encoded normal B,G,R,A
+		_put_f32(bytes, 0.0)  # uv
+		_put_f32(bytes, 0.0)
+	_put_u32(bytes, 0xDEADBEEF)  # material tail
+	_put_u32(bytes, 36)  # index count
+	for i in range(0, 36, 3):
+		var a: int = CUBE_OUTWARD[i]
+		var b: int = CUBE_OUTWARD[i + 1]
+		var c: int = CUBE_OUTWARD[i + 2]
+		if reversed_winding:
+			_put_u16(bytes, a)
+			_put_u16(bytes, c)
+			_put_u16(bytes, b)
+		else:
+			_put_u16(bytes, a)
+			_put_u16(bytes, b)
+			_put_u16(bytes, c)
+	_put_u32(bytes, 0x89ABCDEF)  # sentinel
+
+
+# EmissiveAlpha20 open sheet: flat quad, zero signed volume.
+func _put_open_sheet_block(bytes: PackedByteArray) -> void:
+	_put_u32(bytes, 3)
+	_put_u32(bytes, 4)
+	for position in QUAD_POSITIONS:
+		_put_f32(bytes, position[0])
+		_put_f32(bytes, position[1])
+		_put_f32(bytes, position[2])
+		_put_f32(bytes, 0.0)  # uv (EmissiveAlpha: pos@0, uv@12)
+		_put_f32(bytes, 0.0)
+	_put_u32(bytes, 0xDEADBEEF)
+	_put_u32(bytes, 6)
+	for index in QUAD_INDICES:
+		_put_u16(bytes, index)
+	_put_u32(bytes, 0x89ABCDEF)
+
+
+# Skinned bind pose: SoA positions, 28-byte attribute records, bone stream
+# with the single global bone 11 (weight 255 in slot 2 of every vertex).
+func _put_skinned_block(bytes: PackedByteArray) -> void:
+	_put_u32(bytes, 3)
+	_put_u32(bytes, 4)
+	for position in QUAD_POSITIONS:
+		_put_f32(bytes, position[0])
+		_put_f32(bytes, position[1])
+		_put_f32(bytes, position[2])
+	_put_u32(bytes, 4)  # repeated count
+	for i in range(4):
+		bytes.append_array(PackedByteArray([255, 127, 127, 128]))  # encoded normal
+		bytes.append_array(PackedByteArray([127, 127, 255, 128]))  # tangent
+		bytes.append_array(PackedByteArray([127, 255, 127, 128]))  # bitangent
+		_put_f32(bytes, 0.25 * i)  # uv0@12
+		_put_f32(bytes, 0.5)
+		_put_f32(bytes, 0.25 * i)  # uv1@20
+		_put_f32(bytes, 0.5)
+	_put_u32(bytes, 4)  # bone stream repeated count
+	for i in range(4):
+		_put_u8(bytes, 0)
+		_put_u8(bytes, 0)
+		_put_u8(bytes, 255)  # slot 2 carries the whole weight
+		_put_u8(bytes, 0)
+		for slot in range(4):
+			_put_u8(bytes, 0)  # palette index
+	_put_u32(bytes, 1)  # palette flag
+	_put_u32(bytes, 4)  # palette count
+	_put_u32(bytes, 0)
+	_put_u32(bytes, 11)  # palette entry 0: global bone 11
+	for entry in range(17):
+		_put_u32(bytes, 0xFFFFFFFF)
+	_put_u32(bytes, 6)
+	for index in QUAD_INDICES:
+		_put_u16(bytes, index)
+	_put_u32(bytes, 0x89ABCDEF)
+
+
+# FacadeBump cube: 32-byte records (pos@0, COLOR0/1/2@12/16/20, uv@24),
+# outward CCW indices.
+func _put_bump_cube_block(bytes: PackedByteArray) -> void:
+	_put_u32(bytes, 3)
+	_put_u32(bytes, 8)
+	for position in CUBE_POSITIONS:
+		_put_f32(bytes, position[0])
+		_put_f32(bytes, position[1])
+		_put_f32(bytes, position[2])
+		for word in BUMP_BASIS_WORDS:
+			bytes.append_array(PackedByteArray(word))
+		_put_f32(bytes, 0.0)  # uv@24
+		_put_f32(bytes, 0.0)
+	_put_u32(bytes, 0xDEADBEEF)
+	_put_u32(bytes, 36)
+	for i in range(0, 36, 3):
+		_put_u16(bytes, CUBE_OUTWARD[i])
+		_put_u16(bytes, CUBE_OUTWARD[i + 1])
+		_put_u16(bytes, CUBE_OUTWARD[i + 2])
+	_put_u32(bytes, 0x89ABCDEF)
+
+
+func _cube_bytes(reversed_winding: bool) -> PackedByteArray:
+	var bytes := PackedByteArray()
+	_put_header(bytes, 1)
+	_put_material_prefix(bytes, "Diffuse")
+	_put_cube_block(bytes, reversed_winding)
+	return bytes
+
+
+func _open_sheet_bytes() -> PackedByteArray:
+	var bytes := PackedByteArray()
+	_put_header(bytes, 1)
+	_put_material_prefix(bytes, "EmissiveAlpha")
+	_put_open_sheet_block(bytes)
+	return bytes
+
+
+func _skinned_bytes() -> PackedByteArray:
+	var bytes := PackedByteArray()
+	_put_header(bytes, 1)
+	_put_material_prefix(bytes, "ShirtSkinnedBump")
+	_put_skinned_block(bytes)
+	return bytes
+
+
+func _bump_bytes() -> PackedByteArray:
+	var bytes := PackedByteArray()
+	_put_header(bytes, 1)
+	_put_material_prefix(bytes, "FacadeBump")
+	_put_bump_cube_block(bytes)
+	return bytes
+
+
+# --- test sections -------------------------------------------------------------
+
+func _test_probe() -> bool:
 	var probe := JCProbe.new()
 	if probe == null:
 		_fail("JCProbe.new() returned null")
-		return
+		return false
 	var info: Dictionary = probe.get_build_info()
-	if info.get("name", "") != "just_godot":
-		_fail("unexpected name: %s" % [info])
-		return
-	if str(info.get("version", "")) == "":
-		_fail("empty version")
-		return
-	if info.get("cxx_standard", "") != "C++20":
-		_fail("unexpected C++ standard: %s" % [info.get("cxx_standard", "")])
-		return
-	if info.get("godot_cpp_commit", "") != EXPECTED_COMMIT:
-		_fail("unexpected godot-cpp commit: %s" % [info.get("godot_cpp_commit", "")])
-		return
-	if str(info.get("build_type", "")) == "":
-		_fail("empty build type")
-		return
+	if not _check(str(info.get("name", "")) == "just_godot", "unexpected name: %s" % [info]):
+		return false
+	if not _check(str(info.get("version", "")) != "", "empty version"):
+		return false
+	if not _check(str(info.get("cxx_standard", "")) == "C++20",
+			"unexpected C++ standard: %s" % [info.get("cxx_standard", "")]):
+		return false
+	if not _check(str(info.get("godot_cpp_commit", "")) == EXPECTED_COMMIT,
+			"unexpected godot-cpp commit: %s" % [info.get("godot_cpp_commit", "")]):
+		return false
+	if not _check(str(info.get("build_type", "")) != "", "empty build type"):
+		return false
 	var labels: Array = info.get("provenance_labels", [])
-	if labels != EXPECTED_LABELS:
-		_fail("unexpected provenance labels: %s" % [labels])
+	if not _check(labels == EXPECTED_LABELS, "unexpected provenance labels: %s" % [labels]):
+		return false
+	return true
+
+
+func _test_valid_cube() -> bool:
+	var result: Dictionary = JCMeshBridge.build_from_rbm_bytes(_cube_bytes(false))
+	if not _check(result.get("mesh") != null, "cube: mesh is null: %s" % [result.get("error", {})]):
+		return false
+	if not _check(int(result.get("surface_count", -1)) == 1, "cube: surface_count"):
+		return false
+	if not _check(str(result.get("disposition", "")) == "ok",
+			"cube: disposition %s" % [result.get("disposition")]):
+		return false
+	if not _check(bool(result.get("skinned", true)) == false, "cube: skinned flag"):
+		return false
+	if not _check(str(result.get("provenance", "")) == "decoded", "cube: provenance"):
+		return false
+	if not _check((result.get("error") as Dictionary).is_empty(), "cube: error not empty"):
+		return false
+
+	var mesh: ArrayMesh = result["mesh"]
+	if not _check(mesh.get_surface_count() == 1, "cube: mesh surface count"):
+		return false
+	if not _check(mesh.surface_get_array_len(0) == 8, "cube: vertex count"):
+		return false
+	if not _check(mesh.surface_get_array_index_len(0) == 36, "cube: index count"):
+		return false
+
+	# Indices preserved (outward CCW, positive signed volume).
+	var arrays: Array = mesh.surface_get_arrays(0)
+	var indices: PackedInt32Array = arrays[Mesh.ARRAY_INDEX]
+	if not _check(indices.size() == 36, "cube: index array size %d" % [indices.size()]):
+		return false
+	if not _check(indices[0] == 0 and indices[1] == 3 and indices[2] == 2,
+			"cube: indices not preserved: %s" % [indices.slice(0, 6)]):
+		return false
+
+	# Source-local Y-up positions preserved verbatim (no axis/unit conversion).
+	var positions: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+	if not _check(positions.size() == 8, "cube: position array size"):
+		return false
+	if not _check(positions[6] == Vector3(1.0, 1.0, 1.0),
+			"cube: position not preserved: %s" % [positions[6]]):
+		return false
+
+	# Decoded normals: D3DCOLOR memory (255,128,0) -> (-1, 2*128/255-1, 1).
+	# Godot stores surface normals as unit octahedron directions, so the
+	# readback is the normalized normal within 16-bit quantization error.
+	var normals: PackedVector3Array = arrays[Mesh.ARRAY_NORMAL]
+	if not _check(normals.size() == 8, "cube: normal array size"):
+		return false
+	var expected_normal := Vector3(-1.0, 2.0 * 128.0 / 255.0 - 1.0, 1.0).normalized()
+	if not _check(abs(normals[0].x - expected_normal.x) < 1e-4
+			and abs(normals[0].y - expected_normal.y) < 1e-4
+			and abs(normals[0].z - expected_normal.z) < 1e-4,
+			"cube: normal not decoded: %s" % [normals[0]]):
+		return false
+
+	# Material descriptor: preserved slots, constants, native provenance.
+	var materials: Array = result.get("materials", [])
+	if not _check(materials.size() == 1, "cube: descriptor count"):
+		return false
+	var descriptor: Dictionary = materials[0]
+	if not _check(str(descriptor.get("name", "")) == "Diffuse", "cube: descriptor name"):
+		return false
+	if not _check(str(descriptor.get("family", "")) == "generic-interleaved-24",
+			"cube: descriptor family %s" % [descriptor.get("family")]):
+		return false
+	var textures: Array = descriptor.get("textures", [])
+	if not _check(textures.size() == 4 and str(textures[0]) == "a.dds"
+			and str(textures[1]) == "",
+			"cube: texture slots not preserved: %s" % [textures]):
+		return false
+	var constants: Array = descriptor.get("constants", [])
+	if not _check(constants.size() == 16, "cube: constants size"):
+		return false
+	if not _check(float(constants[0]) == 1.0 and float(constants[12]) == 0.0,
+			"cube: constants values"):
+		return false
+	if not _check(is_equal_approx(float(descriptor.get("opacity", 0.0)), 1.0),
+			"cube: opacity"):
+		return false
+	if not _check(int(descriptor.get("primitive", 0)) == 3, "cube: primitive"):
+		return false
+	if not _check(str(descriptor.get("provenance", "")) == "native",
+			"cube: descriptor provenance"):
+		return false
+	if not _check(bool(descriptor.get("built", false)), "cube: built flag"):
+		return false
+	if not _check(str(descriptor.get("winding", "")) == "preserved",
+			"cube: winding %s" % [descriptor.get("winding")]):
+		return false
+	if not _check(int(descriptor.get("surface_index", -2)) == 0, "cube: surface_index"):
+		return false
+	if not _check(descriptor.get("material") is StandardMaterial3D, "cube: descriptor material"):
+		return false
+	if not _check(mesh.surface_get_material(0) is StandardMaterial3D,
+			"cube: mesh surface material"):
+		return false
+	return true
+
+
+func _test_reversed_cube() -> bool:
+	var result: Dictionary = JCMeshBridge.build_from_rbm_bytes(_cube_bytes(true))
+	if not _check(result.get("mesh") != null, "reversed cube: mesh is null"):
+		return false
+	var mesh: ArrayMesh = result["mesh"]
+	var indices: PackedInt32Array = mesh.surface_get_arrays(0)[Mesh.ARRAY_INDEX]
+	if not _check(indices.size() == 36, "reversed cube: index size %d" % [indices.size()]):
+		return false
+	# The inward-wound source is normalized per triangle to the outward list.
+	var mismatch := false
+	for i in range(36):
+		if indices[i] != CUBE_OUTWARD[i]:
+			mismatch = true
+			break
+	if not _check(not mismatch, "reversed cube: winding not normalized: %s" % [indices.slice(0, 9)]):
+		return false
+	var descriptor: Dictionary = result["materials"][0]
+	if not _check(str(descriptor.get("winding", "")) == "reversed",
+			"reversed cube: winding %s" % [descriptor.get("winding")]):
+		return false
+	if not _check(str(result.get("disposition", "")) == "ok", "reversed cube: disposition"):
+		return false
+	return true
+
+
+func _test_open_sheet() -> bool:
+	var result: Dictionary = JCMeshBridge.build_from_rbm_bytes(_open_sheet_bytes())
+	if not _check(result.get("mesh") == null, "open sheet: expected null mesh"):
+		return false
+	if not _check(int(result.get("surface_count", -1)) == 0, "open sheet: surface_count"):
+		return false
+	if not _check(str(result.get("disposition", "")) == "skipped",
+			"open sheet: disposition %s" % [result.get("disposition")]):
+		return false
+	if not _check(str(result.get("provenance", "")) == "decoded", "open sheet: provenance"):
+		return false
+	var materials: Array = result.get("materials", [])
+	if not _check(materials.size() == 1, "open sheet: descriptor count"):
+		return false
+	var descriptor: Dictionary = materials[0]
+	if not _check(bool(descriptor.get("built", true)) == false, "open sheet: built flag"):
+		return false
+	if not _check(str(descriptor.get("winding", "")) == "skipped", "open sheet: winding"):
+		return false
+	if not _check(str(descriptor.get("skip_reason", "")) != "", "open sheet: skip_reason empty"):
+		return false
+	if not _check(int(descriptor.get("surface_index", 0)) == -1, "open sheet: surface_index"):
+		return false
+	if not _check(descriptor.get("material") == null, "open sheet: material not null"):
+		return false
+	return true
+
+
+func _test_skinned() -> bool:
+	# Without the opt-in gate the parse fails cleanly (unsupported).
+	var gated: Dictionary = JCMeshBridge.build_from_rbm_bytes(_skinned_bytes(), false)
+	if not _check(gated.get("mesh") == null, "skinned gated: expected null mesh"):
+		return false
+	if not _check(str(gated.get("disposition", "")) == "error", "skinned gated: disposition"):
+		return false
+	var gated_error: Dictionary = gated.get("error", {})
+	if not _check(not gated_error.is_empty()
+			and str(gated_error.get("code", "")) == "unsupported",
+			"skinned gated: error code %s" % [gated_error.get("code")]):
+		return false
+
+	var result: Dictionary = JCMeshBridge.build_from_rbm_bytes(_skinned_bytes(), true)
+	if not _check(result.get("mesh") != null, "skinned: mesh is null: %s" % [result.get("error", {})]):
+		return false
+	if not _check(bool(result.get("skinned", false)), "skinned: skinned flag"):
+		return false
+	var mesh: ArrayMesh = result["mesh"]
+	if not _check(mesh.get_surface_count() == 1, "skinned: surface count"):
+		return false
+	if not _check(mesh.surface_get_array_len(0) == 4, "skinned: vertex count"):
+		return false
+	var descriptor: Dictionary = result["materials"][0]
+	if not _check(bool(descriptor.get("skinned", false)), "skinned: descriptor skinned"):
+		return false
+	# Flat quad: zero volume, but skinned materials pass through untouched.
+	if not _check(str(descriptor.get("winding", "")) == "preserved",
+			"skinned: winding %s" % [descriptor.get("winding")]):
+		return false
+
+	# Skin arrays: global bone 11 in slot 2, normalized weight 1.0.
+	var arrays: Array = mesh.surface_get_arrays(0)
+	var bones: PackedInt32Array = arrays[Mesh.ARRAY_BONES]
+	if not _check(bones.size() == 16, "skinned: bones size %d" % [bones.size()]):
+		return false
+	if not _check(bones[0] == 0 and bones[1] == 0 and bones[2] == 11 and bones[3] == 0,
+			"skinned: bones %s" % [bones.slice(0, 8)]):
+		return false
+	var weights: PackedFloat32Array = arrays[Mesh.ARRAY_WEIGHTS]
+	if not _check(weights.size() == 16, "skinned: weights size"):
+		return false
+	if not _check(weights[0] == 0.0 and weights[1] == 0.0
+			and is_equal_approx(weights[2], 1.0) and weights[3] == 0.0,
+			"skinned: weights %s" % [weights.slice(0, 8)]):
+		return false
+
+	# Decoded bind-pose normal: D3DCOLOR (255,127,127) -> (2c/255-1, 2c/255-1, 1),
+	# stored by Godot as a unit octahedron direction (16-bit quantization).
+	var normals: PackedVector3Array = arrays[Mesh.ARRAY_NORMAL]
+	if not _check(normals.size() == 4, "skinned: normals size"):
+		return false
+	var expected_normal := Vector3(2.0 * 127.0 / 255.0 - 1.0, 2.0 * 127.0 / 255.0 - 1.0,
+			1.0).normalized()
+	if not _check(abs(normals[0].x - expected_normal.x) < 1e-4
+			and abs(normals[0].y - expected_normal.y) < 1e-4
+			and abs(normals[0].z - expected_normal.z) < 1e-4,
+			"skinned: normals %s" % [normals[0]]):
+		return false
+	var uvs: PackedVector2Array = arrays[Mesh.ARRAY_TEX_UV]
+	if not _check(uvs.size() == 4 and uvs[2] == Vector2(0.5, 0.5), "skinned: uvs %s" % [uvs]):
+		return false
+	return true
+
+
+func _test_bump_family() -> bool:
+	var result: Dictionary = JCMeshBridge.build_from_rbm_bytes(_bump_bytes())
+	if not _check(result.get("mesh") != null, "bump: mesh is null: %s" % [result.get("error", {})]):
+		return false
+	var descriptor: Dictionary = result["materials"][0]
+	if not _check(str(descriptor.get("family", "")) == "bump-basis-32",
+			"bump: family %s" % [descriptor.get("family")]):
+		return false
+	if not _check(str(descriptor.get("winding", "")) == "preserved",
+			"bump: winding %s" % [descriptor.get("winding")]):
+		return false
+	var mesh: ArrayMesh = result["mesh"]
+	if not _check(mesh.get_surface_count() == 1, "bump: surface count"):
+		return false
+	var arrays: Array = mesh.surface_get_arrays(0)
+
+	# Normals come from the decoded COLOR0 basis (no separate normal stream):
+	# (255,128,128) -> (e, e, 1) with e = 2*128/255-1, stored as a unit
+	# direction.
+	var normals: PackedVector3Array = arrays[Mesh.ARRAY_NORMAL]
+	if not _check(normals.size() == 8, "bump: normals size"):
+		return false
+	var expected_normal := Vector3(2.0 * 128.0 / 255.0 - 1.0, 2.0 * 128.0 / 255.0 - 1.0,
+			1.0).normalized()
+	if not _check(abs(normals[0].x - expected_normal.x) < 1e-4
+			and abs(normals[0].y - expected_normal.y) < 1e-4
+			and abs(normals[0].z - expected_normal.z) < 1e-4,
+			"bump: normals %s" % [normals[0]]):
+		return false
+
+	# Tangents exist only for this family: COLOR1 (X basis) with the frame
+	# handedness; the fixture frame is right-handed, so w is +1. Godot stores
+	# tangents as unit octahedron directions with 16-bit quantization.
+	var tangents: PackedFloat32Array = arrays[Mesh.ARRAY_TANGENT]
+	if not _check(tangents.size() == 32, "bump: tangents size %d" % [tangents.size()]):
+		return false
+	var expected_tangent := Vector3(1.0, 2.0 * 128.0 / 255.0 - 1.0, 2.0 * 128.0 / 255.0 - 1.0).normalized()
+	if not _check(abs(tangents[0] - expected_tangent.x) < 1e-3
+			and abs(tangents[1] - expected_tangent.y) < 1e-3
+			and abs(tangents[2] - expected_tangent.z) < 1e-3
+			and tangents[3] > 0.0,
+			"bump: tangents %s" % [tangents.slice(0, 4)]):
+		return false
+	return true
+
+
+func _test_invalid_input() -> bool:
+	var empty: Dictionary = JCMeshBridge.build_from_rbm_bytes(PackedByteArray())
+	if not _check(empty.get("mesh") == null, "empty: expected null mesh"):
+		return false
+	if not _check(str(empty.get("disposition", "")) == "error", "empty: disposition"):
+		return false
+	var empty_error: Dictionary = empty.get("error", {})
+	if not _check(not empty_error.is_empty()
+			and str(empty_error.get("reason", "")) != "",
+			"empty: error reason missing"):
+		return false
+	if not _check(str(empty_error.get("code", "")) == "malformed",
+			"empty: error code %s" % [empty_error.get("code")]):
+		return false
+
+	var garbage: Dictionary = JCMeshBridge.build_from_rbm_bytes(
+		("garbage".repeat(10)).to_utf8_buffer())
+	if not _check(garbage.get("mesh") == null, "garbage: expected null mesh"):
+		return false
+	if not _check(str(garbage.get("disposition", "")) == "error", "garbage: disposition"):
+		return false
+	var garbage_error: Dictionary = garbage.get("error", {})
+	if not _check(not garbage_error.is_empty()
+			and str(garbage_error.get("formatted", "")) != "",
+			"garbage: error missing"):
+		return false
+	return true
+
+
+func _initialize() -> void:
+	if not _test_probe():
 		return
+	if not _test_valid_cube():
+		return
+	if not _test_reversed_cube():
+		return
+	if not _test_open_sheet():
+		return
+	if not _test_skinned():
+		return
+	if not _test_bump_family():
+		return
+	if not _test_invalid_input():
+		return
+	var probe := JCProbe.new()
+	var info: Dictionary = probe.get_build_info()
 	print("JC_EXTENSION_SMOKE_OK name=%s version=%s build_type=%s" % [
 		info.get("name", ""), info.get("version", ""), info.get("build_type", "")
 	])

@@ -67,8 +67,12 @@ target_link_libraries(jc_assets PUBLIC jc_core)
 jc_enable_warnings(jc_assets)
 
 # Thin GDExtension wrapper compiled against the pinned godot-cpp bindings.
+# The mesh bridge (src/extension/mesh_bridge.cpp) turns parsed RBMDL into
+# ArrayMesh resources; jc_assets supplies jc_parse_rbm and pulls jc_core in
+# through its own PUBLIC dependency.
 add_library(just_godot SHARED
     src/extension/jc_extension.cpp
+    src/extension/mesh_bridge.cpp
     src/extension/register_types.cpp
 )
 jc_enable_warnings(just_godot)
@@ -78,6 +82,7 @@ target_compile_definitions(just_godot PRIVATE
     JC_BUILD_TYPE="$<CONFIG>"
 )
 target_link_libraries(just_godot PRIVATE
+    jc_assets
     jc_core
     "$<IF:$<CONFIG:Debug>,godot-cpp.template_debug,godot-cpp.template_release>"
 )
