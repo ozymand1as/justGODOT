@@ -215,3 +215,37 @@ Legend for provenance of decisions:
   fixing 6 trailing newlines); clang-format clean. `jc_assets_tests` now links
   `jc_archive` (additive) for corpus reads.
 - Next: M3 step 3 — Godot mesh builder (RBMDL → ArrayMesh) + material assignment.
+
+### PR4 / M3 step 3 — C++→Godot mesh bridge (complete, verified)
+- Subagent added `src/extension/mesh_bridge.*` (pure planning seam
+  `jc_rbm_plan_mesh`/`jc_rbm_surface_indices`/`RbmSurfaceWinding` + godot-cpp
+  `JCMeshBridge`), registered it, linked `jc_assets` into `just_godot`, extended
+  the headless extension smoke + 7 Catch2 seam cases. Parser untouched; bridge
+  is the only layer creating Godot resources (plan §5.1).
+- **API:** `JCMeshBridge.build_from_rbm_bytes(bytes, allow_skinned:=false) ->
+  Dictionary {mesh, materials[], skinned, surface_count, disposition,
+  provenance, error{}}`. Static/stateless; parse failure → null mesh +
+  structured error, never a crash. One descriptor per material (name, family,
+  4 preserved texture slots, constants[16], opacity, primitive, provenance
+  native, counts, surface_index, built, winding, skip_reason, skinned, material).
+- **Winding (§2.4/§5.1):** per-material signed volume; positive preserved,
+  negative swaps last two indices per triangle (never global), |vol|≤1e-6 m³
+  skipped with reason. Skinned materials pass through untouched (opposite
+  convention, M5 concern). Source-local Y-up metres preserved.
+- **Layout:** positions/normals PackedVector3Array (normals decoded or COLOR0
+  basis for bump families), tangents only bump families, UV PackedVector2Array
+  (UV2 empty — second UV deferred/raw), colors PackedColorArray from BGRA, skin
+  as ARRAY_BONES/WEIGHTS (4 bones, normalized) only when allow_skinned.
+- **Materials:** basic StandardMaterial3D (white albedo, alpha from opacity,
+  TRANSPARENCY_ALPHA when <1), provenance native; NO texture images loaded yet;
+  ShaderMaterial translation stays §5.4 (later).
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 154/154
+  (subagent also ran release preset 154/154); extension_smoke (#154) exercises
+  cube/reversed/open-sheet/skinned/bump/invalid headless; hygiene 0/0 (76
+  files); clang-format clean.
+- Caveats: Godot stores normals/tangents as quantized octahedron dirs (readback
+  is normalized decoded normal; engine-inherent); constants[16] preserved in
+  descriptors but not mapped to material (no established shader semantics);
+  texture-slot names carried, not resolved (later import step).
+- Next: M3 remaining — terrain reader + first beach frame (M4 overlap), or
+  texture-resolution import path. Decide at next step.
