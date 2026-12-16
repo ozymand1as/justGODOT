@@ -1,5 +1,6 @@
 #include "extension/jc_extension.hpp"
 #include "extension/mesh_bridge.hpp"
+#include "extension/terrain_bridge.hpp"
 
 #include <gdextension_interface.h>
 #include <godot_cpp/core/class_db.hpp>
@@ -16,6 +17,7 @@ void initialize_just_godot_module(ModuleInitializationLevel level) {
     }
     ClassDB::register_class<JCProbe>();
     ClassDB::register_class<JCMeshBridge>();
+    ClassDB::register_class<JCTerrainBridge>();
 }
 
 void uninitialize_just_godot_module(ModuleInitializationLevel level) {
@@ -29,8 +31,8 @@ void uninitialize_just_godot_module(ModuleInitializationLevel level) {
 extern "C" {
 
 // GDExtension entry point named by godot/just_godot.gdextension. Registers
-// JCProbe and JCMeshBridge with the scene-level ClassDB and reports
-// initialization success.
+// JCProbe, JCMeshBridge and JCTerrainBridge with the scene-level ClassDB and
+// reports initialization success.
 GDE_EXPORT GDExtensionBool just_godot_library_init(
     GDExtensionInterfaceGetProcAddress p_get_proc_address, GDExtensionClassLibraryPtr p_library,
     GDExtensionInitialization *r_initialization) {

@@ -2,6 +2,11 @@ extends SceneTree
 
 const EXPECTED_COMMIT := "714c9e2c165db2dcb7e6ea57e62a04204d3cfbfa"
 const EXPECTED_LABELS := ["decoded", "oracle-measured", "native", "fallback", "unknown"]
+# Cache for the synthetic GlobalHeights fixture built by _terrain_bytes().
+var _terrain_fixture := PackedByteArray()
+# Watchdog counter: a runtime error inside a test function aborts it without
+# quit(), which would hang a headless run forever; _process fails loudly.
+var _watchdog_frames := 0
 
 # Synthetic RBMDL fixtures (docs/decoding-reference.md sections 2.1/2.2/2.4);
 # no original assets. The unit cube is outward CCW (positive signed volume);
@@ -39,6 +44,17 @@ func _check(condition: bool, message: String) -> bool:
 		_fail(message)
 		return false
 	return true
+
+
+func _process(_delta: float) -> bool:
+	# The tests run synchronously in _initialize and end with quit(); reaching
+	# this many frames means a test aborted early (e.g. a runtime type error),
+	# so fail instead of hanging the headless run. Returning false keeps the
+	# tree running; the watchdog exits through _fail's quit(1).
+	_watchdog_frames += 1
+	if _watchdog_frames > 300:
+		_fail("smoke watchdog: tests did not finish within 300 frames")
+	return false
 
 
 # --- little-endian fixture writers -------------------------------------------
@@ -564,6 +580,160 @@ func _test_invalid_input() -> bool:
 	return true
 
 
+# --- terrain patch fixture (synthetic) ---------------------------------------
+# 512x512 u16 LE grid with sample(x,z) = (x*3 + z*5) & 0xffff (docs section
+# 5.1); no original assets. _terrain_fixture caches the built grid because
+# the build is the slow part.
+func _terrain_bytes() -> PackedByteArray:
+	if not _terrain_fixture.is_empty():
+		return _terrain_fixture
+	var bytes := PackedByteArray()
+	bytes.resize(524288)
+	for z in 512:
+		for x in 512:
+			var sample := (x * 3 + z * 5) & 0xffff
+			bytes[x * 2 + z * 1024] = sample & 0xff
+			bytes[x * 2 + z * 1024 + 1] = (sample >> 8) & 0xff
+	_terrain_fixture = bytes
+	return bytes
+
+
+func _test_terrain_patch() -> bool:
+	var result: Dictionary = JCTerrainBridge.build_patch_from_heightfield_bytes(
+		_terrain_bytes(), -16384.0, -16384.0, 3, "drawn")
+	if not _check(str(result.get("disposition", "")) == "ok",
+			"terrain: disposition %s" % [result.get("disposition")]):
+		return false
+	var error: Dictionary = result.get("error", {})
+	if not _check(error.is_empty(), "terrain: error dict not empty"):
+		return false
+	var mesh: Variant = result.get("mesh")
+	if not _check(mesh != null and mesh is ArrayMesh, "terrain: expected ArrayMesh"):
+		return false
+	if not _check(mesh.get_surface_count() == 1, "terrain: expected one surface"):
+		return false
+	var plan: Dictionary = result.get("plan", {})
+	if not _check(int(plan.get("vertex_count", -1)) == 16, "terrain: vertex_count"):
+		return false
+	if not _check(int(plan.get("triangle_count", -1)) == 18, "terrain: triangle_count"):
+		return false
+	if not _check(int(plan.get("index_count", -1)) == 54, "terrain: index_count"):
+		return false
+	if not _check(int(plan.get("normal_count", -1)) == 16, "terrain: normal_count"):
+		return false
+	if not _check(str(plan.get("height_model", "")) == "drawn-u16", "terrain: height_model"):
+		return false
+	if not _check(str(plan.get("source_slot", "")) == "drawn", "terrain: source_slot"):
+		return false
+	if not _check(str(plan.get("diagonal", "")) == "bc", "terrain: diagonal"):
+		return false
+	if not _check(str(plan.get("grid_provenance", "")) == "decoded",
+			"terrain: grid_provenance"):
+		return false
+	if not _check(str(plan.get("scale_provenance", "")) == "decoded",
+			"terrain: scale_provenance"):
+		return false
+	if not _check(str(result.get("material_provenance", "")) == "native",
+			"terrain: material_provenance"):
+		return false
+	# surface_get_arrays returns a positional Array (Mesh.ARRAY_* indexes),
+	# not a Dictionary; the bridge fills vertex/normal/uv/index only.
+	var arrays: Array = mesh.surface_get_arrays(0)
+	var vertices: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+	var normals: PackedVector3Array = arrays[Mesh.ARRAY_NORMAL]
+	var uvs: PackedVector2Array = arrays[Mesh.ARRAY_TEX_UV]
+	var indices: PackedInt32Array = arrays[Mesh.ARRAY_INDEX]
+	if not _check(vertices.size() == 16 and normals.size() == 16
+			and uvs.size() == 16 and indices.size() == 54,
+			"terrain: surface array sizes"):
+		return false
+	# First cell (patch width 4): triangles (0,1,4) and (1,5,4), sharing the
+	# b-c diagonal — the same list jc_terrain_patch_indices emits.
+	var first_cell: Array = []
+	for i in 6:
+		first_cell.append(indices[i])
+	if not _check(first_cell == [0, 1, 4, 1, 5, 4],
+			"terrain: first cell indices %s" % [first_cell]):
+		return false
+	# Vertex 0: world corner, sample(0,0) = 0 -> y 0. Y-up metres, no conversion.
+	if not _check(vertices[0] == Vector3(-16384.0, 0.0, -16384.0),
+			"terrain: vertex 0 %s" % [vertices[0]]):
+		return false
+	# Vertex 1: sample 3 -> drawn height 3*1785/65535 (kDrawnU16).
+	var expected_y := 3.0 * 1785.0 / 65535.0
+	if not _check(abs(vertices[1].y - expected_y) < 1e-4,
+			"terrain: vertex 1 height %s" % [vertices[1].y]):
+		return false
+	# Chunk-relative UVs: vertex 0 at the origin, vertex 4 one 64 m cell along
+	# +z (64/512 = 0.125 of the 512 m chunk).
+	if not _check(uvs[0] == Vector2(0.0, 0.0), "terrain: uv 0"):
+		return false
+	if not _check(uvs[4] == Vector2(0.0, 0.125), "terrain: uv 4"):
+		return false
+	# Deterministic: the same input rebuilds identical triangles.
+	var again: Dictionary = JCTerrainBridge.build_patch_from_heightfield_bytes(
+		_terrain_bytes(), -16384.0, -16384.0, 3, "drawn")
+	if not _check(str(again.get("disposition", "")) == "ok", "terrain: rebuild disposition"):
+		return false
+	var again_arrays: Array = again.get("mesh").surface_get_arrays(0)
+	var again_indices: PackedInt32Array = again_arrays[Mesh.ARRAY_INDEX]
+	if not _check(again_indices == indices, "terrain: rebuild not deterministic"):
+		return false
+	return true
+
+
+func _test_terrain_invalid() -> bool:
+	# Invalid bytes: null mesh + structured error, never a crash.
+	var empty: Dictionary = JCTerrainBridge.build_patch_from_heightfield_bytes(
+		PackedByteArray(), -16384.0, -16384.0, 3)
+	if not _check(empty.get("mesh") == null, "terrain empty: expected null mesh"):
+		return false
+	if not _check(str(empty.get("disposition", "")) == "error", "terrain empty: disposition"):
+		return false
+	var empty_error: Dictionary = empty.get("error", {})
+	if not _check(str(empty_error.get("code", "")) == "malformed"
+			and str(empty_error.get("reason", "")) != "",
+			"terrain empty: error %s" % [empty_error]):
+		return false
+	# Unknown source slot.
+	var bad_slot: Dictionary = JCTerrainBridge.build_patch_from_heightfield_bytes(
+		_terrain_bytes(), -16384.0, -16384.0, 3, "nope")
+	if not _check(bad_slot.get("mesh") == null
+			and str(bad_slot.get("disposition", "")) == "error"
+			and str(bad_slot.get("error", {}).get("code", "")) == "invalid_argument",
+			"terrain bad_slot: null mesh + invalid_argument"):
+		return false
+	# Non-finite origin rejects (jc_terrain_cache_cell behaviour).
+	var nan_origin: Dictionary = JCTerrainBridge.build_patch_from_heightfield_bytes(
+		_terrain_bytes(), INF, -16384.0, 3)
+	if not _check(nan_origin.get("mesh") == null
+			and str(nan_origin.get("disposition", "")) == "error",
+			"terrain nan: null mesh + error"):
+		return false
+	# Off-grid origin rejects: no snapping, no wrap.
+	var off_grid: Dictionary = JCTerrainBridge.build_patch_from_heightfield_bytes(
+		_terrain_bytes(), -16384.0 + 32.0, -16384.0, 3)
+	if not _check(off_grid.get("mesh") == null
+			and str(off_grid.get("error", {}).get("code", "")) == "invalid_argument",
+			"terrain off_grid: null mesh + invalid_argument"):
+		return false
+	# Out-of-island origin rejects at the node span (never the guest &511 wrap).
+	var past_edge: Dictionary = JCTerrainBridge.build_patch_from_heightfield_bytes(
+		_terrain_bytes(), 16384.0, -16384.0, 3)
+	if not _check(past_edge.get("mesh") == null
+			and str(past_edge.get("error", {}).get("code", "")) == "out_of_range",
+			"terrain past_edge: null mesh + out_of_range"):
+		return false
+	# Zero size rejects: a patch spans at least one cell.
+	var zero_size: Dictionary = JCTerrainBridge.build_patch_from_heightfield_bytes(
+		_terrain_bytes(), -16384.0, -16384.0, 0)
+	if not _check(zero_size.get("mesh") == null
+			and str(zero_size.get("error", {}).get("code", "")) == "invalid_argument",
+			"terrain zero_size: null mesh + invalid_argument"):
+		return false
+	return true
+
+
 func _initialize() -> void:
 	if not _test_probe():
 		return
@@ -578,6 +748,10 @@ func _initialize() -> void:
 	if not _test_bump_family():
 		return
 	if not _test_invalid_input():
+		return
+	if not _test_terrain_patch():
+		return
+	if not _test_terrain_invalid():
 		return
 	var probe := JCProbe.new()
 	var info: Dictionary = probe.get_build_info()

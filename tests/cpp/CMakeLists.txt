@@ -85,9 +85,27 @@ target_link_libraries(jc_mesh_bridge_tests PRIVATE
 
 catch_discover_tests(jc_mesh_bridge_tests)
 
+# Terrain bridge planning-seam tests. terrain_bridge.cpp also contains the
+# Godot-facing JCTerrainBridge class, so this target compiles it and links
+# godot-cpp; the tests only call the pure planning functions and never touch
+# the engine interface (that would crash without a running Godot). The
+# Godot-facing behavior is covered by the extension smoke test below.
+add_executable(jc_terrain_bridge_tests
+    test_terrain_bridge.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/terrain_bridge.cpp
+)
+jc_enable_warnings(jc_terrain_bridge_tests)
+target_link_libraries(jc_terrain_bridge_tests PRIVATE
+    jc_assets
+    Catch2::Catch2WithMain
+    "$<IF:$<CONFIG:Debug>,godot-cpp.template_debug,godot-cpp.template_release>"
+)
+
+catch_discover_tests(jc_terrain_bridge_tests)
+
 # Extension smoke test: load the built GDExtension in a headless Godot project
-# and call JCProbe.get_build_info() plus the JCMeshBridge mesh bridge.
-# Skipped when Godot is not installed.
+# and call JCProbe.get_build_info() plus the JCMeshBridge mesh bridge and the
+# JCTerrainBridge terrain patch bridge. Skipped when Godot is not installed.
 find_program(GODOT_EXECUTABLE NAMES godot godot4)
 if(NOT GODOT_EXECUTABLE AND APPLE)
     foreach(candidate
