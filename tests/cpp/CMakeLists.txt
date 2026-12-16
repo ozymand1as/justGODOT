@@ -46,6 +46,7 @@ add_executable(jc_assets_tests
     test_lod_reader.cpp
     test_blo_reader.cpp
     test_terrain_reader.cpp
+    test_terrain_chunk_reader.cpp
 )
 jc_enable_warnings(jc_assets_tests)
 target_link_libraries(jc_assets_tests PRIVATE jc_assets jc_archive Catch2::Catch2WithMain)
