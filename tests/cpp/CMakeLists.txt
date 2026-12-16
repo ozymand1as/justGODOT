@@ -35,14 +35,18 @@ target_link_libraries(jc_archive_tests PRIVATE jc_archive Catch2::Catch2WithMain
 
 catch_discover_tests(jc_archive_tests)
 
-# Texture decoder and RBMDL model reader tests: synthetic byte fixtures only;
-# the full-corpus checks are separate opt-in steps.
+# Texture decoder, RBMDL model reader and `.lod`/`.blo`/`.cgd` reader tests:
+# synthetic byte fixtures only. The full-corpus checks live in the same files
+# as opt-in TEST_CASEs that skip themselves when JC_GAME_ROOT is unset, so they
+# need jc_archive for the bounded archive reads.
 add_executable(jc_assets_tests
     test_texture_decoder.cpp
     test_rbm_model_reader.cpp
+    test_lod_reader.cpp
+    test_blo_reader.cpp
 )
 jc_enable_warnings(jc_assets_tests)
-target_link_libraries(jc_assets_tests PRIVATE jc_assets Catch2::Catch2WithMain)
+target_link_libraries(jc_assets_tests PRIVATE jc_assets jc_archive Catch2::Catch2WithMain)
 
 catch_discover_tests(jc_assets_tests)
 
