@@ -428,3 +428,35 @@ Legend for provenance of decisions:
 - Next: M6 step 2 — decode the deferred mission classes (dialog/timer/music/
   relay/counter/cyclical/sequencer/teleport) + mission CSV text table; then the
   mission VM (§8.3).
+
+### M6 step 2 — mission classes (dialog/timer/music/relay/counter) + CSV (complete, verified)
+- Subagent extended `src/mission/mission_reader.*` + new `src/mission/mission_csv.*`
+  + 13 tests (5 reader + 8 CSV). CSV kept a SEPARATE file (judgment: different
+  format — text table vs Raw Property binary; no dependency on RP reader; §13.1
+  split-when-responsibilities-grow).
+- Decoded: CDialog (sound/start/finish/stop/abort/action), CTimerObject (listened/
+  fired/start-by-name/delay f32/repeat i32 one-shot flag), CMusicObject (asset/
+  start/stop; display = shared common 0xb8fbd88e), CRelay (in/out/extra enable/
+  disable), CGuiCounterObject (target/add/remove/complete dedup-union/reset/
+  enable dedup-union). Token lists via raw_property_split_command; wrong types
+  never coerced; 1:1 root-tree indexing + raw retention intact.
+- **MissionCsvTable** + `jc_parse_mission_csv`: line-based, strips BOM/CR,
+  `#D#…#D#` segment delimiter (not comma — dialogue has bare commas), key->English,
+  ASCII case-insensitive find (CSV lower-case keys vs .bl upper-case). Returns a
+  plain table not JCResult (lenient parse, cannot fail — documented, precedent
+  raw_property_split_command).
+- **Corpus (opt-in, orchestrator re-ran, reproducible):** a1m1_mission.bl 956
+  roots; 40 CDialog (40/40 sound, 39/40 start), 49 CTimerObject (49/49 delay,
+  17/49 repeat), 9 CMusicObject (9/9 assets; 7 distinct = MUSIC_ACTION_HIGH_01/
+  ACTION_LOW_01/SKYDIVE_01/MENU_01/SEXY_02/MISSION_COMPLETE_01/MISSION_FAILED_01),
+  13 CRelay, 6 CGuiCounterObject; census unchanged; CSV OBJECTIVE_M01_1_a ->
+  "Meet with Sheldon in El Rosario".
+- Caveats: music fade/volume/priority not decoded; timer repeat decoded but
+  runtime treats one-shot; one existing test updated (unknown-class example was
+  CDialog, now decoded -> uses CStealthScanner; all original assertions hold).
+- **Verification:** `ctest --preset debug` 256/256; hygiene 0/0 (97 files);
+  clang-format clean.
+- Next: M6 step 3 — mission VM (§8.3 native reimplementation): token/event
+  processing over the decoded definitions, objective/trigger/timer/relay/counter/
+  dialog/music/movie/teleport/sequencer/spawn handling, unhandled-token report.
+  Still deferred: CCyclical/CSequencerObject/CTeleport/CParticle/etc. class fields.
