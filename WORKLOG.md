@@ -110,3 +110,50 @@ Legend for provenance of decisions:
   0/0 (61 files, after fixing 3 trailing newlines); clang-format-18 clean.
 - Next: PR3 step 2 — corpus gate (enumerate + decode 20,719 images) + Godot
   ImageTexture conversion + StandardMaterial + missing-texture diagnostic.
+
+### PR3 step 2a — texture corpus gate (complete, verified, reproducible)
+- Subagent added `tests/cpp/test_texture_corpus.cpp` (opt-in `[corpus]`,
+  self-skips without JC_GAME_ROOT) + `jc_texture_corpus_tests` exe.
+- **Q1 ANSWER — image enumeration (verified 3 ways):** images live in TWO
+  places: (1) top-level non-SARC pc.tab records (3,691) → 1,209 DDS + 63 BMP +
+  9 TGA, findable only by magic at offset 0; (2) SARC entries → 19,438 `*.dds`,
+  every payload magic-confirmed. 0 extension↔magic mismatches across all 199,902
+  entries. Raw magic scan of the 4.06 GiB stream: exactly 20,647 valid `DDS `
+  headers, all inside pc.tab records, 0 orphan/embedded. Loose game/ tree: 0
+  images. §1.2 census omission of `.dds` is a doc gap (distinct-name counts).
+- **Q2 ANSWER — DXT3 (false alarm, resolved):** re-reading ../jcause
+  `texture.cpp::decode_dxt3_block` shows alpha nibbles @0-7 (×17, low first),
+  color @+8, indices @+12, four-colour palette — that IS standard DXT3. The
+  earlier "DXT5-style" flag was a misread (shared colour-block code path, which
+  is standard for all DXTn). Standard layout kept; nothing switched. 1,934/1,934
+  DXT3 decode clean; nibble histogram bimodal (0x0=35.9%, 0xF=30.2%) = genuine
+  explicit-4-bit-alpha cutout art.
+- **Corpus counts vs reference: ALL EXACT.** 20,719 total; 20,647/63/9 DDS/BMP/
+  TGA; DXT1 11,102 (4 cube), DXT5 7,536, DXT3 1,934, A8R8G8B8 37, R5G6B5 17,
+  BGR24 16, palette8 4, A4R4G4B4 1; decoded bytes 14,636,185,620 exact; both
+  sample mip-0 hashes match (id 9760, forest_bushleaf_03.dds).
+- **Verification:** orchestrator re-ran `ctest --preset debug` 70/70 (corpus
+  self-skips 0.01 s) AND the opt-in gate directly: 14,030 assertions, all pass
+  (~219 s debug, bounded memory, read-only). Hygiene 0/0 (64 files);
+  clang-format clean.
+- Caveat noted: 55 SARC containers carry 4-15 trailing bytes after the entry
+  table zero-pad word; both parsers stop at the zero word (inert, unrelated).
+
+### PR3 step 2b — Godot material foundation (complete, verified)
+- Subagent added `godot/scripts/texture_material.gd` (JCTextureMaterial, static)
+  + `godot/tests/test_texture_material.gd` (6 cases) + registered in
+  `run_tests.gd`. Pure GDScript, headless-safe, no C++/extension dependency.
+- API: `image_from_rgba8` (FORMAT_RGBA8, null on bad dims/size), `texture_from_image`
+  (null-safe), `basic_material` (StandardMaterial3D, `provenance=native` meta,
+  albedo_texture; no PBR — original shader translation is plan §5.4, later),
+  `missing_texture` (8×8 magenta/black checker, diagnostic-only per §4.3),
+  `mip_chain_length`.
+- **Judgment/caveat:** Godot 4.4 `Image.create_from_data` cannot ingest a
+  decoder-built mip chain, so `mipmaps>1` regenerates via `generate_mipmaps()`
+  (engine filter, approximation). The later C++→Godot bridge decides whether to
+  upload decoded chains itself. Documented in the module contract.
+- **Verification (orchestrator re-ran):** Godot headless 27/27 (21 + 6 new);
+  hygiene 0/0; clang-format clean.
+- PR3 / M2 essentially complete: decoder core + corpus gate (all-exact) + Godot
+  material foundation. Remaining M2 item "small model displays with original
+  diffuse texture" needs RBMDL → lands with PR4 / M3. Next: PR4 / M3.
