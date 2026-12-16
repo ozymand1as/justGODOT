@@ -249,3 +249,37 @@ Legend for provenance of decisions:
   texture-slot names carried, not resolved (later import step).
 - Next: M3 remaining — terrain reader + first beach frame (M4 overlap), or
   texture-resolution import path. Decide at next step.
+
+### M4 step 1 — terrain heightfield reader (complete, verified)
+- Subagent added `src/assets/terrain_reader.*` (jc_assets) + 19 Catch2 cases.
+  GlobalHeights heightfield ONLY (no GlobalTerrainData textures / Terrain_PC /
+  MOPP yet).
+- API: `jc_parse_global_heights` (record 672811098, 512×512 LE u16, exact
+  524,288 B, origin (−16384,−16384), 64 m cells, row-major, lossless); scale
+  helpers (`jc_terrain_scale_sample`, `jc_terrain_guest_byte_cache` 262144/
+  262144 exact, `jc_terrain_guest_getter` byte*7.0000005); `TerrainSourceSelector`
+  (independent slots Drawn/Ground/Physics/Planner/Cache, all default kDrawnU16);
+  bilinear `jc_terrain_sample_bilinear` + `jc_terrain_cell_triangle`
+  (a-b-c if fx+fz<=1 else b-d-c) + `jc_terrain_patch_indices`; 4 m cache
+  (`jc_terrain_cache_cell` key/cell/index, encode/decode 0x808 block round-trip,
+  `jc_terrain_cache_value_to_world`, `jc_terrain_guest_fallback_quantize`
+  world*65535/1785 truncation, bound 0.027237 m); `jc_terrain_runtime_shape`
+  (144×144 @ 4 m, extent 572×1785×572).
+- **Judgment (scale models, never merged):** three separate named constants —
+  kDrawnU16 `1785/65535` (production default, decoded), kReworkU16 `7/256`
+  (rework alternative, native), kGuestByte `7.0000005` (guest, native/A-B,
+  unwired). Tests pin all three at 255/256/4660/65535 so they cannot converge.
+  Authored-Y-is-u16-fitted evidence (−0.452 m vs +2.477 m, n=17) documented as
+  the reason the default stays kDrawnU16.
+- **Corpus (opt-in, read-only):** record 672811098 found, payload exactly
+  524,288 B, parses zero failures. Sampled kDrawnU16: (0,0) u16=1423→38.76 m,
+  (256,256) u16=5304→144.47 m, (511,511) u16=1321→35.98 m; bilinear (0,0)=
+  144.467 m (exact node match at (256,256), consistent).
+- Caveats: bilinear rejects worlds outside node span [−16384,16320] (docs do not
+  define the final 64 m ring; guest &511 wrap exposed separately, not merged);
+  cache-cell helper rejects (not wraps) out-of-island/non-finite; cache block
+  header preserved verbatim (contents undocumented).
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 173/173; hygiene
+  0/0 (79 files, after fixing 3 trailing newlines); clang-format clean.
+- Next: M4 step 2 — GlobalTerrainData chunk textures + material descriptors
+  (RLE layer mapping), then terrain mesh construction in Godot.
