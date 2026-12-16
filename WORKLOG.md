@@ -186,3 +186,32 @@ Legend for provenance of decisions:
   SoA16 colour decoded (R,G,B)/255 AND raw word preserved (documented superset).
 - Next: M3 step 2 — `.lod` + `.blo` readers; then step 3 Godot mesh builder /
   first beach frame.
+
+### PR4 / M3 step 2 — `.lod` + `.blo` (+`.cgd`) readers (complete, verified)
+- Subagent added `src/assets/lod_reader.*`, `blo_reader.*` (`.cgd` folded into
+  blo_reader as `jc_parse_cgd`/`CgdFile` — judgment: small placement descriptor
+  sharing `.lod`-reference/row-major-transform concepts; not terrain/primary
+  container) + 44 tests (17 `.lod`, 25 `.blo`/`.cgd`, 2 corpus gates).
+- API: `jc_parse_lod` (LodFile/LodLevel, LF/CRLF/NUL-pad, placeholder, file-level
+  trailing float preserved RAW — meaning unknown; `jc_lod_resolved_levels`
+  callback helper stays asset-free); `jc_parse_blo` (BloFile/BloRecord: marker +
+  header discovery, row-major basis[9]+translation[3] raw — no transpose/axis
+  conversion, nested records reported but NEVER composed, unclassified markers
+  excluded by default yet preserved raw, damageable retention only for class
+  0xef911d14 with all 7 §2.5 ids, malformed retention abandons without failing
+  the scene); `jc_parse_cgd` (under-specified header/tail preserved raw).
+- **Corpus (opt-in, orchestrator re-ran, reproducible):** `.lod` 2,763 distinct
+  names (54,612 raw entries) all parse, 0 failures; `.blo` 1,232 distinct (2,466
+  raw): 893 instance-container headers → 871 parse (75,672 top-level + 6,604
+  nested records, 11,796 damageable retentions, 0 false positives), 1,347 size-0
+  stubs, 226 variant chunks, 22 logic/GUI `.blo` with no transform markers
+  (valid, classified separately so the zero-failure assertion stays honest).
+  Both gates pass (~55 s each).
+- **Judgment notes:** `.lod` trailing float is file-level (shipped data: exactly
+  one, always last) — modeled as `LodFile::trailing_value`, not per-level.
+  Composition/flags/tagged-tree grammar remain undecoded (§2.5 open items) —
+  raw preserved. `.cgd` corpus (881) not gated (scope was `.lod`/`.blo`).
+- **Verification:** `ctest --preset debug` 147/147; hygiene 0/0 (73 files, after
+  fixing 6 trailing newlines); clang-format clean. `jc_assets_tests` now links
+  `jc_archive` (additive) for corpus reads.
+- Next: M3 step 3 — Godot mesh builder (RBMDL → ArrayMesh) + material assignment.
