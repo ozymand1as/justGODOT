@@ -1,0 +1,411 @@
+#pragma once
+
+#include "mission/mission_reader.hpp"
+#include "mission/mission_tokens.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <map>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace just_godot {
+
+// Deterministic mission VM state machine (docs/implementation-plan.md 6.3 and
+// 9.3; docs/decoding-reference.md 8.3).
+//
+// Provenance: NATIVE REIMPLEMENTATION. This seam implements the mission VM as
+// a pure C++20 state machine over a decoded MissionDefinition (plus the
+// mission CSV table only as an opaque text source for callers). It makes no
+// claim of original-engine parity: token semantics the decoded data does not
+// pin down — relay extra enable/disable targeting, counter arming, objective
+// `next` advance, trigger fire token order — are documented native
+// interpretations, each covered by a test in tests/cpp/test_mission_runtime.cpp.
+//
+// Guarantees:
+//  - Deterministic (plan 9.3): no wall clock, no randomness, no hidden
+//    globals, no scene-tree access. The only clock is the integer tick
+//    (plan 6.1, 120 Hz). Identical input sequences produce identical command
+//    sequences and identical state hashes; state_hash() has a canonical,
+//    stable field order and never depends on hash-container iteration order.
+//  - Idempotent (decoding-reference 8.3): a token naming an already-satisfied
+//    objective/relay/spawn/timer/dialog/music state is HANDLED — recognized,
+//    never re-applied, and never reported as unhandled.
+//  - Total: a token no handled list matches is retained IN FULL (never
+//    truncated) in the unhandled report and counted by system. Nothing
+//    crashes; valid or garbage tokens are both safe.
+//  - Stable ordering: all state lives in vectors in root/add/emission order;
+//    multi-match application order is a fixed system order, then root order.
+//
+// The runtime is single-threaded and not reentrant: one public call at a
+// time, no concurrent calls, no calls from inside another call.
+//
+// Handled token categories (decoding-reference 8.3, this seam):
+//  - objectives: add/complete/force/next; only an ACTIVE objective can be
+//    force-completed; `next` advances the current objective without
+//    completing it (native interpretation, documented on process()).
+//  - triggers: enable (enable_tokens), disable (relay extra_disable or the
+//    relay-fires rule below), fire via volume/inside test (sample_triggers).
+//  - timers: delay/fire on listen_tokens; repeat is decoded but treated
+//    ONE-SHOT (8.2/8.3); start_by_name is deferred to the unhandled report.
+//  - relays: one-shot in -> out rule; extra_enable/extra_disable toggle
+//    triggers whose enable_tokens name the listed event (native
+//    interpretation, documented on process()).
+//  - counters: count (add/remove), complete (target reached or complete
+//    events), reset, enable (arming; native: counters start disarmed).
+//  - dialogs: start/finish; stop/abort/action tokens are decoded but
+//    deferred — they appear in the unhandled report with system "dialog".
+//  - music: start/stop/switch by asset (stop clears only when the token text
+//    names the active asset, 8.2).
+//  - spawn cues: agent/vehicle spawn points emit spawn_* WorldCommands;
+//    present spawns (empty spawn_trigger_tokens, 2.8) fire in start_level(),
+//    deferred spawns fire when their trigger event arrives. CObjectSpawnPoint
+//    carries no decoded fields yet, so object-spawn cues stay deferred.
+//
+// Deferred to the unhandled report (8.3): cyclical, sequencer, teleport,
+// movie and checkpoint-request behavior, timer start-by-name, dialog
+// stop/abort/action, and any token whose decoded fields do not exist yet.
+
+// Fixed mission clock (plan 6.1): dt = 1/120 s. Timer delay seconds convert
+// to ticks as llround(seconds * kMissionTicksPerSecond), clamped at zero.
+inline constexpr std::uint64_t kMissionTicksPerSecond = 120;
+
+// Hard cap on tokens drained per public call. A chain longer than this keeps
+// its remainder in the pending queue for the next call; the cap only bounds
+// runaway chains, it is not a semantic limit (decoded one-shot rules make
+// chains terminate on their own).
+inline constexpr std::size_t kMaxPendingTokensPerDrain = 4096;
+
+// Objective lifecycle. `active` objectives count toward `current_objective`;
+// `completed`/`force_completed` are satisfied states (8.3: only an active
+// objective can be force-completed).
+enum class MissionObjectiveStatus : std::uint8_t {
+    active,
+    completed,
+    force_completed,
+};
+
+// Per-object runtime state rows. Every row is plain data in a stable vector
+// order; object_index addresses MissionDefinition::objects (root order).
+
+struct MissionObjectiveState {
+    std::size_t object_index = 0;
+    std::string key; // CObjective key, "" when the object carries none
+    MissionObjectiveStatus status = MissionObjectiveStatus::active;
+    std::uint64_t added_tick = 0;
+    std::optional<std::uint64_t> completed_tick;
+};
+
+struct MissionTriggerState {
+    std::size_t object_index = 0;
+    bool enabled = false; // starts_enabled (0xee2cc81d) when authored
+    bool inside = false;  // last volume-sample result
+};
+
+struct MissionTimerState {
+    std::size_t object_index = 0;
+    bool started = false;
+    bool fired = false;              // one-shot even when repeat is authored
+    std::uint64_t deadline_tick = 0; // meaningful while started && !fired
+};
+
+struct MissionRelayState {
+    std::size_t object_index = 0;
+    bool fired = false; // one-shot in -> out rule (8.3 idempotence)
+};
+
+struct MissionCounterState {
+    std::size_t object_index = 0;
+    bool enabled = false;   // armed by an enable event (native: starts disarmed)
+    std::int64_t count = 0; // remove floors at zero
+    bool completed = false; // reset re-arms
+};
+
+enum class MissionDialogStatus : std::uint8_t { idle, active, finished };
+
+struct MissionDialogState {
+    std::size_t object_index = 0;
+    MissionDialogStatus status = MissionDialogStatus::idle;
+    std::optional<std::uint64_t> started_tick;
+    std::optional<std::uint64_t> finished_tick;
+};
+
+struct MissionSpawnState {
+    std::size_t object_index = 0;
+    WorldCommandKind kind = WorldCommandKind::spawn_agent; // agent or vehicle
+    bool deferred = false;                                 // spawn_trigger_tokens nonempty (2.8)
+    bool spawned = false; // spawn command emitted (present or deferred)
+};
+
+// Spawned-actor bookkeeping: one row per emitted spawn command, in emission
+// order. `spawn_index`-style identity comes from emission order plus
+// source_object; the runtime vector order is never used as script identity
+// beyond this record (plan 6.3).
+struct MissionSpawnedActor {
+    WorldCommandKind kind = WorldCommandKind::spawn_agent;
+    std::string template_reference; // verbatim `.ee` reference, "" when absent
+    std::size_t source_object = 0;
+    std::uint64_t tick = 0;
+};
+
+// One retained unhandled token (plan 6.3: retained in full, never truncated).
+// `system` attributes the token when a deferred decoded list names it
+// ("dialog" for stop/abort/action, "timer" for start-by-name); otherwise
+// "unknown".
+struct MissionUnhandledToken {
+    MissionToken token; // verbatim and complete
+    std::string system = "unknown";
+};
+
+// Full unhandled-token report: the retained list in retention order plus
+// per-system counts (std::map, ordered and stable).
+struct MissionUnhandledReport {
+    std::vector<MissionUnhandledToken> tokens;
+    std::map<std::string, std::size_t> counts_by_system;
+};
+
+// The deterministic mission VM. Built once from a decoded MissionDefinition;
+// advanced by explicit calls only. All public methods are total (they do not
+// fail): the VM has no error path on valid or invalid input, so no JCResult
+// is returned — a fallible contract here would only paper over the
+// never-fail design (docs/implementation-plan.md 4.4 applies to readers).
+class MissionRuntime {
+public:
+    // Builds VM state from a decoded mission. The definition must outlive the
+    // runtime (it is referenced, not copied). Per-object state rows for
+    // triggers, timers, relays, counters, dialogs and spawn points are
+    // created here in root order; objective rows are created on first add.
+    explicit MissionRuntime(const MissionDefinition &definition);
+
+    // --- clock (plan 6.1) ---------------------------------------------------
+
+    // Current fixed-clock tick; starts at 0. Never reads a wall clock.
+    std::uint64_t tick() const noexcept { return tick_; }
+
+    // Advances the clock by `ticks` fixed steps, fires every timer whose
+    // deadline is reached in root order (one-shot; fire tokens chain into the
+    // pending queue), then drains the queue. Fire-and-drain repeats until no
+    // new timer becomes due, so a chain that starts another due timer (delay
+    // 0) fires within the same call. Returns every command emitted by this
+    // call in emission order. advance(0) only fires due timers and drains.
+    std::vector<WorldCommand> advance(std::uint64_t ticks);
+
+    // Emits the present spawns — spawn points with empty spawn_trigger_tokens
+    // (2.8) — in root order, and records them in the spawned-actor
+    // bookkeeping. Idempotent: a second call emits nothing and changes
+    // nothing. Returns the commands (empty after the first call).
+    std::vector<WorldCommand> start_level();
+
+    // --- event processing ---------------------------------------------------
+
+    // Handles one external token. The token is matched against every decoded
+    // handled list (fixed system order — objective, trigger, timer, relay,
+    // counter, dialog, music, spawn — and root order within a system, so a
+    // token naming several listeners is broadcast to all of them). Effects:
+    //
+    //  - objective add: creates the objective row (status active, added_tick)
+    //    and makes it current; re-add is idempotent.
+    //  - objective complete: an existing ACTIVE objective becomes completed
+    //    (completed_tick, last_completed updated, current recomputed); an
+    //    already-satisfied objective is idempotent; an absent objective is
+    //    handled-rejected (recognized, no effect, not unhandled).
+    //  - objective force: only an ACTIVE objective becomes force_completed;
+    //    absent or non-active is handled-rejected (8.3); already-satisfied is
+    //    idempotent.
+    //  - objective next (native interpretation): an ACTIVE objective X makes
+    //    the current objective the first active objective added after X in
+    //    add order, or none when there is no later active objective; X stays
+    //    active. Absent or non-active X is handled-rejected.
+    //  - trigger enable: enabled triggers stay enabled (idempotent).
+    //  - timer listen: a not-yet-started timer starts with
+    //    deadline = tick + llround(delay_seconds * kMissionTicksPerSecond)
+    //    (delay absent => deadline = current tick); listening again while
+    //    started or fired is idempotent (one-shot, repeat ignored).
+    //  - relay in (one-shot): a not-yet-fired relay fires — it enables or
+    //    disables the triggers whose enable_tokens name each
+    //    extra_enable_tokens/extra_disable_tokens entry (native
+    //    interpretation; a token matching no trigger is a documented no-op),
+    //    then queues its out_tokens; a fired relay never re-fires (8.3).
+    //  - counter enable: arms the counter (idempotent). add/remove count up/
+    //    down only while armed (a disarmed counter ignores them — documented,
+    //    handled, not unhandled); remove floors at zero. Reaching `target`
+    //    completes the counter. complete_events tokens complete an armed
+    //    counter directly. reset_events clear count and completed (armed or
+    //    not). A counter without target can only complete via complete_events.
+    //  - dialog start: an idle dialog becomes active and emits play_audio
+    //    with its sound asset (no command when the asset is absent); an
+    //    active/finished dialog is idempotent. dialog finish: an active
+    //    dialog becomes finished; idle/finished is handled-rejected.
+    //  - music start: selects the asset (emits start_music, replaces the
+    //    current track); starting the already-current asset is idempotent; a
+    //    music object without an asset is a documented no-op. music
+    //    stop/switch: clears the current track only when the token text names
+    //    the active asset (8.2), emitting stop_music; otherwise no effect.
+    //  - spawn trigger: a deferred spawn point that has not spawned emits its
+    //    spawn_* command and records the actor; re-trigger is idempotent.
+    //
+    // Produced mission events (relay out, timer fire, trigger fire, counter
+    // complete events) chain through the pending queue, drained FIFO after
+    // the input token (capped at kMaxPendingTokensPerDrain per call; the
+    // remainder stays pending). A token that matched no handled list is
+    // retained in full in the unhandled report and counted by system.
+    // Returns every command emitted by this call, in emission order.
+    std::vector<WorldCommand> process(const MissionToken &token);
+
+    // Volume-samples every enabled trigger that carries a decoded transform
+    // against `position` (docs 2.8: half-extent = matrix row length * 0.5;
+    // the test is the OBB projection onto the three matrix rows; a
+    // degenerate row or a missing transform never contains). Each
+    // outside->inside transition of an enabled trigger fires it: its
+    // event_tokens, then its action_tokens, queue in that order (native
+    // interpretation). Exiting sets inside=false without firing; re-entering
+    // fires again. Disabled or transform-less triggers never fire. Returns
+    // the emitted commands, then drains the queue.
+    std::vector<WorldCommand> sample_triggers(MissionVec3 position);
+
+    // --- queries --------------------------------------------------------------
+
+    const MissionDefinition &definition() const noexcept { return definition_; }
+    const std::vector<MissionObjectiveState> &objectives() const noexcept { return objectives_; }
+    const std::vector<MissionTriggerState> &triggers() const noexcept { return triggers_; }
+    const std::vector<MissionTimerState> &timers() const noexcept { return timers_; }
+    const std::vector<MissionRelayState> &relays() const noexcept { return relays_; }
+    const std::vector<MissionCounterState> &counters() const noexcept { return counters_; }
+    const std::vector<MissionDialogState> &dialogs() const noexcept { return dialogs_; }
+    const std::vector<MissionSpawnState> &spawns() const noexcept { return spawns_; }
+    const std::vector<MissionSpawnedActor> &spawned_actors() const noexcept { return spawned_; }
+
+    // Index into objectives() of the current objective — the most recently
+    // added objective that is still active; nullopt when none is active.
+    std::optional<std::size_t> current_objective() const noexcept { return current_objective_; }
+
+    // Index into objectives() of the most recently satisfied (completed or
+    // force_completed) objective, in satisfaction order; nullopt when none.
+    std::optional<std::size_t> last_completed_objective() const noexcept { return last_completed_; }
+
+    // Current music track as {source object index, asset name}; nullopt when
+    // no music is playing.
+    const std::optional<std::pair<std::size_t, std::string>> &current_music() const noexcept {
+        return music_;
+    }
+
+    // Full unhandled-token report: every token no handled list matched, in
+    // retention order, with per-system counts. Never truncated (plan 6.3).
+    const MissionUnhandledReport &unhandled_report() const noexcept { return unhandled_; }
+
+    // --- determinism (plan 9.3) ------------------------------------------------
+
+    // Canonical 64-bit FNV-1a hash over the whole mission state in fixed
+    // field order: clock and emission counters, objectives, triggers,
+    // timers, relays, counters, dialogs, music, spawns, spawned-actor
+    // bookkeeping, pending queue and unhandled report. Strings are hashed
+    // whole (length-prefixed, never truncated). Two identical input sequences
+    // produce identical hashes; no hash-container iteration order feeds it.
+    std::uint64_t state_hash() const noexcept;
+
+    // Per-subsystem canonical hashes (same encoding, one section each), for
+    // diagnosing the first divergent subsystem (plan 9.3). Section names are
+    // stable: clock, objectives, triggers, timers, relays, counters,
+    // dialogs, music, spawns, spawned, pending, unhandled. Returned in that
+    // fixed order.
+    std::vector<std::pair<std::string, std::uint64_t>> subsystem_hashes() const;
+
+private:
+    // Internal mission systems in fixed application order (plan 6.3 broadcast
+    // rule: a token naming several listeners is applied to all of them in
+    // this order, root order within a system).
+    enum class System : std::uint8_t {
+        objective,
+        trigger,
+        timer,
+        relay,
+        counter,
+        dialog,
+        music,
+        spawn,
+    };
+
+    struct TokenMatch {
+        System system = System::objective;
+        std::size_t object_index = 0;
+    };
+
+    // Decoded token lists, built once in the constructor. `handled_` drives
+    // process(); `deferred_` only attributes unhandled tokens to a system.
+    // Both are std::map (ordered), so iteration never depends on hash order.
+    std::map<std::string, std::vector<TokenMatch>> handled_;
+    std::map<std::string, std::vector<TokenMatch>> deferred_;
+
+    void index_object_lists(const MissionObject &object);
+    void index_trigger_lists(const MissionObject &object);
+    void index_timer_lists(const MissionObject &object);
+    void index_relay_lists(const MissionObject &object);
+    void index_counter_lists(const MissionObject &object);
+    void index_dialog_lists(const MissionObject &object);
+    void index_music_lists(const MissionObject &object);
+    void index_spawn_lists(const MissionObject &object);
+
+    // Applies one token (external or synthesized) to all matching listeners.
+    // Returns true when at least one handled list matched.
+    bool apply_token(const MissionToken &token);
+
+    // Per-system handlers; each returns true when it recognized the token.
+    bool apply_objective(const MissionToken &token, std::size_t object_index);
+    bool apply_trigger_enable(const MissionToken &token, std::size_t object_index);
+    bool apply_timer_listen(const MissionToken &token, std::size_t object_index);
+    bool apply_relay_in(const MissionToken &token, std::size_t object_index);
+    bool apply_counter(const MissionToken &token, std::size_t object_index);
+    bool apply_dialog(const MissionToken &token, std::size_t object_index);
+    bool apply_music(const MissionToken &token, std::size_t object_index);
+    bool apply_spawn_trigger(const MissionToken &token, std::size_t object_index);
+
+    void fire_timer(std::size_t timer_index);
+    void fire_trigger(std::size_t trigger_index);
+    void emit_spawns(const MissionSpawnState &spawn);
+    void record_unhandled(const MissionToken &token);
+    void drain_pending();
+    void queue_token(std::string_view text, const std::string &origin);
+    void emit(WorldCommandKind kind, std::string_view subject, std::uint64_t source);
+
+    // Row lookup: object root index -> row index in the per-class state
+    // vectors (built in the constructor; objectives are indexed on add).
+    std::optional<std::size_t> objective_row(std::size_t object_index) const;
+
+    // FNV-1a section writer for subsystem_hashes/state_hash (section index
+    // into the stable section-name table in mission_runtime.cpp).
+    void hash_section_into(std::size_t section, std::uint64_t &hash) const;
+
+    std::map<std::size_t, std::size_t> trigger_rows_;
+    std::map<std::size_t, std::size_t> timer_rows_;
+    std::map<std::size_t, std::size_t> relay_rows_;
+    std::map<std::size_t, std::size_t> counter_rows_;
+    std::map<std::size_t, std::size_t> dialog_rows_;
+    std::map<std::size_t, std::size_t> spawn_rows_;
+
+    const MissionDefinition &definition_;
+    std::uint64_t tick_ = 0;
+    std::uint64_t token_sequence_ = 0; // runtime-internal synthesized tokens
+    std::uint64_t command_sequence_ = 0;
+
+    std::vector<MissionObjectiveState> objectives_;
+    std::vector<MissionTriggerState> triggers_;
+    std::vector<MissionTimerState> timers_;
+    std::vector<MissionRelayState> relays_;
+    std::vector<MissionCounterState> counters_;
+    std::vector<MissionDialogState> dialogs_;
+    std::vector<MissionSpawnState> spawns_;
+    std::vector<MissionSpawnedActor> spawned_;
+
+    std::optional<std::size_t> current_objective_;
+    std::optional<std::size_t> last_completed_;
+    std::optional<std::pair<std::size_t, std::string>> music_;
+
+    std::deque<MissionToken> pending_; // FIFO, drained by process/advance
+    MissionUnhandledReport unhandled_;
+    std::vector<WorldCommand> command_sink_; // per-call emission buffer
+};
+
+} // namespace just_godot
