@@ -283,3 +283,70 @@ Legend for provenance of decisions:
   0/0 (79 files, after fixing 3 trailing newlines); clang-format clean.
 - Next: M4 step 2 — GlobalTerrainData chunk textures + material descriptors
   (RLE layer mapping), then terrain mesh construction in Godot.
+
+### M4 step 2 — drawn-terrain mesh bridge (complete, verified)
+- Subagent added `src/extension/terrain_bridge.*` (pure plan seam
+  `jc_terrain_plan_patch`/`TerrainPatchPlan` + godot-cpp `JCTerrainBridge`),
+  registered it, + 9 seam Catch2 cases, extended headless smoke. Builds on the
+  finished heightfield reader; drawn/collision share ONE triangle plan (§5.3).
+- **Pure seam:** `jc_terrain_plan_patch(field, origin_x/z, w, h, slot)` ->
+  `TerrainPatchPlan` (world positions Y-up metres, per-cell indices verbatim
+  from `jc_terrain_patch_indices` on the shared b-c diagonal, normals,
+  chunk-relative UV, counts, grid+scale provenance). Exposed for M8 Jolt to
+  consume the same plan. Validates before allocating.
+- **Godot API:** `JCTerrainBridge.build_patch_from_heightfield_bytes(bytes,
+  origin_x, origin_z, size, source_slot_name:="drawn") -> Dictionary {mesh,
+  plan, disposition, material_provenance, error}`. origin in world metres on the
+  64 m grid (reject out-of-span/non-finite, never wrap); size = cells/side ->
+  (size+1)² verts, size²·2 tris. Failure -> null mesh + structured error.
+- **Judgment:** custom ArrayMesh (NOT ArrayTerrain) so drawn triangles match
+  collision by construction. Normals area-weighted oriented UPWARD (decoded
+  winding is CW-from-above in RH Y-up) + CULL_DISABLED so the patch is visible
+  from above without altering decoded indices — preserves exact drawn/collision
+  agreement; flagged to revisit if M5+ world-loader imposes a winding convention.
+  Scale via selector model (default kDrawnU16 sample*1785/65535); models kept
+  separate (test pins drawn≠rework≠guest). Basic placeholder StandardMaterial3D,
+  provenance native; NO ground textures invented (GlobalTerrainData later).
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 182/182;
+  extension_smoke passed; hygiene 0/0 (82 files); clang-format clean. Subagent
+  added a 300-frame `_process` watchdog to smoke.gd so a runtime error can't hang
+  headless CI.
+- Caveats: `surface_get_arrays` returns positional Array not Dictionary (smoke
+  indexes accordingly); normals assume non-degenerate regular grid (parser
+  guarantees cell_size=64); Godot auto-fills tangent slot (harmless).
+- Next: M4 step 3 — GlobalTerrainData chunk textures + material descriptors
+  (RLE layer mapping), then world streaming / first beach frame.
+
+### M4 step 3 — GlobalTerrainData chunk reader (complete, verified)
+- Subagent added `src/assets/terrain_chunk_reader.*` (jc_assets, sibling to
+  terrain_reader) + 19 Catch2 cases + opt-in corpus gate.
+- API: `jc_parse_terrain_chunk_table` (record 1335310099, 186,218,496 B, 64×64
+  chunks of 512 m, u32[4096] table @0x8000, bounds/monotonic/range validation);
+  `jc_parse_terrain_material_descriptor` (1,284 B: rows[128]/pairs[256]/
+  rle_length/rle/colour[256]/lut_index[256]); `jc_terrain_expand_material_rle`
+  -> 128×128 layer grid (raw id mask 0x1f + §5.3 32-value LUT, clamp 0..7);
+  COLOR3.x=clamp(colour+64,128,255)/255, COLOR4=63·neighbour count, layer->BGRA
+  channel map; chunk exposes base DXT1 (8,192 B) + normal DXT5 (16,384 B) spans
+  (no DXT decode here — texture_decoder's job).
+- **Judgment (unknowns):** under-specified geometry/tail preserved as raw spans.
+  Base-texture locator scans for the constant-alpha DXT5 window; empirically the
+  documented position (base at descriptor end) holds for ALL 4096 shipped chunks,
+  so shipped records resolve with zero scanning. LightCodebook absent -> zero LUT
+  addend labelled `fallback`, colour = base grid. 0x4000..0x8000 float table not
+  interpreted (raw/unknown).
+- **Corpus (opt-in, orchestrator re-ran, reproducible):** chunk 316 (col 60,
+  row 4): base offset 0x00D10869 (pc0 0x00D24869), normal 0x00D12869, rle_length
+  4965, FNV base 0x9fbcec45c84ba0ee / normal 0x1603097f4903c424, decoded base
+  DXT1 mean (89.7615,86.8045,68.7975) — ALL match reference exactly.
+- Caveats: pair locator is structural (a record with geometry containing that
+  pattern could false-positive; bounded scan, shipped unaffected); descriptor
+  error offsets chunk-relative; tail (height data) exposed raw, split unresolved.
+- **Verification:** `ctest --preset debug` 201/201; hygiene 0/0 (85 files);
+  clang-format clean.
+- **Process note:** terrain bridge (M4 step 2) and GlobalTerrainData (step 3)
+  were built by parallel subagents that both edited the shared CMakeLists; split
+  into two clean commits (4b832ef, 207a66d) by staging disjoint CMake hunks.
+  Lesson: commit between subagents that share build files.
+- Next: M4 remaining — world/chunk streaming (async worker pool, chunk state
+  machine, eviction, determinism) and/or first beach frame assembly (camera §5.11,
+  instances, capture comparison). Both are Godot-runtime/rendering heavy.
