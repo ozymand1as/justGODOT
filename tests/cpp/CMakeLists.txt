@@ -28,6 +28,7 @@ add_executable(jc_archive_tests
     test_pc_tab_reader.cpp
     test_sarc_reader.cpp
     test_archive_reader.cpp
+    test_raw_property_reader.cpp
 )
 jc_enable_warnings(jc_archive_tests)
 target_link_libraries(jc_archive_tests PRIVATE jc_archive Catch2::Catch2WithMain)

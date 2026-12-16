@@ -47,6 +47,7 @@ add_library(jc_archive STATIC
     src/archive/sarc_reader.cpp
     src/archive/archive_reader.cpp
     src/archive/asset_store.cpp
+    src/archive/raw_property_reader.cpp
 )
 target_include_directories(jc_archive PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(jc_archive PUBLIC jc_core)
