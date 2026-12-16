@@ -1,0 +1,50 @@
+# EditorConfig: https://editorconfig.org
+# Shared baseline for every text file in the repository. Language-specific
+# tools (.clang-format, .gdlintrc) own the fine detail; this file only keeps
+# line endings and indentation consistent.
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 4
+
+[*.{c,cc,cpp,cxx,h,hh,hpp,hxx,inl}]
+indent_style = space
+indent_size = 4
+
+[*.{py,cmake}]
+indent_style = space
+indent_size = 4
+
+[CMakeLists.txt]
+indent_style = space
+indent_size = 2
+
+[*.{gd,gdextension}]
+# Godot's own GDScript style uses tabs; gdtoolkit defaults to tabs as well.
+indent_style = tab
+indent_size = 4
+
+[*.{yml,yaml,json}]
+indent_style = space
+indent_size = 2
+
+[*.{md,markdown}]
+# Markdown uses two trailing spaces for hard line breaks.
+trim_trailing_whitespace = false
+
+[*.{tscn,tres,godot,cfg,import}]
+indent_style = space
+indent_size = 4
+
+[*.{sh,bash}]
+indent_style = space
+indent_size = 2
+
+[*.{txt}]
+indent_style = space
+indent_size = 4

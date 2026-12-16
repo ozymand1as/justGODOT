@@ -1,0 +1,92 @@
+cmake_minimum_required(VERSION 3.25)
+
+project(just_godot VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+# Pinned toolchain dependencies. Never point these at floating branches.
+set(JC_GODOT_CPP_COMMIT "714c9e2c165db2dcb7e6ea57e62a04204d3cfbfa" CACHE STRING
+    "Exact godot-cpp commit (tag godot-4.4-stable)")
+set(JC_CATCH2_TAG "v3.7.1" CACHE STRING "Exact Catch2 release tag")
+
+include(FetchContent)
+
+# Keep godot-cpp headers quiet under our warning flags.
+set(GODOTCPP_SYSTEM_HEADERS ON CACHE BOOL "Expose godot-cpp headers as SYSTEM" FORCE)
+
+FetchContent_Declare(
+    godot-cpp
+    GIT_REPOSITORY https://github.com/godotengine/godot-cpp.git
+    GIT_TAG ${JC_GODOT_CPP_COMMIT}
+    GIT_PROGRESS TRUE
+)
+FetchContent_MakeAvailable(godot-cpp)
+
+# Core domain code is engine-independent so unit tests stay fast and standalone.
+add_library(jc_core STATIC
+    src/core/jc_error.cpp
+    src/core/provenance.cpp
+)
+target_include_directories(jc_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+
+function(jc_enable_warnings target)
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /W4)
+    else()
+        target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+endfunction()
+jc_enable_warnings(jc_core)
+
+# Thin GDExtension wrapper compiled against the pinned godot-cpp bindings.
+add_library(just_godot SHARED
+    src/extension/jc_extension.cpp
+    src/extension/register_types.cpp
+)
+jc_enable_warnings(just_godot)
+target_compile_definitions(just_godot PRIVATE
+    JC_EXTENSION_VERSION="${PROJECT_VERSION}"
+    JC_GODOT_CPP_COMMIT="${JC_GODOT_CPP_COMMIT}"
+    JC_BUILD_TYPE="$<CONFIG>"
+)
+target_link_libraries(just_godot PRIVATE
+    jc_core
+    "$<IF:$<CONFIG:Debug>,godot-cpp.template_debug,godot-cpp.template_release>"
+)
+
+# Godot loads the binary from godot/bin/; the path is listed in
+# godot/just_godot.gdextension. Binaries are build output and stay untracked.
+set(JC_EXTENSION_OUTPUT_DIR "${CMAKE_SOURCE_DIR}/godot/bin")
+if(APPLE)
+    set(JC_EXTENSION_OUTPUT_NAME "just_godot.macos")
+    set(JC_EXTENSION_ARTIFACT "${JC_EXTENSION_OUTPUT_DIR}/libjust_godot.macos.dylib")
+elseif(WIN32)
+    set(JC_EXTENSION_OUTPUT_NAME "just_godot.windows")
+    set(JC_EXTENSION_ARTIFACT "${JC_EXTENSION_OUTPUT_DIR}/just_godot.windows.dll")
+elseif(UNIX)
+    set(JC_EXTENSION_OUTPUT_NAME "just_godot.linux")
+    set(JC_EXTENSION_ARTIFACT "${JC_EXTENSION_OUTPUT_DIR}/libjust_godot.linux.so")
+else()
+    message(FATAL_ERROR "Unsupported platform for GDExtension output")
+endif()
+
+set_target_properties(just_godot PROPERTIES
+    OUTPUT_NAME "${JC_EXTENSION_OUTPUT_NAME}"
+    LIBRARY_OUTPUT_DIRECTORY "${JC_EXTENSION_OUTPUT_DIR}"
+    LIBRARY_OUTPUT_DIRECTORY_DEBUG "${JC_EXTENSION_OUTPUT_DIR}"
+    LIBRARY_OUTPUT_DIRECTORY_RELEASE "${JC_EXTENSION_OUTPUT_DIR}"
+    LIBRARY_OUTPUT_DIRECTORY_RELWITHDEBINFO "${JC_EXTENSION_OUTPUT_DIR}"
+    LIBRARY_OUTPUT_DIRECTORY_MINSIZEREL "${JC_EXTENSION_OUTPUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY "${JC_EXTENSION_OUTPUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${JC_EXTENSION_OUTPUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${JC_EXTENSION_OUTPUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${JC_EXTENSION_OUTPUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL "${JC_EXTENSION_OUTPUT_DIR}"
+)
+
+include(CTest)
+if(BUILD_TESTING)
+    add_subdirectory(tests/cpp)
+endif()

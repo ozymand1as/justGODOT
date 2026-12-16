@@ -1,0 +1,125 @@
+extends "res://tests/test_case.gd"
+
+const JCGameRoot = preload("res://scripts/game_root.gd")
+
+## Tests for JCGameRoot: composition, manifest injection, fixed tick and the
+## documented step contract (implementation plan 3.3 and 6.1).
+
+
+func test_physics_rate_setting_matches_contract() -> void:
+	var configured: int = int(ProjectSettings.get_setting("physics/common/physics_ticks_per_second", 0))
+	expect_eq(configured, JCGameRoot.FIXED_TICKS_PER_SECOND, "project physics rate is 120")
+	expect_eq(JCGameRoot.FIXED_TICKS_PER_SECOND, 120, "contract rate is 120")
+	expect_true(absf(JCGameRoot.FIXED_DT - 1.0 / 120.0) < 0.0000001, "fixed dt is 1/120")
+
+
+func test_initialize_without_installation_keeps_running() -> void:
+	var previous: String = set_game_root("")
+	var game_root := JCGameRoot.new()
+	game_root.initialize()
+	expect_true(game_root.initialized, "game root initialized without installation")
+	expect_true(game_root.asset_manifest != null, "manifest service created")
+	expect_true(game_root.debug_log != null, "debug log service created")
+	if game_root.asset_manifest != null:
+		expect_false(game_root.asset_manifest.validated, "manifest reports invalid without JC_GAME_ROOT")
+	if game_root.debug_log != null:
+		expect_true(game_root.debug_log.has_warnings(), "missing installation is a warning")
+		expect_false(game_root.debug_log.has_errors(), "missing installation is not an error")
+	expect_eq(game_root.tick, 0, "tick starts at zero")
+	game_root.step_once(JCGameRoot.FIXED_DT)
+	expect_eq(game_root.tick, 1, "step still advances without installation")
+	game_root.free()
+	set_game_root(previous)
+
+
+func test_initialize_with_synthetic_installation() -> void:
+	var dir: String = create_temp_dir("game_root_install")
+	if dir.is_empty():
+		return
+	write_fixture_text(dir, "pc.tab", "TABv1")
+	write_fixture_text(dir, "pc00.arc", "ARCHIVE-ZERO")
+	var previous: String = set_game_root(dir)
+
+	var game_root := JCGameRoot.new()
+	game_root.initialize()
+	expect_true(game_root.initialized, "game root initialized")
+	if game_root.asset_manifest != null:
+		expect_true(game_root.asset_manifest.validated, "manifest validates from JC_GAME_ROOT")
+		expect_not_empty(game_root.asset_manifest.cache_key(), "cache key available")
+	if game_root.debug_log != null:
+		expect_false(game_root.debug_log.has_warnings(), "valid installation logs no warning")
+		expect_false(game_root.debug_log.has_errors(), "valid installation logs no error")
+		expect_true(game_root.debug_log.contains("installation manifest ready"), "manifest summary logged")
+
+	game_root.free()
+	set_game_root(previous)
+	remove_tree(dir)
+
+
+func test_tick_is_deterministic_across_instances() -> void:
+	var previous: String = set_game_root("")
+	var first := JCGameRoot.new()
+	var second := JCGameRoot.new()
+	first.initialize()
+	second.initialize()
+	for _index: int in range(240):
+		first.step_once(JCGameRoot.FIXED_DT)
+		second.step_once(JCGameRoot.FIXED_DT)
+	expect_eq(first.tick, 240, "first instance tick count")
+	expect_eq(second.tick, 240, "second instance tick count")
+	expect_eq(first.state_hash(), second.state_hash(), "state hash matches after identical steps")
+	expect_eq(first.tick, second.tick, "identical step counts give identical ticks")
+	first.free()
+	second.free()
+	set_game_root(previous)
+
+
+func test_step_once_ignores_dt_magnitude() -> void:
+	var previous: String = set_game_root("")
+	var game_root := JCGameRoot.new()
+	game_root.initialize()
+	game_root.step_once(0.001)
+	game_root.step_once(1.0)
+	game_root.step_once(-0.5)
+	expect_eq(game_root.tick, 3, "tick advances once per step regardless of dt")
+	expect_true(absf(game_root.last_step_dt - (-0.5)) < 0.0000001, "last dt retained for diagnostics only")
+	game_root.free()
+	set_game_root(previous)
+
+
+func test_step_once_initializes_lazily() -> void:
+	var previous: String = set_game_root("")
+	var game_root := JCGameRoot.new()
+	expect_false(game_root.initialized, "fresh node is not initialized")
+	game_root.step_once(JCGameRoot.FIXED_DT)
+	expect_true(game_root.initialized, "step_once initializes the composition root")
+	expect_eq(game_root.tick, 1, "first lazy step advances tick")
+	game_root.free()
+	set_game_root(previous)
+
+
+func test_physics_process_drives_step_once() -> void:
+	var previous: String = set_game_root("")
+	var game_root := JCGameRoot.new()
+	scene_tree.root.add_child(game_root)
+	expect_true(game_root.initialized, "_ready initializes the composition root")
+	expect_true(game_root.is_physics_processing(), "_physics_process is enabled")
+	game_root._physics_process(JCGameRoot.FIXED_DT)
+	game_root._physics_process(JCGameRoot.FIXED_DT)
+	expect_eq(game_root.tick, 2, "physics frames advance the integer tick")
+	scene_tree.root.remove_child(game_root)
+	game_root.free()
+	set_game_root(previous)
+
+
+func test_shutdown_clears_state() -> void:
+	var previous: String = set_game_root("")
+	var game_root := JCGameRoot.new()
+	game_root.initialize()
+	game_root.step_once(JCGameRoot.FIXED_DT)
+	game_root.shutdown()
+	expect_false(game_root.initialized, "shutdown clears initialized")
+	expect_eq(game_root.tick, 0, "shutdown resets tick")
+	expect_eq(game_root.asset_manifest, null, "shutdown releases services")
+	game_root.free()
+	set_game_root(previous)

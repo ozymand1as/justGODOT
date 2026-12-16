@@ -1,0 +1,157 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Pinned Godot release. Full version lives in godot-version.txt; CI uses the
+  # standard (non-Mono) Linux build of the same 4.4-stable release because the
+  # project uses GDScript + C++ GDExtension only. See docs/toolchain.md.
+  GODOT_RELEASE: "4.4-stable"
+  GODOT_VERSION: "4.4.stable.mono.official.4c311cbee"
+
+jobs:
+  hygiene:
+    name: Hygiene and style
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Repository hygiene
+        run: python3 tools/check_hygiene.py
+
+      - name: Install style tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-format-18
+          # gdtoolkit 4.3.3 imports pkg_resources, removed in setuptools 81.
+          python3 -m pip install "setuptools<81" "gdtoolkit==4.3.3"
+
+      - name: clang-format (C++ only)
+        shell: bash
+        run: |
+          mapfile -t files < <(
+            find src tests/cpp -type f \
+              \( -name '*.cpp' -o -name '*.cc' -o -name '*.cxx' \
+                 -o -name '*.hpp' -o -name '*.hh' -o -name '*.h' \) \
+              2>/dev/null | sort
+          )
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No C++ sources to format-check."
+            exit 0
+          fi
+          echo "clang-format: $(clang-format-18 --version)"
+          clang-format-18 --dry-run --Werror "${files[@]}"
+
+      - name: gdlint (GDScript)
+        shell: bash
+        run: |
+          first_gd="$(find godot -type f -name '*.gd' -not -path 'godot/.godot/*' -print -quit 2>/dev/null)"
+          if [ -z "$first_gd" ]; then
+            echo "No GDScript files to lint."
+            exit 0
+          fi
+          gdlint godot
+
+  cpp:
+    name: C++ build and Catch2 tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build
+
+      - name: Check Godot pin file
+        run: |
+          if [ "$(cat godot-version.txt 2>/dev/null)" != "${GODOT_VERSION}" ]; then
+            echo "::error::godot-version.txt does not match the CI pin (${GODOT_VERSION})"
+            exit 1
+          fi
+
+      - name: Configure (Release preset -> build/release)
+        run: |
+          if [ ! -f CMakeLists.txt ]; then
+            echo "::error::CMakeLists.txt is missing; cannot configure the C++ extension"
+            exit 1
+          fi
+          cmake --preset release
+
+      - name: Build
+        run: cmake --build --preset release --parallel
+
+      - name: CTest
+        run: ctest --preset release
+
+      - name: Upload extension library
+        uses: actions/upload-artifact@v4
+        with:
+          name: gdextension-linux
+          # CMake emits the GDExtension directly to godot/bin/ (ignored by git).
+          path: godot/bin/*.so
+          if-no-files-found: warn
+          retention-days: 7
+
+  gdscript:
+    name: GDScript headless tests
+    runs-on: ubuntu-24.04
+    needs: cpp
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Godot runtime libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libfontconfig1 libgl1 libasound2t64 \
+            libxcursor1 libxinerama1 libxrandr2 libxi6
+
+      - name: Download pinned Godot
+        run: |
+          mkdir -p /opt/godot
+          url="https://github.com/godotengine/godot/releases/download/${GODOT_RELEASE}/Godot_v${GODOT_RELEASE}_linux.x86_64.zip"
+          curl -fsSL --retry 3 --retry-delay 2 -o /tmp/godot.zip "$url"
+          unzip -q -o /tmp/godot.zip -d /opt/godot
+          mv "/opt/godot/Godot_v${GODOT_RELEASE}_linux.x86_64" /opt/godot/godot
+          chmod +x /opt/godot/godot
+          /opt/godot/godot --version
+
+      - name: Download built extension
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: gdextension-linux
+          path: godot/bin
+
+      - name: Verify GDExtension library is in place
+        run: python3 tools/stage_extension.py --build-dir build/release --godot-dir godot --platform linux
+
+      - name: Run GDScript test harness
+        run: /opt/godot/godot --headless --path godot --script res://tests/run_tests.gd

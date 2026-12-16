@@ -1,0 +1,24 @@
+# gdtoolkit (gdlint / gdformat) configuration for justGODOT GDScript.
+#
+# gdtoolkit 4.x reads this file from the repository root; it applies to every
+# .gd file under godot/. Style baseline is Godot's own GDScript conventions:
+# tabs for indentation, snake_case files/functions, JCPascalCase wrapper
+# classes (plan section 13.1).
+#
+# Local usage:
+#   python3 -m pip install "setuptools<81" "gdtoolkit==4.3.3"
+#   gdlint godot
+#
+# setuptools<81 is required because gdtoolkit 4.3.3 still imports
+# pkg_resources, which setuptools 81 removed.
+config_version: 4
+
+# GDScript log lines, error strings and typed signatures are long; 140 keeps
+# them on one line without hiding logic. Prefer wrapping near 100 columns for
+# new code.
+max-line-length: 140
+
+disable:
+  # Tests legitimately load the same scene/resource in independent test
+  # methods to get a fresh instance; the duplicate is intentional.
+  - duplicated-load

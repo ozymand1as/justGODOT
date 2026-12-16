@@ -1,0 +1,86 @@
+# clang-format configuration for justGODOT C++20 sources.
+# Apply to C++ only (src/, future tests/cpp/); it is never used on CMake lists,
+# GDScript, YAML or Markdown.
+#
+# Local usage:
+#   clang-format -i src/**/*.hpp src/**/*.cpp
+# Check (CI):
+#   clang-format --dry-run --Werror src/**/*.hpp src/**/*.cpp
+#
+# Formatting rules are a tool preference; plan section 13 (naming, contracts,
+# layering) is the binding convention. clang-format 18 is the reference version.
+---
+Language: Cpp
+BasedOnStyle: LLVM
+Standard: c++20
+
+# Indentation and width
+IndentWidth: 4
+TabWidth: 4
+UseTab: Never
+ContinuationIndentWidth: 4
+ColumnLimit: 100
+
+# Braces and alignment
+BreakBeforeBraces: Custom
+BraceWrapping:
+  AfterClass: false
+  AfterControlStatement: Never
+  AfterEnum: false
+  AfterFunction: false
+  AfterNamespace: false
+  AfterStruct: false
+  AfterUnion: false
+  BeforeCatch: false
+  BeforeElse: false
+  BeforeLambdaBody: false
+  SplitEmptyFunction: false
+  SplitEmptyRecord: false
+  SplitEmptyNamespace: false
+AllowShortBlocksOnASingleLine: Empty
+AllowShortCaseLabelsOnASingleLine: false
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLambdasOnASingleLine: Inline
+AllowShortLoopsOnASingleLine: false
+
+PointerAlignment: Right
+DerivePointerAlignment: false
+ReferenceAlignment: Right
+
+AlignAfterOpenBracket: Align
+AlignConsecutiveAssignments: None
+AlignConsecutiveDeclarations: None
+AlignOperands: Align
+AlignTrailingComments: true
+AllowAllArgumentsOnNextLine: true
+AllowAllParametersOfDeclarationOnNextLine: true
+BinPackArguments: true
+BinPackParameters: true
+IndentCaseLabels: false
+AccessModifierOffset: -4
+IndentPPDirectives: AfterHash
+NamespaceIndentation: None
+PackConstructorInitializers: BinPack
+ReflowComments: true
+SpaceAfterTemplateKeyword: true
+SpaceBeforeParens: ControlStatements
+SpacesBeforeTrailingComments: 1
+
+# Includes: keep author grouping; do not reorder across blocks.
+SortIncludes: CaseSensitive
+IncludeBlocks: Preserve
+IncludeCategories:
+  - Regex: '^<.*>'
+    Priority: 3
+  - Regex: '^"(godot-cpp|godot)/'
+    Priority: 2
+  - Regex: '^".*"'
+    Priority: 1
+
+# Lambdas and templates
+LambdaBodyIndentation: OuterScope
+AlwaysBreakTemplateDeclarations: Yes
+
+# Do not turn code into tables.
+AlignArrayOfStructures: None

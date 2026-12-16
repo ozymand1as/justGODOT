@@ -1,0 +1,7 @@
+; Minimal throwaway project used only by the C++ extension smoke test.
+config_version=5
+
+[application]
+
+config/name="JustGodotExtensionSmoke"
+config/features=PackedStringArray("4.4")

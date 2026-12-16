@@ -1,0 +1,101 @@
+# justGODOT ignore rules.
+#
+# Original game data is never committed. The original installation stays where
+# the user installed it and is referenced through the manifest / JC_GAME_ROOT.
+# Build output, captures, dumps and converted media are disposable.
+#
+# Synthetic test fixtures under tests/fixtures/ ARE tracked (see the negations
+# at the end of this file). Documentation under docs/ is tracked.
+
+# ---------------------------------------------------------------------------
+# Build and generated output
+# ---------------------------------------------------------------------------
+/build/
+/out/
+/cmake-build-*/
+/CMakeFiles/
+CMakeCache.txt
+CMakeUserPresets.json
+compile_commands.json
+Testing/
+CTestTestfile.cmake
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.so.*
+*.dylib
+*.dll
+*.pdb
+*.ilk
+*.exp
+
+# Godot: compiled extension libraries and editor/import caches
+/godot/bin/
+/godot/.godot/
+.godot/
+*.translation
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# ---------------------------------------------------------------------------
+# Original installation and anything derived from it
+# ---------------------------------------------------------------------------
+# Original installation root (never committed, never read-write by tools)
+/game/
+/game-*/
+/pc.tab
+/pc*.arc
+
+# Captures, dumps and converted media (see plan section 4.2 / 10.1)
+/captures/
+/dumps/
+/converted/
+/cache/
+/build/import/
+*.bik
+*.bk2
+*.ogv
+*.webm
+
+# Original save files and executables
+*.sav
+*.exe
+
+# ---------------------------------------------------------------------------
+# OS and editor noise
+# ---------------------------------------------------------------------------
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+ehthumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+*.log
+/core
+/core.*
+
+# ---------------------------------------------------------------------------
+# Keep synthetic fixtures and docs trackable, whatever the patterns above say
+# ---------------------------------------------------------------------------
+!docs/
+!tests/fixtures/
+!tests/fixtures/**

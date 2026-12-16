@@ -1,0 +1,42 @@
+#include "extension/jc_extension.hpp"
+
+#include <gdextension_interface.h>
+#include <godot_cpp/core/class_db.hpp>
+#include <godot_cpp/core/defs.hpp>
+#include <godot_cpp/godot.hpp>
+
+namespace {
+
+using namespace godot;
+
+void initialize_just_godot_module(ModuleInitializationLevel level) {
+    if (level != MODULE_INITIALIZATION_LEVEL_SCENE) {
+        return;
+    }
+    ClassDB::register_class<JCProbe>();
+}
+
+void uninitialize_just_godot_module(ModuleInitializationLevel level) {
+    if (level != MODULE_INITIALIZATION_LEVEL_SCENE) {
+        return;
+    }
+}
+
+} // namespace
+
+extern "C" {
+
+// GDExtension entry point named by godot/just_godot.gdextension. Registers
+// JCProbe with the scene-level ClassDB and reports initialization success.
+GDE_EXPORT GDExtensionBool just_godot_library_init(
+    GDExtensionInterfaceGetProcAddress p_get_proc_address, GDExtensionClassLibraryPtr p_library,
+    GDExtensionInitialization *r_initialization) {
+    godot::GDExtensionBinding::InitObject init_object(p_get_proc_address, p_library,
+                                                      r_initialization);
+    init_object.register_initializer(initialize_just_godot_module);
+    init_object.register_terminator(uninitialize_just_godot_module);
+    init_object.set_minimum_library_initialization_level(MODULE_INITIALIZATION_LEVEL_SCENE);
+    return init_object.init();
+}
+
+} // extern "C"

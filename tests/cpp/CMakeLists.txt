@@ -1,0 +1,57 @@
+include(FetchContent)
+
+# Catch2 supplies the C++ test harness; it is fetched only when tests are enabled.
+set(CATCH_DEVELOPMENT_BUILD OFF CACHE BOOL "Disable Catch2 development targets" FORCE)
+FetchContent_Declare(
+    Catch2
+    GIT_REPOSITORY https://github.com/catchorg/Catch2.git
+    GIT_TAG ${JC_CATCH2_TAG}
+    GIT_SHALLOW TRUE
+)
+FetchContent_MakeAvailable(Catch2)
+
+list(APPEND CMAKE_MODULE_PATH "${Catch2_SOURCE_DIR}/extras")
+include(Catch)
+
+add_executable(jc_core_tests
+    test_jc_error.cpp
+    test_provenance.cpp
+)
+jc_enable_warnings(jc_core_tests)
+target_link_libraries(jc_core_tests PRIVATE jc_core Catch2::Catch2WithMain)
+
+catch_discover_tests(jc_core_tests)
+
+# Extension smoke test: load the built GDExtension in a headless Godot project
+# and call JCProbe.get_build_info(). Skipped when Godot is not installed.
+find_program(GODOT_EXECUTABLE NAMES godot godot4)
+if(NOT GODOT_EXECUTABLE AND APPLE)
+    foreach(candidate
+        "/Applications/Godot_mono.app/Contents/MacOS/Godot"
+        "/Applications/Godot.app/Contents/MacOS/Godot"
+    )
+        if(EXISTS "${candidate}")
+            set(GODOT_EXECUTABLE "${candidate}" CACHE FILEPATH "Godot executable used by smoke test" FORCE)
+            break()
+        endif()
+    endforeach()
+endif()
+
+if(GODOT_EXECUTABLE)
+    add_test(
+        NAME extension_smoke
+        COMMAND "${CMAKE_COMMAND}"
+            "-DGODOT_EXECUTABLE=${GODOT_EXECUTABLE}"
+            "-DEXTENSION_ROOT=${CMAKE_SOURCE_DIR}/godot"
+            "-DSMOKE_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/extension_smoke"
+            "-DSMOKE_BINARY_DIR=${CMAKE_CURRENT_BINARY_DIR}/extension_smoke_project"
+            "-DEXTENSION_ARTIFACT=${JC_EXTENSION_ARTIFACT}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/run_extension_smoke.cmake"
+    )
+    set_tests_properties(extension_smoke PROPERTIES
+        PASS_REGULAR_EXPRESSION "JC_EXTENSION_SMOKE_OK"
+    )
+    message(STATUS "Extension smoke test enabled with Godot: ${GODOT_EXECUTABLE}")
+else()
+    message(STATUS "Godot executable not found; extension smoke test disabled")
+endif()
