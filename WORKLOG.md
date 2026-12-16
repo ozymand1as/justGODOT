@@ -71,3 +71,19 @@ Legend for provenance of decisions:
 - **Fix (Judgment):** 10 files lacked trailing newlines (hygiene warnings);
   appended. Hygiene now 0 errors / 0 warnings; clang-format-18 clean.
 - Next: PR2 step 2 — Raw Property tree reader.
+
+### PR2 step 2 — Raw Property tree reader (complete, verified)
+- Subagent added `src/archive/raw_property_reader.*` to `jc_archive` + 14 Catch2
+  cases; wired CMake (one source line + test discovery).
+- **Judgment (grammar):** types 1/2/4/5 repeat `element_count` elements; variant
+  type id is u8 (cross-checked against ../jcause docs read-only, no code copied).
+- **Judgment (unknowns):** unknown section/variant type ids have undecodable
+  payload length, so they are rejected with `unsupported` + raw value/offset
+  rather than guessed. Raw retention honored: tag/name bytes exact, hash ids
+  numeric-only, type-0 no-value retained, exact offsets/sizes, f32 bits preserved.
+- **Judgment (recursion):** "recursion limit 64" implemented as max depth 64
+  (root depth 0; 65 nodes/leaf depth 64 accepted, 66/depth 65 rejected). Flagged
+  for later confirmation against original decoder if it matters.
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 42/42; hygiene
+  0/0 (58 files); clang-format-18 clean.
+- PR2 / M1 complete: archive stack + Raw Property. Next: PR3 / M2 textures.
