@@ -35,10 +35,11 @@ target_link_libraries(jc_archive_tests PRIVATE jc_archive Catch2::Catch2WithMain
 
 catch_discover_tests(jc_archive_tests)
 
-# Texture decoder tests: synthetic byte fixtures only; the full-corpus check
-# is a separate opt-in step.
+# Texture decoder and RBMDL model reader tests: synthetic byte fixtures only;
+# the full-corpus checks are separate opt-in steps.
 add_executable(jc_assets_tests
     test_texture_decoder.cpp
+    test_rbm_model_reader.cpp
 )
 jc_enable_warnings(jc_assets_tests)
 target_link_libraries(jc_assets_tests PRIVATE jc_assets Catch2::Catch2WithMain)

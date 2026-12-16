@@ -53,10 +53,12 @@ target_include_directories(jc_archive PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(jc_archive PUBLIC jc_core)
 jc_enable_warnings(jc_archive)
 
-# Asset decoders: engine-independent DDS/BMP/TGA texture decoding for the
-# import pipeline (docs/implementation-plan.md section 3.2, assets/).
+# Asset decoders: engine-independent DDS/BMP/TGA texture decoding and RBMDL
+# geometry reading for the import pipeline (docs/implementation-plan.md
+# section 3.2, assets/).
 add_library(jc_assets STATIC
     src/assets/texture_decoder.cpp
+    src/assets/rbm_model_reader.cpp
 )
 target_include_directories(jc_assets PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(jc_assets PUBLIC jc_core)
