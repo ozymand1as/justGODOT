@@ -87,3 +87,26 @@ Legend for provenance of decisions:
 - **Verification (orchestrator re-ran):** `ctest --preset debug` 42/42; hygiene
   0/0 (58 files); clang-format-18 clean.
 - PR2 / M1 complete: archive stack + Raw Property. Next: PR3 / M2 textures.
+
+### PR3 step 1 — texture decoder core (complete, verified)
+- Subagent added `src/assets/texture_decoder.*` (`jc_assets` lib) + 27 Catch2
+  cases; DDS (DXT1/3/5 + uncompressed A8R8G8B8/X8R8G8B8/L8/A8L8/R5G6B5/
+  A1R5G5B5/A4R4G4B4/BGR24/BGRA32/palette8), BMP, TGA. Magic dispatch
+  `jc_decode_image`. Pure C++, no Godot. sRGB/linear left as explicit open
+  choice (no gamma applied).
+- **Judgment (565):** task text mis-stated the B formula; docs §4.1 + standard
+  565 are R5/B5 `(v<<3)|(v>>2)`, G6 `(v<<2)|(v>>4)`. Implemented/pinned per
+  standard (`0x8408 -> 132,130,66`).
+- **FLAG — DXT3 discrepancy (open):** ../jcause `texture.cpp::decode_dxt3_block`
+  reads color @+8 / indices @+12 / alpha nibbles @0-7 (DXT5-style layout), NOT
+  standard DXT3. Subagent implemented STANDARD DXT3 per docs §4.1 (the spec).
+  If the corpus gate compares against jcause-derived hashes, DXT3 output will
+  differ. Resolve at corpus-gate time with native evidence; do not silently fit.
+- **Image enumeration (open):** §1.2 SARC payload-name census lists no
+  .dds/.bmp/.tga, so the 20,719 images are NOT found by SARC name extension.
+  Upstream evidence says magic/header scan of the ARC stream + loose tree.
+  Confirm at corpus-gate time (ARC/SARC walk + magic scan).
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 69/69; hygiene
+  0/0 (61 files, after fixing 3 trailing newlines); clang-format-18 clean.
+- Next: PR3 step 2 — corpus gate (enumerate + decode 20,719 images) + Godot
+  ImageTexture conversion + StandardMaterial + missing-texture diagnostic.
