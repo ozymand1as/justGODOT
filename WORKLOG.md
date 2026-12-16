@@ -460,3 +460,38 @@ Legend for provenance of decisions:
   processing over the decoded definitions, objective/trigger/timer/relay/counter/
   dialog/music/movie/teleport/sequencer/spawn handling, unhandled-token report.
   Still deferred: CCyclical/CSequencerObject/CTeleport/CParticle/etc. class fields.
+
+### M6 step 3 — core mission VM (complete, verified)
+- Subagent added `src/mission/mission_tokens.hpp` + `mission_runtime.*` (jc_mission)
+  + 17 Catch2 cases. NATIVE reimplementation (§8.3), deterministic, tested — not
+  an engine-parity claim.
+- **MissionToken** {text, origin, sequence, tick} (exact/case-sensitive text);
+  **WorldCommand** {kind, tick, sequence, subject, source_object} — kinds per
+  §6.3 (spawn_agent/vehicle/object, enable_actor, play_audio, show_hud,
+  set_invulnerability/blindness, teleport, queue_movie, capture_checkpoint,
+  start/stop_music). VM currently emits spawn_agent/vehicle, play_audio,
+  start/stop_music; rest defined-but-unemitted (producers deferred), documented.
+- **Handled:** objectives add/complete/force/next (force only on ACTIVE), triggers
+  enable/fire via OBB volume test (half-extent = row length × 0.5, §2.8;
+  entry-transition fires, events then actions), timers listen→delay→fire ONE-SHOT
+  (delay ticks = llround(s×120), §6.1), relays one-shot in→out, counters
+  arm/count/complete/reset, dialogs start/finish, music start/switch/stop-by-asset,
+  agent/vehicle spawn cues present vs deferred (§2.8).
+- **Deferred → unhandled report (no crash/truncation):** cyclical, sequencer,
+  teleport, movie, checkpoint-request, timer start-by-name, dialog stop/abort/
+  action, CObjectSpawnPoint, everything unmatched.
+- **Determinism (§9.3):** integer tick clock only (advance(n)); state_hash() =
+  FNV-1a over canonical fixed-order sections, strings length-prefixed; per-section
+  subsystem_hashes() for first-divergence diagnosis; no hash-iteration-order
+  dependence. **Idempotence (§8.3):** satisfied objective/relay/spawn/timer/dialog/
+  music re-tokens HANDLED, never re-applied, never unhandled (full-replay hash
+  equality test). **Unhandled report:** full token list (retention order) +
+  counts_by_system; 5000-char token retained whole.
+- Native interpretations documented in headers: relay extra enable/disable, counter
+  starts-disarmed, objective next = advance-not-complete, trigger fire events-then-
+  actions. Drain cap kMaxPendingTokensPerDrain=4096 bounds runaway chains.
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 273/273; hygiene
+  0/0 (101 files); clang-format clean. No corpus gate (VM is behavior; tests are
+  synthetic + reader→VM byte-parse integration).
+- Next: M7 step 1 — audio bank reader (§9 CSW2 .sab / CTF2 .sob), the natural
+  next decoded milestone piece; then HUD/minimap + physics (M8).
