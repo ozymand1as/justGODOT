@@ -388,3 +388,43 @@ Legend for provenance of decisions:
   clang-format clean.
 - Next: M5 step 2 — reconstructed humanoid rig + skinning math seam (§3.3),
   then `.as` sets (§3.4) and Godot Skeleton3D/Animation wiring.
+
+### Decision — pivot M5 step 2 → M6 mission reader
+- **Judgment:** M5 step 2 (reconstructed rig §3.3 + skinning math) is a *native
+  approximation* (inferred hierarchy, not decoded evidence) and its Godot
+  Skeleton3D/AnimationTree wiring is runtime-heavy. The M6 mission reader is
+  *decoded* work central to the A1M1 slice and builds directly on the finished
+  Raw Property reader. Pivoted to M6 step 1; M5 step 2 deferred (still needed
+  for M5 acceptance, lower evidence value).
+
+### M6 step 1 — mission reader (core) (complete, verified)
+- Subagent added `src/mission/mission_reader.*` (new `jc_mission` lib, PUBLIC
+  jc_archive) + 8 synthetic tests + 1 opt-in corpus gate.
+- `jc_parse_mission(bytes, source)` -> `MissionDefinition`, delegating byte
+  parsing/caps to the Raw Property reader. Class typing via the `class` hashed
+  variant (id 4019264788) found by recursive lookup; value = class-name string.
+  Untyped roots (shipped `inst` stubs) kept with `class_name = nullopt`.
+- Common §8.1 fields decoded for every object when present+correctly typed
+  (transform Matrix4x3 all 12 floats + position/forward/yaw, degenerate forward
+  row stays zero; level/display/action/event; marker Vector3; icon/link). Wrong
+  types NOT coerced. Core classes: CObjective (key + add/complete/force/next),
+  CTrigger (enable/start-enabled/action), CAgent/VehicleSpawnPoint (.ee template,
+  deferred-vs-present spawn trigger per §2.8, road/patrol verbatim, token lists).
+- **Raw preservation:** MissionDefinition owns the full parsed root tree; every
+  object indexes it 1:1 (root_index) so no-value/tag/named/unknown-hash fields
+  survive. Helpers objects_of_class / find_objective / class_census.
+- **Corpus (opt-in, orchestrator re-ran, reproducible):** real a1m1_mission.bl
+  (record 998045223, 191,940 B) -> **956 roots exactly**, census matches §8.1
+  exactly (5 CObjective, 117 CTrigger, 31 CAgentSpawnPoint, 27 CVehicleSpawnPoint,
+  +40 CDialog/49 CTimerObject/... 30 classes, 478 typed roots). OBJECTIVE_M01_1_a
+  marker = (14694.705, 71.658, -13808.998) and CSV text "Meet with Sheldon in El
+  Rosario" both verified. (docs list CRelay twice; actual 13.)
+- Caveats: dialog/timer/music/relay/counter/cyclical/sequencer/teleport/particle
+  objects raw (class+census+common fields only); spawn road/patrol strings
+  verbatim (key=value not decoded); seat lists / CObjectSpawnPoint / CGroupSpawner
+  raw; mission CSV text table not a typed asset yet (corpus test scans locally).
+- **Verification:** `ctest --preset debug` 243/243 (release also 243/243); hygiene
+  0/0 (94 files); clang-format clean.
+- Next: M6 step 2 — decode the deferred mission classes (dialog/timer/music/
+  relay/counter/cyclical/sequencer/teleport) + mission CSV text table; then the
+  mission VM (§8.3).
