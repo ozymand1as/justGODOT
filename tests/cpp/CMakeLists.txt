@@ -22,6 +22,18 @@ target_link_libraries(jc_core_tests PRIVATE jc_core Catch2::Catch2WithMain)
 
 catch_discover_tests(jc_core_tests)
 
+# Archive layer tests: synthetic byte fixtures only; the full-corpus check is
+# opt-in via JC_GAME_ROOT and skips itself when the variable is unset.
+add_executable(jc_archive_tests
+    test_pc_tab_reader.cpp
+    test_sarc_reader.cpp
+    test_archive_reader.cpp
+)
+jc_enable_warnings(jc_archive_tests)
+target_link_libraries(jc_archive_tests PRIVATE jc_archive Catch2::Catch2WithMain)
+
+catch_discover_tests(jc_archive_tests)
+
 # Extension smoke test: load the built GDExtension in a headless Godot project
 # and call JCProbe.get_build_info(). Skipped when Godot is not installed.
 find_program(GODOT_EXECUTABLE NAMES godot godot4)

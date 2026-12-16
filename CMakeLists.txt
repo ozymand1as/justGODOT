@@ -40,6 +40,18 @@ function(jc_enable_warnings target)
 endfunction()
 jc_enable_warnings(jc_core)
 
+# Archive layer: pc.tab table, cumulative pc*.arc mapping, SARC v4 containers
+# and the combined read-only reader/store. Engine-independent like jc_core.
+add_library(jc_archive STATIC
+    src/archive/pc_tab_reader.cpp
+    src/archive/sarc_reader.cpp
+    src/archive/archive_reader.cpp
+    src/archive/asset_store.cpp
+)
+target_include_directories(jc_archive PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(jc_archive PUBLIC jc_core)
+jc_enable_warnings(jc_archive)
+
 # Thin GDExtension wrapper compiled against the pinned godot-cpp bindings.
 add_library(just_godot SHARED
     src/extension/jc_extension.cpp
