@@ -1,0 +1,73 @@
+# justGODOT orchestration worklog
+
+Audit trail of actions and decisions while implementing the plan in
+`docs/implementation-plan.md`. Newest entries appended at the bottom.
+Timestamps are local (macOS). Commit SHAs reference `main`.
+
+Legend for provenance of decisions:
+- **Plan**: dictated by `docs/implementation-plan.md` / `docs/decoding-reference.md`.
+- **Judgment**: orchestrator decision to keep work safe, verifiable or auditable.
+
+---
+
+## 2026-12-16
+
+### Setup
+- Read `README.md`, `docs/implementation-plan.md`, `docs/decoding-reference.md`.
+- Indexed all three into context-mode (README 5 chunks, docs 157 chunks).
+- Confirmed toolchain: Godot `4.4.stable.mono.official.4c311cbee`
+  (`/Applications/Godot_mono.app`), cmake 4.4.4, ninja 1.13.2, Apple clang 21,
+  python 3.15, ffmpeg 9.0.2. No godot/clang-format/gdtoolkit on PATH initially.
+- Original installation located read-only at
+  `/Users/ozymand1as/Documents/Personal_projects/jcause/game/Archives`
+  (`pc.tab` + `pc0..pc4.arc`, ~4.1 GiB). Not copied into repo.
+
+### PR1 / M0 — project scaffold (complete, committed, pushed)
+- **Decision (Judgment):** split PR1 into 3 parallel subagents with disjoint
+  file ownership to cut main-context usage: C++ extension, Godot/GDScript,
+  repo/CI/tooling.
+- Subagents delivered: CMake + godot-cpp (pinned commit
+  `714c9e2c...`, tag `godot-4.4-stable`) + Catch2 v3.7.1; `src/core` typed
+  error/result + provenance; `src/extension` JCProbe + `just_godot_library_init`;
+  Godot 4.4 project (`JCGameRoot`, `JCAssetManifest`, `JCDebugLog`), headless
+  GDScript harness; `.gitignore`, style configs, `godot-version.txt`,
+  `docs/toolchain.md`, `docs/development.md`, CI workflow, hygiene/staging tools,
+  fixture policy.
+- **Fix (Judgment):** `.gitignore` had bare `core` pattern that wrongly ignored
+  `src/core/*`; anchored to `/core` + `/core.*`.
+- **Fix (Judgment):** clang-format-18 reported 5 violations in 3 files; formatted
+  `src/` + `tests/cpp/` and made the CI clang-format step blocking (removed
+  `continue-on-error`), updated `docs/development.md`.
+- **Verification:** `ctest --preset debug` 9/9 (incl. headless extension smoke),
+  GDScript 21/21, `tools/check_hygiene.py` clean (43 files), clang-format-18 clean.
+- **Commit** `80c960e` "feat: add justGODOT M0 project scaffold" (43 files).
+  Remote set to `git@github.com:ozymand1as/justGODOT.git` (SSH; HTTPS had no
+  credential). Pushed `main`.
+- **Excluded from commit:** `src/archive/pc_tab_reader.*` left by a PR2 subagent
+  that hit the free usage limit mid-task. Files were unwired (not in CMake),
+  untested, with no SARC/archive companions. Kept untracked as WIP.
+
+### PR2 / M1 — archive + Raw Property readers (in progress)
+- **Blocker earlier:** PR2 subagent hit "Free usage limit reached"; only
+  partial `pc_tab_reader.*` written. User switched providers; delegation resumed.
+- **Decision (Judgment):** run PR2 as two sequential subagents to avoid CMake
+  merge conflicts and keep verifiable checkpoints: (1) archive stack
+  (pc.tab + ARC + SARC + asset store), then (2) Raw Property tree reader.
+- Local corpus available for optional opt-in verification (not committed).
+
+### PR2 step 1 — archive stack (complete, verified)
+- Subagent finished `pc_tab_reader` (kept pre-existing partial, confirmed correct
+  vs shipped bytes), added `sarc_reader`, `archive_reader`, `asset_store`,
+  `jc_archive` static lib + `jc_archive_tests`, wired into CMake.
+- **Decision (Judgment):** shipped `pc.tab` verified strictly ascending by id, so
+  sorted order is enforced; `Sarc::parse_table` (header+table only) added so
+  lookups stay off the multi-GB payload path (full corpus scan 230 s -> 3.5 s).
+- **Judgment:** basename matching implemented bidirectionally (spec states one
+  direction); documented as a superset. SARC name cap 4096 (sanity bound).
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 28/28; opt-in
+  corpus `JC_GAME_ROOT=.../jcause/game ctest -R corpus` passed — 7,000 records,
+  3,309 SARCs (pc0 350 / pc1 714 / pc2 970 / pc3 1050 / pc4 225), 199,902
+  entries, zero structural failures, in 3.5 s. Base CI self-skips corpus.
+- **Fix (Judgment):** 10 files lacked trailing newlines (hygiene warnings);
+  appended. Hygiene now 0 errors / 0 warnings; clang-format-18 clean.
+- Next: PR2 step 2 — Raw Property tree reader.
