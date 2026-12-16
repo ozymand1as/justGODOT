@@ -53,6 +53,15 @@ target_include_directories(jc_archive PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(jc_archive PUBLIC jc_core)
 jc_enable_warnings(jc_archive)
 
+# Asset decoders: engine-independent DDS/BMP/TGA texture decoding for the
+# import pipeline (docs/implementation-plan.md section 3.2, assets/).
+add_library(jc_assets STATIC
+    src/assets/texture_decoder.cpp
+)
+target_include_directories(jc_assets PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(jc_assets PUBLIC jc_core)
+jc_enable_warnings(jc_assets)
+
 # Thin GDExtension wrapper compiled against the pinned godot-cpp bindings.
 add_library(just_godot SHARED
     src/extension/jc_extension.cpp

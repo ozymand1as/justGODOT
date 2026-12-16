@@ -35,6 +35,16 @@ target_link_libraries(jc_archive_tests PRIVATE jc_archive Catch2::Catch2WithMain
 
 catch_discover_tests(jc_archive_tests)
 
+# Texture decoder tests: synthetic byte fixtures only; the full-corpus check
+# is a separate opt-in step.
+add_executable(jc_assets_tests
+    test_texture_decoder.cpp
+)
+jc_enable_warnings(jc_assets_tests)
+target_link_libraries(jc_assets_tests PRIVATE jc_assets Catch2::Catch2WithMain)
+
+catch_discover_tests(jc_assets_tests)
+
 # Extension smoke test: load the built GDExtension in a headless Godot project
 # and call JCProbe.get_build_info(). Skipped when Godot is not installed.
 find_program(GODOT_EXECUTABLE NAMES godot godot4)
