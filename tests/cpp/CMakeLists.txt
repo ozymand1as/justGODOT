@@ -45,6 +45,21 @@ target_link_libraries(jc_assets_tests PRIVATE jc_assets Catch2::Catch2WithMain)
 
 catch_discover_tests(jc_assets_tests)
 
+# Texture corpus gate: opt-in full-corpus decode check over the shipped
+# images. Enabled only via JC_GAME_ROOT; the test skips itself when the
+# variable is unset, so base CI stays green and fast without assets.
+add_executable(jc_texture_corpus_tests
+    test_texture_corpus.cpp
+)
+jc_enable_warnings(jc_texture_corpus_tests)
+target_link_libraries(jc_texture_corpus_tests PRIVATE
+    jc_assets
+    jc_archive
+    Catch2::Catch2WithMain
+)
+
+catch_discover_tests(jc_texture_corpus_tests)
+
 # Extension smoke test: load the built GDExtension in a headless Godot project
 # and call JCProbe.get_build_info(). Skipped when Godot is not installed.
 find_program(GODOT_EXECUTABLE NAMES godot godot4)
