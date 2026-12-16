@@ -157,3 +157,32 @@ Legend for provenance of decisions:
 - PR3 / M2 essentially complete: decoder core + corpus gate (all-exact) + Godot
   material foundation. Remaining M2 item "small model displays with original
   diffuse texture" needs RBMDL → lands with PR4 / M3. Next: PR4 / M3.
+
+### PR4 / M3 step 1 — RBMDL geometry reader (complete, verified)
+- Subagent added `src/assets/rbm_model_reader.*` (jc_assets) + 33 Catch2 cases
+  (1,610-line test file); wired CMake (source + test only).
+- API: `jc_parse_rbm(bytes, source, options)` with `RbmParseOptions{
+  allow_skinned_bind_pose }`; `jc_rbm_signed_volume`; family-disposition table.
+  Typed `RbmModel`/`RbmMaterial` with exact source ranges/provenance. Little-
+  endian, caps before allocation, unknown fields preserved raw.
+- **Disposition:** all 18 material families dispositioned; every decodable
+  family implemented (GenericInterleaved24, Soa12, Soa16 ±legacy, BumpBasis32/36,
+  FacadeVertexColors28, VegetationTex1 float/legacy, VegetationDetail44 ±legacy,
+  FoliageBillboard40, EmissiveAlpha20, Halo20, LegacyBump32/36, Skinned opt-in).
+  Deferred subfields (second UV@36, foliage card words, skinned tangents, tails,
+  unknown_11) preserved raw, never coerced.
+- **Winding/coords (§2.4):** source-local Y-up metres, source indices preserved,
+  no axis/unit conversion; signed volume exposed for the later loader to
+  normalise closed meshes / skip open sheets.
+- **Corpus (scratch tool, not committed): EXACT match** — 93,292 `.rbm` entries,
+  92,761 parsed default, 531 `*Skinned*`/67 names rejected (all 531 parse with
+  opt-in), 0 other failures/magic mismatch, 6,171 distinct names. Matches
+  docs §2.1 baseline exactly.
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 103/103;
+  subagent also ran ASan+UBSan (33/33, 1,133 assertions, zero errors); hygiene
+  0/0 (67 files, after fixing 1 trailing newline); clang-format-18 clean.
+- Caveats: constants[16]/opacity preserved (finite-checked) not validated against
+  the 12×1.0+4×0.0 invariant (more permissive; identical corpus counts); legacy
+  SoA16 colour decoded (R,G,B)/255 AND raw word preserved (documented superset).
+- Next: M3 step 2 — `.lod` + `.blo` readers; then step 3 Godot mesh builder /
+  first beach frame.
