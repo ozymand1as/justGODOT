@@ -350,3 +350,41 @@ Legend for provenance of decisions:
 - Next: M4 remaining — world/chunk streaming (async worker pool, chunk state
   machine, eviction, determinism) and/or first beach frame assembly (camera §5.11,
   instances, capture comparison). Both are Godot-runtime/rendering heavy.
+
+### Decision — defer M4 rendering capstone, continue verified data layer
+- **Judgment:** M4's remaining work (world/chunk streaming + first beach frame +
+  capture comparison vs frame 4230) is Godot-runtime/rendering heavy and cannot
+  be verified headlessly to the plan's evidence bar (PPM/ROI gates, §10.1). All
+  its DATA dependencies are now built and verified (heightfield, terrain mesh
+  bridge, GlobalTerrainData, RBMDL, lod/blo, mesh bridge, textures). Rather than
+  delegate a large, low-verifiability rendering task, continue the verified
+  cadence with M5's data layer and return to the rendering capstone as a
+  dedicated effort (needs: texture-resolution bridge, scene assembly, effective
+  camera §5.11, chunk streaming, capture harness). Flagged for user redirect.
+
+### M5 step 1 — SKL v1 + ANIM v2 readers (complete, verified)
+- Subagent added `src/assets/skeleton_reader.*` + `anim_reader.*` (jc_assets)
+  + 33 Catch2 cases (12 SKL, 21 ANIM) + opt-in corpus gates.
+- **SKL v1:** magic/version/bone_count validation; parent must be -1 or reference
+  an EARLIER bone; bind translation + **inverse-bind matrix[16] preserved** (old
+  native parser discarded them; §13.1 requires keeping decoded data; row/col
+  major not established so order preserved, not guessed). Bone names exposed for
+  later name-based skin remap. `jc_parse_skeleton`, `jc_skeleton_find_bone`.
+- **ANIM v2:** full IEEE-754 binary16<->binary32 converter (`jc_f16_to_f32`/
+  `jc_f32_to_f16`, RNE, subnormals/inf/NaN, all 65,536 halves round-trip);
+  rotation (10 B) + translation (8 B) keys, u16 zero separators, stable-sorted
+  channels, duration; `unknown_08` preserved bit-for-bit (never interpreted).
+  `jc_parse_anim_clip`. Tests caught 2 real f16 bugs during development.
+- **Corpus (opt-in, orchestrator re-ran, reproducible):** rico_pc.skl 22 bones,
+  KC_001.skl 33 bones (root parent -1); mhstd.anim 33 tracks/1.6667 s,
+  wk_fwd.anim 33/1.2333 s, sprnt_fwd.anim 33/0.6667 s — durations match docs
+  §3.2 walk/sprint figures exactly. Zero failures.
+- Caveats: pre-allocation bounds subsume some per-record truncation errors;
+  bone/track count 0 + zero-length names rejected as implausible; ANIM trailing
+  0-4 zero bytes accepted (shipped-observed), SKL no trailing tolerance.
+- Out of scope (later M5 steps): reconstructed humanoid rig §3.3, skinning math,
+  AnimationTree/Skeleton3D wiring, `.as` animation sets §3.4.
+- **Verification:** `ctest --preset debug` 234/234; hygiene 0/0 (91 files);
+  clang-format clean.
+- Next: M5 step 2 — reconstructed humanoid rig + skinning math seam (§3.3),
+  then `.as` sets (§3.4) and Godot Skeleton3D/Animation wiring.
