@@ -35,6 +35,18 @@ target_link_libraries(jc_archive_tests PRIVATE jc_archive Catch2::Catch2WithMain
 
 catch_discover_tests(jc_archive_tests)
 
+# Mission reader tests: synthetic Raw Property bytes only; the A1M1 corpus
+# check is an opt-in TEST_CASE in the same file that skips itself when
+# JC_GAME_ROOT is unset. Links jc_mission (which pulls jc_archive/jc_core in
+# through its own PUBLIC dependency) for the archive reads in the corpus case.
+add_executable(jc_mission_tests
+    test_mission_reader.cpp
+)
+jc_enable_warnings(jc_mission_tests)
+target_link_libraries(jc_mission_tests PRIVATE jc_mission Catch2::Catch2WithMain)
+
+catch_discover_tests(jc_mission_tests)
+
 # Texture decoder, RBMDL model reader, `.lod`/`.blo`/`.cgd` reader and
 # GlobalHeights terrain heightfield tests: synthetic byte fixtures only. The
 # full-corpus checks live in the same files as opt-in TEST_CASEs that skip
