@@ -32,15 +32,22 @@ namespace just_godot {
 // Roots without a class variant are preserved as untyped objects; in the
 // shipped A1M1 mission these are `inst` tag stub roots.
 //
-// Typed scope (this step). Only the core A1M1 classes are decoded beyond the
-// common fields: CObjective (objective key plus add/complete/force/next
-// event lists), CTrigger (enable list, start-enabled flag, action/event
-// token lists) and the spawn points CAgentSpawnPoint/CVehicleSpawnPoint
+// Typed scope (this step). Only the well-documented A1M1 classes are decoded
+// beyond the common fields: CObjective (objective key plus add/complete/force/
+// next event lists), CTrigger (enable list, start-enabled flag, action/event
+// token lists), the spawn points CAgentSpawnPoint/CVehicleSpawnPoint
 // (transform, `.ee` template, spawn trigger, roads, spawned/destroy/killed
-// event lists). Dialog, timer, music, relay, counter, cyclical, sequencer,
-// teleport, particle and every other class keep their objects raw: their
-// fields stay in the retained root tree and are never guessed into typed
-// members (docs/implementation-plan.md section 13.1).
+// event lists), CDialog (sound, start/finish/stop/abort/action token lists),
+// CTimerObject (listened/fired/start-by-name tokens, delay, repeat),
+// CMusicObject (asset, start, stop/switch), CRelay (in/out/extra enable/extra
+// disable) and CGuiCounterObject (target, add/remove events, complete, reset,
+// enable union). Cyclical, sequencer, teleport, particle, force pulse,
+// day cycle, relation control, action icon, item drop, distance trigger,
+// creation msg, map icon, FMV, group spawner, grenade manager, object spawn
+// point, simple rigid, damageable and every other class — and every field not
+// listed above — keep their objects raw: their fields stay in the retained
+// root tree and are never guessed into typed members (docs/
+// implementation-plan.md section 13.1).
 //
 // Common fields. The section 8.1 core ids are decoded for every object when
 // the hashed variant is present with the documented variant type:
@@ -95,6 +102,56 @@ inline constexpr std::uint32_t kSpawnPatrolRoadId = 0x21E6CCEDu;    // patrol ro
 inline constexpr std::uint32_t kSpawnSpawnedEventsId = 0x53D9223Du; // spawned events
 inline constexpr std::uint32_t kSpawnDestroyEventsId = 0x3E760696u; // destroy/explode events
 inline constexpr std::uint32_t kSpawnKilledEventsId = 0x606AD651u;  // killed/done events
+
+// CDialog fields (docs section 8.2). The sound id 0xa2731689 is shared with
+// CMusicObject's asset (both name a sound/Sfx asset); the start id 0xb22eaffd
+// is shared with CMusicObject's start list and the abort id 0x60470680 with
+// CMusicObject's stop/switch list. The ids are the same hashes; the typed
+// structs stay separate because the per-class meaning differs.
+inline constexpr std::uint32_t kDialogSoundId = 0xA2731689u;  // sound asset name
+inline constexpr std::uint32_t kDialogStartId = 0xB22EAFFDu;  // start tokens
+inline constexpr std::uint32_t kDialogFinishId = 0x33D2C5F5u; // finish tokens
+inline constexpr std::uint32_t kDialogStopId = 0xE6D85C43u;   // stop tokens
+inline constexpr std::uint32_t kDialogAbortId = 0x60470680u;  // abort tokens
+inline constexpr std::uint32_t kDialogActionId = 0xE9B2E8B7u; // action tokens
+
+// CTimerObject fields (docs section 8.2). Delay is a Float32 (seconds) and
+// repeat an Int32 flag; both stay undecoded when shipped with another type.
+inline constexpr std::uint32_t kTimerListenId = 0xDB362651u;      // listened event
+inline constexpr std::uint32_t kTimerFireId = 0x2B42CEE8u;        // fired event
+inline constexpr std::uint32_t kTimerStartByNameId = 0xFF09AF02u; // start-by-name command
+inline constexpr std::uint32_t kTimerDelayId = 0xEB84C689u;       // delay seconds (f32)
+inline constexpr std::uint32_t kTimerRepeatId = 0xEFCECEE4u;      // repeat flag (i32)
+
+// CMusicObject fields (docs section 8.2). Asset reuses kDialogSoundId
+// (0xa2731689) and start reuses kDialogStartId (0xb22eaffd); the display name
+// is the common kDisplayId (0xb8fbd88e) already decoded on MissionObject. Fade,
+// volume and priority fields are deliberately not decoded (docs section 8.2 and
+// implementation-plan.md section 8.1: original crossfade/volume semantics are
+// unknown until decoded), so they stay raw in the retained tree.
+inline constexpr std::uint32_t kMusicStopSwitchId = 0x60470680u; // stop/switch tokens
+
+// CRelay fields (docs section 8.2.1). The two "extra" lists are the authored
+// 0x39e82511 / 0x884ed8bb event lists; the runtime executes only in -> out.
+inline constexpr std::uint32_t kRelayInId = 0x285A76D3u;           // in events
+inline constexpr std::uint32_t kRelayOutId = 0x5A648587u;          // out events
+inline constexpr std::uint32_t kRelayExtraEnableId = 0x39E82511u;  // extra enable list
+inline constexpr std::uint32_t kRelayExtraDisableId = 0x884ED8BBu; // extra disable list
+
+// CGuiCounterObject fields (docs section 8.2.1). Target is an Int32 count. The
+// complete field is the deduplicated union of 0x36dc4813 and the common event
+// id 0xcd4ec2fa (kEventId); the enable field is the deduplicated union of the
+// trigger enable id 0xc9094354 (kTriggerEnableId) and 0x5a71c04d. The integer
+// 0x77903d90 is deliberately not decoded (docs section 8.2.1 / jcause N9.9: it
+// is 0 wherever 0x0ba4c1ac is the operative target).
+inline constexpr std::uint32_t kCounterTargetId = 0x0BA4C1ACu;       // target count (i32)
+inline constexpr std::uint32_t kCounterAddEventsId = 0xAD012E9Fu;    // add events
+inline constexpr std::uint32_t kCounterRemoveEventsId = 0x5EA4AB77u; // remove events
+inline constexpr std::uint32_t kCounterCompleteId = 0x36DC4813u;     // complete events (a)
+inline constexpr std::uint32_t kCounterCompleteBId = 0xCD4EC2FAu; // complete events (b) == kEventId
+inline constexpr std::uint32_t kCounterResetId = 0x6F33B1D4u;     // reset events
+inline constexpr std::uint32_t kCounterEnableBId =
+    0x5A71C04Du; // enable union (b); (a) is kTriggerEnableId
 
 } // namespace mission_property
 
@@ -161,6 +218,73 @@ struct MissionSpawnFields {
     std::vector<std::string> killed_tokens;        // 0x606A D651
 };
 
+// Typed CDialog fields (docs section 8.2). `sound` is the `.sob` sound-object
+// name (also the mission CSV text key). The runtime acts on start and finish
+// (the two with a verified trigger path); stop, abort and action are decoded
+// and kept for the report. Absent token lists stay empty; a wrongly typed
+// variant is not coerced and stays raw.
+struct MissionDialogFields {
+    std::optional<std::string> sound;       // 0xA273 1689 text asset name
+    std::vector<std::string> start_tokens;  // 0xB22E AFFD
+    std::vector<std::string> finish_tokens; // 0x33D2 C5F5
+    std::vector<std::string> stop_tokens;   // 0xE6D8 5C43
+    std::vector<std::string> abort_tokens;  // 0x6047 0680
+    std::vector<std::string> action_tokens; // 0xE9B2 E8B7
+};
+
+// Typed CTimerObject fields (docs section 8.2). `listen_tokens` are the events
+// that start the timer (0xdb362651); `fire_tokens` the events it fires
+// (0x2b42cee8); `start_by_name_tokens` the raw start-by-name command split into
+// tokens (0xff09af02). `delay_seconds` decodes only from a Float32 variant and
+// `repeat` only from an Int32 variant; either stays nullopt when absent or
+// wrongly typed. Repeat is decoded but the runtime treats a timer as one-shot
+// (docs section 8.3: "timers (delay/fire/repeat as one-shot)").
+struct MissionTimerFields {
+    std::vector<std::string> listen_tokens;        // 0xDB36 2651
+    std::vector<std::string> fire_tokens;          // 0x2B42 CEE8
+    std::vector<std::string> start_by_name_tokens; // 0xFF09 AF02
+    std::optional<float> delay_seconds;            // 0xEB84 C689 (f32)
+    std::optional<bool> repeat;                    // 0xEFCE CEE4 (i32 != 0)
+};
+
+// Typed CMusicObject fields (docs section 8.2). `asset` is the Sfx asset name
+// (0xa2731689, the same id as CDialog sound); `start_tokens` select the asset
+// (0xb22eaffd); `stop_switch_tokens` clear it when they name the active one
+// (0x60470680). The display name is the common 0xb8fbd88e field already decoded
+// on MissionObject::display. Fade/volume/priority are not decoded (left raw).
+struct MissionMusicFields {
+    std::optional<std::string> asset;            // 0xA273 1689 text asset name
+    std::vector<std::string> start_tokens;       // 0xB22E AFFD
+    std::vector<std::string> stop_switch_tokens; // 0x6047 0680
+};
+
+// Typed CRelay fields (docs section 8.2.1). `in_tokens` are the listened
+// events (0x285a76d3) and `out_tokens` the fired events (0x5a648587); the
+// runtime executes only the unambiguous in -> out rule. `extra_enable_tokens`
+// (0x39e82511) and `extra_disable_tokens` (0x884ed8bb) are the two further
+// authored event lists, decoded and kept for the report.
+struct MissionRelayFields {
+    std::vector<std::string> in_tokens;            // 0x285A 76D3
+    std::vector<std::string> out_tokens;           // 0x5A64 8587
+    std::vector<std::string> extra_enable_tokens;  // 0x39E8 2511
+    std::vector<std::string> extra_disable_tokens; // 0x884E D8BB
+};
+
+// Typed CGuiCounterObject fields (docs section 8.2.1). `target` is the Int32
+// count at 0x0ba4c1ac. `add_events` (0xad012e9f) count up and `remove_events`
+// (0x5ea4ab77) count down; the two lists are not interchangeable (jcause N9.9).
+// `complete_events` is the deduplicated union of 0x36dc4813 and the common
+// event id 0xcd4ec2fa; `reset_events` the 0x6f33b1d4 list; `enable_events` the
+// deduplicated union of 0xc9094354 and 0x5a71c04d that arms a disabled counter.
+struct MissionCounterFields {
+    std::optional<std::int32_t> target;       // 0x0BA4 C1AC (i32)
+    std::vector<std::string> add_events;      // 0xAD01 2E9F
+    std::vector<std::string> remove_events;   // 0x5EA4 AB77
+    std::vector<std::string> complete_events; // 0x36DC 4813 + 0xCD4E C2FA
+    std::vector<std::string> reset_events;    // 0x6F33 B1D4
+    std::vector<std::string> enable_events;   // 0xC909 4354 + 0x5A71 C04D
+};
+
 // One decoded mission object. Exactly one MissionObject exists per Raw
 // Property root, in root order (`root_index` addresses both
 // MissionDefinition::roots and MissionDefinition::objects). Typed per-class
@@ -191,6 +315,11 @@ struct MissionObject {
     std::optional<MissionTriggerFields> trigger;     // CTrigger only
     std::optional<MissionSpawnFields> spawn;         // CAgentSpawnPoint /
                                                      // CVehicleSpawnPoint only
+    std::optional<MissionDialogFields> dialog;       // CDialog only
+    std::optional<MissionTimerFields> timer;         // CTimerObject only
+    std::optional<MissionMusicFields> music;         // CMusicObject only
+    std::optional<MissionRelayFields> relay;         // CRelay only
+    std::optional<MissionCounterFields> counter;     // CGuiCounterObject only
 };
 
 // One class census row: a class name and the number of roots typed with it.

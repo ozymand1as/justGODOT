@@ -72,13 +72,15 @@ target_link_libraries(jc_assets PUBLIC jc_core)
 jc_enable_warnings(jc_assets)
 
 # Mission definitions: decodes mission `.bl` Raw Property payloads into
-# typed MissionDefinition objects for the core A1M1 classes (docs/
+# typed MissionDefinition objects for the well-documented A1M1 classes and the
+# mission CSV text table (mission_csv.cpp) into MissionCsvTable (docs/
 # implementation-plan.md sections 3.2 and 6.3, M6; docs/decoding-reference.md
-# sections 8.1/8.2.1/2.8). Engine-independent like jc_core; builds on the
+# sections 8.1/8.2/8.2.1/2.8). Engine-independent like jc_core; builds on the
 # archive-layer Raw Property reader, so it links jc_archive (which pulls
 # jc_core in through its own PUBLIC dependency).
 add_library(jc_mission STATIC
     src/mission/mission_reader.cpp
+    src/mission/mission_csv.cpp
 )
 target_include_directories(jc_mission PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(jc_mission PUBLIC jc_archive)

@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -69,6 +70,13 @@ Bytes var_i32(std::int32_t value) {
     Bytes bytes;
     push_u8(bytes, 1);
     push_u32(bytes, static_cast<std::uint32_t>(value));
+    return bytes;
+}
+
+Bytes var_float(float value) {
+    Bytes bytes;
+    push_u8(bytes, 2); // type 2: Float32
+    push_f32(bytes, value);
     return bytes;
 }
 
@@ -465,11 +473,274 @@ TEST_CASE("mission reader decodes spawn point transforms, templates and spawn tr
     REQUIRE(mission.objects_of_class("CVehicleSpawnPoint") == std::vector<std::size_t>{1});
 }
 
+TEST_CASE("mission reader decodes CDialog sound and token lists", "[mission]") {
+    Bytes bytes;
+    // Full dialog: sound asset plus all five token lists.
+    append(bytes,
+           mission_root({
+               class_field("CDialog"),
+               HashedField{mission_property::kDialogSoundId, var_string("mission_sheldon_m01_47")},
+               HashedField{mission_property::kDialogStartId,
+                           var_string("a1m1_info_show a1m1_rico_exit_sheldons_car")},
+               HashedField{mission_property::kDialogFinishId, var_string("a1m1_objective01_add")},
+               HashedField{mission_property::kDialogStopId,
+                           var_string("roadblock_event_stop A1M1_fmvoutro_play sheldon_killed")},
+               HashedField{mission_property::kDialogAbortId, var_string("sheldon_killed")},
+               HashedField{mission_property::kDialogActionId,
+                           var_string("a1m1_action roadblock_event_drive")},
+           }));
+    // Sound-only dialog: every token list stays empty; nothing is invented.
+    append(bytes, mission_root({
+                      class_field("CDialog"),
+                      HashedField{mission_property::kDialogSoundId, var_string("quiet_line")},
+                  }));
+    // Wrongly typed sound: an integer is not coerced to a string; the start
+    // list still decodes and the bad variant stays raw in the tree.
+    append(bytes, mission_root({
+                      class_field("CDialog"),
+                      HashedField{mission_property::kDialogSoundId, var_i32(5)},
+                      HashedField{mission_property::kDialogStartId, var_string("evt_start")},
+                  }));
+    auto parsed = jc_parse_mission(span_of(bytes), "dialog.bl");
+    REQUIRE(parsed);
+    const MissionDefinition &mission = parsed.value();
+    const MissionObject &full = mission.objects[0];
+    REQUIRE(full.dialog.has_value());
+    REQUIRE_FALSE(full.objective.has_value());
+    REQUIRE(full.dialog->sound == "mission_sheldon_m01_47");
+    REQUIRE(full.dialog->start_tokens ==
+            std::vector<std::string>{"a1m1_info_show", "a1m1_rico_exit_sheldons_car"});
+    REQUIRE(full.dialog->finish_tokens == std::vector<std::string>{"a1m1_objective01_add"});
+    REQUIRE(full.dialog->stop_tokens == std::vector<std::string>{"roadblock_event_stop",
+                                                                 "A1M1_fmvoutro_play",
+                                                                 "sheldon_killed"});
+    REQUIRE(full.dialog->abort_tokens == std::vector<std::string>{"sheldon_killed"});
+    REQUIRE(full.dialog->action_tokens ==
+            std::vector<std::string>{"a1m1_action", "roadblock_event_drive"});
+    // start/finish (runtime-acted) stay distinct from stop/abort/action.
+    const MissionObject &sound_only = mission.objects[1];
+    REQUIRE(sound_only.dialog.has_value());
+    REQUIRE(sound_only.dialog->sound == "quiet_line");
+    REQUIRE(sound_only.dialog->start_tokens.empty());
+    REQUIRE(sound_only.dialog->finish_tokens.empty());
+    REQUIRE(sound_only.dialog->stop_tokens.empty());
+    REQUIRE(sound_only.dialog->abort_tokens.empty());
+    REQUIRE(sound_only.dialog->action_tokens.empty());
+    // Wrongly typed sound: not coerced; the start list still decodes.
+    const MissionObject &bad_sound = mission.objects[2];
+    REQUIRE(bad_sound.dialog.has_value());
+    REQUIRE_FALSE(bad_sound.dialog->sound.has_value());
+    REQUIRE(bad_sound.dialog->start_tokens == std::vector<std::string>{"evt_start"});
+    REQUIRE(mission.roots[2].find_hashed_child_recursive(0x1FF2AF9AU) != nullptr);
+    REQUIRE(mission.objects_of_class("CDialog") == std::vector<std::size_t>{0, 1, 2});
+}
+
+TEST_CASE("mission reader decodes CTimerObject delay, repeat and token lists", "[mission]") {
+    Bytes bytes;
+    // Full timer: listened/fired/start-by-name tokens, f32 delay, i32 repeat.
+    append(bytes,
+           mission_root({
+               class_field("CTimerObject"),
+               HashedField{mission_property::kTimerListenId, var_string("a1m1_50m_enter")},
+               HashedField{mission_property::kTimerFireId,
+                           var_string("a1m1_sheldon_game_m01_38_a_show")},
+               HashedField{mission_property::kTimerStartByNameId, var_string("a1m01_jeep_explode")},
+               HashedField{mission_property::kTimerDelayId, var_float(1.0f)},
+               HashedField{mission_property::kTimerRepeatId, var_i32(1)},
+           }));
+    // repeat=0 decodes false; an absent delay stays nullopt, never guessed.
+    append(bytes, mission_root({
+                      class_field("CTimerObject"),
+                      HashedField{mission_property::kTimerRepeatId, var_i32(0)},
+                  }));
+    // Wrongly typed delay (integer) and repeat (string): neither is coerced.
+    append(bytes, mission_root({
+                      class_field("CTimerObject"),
+                      HashedField{mission_property::kTimerDelayId, var_i32(3)},
+                      HashedField{mission_property::kTimerRepeatId, var_string("yes")},
+                  }));
+    auto parsed = jc_parse_mission(span_of(bytes), "timer.bl");
+    REQUIRE(parsed);
+    const MissionDefinition &mission = parsed.value();
+    const MissionObject &full = mission.objects[0];
+    REQUIRE(full.timer.has_value());
+    REQUIRE(full.timer->listen_tokens == std::vector<std::string>{"a1m1_50m_enter"});
+    REQUIRE(full.timer->fire_tokens == std::vector<std::string>{"a1m1_sheldon_game_m01_38_a_show"});
+    REQUIRE(full.timer->start_by_name_tokens == std::vector<std::string>{"a1m01_jeep_explode"});
+    REQUIRE(full.timer->delay_seconds.has_value());
+    REQUIRE(*full.timer->delay_seconds == 1.0f);
+    REQUIRE(full.timer->repeat == true);
+    const MissionObject &one_shot = mission.objects[1];
+    REQUIRE(one_shot.timer.has_value());
+    REQUIRE(one_shot.timer->repeat == false);
+    REQUIRE_FALSE(one_shot.timer->delay_seconds.has_value());
+    REQUIRE(one_shot.timer->listen_tokens.empty());
+    // Wrongly typed delay/repeat stay nullopt; nothing is coerced.
+    const MissionObject &bad = mission.objects[2];
+    REQUIRE(bad.timer.has_value());
+    REQUIRE_FALSE(bad.timer->delay_seconds.has_value());
+    REQUIRE_FALSE(bad.timer->repeat.has_value());
+    REQUIRE(mission.class_census.size() == 1);
+    REQUIRE(mission.class_census[0].class_name == "CTimerObject");
+    REQUIRE(mission.class_census[0].count == 3);
+}
+
+TEST_CASE("mission reader decodes CMusicObject asset, start and stop", "[mission]") {
+    Bytes bytes;
+    append(
+        bytes,
+        mission_root({
+            class_field("CMusicObject"),
+            HashedField{mission_property::kDialogSoundId, var_string("MUSIC_ACTION_HIGH_01")},
+            HashedField{mission_property::kDialogStartId,
+                        var_string("a1m1_action roadblock_event_drive")},
+            HashedField{mission_property::kMusicStopSwitchId, var_string("roadblock_event_stop")},
+            HashedField{mission_property::kDisplayId, var_string("Action_Music")},
+        }));
+    // Asset-less music object: asset nullopt, lists empty.
+    append(bytes, mission_root({class_field("CMusicObject")}));
+    // Wrongly typed asset: an integer is not coerced to a string; the start
+    // list still decodes and the bad variant stays raw.
+    append(bytes, mission_root({
+                      class_field("CMusicObject"),
+                      HashedField{mission_property::kDialogSoundId, var_i32(9)},
+                      HashedField{mission_property::kDialogStartId, var_string("evt_play")},
+                  }));
+    auto parsed = jc_parse_mission(span_of(bytes), "music.bl");
+    REQUIRE(parsed);
+    const MissionDefinition &mission = parsed.value();
+    const MissionObject &full = mission.objects[0];
+    REQUIRE(full.music.has_value());
+    REQUIRE(full.music->asset == "MUSIC_ACTION_HIGH_01");
+    REQUIRE(full.music->start_tokens ==
+            std::vector<std::string>{"a1m1_action", "roadblock_event_drive"});
+    REQUIRE(full.music->stop_switch_tokens == std::vector<std::string>{"roadblock_event_stop"});
+    // The display name is the common 0xb8fbd88e field already on the object.
+    REQUIRE(full.display == "Action_Music");
+    const MissionObject &empty_music = mission.objects[1];
+    REQUIRE(empty_music.music.has_value());
+    REQUIRE_FALSE(empty_music.music->asset.has_value());
+    REQUIRE(empty_music.music->start_tokens.empty());
+    REQUIRE(empty_music.music->stop_switch_tokens.empty());
+    const MissionObject &bad_asset = mission.objects[2];
+    REQUIRE(bad_asset.music.has_value());
+    REQUIRE_FALSE(bad_asset.music->asset.has_value());
+    REQUIRE(bad_asset.music->start_tokens == std::vector<std::string>{"evt_play"});
+    REQUIRE(mission.objects_of_class("CMusicObject") == std::vector<std::size_t>{0, 1, 2});
+}
+
+TEST_CASE("mission reader decodes CRelay in, out and extra lists", "[mission]") {
+    Bytes bytes;
+    append(bytes, mission_root({
+                      class_field("CRelay"),
+                      HashedField{mission_property::kRelayInId,
+                                  var_string("a1m1_rico_exit bridge_event_end")},
+                      HashedField{mission_property::kRelayOutId, var_string("a1m1_info_show")},
+                      HashedField{mission_property::kRelayExtraEnableId,
+                                  var_string("bridge_event_end a1m1_initiate_roadblock")},
+                      HashedField{mission_property::kRelayExtraDisableId,
+                                  var_string("bridge_event_start sheldon_killed")},
+                  }));
+    // Partial relay: only in/out; the extra lists stay empty.
+    append(bytes, mission_root({
+                      class_field("CRelay"),
+                      HashedField{mission_property::kRelayInId, var_string("evt_in")},
+                      HashedField{mission_property::kRelayOutId, var_string("evt_out")},
+                  }));
+    // Wrongly typed in: an integer is not coerced; out still decodes.
+    append(bytes, mission_root({
+                      class_field("CRelay"),
+                      HashedField{mission_property::kRelayInId, var_i32(1)},
+                      HashedField{mission_property::kRelayOutId, var_string("evt_out")},
+                  }));
+    auto parsed = jc_parse_mission(span_of(bytes), "relay.bl");
+    REQUIRE(parsed);
+    const MissionDefinition &mission = parsed.value();
+    const MissionObject &full = mission.objects[0];
+    REQUIRE(full.relay.has_value());
+    REQUIRE(full.relay->in_tokens ==
+            std::vector<std::string>{"a1m1_rico_exit", "bridge_event_end"});
+    REQUIRE(full.relay->out_tokens == std::vector<std::string>{"a1m1_info_show"});
+    REQUIRE(full.relay->extra_enable_tokens ==
+            std::vector<std::string>{"bridge_event_end", "a1m1_initiate_roadblock"});
+    REQUIRE(full.relay->extra_disable_tokens ==
+            std::vector<std::string>{"bridge_event_start", "sheldon_killed"});
+    const MissionObject &partial = mission.objects[1];
+    REQUIRE(partial.relay.has_value());
+    REQUIRE(partial.relay->in_tokens == std::vector<std::string>{"evt_in"});
+    REQUIRE(partial.relay->out_tokens == std::vector<std::string>{"evt_out"});
+    REQUIRE(partial.relay->extra_enable_tokens.empty());
+    REQUIRE(partial.relay->extra_disable_tokens.empty());
+    const MissionObject &bad_in = mission.objects[2];
+    REQUIRE(bad_in.relay.has_value());
+    REQUIRE(bad_in.relay->in_tokens.empty());
+    REQUIRE(bad_in.relay->out_tokens == std::vector<std::string>{"evt_out"});
+    REQUIRE(mission.objects_of_class("CRelay") == std::vector<std::size_t>{0, 1, 2});
+}
+
+TEST_CASE("mission reader decodes CGuiCounterObject target, events and unions", "[mission]") {
+    Bytes bytes;
+    // Full counter: target, add/remove lists, complete (both ids, with a
+    // duplicate), reset, and the enable union (both ids, with a duplicate).
+    append(bytes,
+           mission_root({
+               class_field("CGuiCounterObject"),
+               HashedField{mission_property::kCounterTargetId, var_i32(7)},
+               HashedField{mission_property::kCounterAddEventsId,
+                           var_string("a1m1_jeep_beach_assault2_killed")},
+               HashedField{mission_property::kCounterRemoveEventsId, var_string("a1m1_jeep_far")},
+               HashedField{mission_property::kCounterCompleteId, var_string("evt_complete_a")},
+               HashedField{mission_property::kCounterCompleteBId,
+                           var_string("evt_complete_b evt_complete_a")},
+               HashedField{mission_property::kCounterResetId, var_string("evt_reset")},
+               HashedField{mission_property::kTriggerEnableId, var_string("evt_arm_a")},
+               HashedField{mission_property::kCounterEnableBId, var_string("evt_arm_b evt_arm_a")},
+           }));
+    // Wrongly typed target: a string is not coerced to an integer.
+    append(bytes, mission_root({
+                      class_field("CGuiCounterObject"),
+                      HashedField{mission_property::kCounterTargetId, var_string("7")},
+                  }));
+    // Absent fields: a counter with only its class field decodes empty.
+    append(bytes, mission_root({class_field("CGuiCounterObject")}));
+    auto parsed = jc_parse_mission(span_of(bytes), "counter.bl");
+    REQUIRE(parsed);
+    const MissionDefinition &mission = parsed.value();
+    const MissionObject &full = mission.objects[0];
+    REQUIRE(full.counter.has_value());
+    REQUIRE(full.counter->target.has_value());
+    REQUIRE(*full.counter->target == 7);
+    REQUIRE(full.counter->add_events ==
+            std::vector<std::string>{"a1m1_jeep_beach_assault2_killed"});
+    REQUIRE(full.counter->remove_events == std::vector<std::string>{"a1m1_jeep_far"});
+    // complete is the deduplicated union of 0x36dc4813 and 0xcd4ec2fa.
+    REQUIRE(full.counter->complete_events ==
+            std::vector<std::string>{"evt_complete_a", "evt_complete_b"});
+    REQUIRE(full.counter->reset_events == std::vector<std::string>{"evt_reset"});
+    // enable is the deduplicated union of 0xc9094354 and 0x5a71c04d.
+    REQUIRE(full.counter->enable_events == std::vector<std::string>{"evt_arm_a", "evt_arm_b"});
+    // Wrongly typed target: not coerced; stays nullopt.
+    const MissionObject &bad = mission.objects[1];
+    REQUIRE(bad.counter.has_value());
+    REQUIRE_FALSE(bad.counter->target.has_value());
+    REQUIRE(bad.counter->add_events.empty());
+    // Absent fields: target nullopt and every list empty; nothing invented.
+    const MissionObject &absent = mission.objects[2];
+    REQUIRE(absent.counter.has_value());
+    REQUIRE_FALSE(absent.counter->target.has_value());
+    REQUIRE(absent.counter->add_events.empty());
+    REQUIRE(absent.counter->remove_events.empty());
+    REQUIRE(absent.counter->complete_events.empty());
+    REQUIRE(absent.counter->reset_events.empty());
+    REQUIRE(absent.counter->enable_events.empty());
+    REQUIRE(mission.objects_of_class("CGuiCounterObject") == std::vector<std::size_t>{0, 1, 2});
+}
+
 TEST_CASE("mission reader preserves unknown classes and fields raw", "[mission]") {
     Bytes bytes;
     {
-        // A non-core class with an unknown hashed id, a no-value section and a
-        // tag section: nothing beyond the class name may be typed.
+        // A class outside the decoded set with an unknown hashed id, a no-value
+        // section and a tag section: nothing beyond the class name may be typed.
         Bytes root;
         push_u8(root, 2);  // section_count
         push_u16(root, 0); // type 0: no-value entries
@@ -480,12 +751,12 @@ TEST_CASE("mission reader preserves unknown classes and fields raw", "[mission]"
         Bytes inner;
         push_u8(inner, 2);  // section_count
         push_u16(inner, 3); // type 3: tag
-        push_u16(inner, 6);
-        push_ascii(inner, "Dialog");
+        push_u16(inner, 7);
+        push_ascii(inner, "Scanner");
         push_u16(inner, 5); // type 5: hashed variants
         push_u16(inner, 2);
         push_u32(inner, mission_property::kClassId);
-        append(inner, var_string("CDialog"));
+        append(inner, var_string("CStealthScanner"));
         push_u32(inner, 0xDEADBEEFU); // unknown id, never interpreted
         append(inner, var_i32(42));
         append(root, inner);
@@ -498,11 +769,17 @@ TEST_CASE("mission reader preserves unknown classes and fields raw", "[mission]"
     const MissionDefinition &mission = parsed.value();
     REQUIRE(mission.objects.size() == 2);
 
-    const MissionObject &dialog = mission.objects[0];
-    REQUIRE(dialog.class_name == "CDialog");
-    REQUIRE_FALSE(dialog.objective.has_value());
-    REQUIRE_FALSE(dialog.trigger.has_value());
-    REQUIRE_FALSE(dialog.spawn.has_value());
+    const MissionObject &unknown_obj = mission.objects[0];
+    REQUIRE(unknown_obj.class_name == "CStealthScanner");
+    // No typed struct is populated for an undecoded class, old or new.
+    REQUIRE_FALSE(unknown_obj.objective.has_value());
+    REQUIRE_FALSE(unknown_obj.trigger.has_value());
+    REQUIRE_FALSE(unknown_obj.spawn.has_value());
+    REQUIRE_FALSE(unknown_obj.dialog.has_value());
+    REQUIRE_FALSE(unknown_obj.timer.has_value());
+    REQUIRE_FALSE(unknown_obj.music.has_value());
+    REQUIRE_FALSE(unknown_obj.relay.has_value());
+    REQUIRE_FALSE(unknown_obj.counter.has_value());
 
     // The raw remainder keeps every authored element: the unknown hashed id,
     // the tag and the no-value section all survive in the retained tree.
@@ -518,7 +795,7 @@ TEST_CASE("mission reader preserves unknown classes and fields raw", "[mission]"
     bool found_tag = false;
     for (const RawPropertySection &section : inner->sections) {
         if (section.type == RawPropertySectionType::Tag &&
-            std::string(section.tag.begin(), section.tag.end()) == "Dialog") {
+            std::string(section.tag.begin(), section.tag.end()) == "Scanner") {
             found_tag = true;
         }
     }
@@ -528,9 +805,9 @@ TEST_CASE("mission reader preserves unknown classes and fields raw", "[mission]"
     REQUIRE_FALSE(mission.objects[1].class_name.has_value());
     REQUIRE_FALSE(mission.roots[1].sections.empty());
 
-    // Census counts CDialog once; untyped roots are not counted.
+    // Census counts the undecoded class once; untyped roots are not counted.
     REQUIRE(mission.class_census.size() == 1);
-    REQUIRE(mission.class_census[0].class_name == "CDialog");
+    REQUIRE(mission.class_census[0].class_name == "CStealthScanner");
     REQUIRE(mission.class_census[0].count == 1);
 }
 
@@ -666,6 +943,83 @@ TEST_CASE("corpus: a1m1_mission.bl census when JC_GAME_ROOT is set", "[mission][
     REQUIRE(census_count("CTrigger") == 117U);
     REQUIRE(census_count("CAgentSpawnPoint") == 31U);
     REQUIRE(census_count("CVehicleSpawnPoint") == 27U);
+    // Newly decoded classes (docs sections 8.2 and 8.2.1): the A1M1 census.
+    REQUIRE(census_count("CDialog") == 40U);
+    REQUIRE(census_count("CTimerObject") == 49U);
+    REQUIRE(census_count("CMusicObject") == 9U);
+    REQUIRE(census_count("CRelay") == 13U);
+    REQUIRE(census_count("CGuiCounterObject") == 6U);
+
+    // The newly decoded classes recover sensible values (docs section 8.2):
+    // every CDialog carries its sound asset and nearly all carry start tokens;
+    // every CMusicObject names a real Sfx music asset; every timer decodes a
+    // delay and 17 carry the repeat flag (docs: "17 set, treated one-shot").
+    std::size_t dialog_with_sound = 0;
+    std::size_t dialog_with_start = 0;
+    for (std::size_t index : mission.objects_of_class("CDialog")) {
+        const MissionObject &object = mission.objects[index];
+        REQUIRE(object.dialog.has_value());
+        if (object.dialog->sound.has_value() && !object.dialog->sound->empty()) {
+            ++dialog_with_sound;
+        }
+        if (!object.dialog->start_tokens.empty()) {
+            ++dialog_with_start;
+        }
+    }
+    INFO("CDialog with sound: " << dialog_with_sound
+                                << "/40, with start tokens: " << dialog_with_start << "/40");
+    REQUIRE(dialog_with_sound == 40U);
+    REQUIRE(dialog_with_start == 39U);
+
+    std::size_t music_with_asset = 0;
+    std::set<std::string> music_assets;
+    for (std::size_t index : mission.objects_of_class("CMusicObject")) {
+        const MissionObject &object = mission.objects[index];
+        REQUIRE(object.music.has_value());
+        if (object.music->asset.has_value() && !object.music->asset->empty()) {
+            ++music_with_asset;
+            music_assets.insert(*object.music->asset);
+        }
+    }
+    REQUIRE(music_with_asset == 9U);
+    INFO("distinct music assets: " << music_assets.size());
+    for (const std::string &asset : music_assets) {
+        INFO("  music asset: " << asset);
+    }
+    // The 9 A1M1 music objects name the documented real Sfx assets.
+    for (const char *expected :
+         {"MUSIC_ACTION_HIGH_01", "MUSIC_ACTION_LOW_01", "MUSIC_SKYDIVE_01", "MUSIC_MENU_01",
+          "MUSIC_SEXY_02", "MUSIC_MISSION_COMPLETE_01", "MUSIC_MISSION_FAILED_01"}) {
+        REQUIRE(music_assets.count(expected) == 1U);
+    }
+
+    std::size_t timer_with_delay = 0;
+    std::size_t timer_repeat = 0;
+    for (std::size_t index : mission.objects_of_class("CTimerObject")) {
+        const MissionObject &object = mission.objects[index];
+        REQUIRE(object.timer.has_value());
+        if (object.timer->delay_seconds.has_value()) {
+            ++timer_with_delay;
+        }
+        if (object.timer->repeat.has_value() && *object.timer->repeat) {
+            ++timer_repeat;
+        }
+    }
+    INFO("CTimerObject with delay: " << timer_with_delay << "/49, repeat set: " << timer_repeat
+                                     << "/49");
+    REQUIRE(timer_with_delay == 49U);
+    REQUIRE(timer_repeat == 17U);
+
+    // Relays and counters decode for every shipped object; every counter
+    // carries its integer target.
+    for (std::size_t index : mission.objects_of_class("CRelay")) {
+        REQUIRE(mission.objects[index].relay.has_value());
+    }
+    for (std::size_t index : mission.objects_of_class("CGuiCounterObject")) {
+        const MissionObject &object = mission.objects[index];
+        REQUIRE(object.counter.has_value());
+        REQUIRE(object.counter->target.has_value());
+    }
 
     // The first A1M1 objective (docs section 8.1): OBJECTIVE_M01_1_a =
     // "Meet with Sheldon in El Rosario" at marker (14694.705, 71.658,
@@ -682,9 +1036,9 @@ TEST_CASE("corpus: a1m1_mission.bl census when JC_GAME_ROOT is set", "[mission][
                      << objective->marker->z << ")");
 
     // The objective text lives in the mission CSV (`#D#key#D#,#D#English#D#`
-    // rows), which this step does not decode as a typed asset; the test-local
-    // scan below verifies the documented English text without inventing a
-    // reader for it.
+    // rows). A typed CSV reader now exists (mission_csv.cpp, exercised by the
+    // corpus case in test_mission_csv.cpp); this test-local scan independently
+    // verifies the documented English text.
     const std::vector<SarcMatch> csv_matches = reader.value().find_entries("a1m1_mission.csv");
     REQUIRE_FALSE(csv_matches.empty());
     auto csv = reader.value().read_entry(csv_matches.front().record, csv_matches.front().name);
