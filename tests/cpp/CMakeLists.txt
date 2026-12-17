@@ -185,6 +185,22 @@ jc_enable_warnings(jc_spawn_realizer_tests)
 target_link_libraries(jc_spawn_realizer_tests PRIVATE jc_runtime Catch2::Catch2WithMain)
 
 catch_discover_tests(jc_spawn_realizer_tests)
+# Spawn sink tests (docs/next-steps.md step 2, WORLD COMMAND CONSUMER -> REAL
+# SIDE EFFECTS, the SPAWN sink): the consumer -> realizer wiring seam.
+# Synthetic MissionDefinitions + synthetic `.epe`/`.lod`/`.rbm` bytes via an
+# in-memory AssetResolver — no corpus, no Godot, no wall clock, no randomness,
+# no original assets. Covers spawn WorldCommands consumed by
+# JCWorldCommandConsumer realizing through JCSpawnSink into registered
+# actors, deferred-vs-present spawns with trigger firing, labelled skips
+# with a consistent registry, non-spawn effects retained in the consumer
+# lists, slot reuse through the sink and the canonical report-hash
+# determinism gates.
+add_executable(jc_spawn_sink_tests
+    test_spawn_sink.cpp
+)
+jc_enable_warnings(jc_spawn_sink_tests)
+target_link_libraries(jc_spawn_sink_tests PRIVATE jc_runtime Catch2::Catch2WithMain)
+catch_discover_tests(jc_spawn_sink_tests)
 
 # Skinning / rig seam tests (M5, docs/implementation-plan.md section 6.6;
 # docs/decoding-reference.md sections 3.3/2.2/3.1/3.2): synthetic SKL/ANIM/

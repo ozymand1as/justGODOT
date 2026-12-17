@@ -129,11 +129,16 @@ jc_enable_warnings(jc_skinning)
 # RBMDL readers the realizer composes (same pattern as jc_skinning); jc_core
 # directly for JCResult/JCError; jc_archive directly for the opt-in
 # JCArchiveAssetResolver (jc_mission pulls jc_archive in through its own PUBLIC
-# dependency, but this library names it).
+# dependency, but this library names it). The spawn sink (docs/next-steps.md
+# step 2, src/runtime/spawn_sink.cpp) wires the WorldCommand consumer's
+# on_spawn sink to the realizer and collects the spawn results/skips; it
+# lives here (not in jc_mission) because jc_runtime already depends on
+# jc_mission and the reverse edge would be a cycle.
 add_library(jc_runtime STATIC
     src/runtime/entity_registry.cpp
     src/runtime/actor_factory.cpp
     src/runtime/spawn_realizer.cpp
+    src/runtime/spawn_sink.cpp
 )
 target_include_directories(jc_runtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(jc_runtime PUBLIC jc_core jc_mission jc_assets jc_archive)

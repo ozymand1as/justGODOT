@@ -1095,3 +1095,34 @@ Legend for provenance of decisions:
   thin follow-up; seam produces exactly the data it needs), audio/HUD/teleport/
   checkpoint/movie sinks (steps 2/5/6), AI behaviour.
 - Next: step 2 (WorldCommand consumer -> side effects), spawn sink first.
+
+### Next-steps step 2 — spawn sink wiring (pure C++, complete, verified)
+- Subagent added `src/runtime/spawn_sink.*` (`JCSpawnSink`, in jc_runtime — placed
+  there because it composes jc_mission's JCSpawnEffect with jc_runtime's
+  JCSpawnRealizer/EntityRegistry/JCAssetResolver; reverse placement would cycle) +
+  6 Catch2 cases (315 assertions).
+- **Wiring:** `JCSpawnSink sink(realizer)`; `JCWorldCommandConsumer consumer(sink.
+  sinks())` (only on_spawn wired); `consume_all(commands)`; `sink.report()` ->
+  entries + spawned/skipped/errored + state_hash(). JCSpawnSinkEntry echoes the
+  effect verbatim + status {spawned,skipped,error} + result/skip_reason/error.
+- Skip labelling from the realizer's per-point skip state (source_object first,
+  then subject, root order); never crashes, never fabricates. Non-spawn effects
+  (all 11 families) stay recorded in the consumer's typed lists (retained for
+  steps 5/6/10/11, nothing dropped); asserted sink registration does not change
+  the consumer state_hash.
+- Determinism: consumption-order vectors; JCSpawnSinkReport::state_hash() canonical
+  FNV-1a (counts + per-entry status/effect/skip/error/result); identical input
+  twice -> identical report + hash; different tick -> different hash.
+- **Godot realization DEFERRED** (not clean within ownership): needs register_types.
+  cpp edit + CMake link edge (just_godot does not link jc_runtime) + smoke.gd.
+  REAL DESIGN GAP found: JCSpawnResult carries the parsed RbmModel but not the
+  selected `.rbm` bytes, while JCActorBridge.spawn_actor needs raw bytes —
+  re-resolving via the resolver (mesh.rbm_reference) is contractually sound, but
+  the clean fix is the realizer exposing the selected entry. Follow-up.
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 508/508; hygiene
+  0/0 (159 files); clang-format clean.
+- Deferred: Godot node realization (+ .rbm bytes gap), audio sink (step 6), HUD
+  sink (step 5), checkpoint (step 11), movie (step 10), teleport/status/
+  enable_actor sinks, AI, archive-resolver cache.
+- Next: complete the spawn path in Godot (JCSpawnResult -> JCActorBridge node,
+  closing steps 1c/2), then step 3 (player controller + fixed-tick game loop).
