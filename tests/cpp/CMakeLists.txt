@@ -169,6 +169,23 @@ target_link_libraries(jc_runtime_tests PRIVATE jc_runtime Catch2::Catch2WithMain
 
 catch_discover_tests(jc_runtime_tests)
 
+# Spawn realization tests (docs/next-steps.md step 1): synthetic
+# MissionDefinitions + synthetic `.epe`/`.lod`/`.rbm` bytes via an in-memory
+# AssetResolver — no corpus, no Godot, no wall clock, no randomness, no
+# original assets for the core cases. Covers spawn-point -> prototype -> mesh
+# -> actor registration, the exact spawn-point transform, deferred-vs-present
+# spawns and spawn-on-trigger, case-insensitive `.ee`->`.epe`->`.lod`->`.rbm`
+# resolution, labelled skips for unresolvable references, determinism, and
+# slot reuse / generation tagging. The archive-backed resolver check is an
+# opt-in TEST_CASE that skips itself when JC_GAME_ROOT is unset.
+add_executable(jc_spawn_realizer_tests
+    test_spawn_realizer.cpp
+)
+jc_enable_warnings(jc_spawn_realizer_tests)
+target_link_libraries(jc_spawn_realizer_tests PRIVATE jc_runtime Catch2::Catch2WithMain)
+
+catch_discover_tests(jc_spawn_realizer_tests)
+
 # Skinning / rig seam tests (M5, docs/implementation-plan.md section 6.6;
 # docs/decoding-reference.md sections 3.3/2.2/3.1/3.2): synthetic SKL/ANIM/
 # RBMDL byte fixtures and hand-built rigs only — no corpus, no Godot, no

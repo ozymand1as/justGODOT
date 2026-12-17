@@ -117,20 +117,26 @@ target_include_directories(jc_skinning PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(jc_skinning PUBLIC jc_core jc_assets)
 jc_enable_warnings(jc_skinning)
 
-# Entity registry + actor factory (docs/implementation-plan.md sections 6.4,
-# 6.3 and 9.2): the spawn-path spine — stable spawn indices, generation-
-# tagged ActorHandles, tombstones, slot reuse and the spawn-WorldCommand
-# seam. Pure C++ headless lib, no Godot/Jolt: visuals and physics attach
-# later through the integration seam documented on jc_create_actor_record.
-# Links jc_mission for WorldCommand/WorldCommandKind (mission_tokens.hpp) and
-# jc_core directly for JCResult/JCError (jc_archive pulls jc_core in through
-# jc_mission's own PUBLIC dependency, but this library uses it directly).
+# Entity registry + actor factory + spawn realizer (docs/implementation-plan.md
+# sections 6.4, 6.3 and 9.2; docs/next-steps.md step 1): the spawn-path spine —
+# stable spawn indices, generation-tagged ActorHandles, tombstones, slot reuse
+# and the spawn-WorldCommand seam, plus the spawn realization seam that turns a
+# spawn effect into a resolved prototype/mesh + registered actor. Pure C++
+# headless lib, no Godot/Jolt: visuals and physics attach later through the
+# integration seam documented on jc_create_actor_record. Links jc_mission for
+# WorldCommand/WorldCommandKind (mission_tokens.hpp), MissionDefinition and
+# JCSpawnEffect (world_command_consumer.hpp); jc_assets for the prototype/LOD/
+# RBMDL readers the realizer composes (same pattern as jc_skinning); jc_core
+# directly for JCResult/JCError; jc_archive directly for the opt-in
+# JCArchiveAssetResolver (jc_mission pulls jc_archive in through its own PUBLIC
+# dependency, but this library names it).
 add_library(jc_runtime STATIC
     src/runtime/entity_registry.cpp
     src/runtime/actor_factory.cpp
+    src/runtime/spawn_realizer.cpp
 )
 target_include_directories(jc_runtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(jc_runtime PUBLIC jc_core jc_mission)
+target_link_libraries(jc_runtime PUBLIC jc_core jc_mission jc_assets jc_archive)
 jc_enable_warnings(jc_runtime)
 
 # Physics: the M8 tagged PFX graph reader (docs/implementation-plan.md section

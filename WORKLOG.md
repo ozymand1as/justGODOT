@@ -1065,3 +1065,33 @@ Legend for provenance of decisions:
   until a switch kind exists (VM expresses switch as stop+start).
 - Next: Godot realization wiring (sinks -> actor bridge / audio / HUD), then
   streaming/HUD/vehicles/water/FMV/saves/M9-M15 + the rendering capstone.
+
+### Next-steps step 1 — spawn realization (complete, verified)
+- Subagent added `src/runtime/spawn_realizer.*` (pure C++ seam in jc_runtime; the
+  only new edge is jc_runtime -> jc_assets) + 10 Catch2 cases.
+- **Asset resolver:** `JCAssetResolver` (name -> encoded bytes);
+  `JCInMemoryAssetResolver` (synthetic, ASCII case-fold keys, tests) +
+  `JCArchiveAssetResolver` (ArchiveReader-backed, INCLUDED; corpus test gated on
+  JC_GAME_ROOT, self-skips in CI).
+- **API:** `JCSpawnRealizer(MissionDefinition, EntityRegistry&, resolver,
+  rbm_options)`; `spawn_level_load(tick)` / `fire_trigger(token)` /
+  `realize_spawn(spawn_effect)` / `deferred_points()` / `state_hash()`.
+- **Pipeline:** spawn point (§2.8: stable spawn index = root index, Matrix4x3 ->
+  position values 9..11, yaw atan2(forward.x, forward.z)) -> `.ee`->`.epe` ->
+  prototype parse (agent character_lod w/ body fallback / vehicle body_lod) ->
+  `.lod` -> first parseable `.rbm` -> jc_parse_rbm -> register via EntityRegistry
+  (generation tagging, slot reuse, tombstones). Result: handle/record/transform/
+  mesh data (lod_ref/rbm_ref/RbmModel)/agent+vehicle prototype refs/provenance
+  decoded.
+- **Deferred spawns:** non-empty spawn_trigger_tokens -> recorded, not spawned at
+  load; fired via fire_trigger (exact, case-sensitive, idempotent) or VM-driven
+  realize_spawn.
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 502/502; hygiene
+  0/0 (156 files); clang-format clean.
+- Caveats: jc_parse_rbm default options reject *Skinned* (N0.2 baseline); skinned
+  agent bodies need a later wiring decision (rbm_options hook); archive resolver
+  walks the SARC table per resolve (bounded; cached wrapper = future optimization).
+- Deferred: Godot node wiring (JCSpawnResult -> JCActorBridge in a running scene —
+  thin follow-up; seam produces exactly the data it needs), audio/HUD/teleport/
+  checkpoint/movie sinks (steps 2/5/6), AI behaviour.
+- Next: step 2 (WorldCommand consumer -> side effects), spawn sink first.
