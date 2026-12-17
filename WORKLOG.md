@@ -554,3 +554,44 @@ Legend for provenance of decisions:
 - **Verification (orchestrator re-ran):** `ctest --preset debug` 312/312; hygiene
   0/0 (107 files); clang-format clean.
 - Next: entity prototypes (§2.6) then physics/PFX (M8); rendering capstone deferred.
+
+### Entity prototypes — `.ee`/`.epe` reader (complete, verified)
+- Subagent added `src/assets/prototype_reader.*` (jc_assets) + 15 Catch2 cases +
+  opt-in corpus gate. jc_assets now links jc_archive (Raw Property), jc_mission
+  precedent.
+- **Container finding (resolved empirically, read-only ../jcause):** `.epe` is a
+  Raw Property root-list payload — no distinct magic; `.ee` is a reference
+  spelling only. All 642/642 shipped `.epe` parse via raw_property_parse_root_list
+  (docs §1.2 census says 641; installed corpus = 642, flagged). Object root =
+  type-4 section -> hashed child -> type-5 hashed variants (§2.6 fields live
+  there); trailing type-3 `inst` tag root. 13 shipped *named* exports spell fields
+  as named variants under a GUID named child (class under named `_class`). Root
+  selection by class 0xef911d14: vehicles = ci-prefix CCar*/CAirPlane*/CBoat*/
+  CSubmarine*; agents = class containing `agenttype`; helicopter/motorbike/tank +
+  CVehicleType stubs -> Unknown.
+- **Decoded (typed):** 12 vehicle string fields; mount .lod/Matrix4x3 (translation
+  values 9..11, yaw atan2(values[2],values[8]), authored-mount gate); has_mg gate;
+  driver-seat Matrix4x3; 4 gun limits in doc order (gated on authored mount);
+  named exports drivers_seat_symetric/has_sp/has_back_seats/sp_offset/back_seat +
+  named-only pitch_speed/yaw_speed (rad/s labelled assumption, no ids invented);
+  all 13 agent fields incl. character-.lod->body-.lod fallback + -1 numeric
+  defaults; 4 composite occupant ids. `jc_resolve_epe_reference` = .ee->.epe
+  case-insensitive extension swap.
+- **Deferred/raw:** composite-stub following + occupant preservation; PhysicsParams/
+  hkType* (stay in roots, PFX/M8); everything unlisted (wrong-typed never coerce,
+  stay in raw_variants). No vehicle .lod fallback exists in evidence — none invented
+  (the only evidenced fallback is the character rule, §2.6).
+- **Corpus (opt-in, orchestrator re-ran, reproducible, ~8 s):** 642 `.epe` parsed
+  -> 100 vehicle, 247 agent, 295 unknown (mission objects, ~203 CVehicleType
+  stubs, 15 heli/7 motorbike/6 tank out-of-scope), 0 structural failures.
+- Caveats: named `_class` fallback applied to vehicle+agent detection (evidence
+  vehicle-side; corpus shows +1 agent via it); has_sp/has_back_seats follow remaster
+  semantics (authored-0 -> false); mount "authored" thresholds from read-only
+  remaster reference (N9.20), cited in code.
+- **Pre-existing build note:** benign `ld: ignoring duplicate libraries:
+  libjc_core.a` on extension link (jc_core linked directly by just_godot though
+  jc_assets already PUBLIC-links it). Flagged; fix as a separate small commit.
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 327/327; hygiene
+  0/0 (110 files); clang-format clean.
+- Next: fix duplicate-library link warning; then physics/PFX (M8); rendering
+  capstone still deferred.
