@@ -635,3 +635,47 @@ Legend for provenance of decisions:
   0/0 (113 files); clang-format clean.
 - Next: physics member layouts (§7.2 hkRigidBody / §7.3 shapes) on this graph;
   then skinning (M5 step 2), HUD/minimap, and the deferred rendering capstone.
+
+### Rendering capstone — world scene assembly increment (complete, verified)
+- **Decision (user directive):** proceed with the full plan, rendering capstone
+  included, step by step. First increment = Godot-side world scene assembly
+  (world instances + beach frame), structurally verified headlessly.
+- Subagent added `src/extension/world_assembler.*` (C++ GDExtension `JCWorldAssembler`,
+  registered) + 12 seam Catch2 cases + extension-smoke coverage. Architecture:
+  pure planning seam (namespace just_godot, no Godot types, unit-testable) + a
+  Godot-facing static method that is the ONLY node-creating place (main-thread,
+  plan §4.3/§13.2). Chosen over GDScript to keep placement logic in one shared seam.
+- **API:** `JCWorldAssembler.build_beach_frame_scene(blo_bytes, lod_assets,
+  rbm_assets, terrain_request) -> Dictionary {root (WorldScene Node3D, caller
+  owns), disposition, provenance, plan (per-record placements + counts +
+  scene_hash), camera (§5.11 params + node), terrain (disposition/node/plan),
+  material_provenance, error}`.
+- **.blo->.lod->.rbm->mesh:** per record, first `.lod` reference whose basename
+  resolves + parses + lists an `.rbm` level that resolves + parses + builds >=1
+  surface (first placeable level wins); missing/unparseable -> deterministic
+  reason trail (cap 32), skip not crash. Mesh via JCMeshBridge (basic
+  StandardMaterial3D, provenance native, NO textures invented). Skinned not placed
+  (static world; M5). `.pfx` ignored; extra `.lod` refs reported.
+- **Transforms:** row-major basis[9] transposed to Godot column-major; translation
+  copied; determinant preserved + reported (negative = winding flip, never global,
+  §2.4/§2.5). Nested records reported, never composed (undecoded). Unclassified
+  markers excluded by parser, counted.
+- **Camera (§5.11 frame 4230):** `jc_frame_camera_params` (pure) — eye
+  (14803.628,123.680,-13790.794), fov 65, basis = roll(-0.71 deg RH about forward)
+  x look-at(-Z=forward, up +Y); verified forward = normalize(target-eye);
+  clip_depth=vulkan_right_handed_0_1 + y_flip carried as metadata (projection
+  application is a later rendering increment).
+- **Determinism:** FNV-1a scene_hash over canonical plan bytes (transforms, refs,
+  dispositions, reasons, counts; no pointers/map order); smoke rebuilds + compares.
+- **Deferred:** texture resolution; chunk/world streaming; real A1M1 wiring
+  (synthetic spans only this increment); skinned instances; `.pfx`; destroyed-lod;
+  MultiMesh batching; LOD hysteresis; actual Vulkan clip-depth/Y-flip projection.
+- Caveats: camera near/far at Godot defaults (native distances undocumented);
+  float32 node props vs double params (tests use tolerances); asset keys matched
+  exactly (String, no case folding). Gotcha fixed: macOS lazy binding let the test
+  target link with undefined bridge symbols (runtime SEGFAULT) -> target now
+  compiles mesh_bridge.cpp + terrain_bridge.cpp.
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 348/348;
+  extension_smoke passed; hygiene 0/0 (116 files); clang-format clean.
+- Next: texture-resolution increment (archive name -> DDS decode -> ImageTexture
+  -> material), then world/chunk streaming, then physics members / skinning.
