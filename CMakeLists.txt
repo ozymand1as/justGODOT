@@ -292,8 +292,12 @@ jc_enable_warnings(jc_capsule_controller)
 # ANIM v2 bytes into Skeleton3D / Animation resources (jc_parse_skeleton +
 # jc_parse_anim_clip); jc_assets supplies jc_parse_rbm, the skeleton and anim
 # readers, the terrain heightfield reader and the texture decoder and pulls
-# jc_core in through its own PUBLIC dependency.
+# jc_core in through its own PUBLIC dependency; the actor bridge
+# (src/extension/actor_bridge.cpp) spawns MeshInstance3D actor nodes from
+# RBMDL bytes plus a transform through JCMeshBridge (mesh reuse, no second
+# RBMDL parse).
 add_library(just_godot SHARED
+    src/extension/actor_bridge.cpp
     src/extension/character_bridge.cpp
     src/extension/jc_extension.cpp
     src/extension/mesh_bridge.cpp

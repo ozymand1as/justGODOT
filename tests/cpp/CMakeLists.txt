@@ -324,6 +324,27 @@ target_link_libraries(jc_character_bridge_tests PRIVATE
 
 catch_discover_tests(jc_character_bridge_tests)
 
+# Actor bridge seam tests. actor_bridge.cpp also contains the Godot-facing
+# JCActorBridge class, so this target compiles it (plus the mesh bridge its
+# Godot half calls for RBMDL -> ArrayMesh reuse) and links godot-cpp; the
+# tests only call the pure jc_actor_spawn_transform_is_finite /
+# JcActorHandleTable seam (no engine) and never touch the engine interface
+# (that would crash without a running Godot). The Godot-facing spawn/despawn
+# behaviour is covered by the extension smoke test below.
+add_executable(jc_actor_bridge_tests
+    test_actor_bridge.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/actor_bridge.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/mesh_bridge.cpp
+)
+jc_enable_warnings(jc_actor_bridge_tests)
+target_link_libraries(jc_actor_bridge_tests PRIVATE
+    jc_assets
+    Catch2::Catch2WithMain
+    "$<IF:$<CONFIG:Debug>,godot-cpp.template_debug,godot-cpp.template_release>"
+)
+
+catch_discover_tests(jc_actor_bridge_tests)
+
 # Extension smoke test: load the built GDExtension in a headless Godot project
 # and call JCProbe.get_build_info() plus the JCMeshBridge mesh bridge and the
 # JCTerrainBridge terrain patch bridge. Skipped when Godot is not installed.

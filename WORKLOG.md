@@ -1016,3 +1016,27 @@ Legend for provenance of decisions:
 - Next: actor visuals seam (entity registry/factory + mesh/skinning -> Godot nodes)
   for dynamic actors, then WorldCommand consumers, then streaming/HUD/vehicles/water/
   FMV/saves/M9-M15 + the deferred rendering capstone.
+
+### M3/M6 — actor spawner bridge (JCActorBridge) (complete, verified)
+- Subagent added `src/extension/actor_bridge.*` (`JCActorBridge` RefCounted + pure
+  seam `JcActorHandleTable`, registered) + 4 seam Catch2 cases + smoke coverage.
+- **API:** `spawn_actor(rbm_bytes, transform, actor_name, kind, parent=null,
+  allow_skinned=false) -> {disposition, node, handle, error}` (reuses JCMeshBridge
+  for RBMDL->ArrayMesh + native StandardMaterial3D; MeshInstance3D placed at
+  {position:[x,y,z], yaw:degrees}; optional parent or bridge-owned, despawn
+  removes + memdelete synchronously); `despawn_actor(handle)`; `get_actor(handle)`;
+  `actor_count()`. Handles monotonic from 1, never reused. Malformed / unknown
+  handle -> structured error, no crash. Deterministic. Node meta: actor_handle /
+  actor_kind / material_provenance=native / provenance=decoded.
+- **Deferred:** skinning/animation (JCCharacterBridge path), physics bodies,
+  entity-registry/actor-factory wiring (stable spawn indices / generation tagging —
+  with WorldCommand consumers), `.blo` integration, MultiMesh batching,
+  despawn-on-checkpoint.
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 482/482; extension_
+  smoke passed; hygiene 0/0 (149 files); clang-format clean.
+- Caveats: caller must not free a spawned node directly or use it after despawn
+  (raw pointers, contract documented); name collisions under a shared parent get
+  Godot's auto-suffix; allow_skinned defaults false (skinned rejected until the
+  animation path lands).
+- Next: WorldCommand consumers (spawn -> actor bridge, audio, HUD), then
+  streaming/HUD/vehicles/water/FMV/saves/M9-M15 + the rendering capstone.

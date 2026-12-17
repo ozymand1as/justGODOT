@@ -2318,6 +2318,249 @@ func _test_character_bridge_invalid() -> bool:
 	return true
 
 
+# --- actor bridge (synthetic RBMDL + transform only; no original assets) -----
+func _test_actor_bridge() -> bool:
+	var bridge := JCActorBridge.new()
+
+	# Spawn: node is a MeshInstance3D carrying the mesh bridge's cube mesh,
+	# placed at the requested position with the requested yaw.
+	var transform := {"position": [1.0, 2.0, 3.0], "yaw": 90.0}
+	var spawned: Dictionary = bridge.spawn_actor(_cube_bytes(false), transform,
+			"ActorSmoke", "crate")
+	if not _check(str(spawned.get("disposition", "")) == "ok",
+			"actor spawn: disposition %s (%s)" % [
+				spawned.get("disposition"), spawned.get("error", {})
+			]):
+		return false
+	if not _check((spawned.get("error", {}) as Dictionary).is_empty(),
+			"actor spawn: error not empty"):
+		return false
+	var handle := int(spawned.get("handle", 0))
+	if not _check(handle >= 1, "actor spawn: handle %s" % [handle]):
+		return false
+	var node: Variant = spawned.get("node")
+	if not _check(node != null and node is MeshInstance3D, "actor spawn: node"):
+		return false
+	if not _check(str(node.name) == "ActorSmoke", "actor spawn: name %s" % [node.name]):
+		return false
+	if not _check(int(node.get_meta("actor_handle")) == handle
+			and str(node.get_meta("actor_kind")) == "crate"
+			and str(node.get_meta("material_provenance")) == "native"
+			and str(node.get_meta("provenance")) == "decoded",
+			"actor spawn: meta %s" % [node.get_meta("actor_handle")]):
+		return false
+
+	# Mesh reuse: the cube entry's single surface carries through unchanged.
+	var mesh: Variant = node.mesh
+	if not _check(mesh != null and mesh is ArrayMesh
+			and mesh.get_surface_count() == 1,
+			"actor spawn: mesh %s" % [mesh]):
+		return false
+	if not _check(mesh.surface_get_array_len(0) == 8
+			and mesh.surface_get_array_index_len(0) == 36,
+			"actor spawn: mesh counts"):
+		return false
+
+	# Transform round-trip: position exact, yaw a +90 degree rotation about Y
+	# (right-handed: +X maps to -Z, +Z maps to +X, +Y is fixed).
+	var node_transform: Transform3D = node.transform
+	if not _check(node_transform.origin == Vector3(1.0, 2.0, 3.0),
+			"actor spawn: origin %s" % [node_transform.origin]):
+		return false
+	var basis: Basis = node_transform.basis
+	if not _check((basis * Vector3(1, 0, 0)).is_equal_approx(Vector3(0, 0, -1))
+			and (basis * Vector3(0, 0, 1)).is_equal_approx(Vector3(1, 0, 0))
+			and (basis * Vector3(0, 1, 0)).is_equal_approx(Vector3(0, 1, 0)),
+			"actor spawn: yaw basis %s" % [basis]):
+		return false
+
+	# actor_count tracks live actors.
+	if not _check(int(bridge.actor_count()) == 1, "actor spawn: count %d" % [bridge.actor_count()]):
+		return false
+
+	# get_actor round-trip from the stored record.
+	var info: Dictionary = bridge.get_actor(handle)
+	if not _check(str(info.get("disposition", "")) == "ok"
+			and str(info.get("name", "")) == "ActorSmoke"
+			and str(info.get("kind", "")) == "crate",
+			"actor get: info %s" % [info]):
+		return false
+	var info_transform: Dictionary = info.get("transform", {})
+	if not _check(info_transform.get("position") == [1.0, 2.0, 3.0]
+			and is_equal_approx(float(info_transform.get("yaw", -1.0)), 90.0),
+			"actor get: transform %s" % [info_transform]):
+		return false
+	if not _check((info.get("error", {}) as Dictionary).is_empty(),
+			"actor get: error not empty"):
+		return false
+
+	# Unknown handles: structured errors, never a crash.
+	var unknown_despawn: Dictionary = bridge.despawn_actor(9999)
+	if not _check(str(unknown_despawn.get("disposition", "")) == "error",
+			"actor despawn unknown: %s" % [unknown_despawn]):
+		return false
+	var unknown_error: Dictionary = unknown_despawn.get("error", {})
+	if not _check(str(unknown_error.get("code", "")) == "invalid_argument"
+			and str(unknown_error.get("reason", "")) != "",
+			"actor despawn unknown error: %s" % [unknown_error]):
+		return false
+	var unknown_get: Dictionary = bridge.get_actor(9999)
+	if not _check(str(unknown_get.get("disposition", "")) == "error"
+			and not (unknown_get.get("error", {}) as Dictionary).is_empty(),
+			"actor get unknown: %s" % [unknown_get]):
+		return false
+	var zero_get: Dictionary = bridge.get_actor(0)
+	if not _check(str(zero_get.get("disposition", "")) == "error",
+			"actor get zero: %s" % [zero_get]):
+		return false
+
+	# Despawn: the node is freed synchronously and the handle is dropped.
+	var despawned: Dictionary = bridge.despawn_actor(handle)
+	if not _check(str(despawned.get("disposition", "")) == "ok"
+			and (despawned.get("error", {}) as Dictionary).is_empty(),
+			"actor despawn: %s" % [despawned]):
+		return false
+	if not _check(not is_instance_valid(node), "actor despawn: node still valid"):
+		return false
+	if not _check(int(bridge.actor_count()) == 0,
+			"actor despawn: count %d" % [bridge.actor_count()]):
+		return false
+
+	# Despawning the same handle twice is a structured error, not a crash.
+	var double_despawn: Dictionary = bridge.despawn_actor(handle)
+	if not _check(str(double_despawn.get("disposition", "")) == "error"
+			and not (double_despawn.get("error", {}) as Dictionary).is_empty(),
+			"actor double despawn: %s" % [double_despawn]):
+		return false
+
+	# Parented spawn: the node joins the parent; despawn removes and frees it.
+	var parented: Dictionary = bridge.spawn_actor(_cube_bytes(false),
+			{"position": [0.0, 0.0, 0.0]}, "ActorParented", "prop", root)
+	if not _check(str(parented.get("disposition", "")) == "ok",
+			"actor parented spawn: %s" % [parented.get("error", {})]):
+		return false
+	var parented_node: Variant = parented.get("node")
+	if not _check(parented_node != null
+			and parented_node.get_parent() == root,
+			"actor parented spawn: parent %s" % [parented_node]):
+		return false
+	# Default yaw: no rotation (identity basis).
+	if not _check(parented_node.transform.basis.x.is_equal_approx(Vector3(1, 0, 0))
+			and parented_node.transform.basis.y.is_equal_approx(Vector3(0, 1, 0))
+			and parented_node.transform.basis.z.is_equal_approx(Vector3(0, 0, 1)),
+			"actor parented spawn: default yaw basis"):
+		return false
+	var parented_despawn: Dictionary = bridge.despawn_actor(int(parented.get("handle", 0)))
+	if not _check(str(parented_despawn.get("disposition", "")) == "ok"
+			and not is_instance_valid(parented_node)
+			and int(bridge.actor_count()) == 0,
+			"actor parented despawn: %s" % [parented_despawn]):
+		return false
+
+	# Malformed bytes: structured error passed through from the mesh bridge,
+	# null node, handle 0, never a crash.
+	var empty_spawn: Dictionary = bridge.spawn_actor(PackedByteArray(),
+			{"position": [0.0, 0.0, 0.0]}, "ActorEmpty", "prop")
+	if not _check(str(empty_spawn.get("disposition", "")) == "error"
+			and empty_spawn.get("node") == null
+			and int(empty_spawn.get("handle", -1)) == 0,
+			"actor empty spawn: %s" % [empty_spawn]):
+		return false
+	var empty_error: Dictionary = empty_spawn.get("error", {})
+	if not _check(str(empty_error.get("code", "")) == "malformed"
+			and int(empty_error.get("offset", -1)) >= 0
+			and str(empty_error.get("reason", "")) != ""
+			and str(empty_error.get("formatted", "")) != "",
+			"actor empty spawn error: %s" % [empty_error]):
+		return false
+	var garbage_spawn: Dictionary = bridge.spawn_actor(
+			("garbage".repeat(10)).to_utf8_buffer(),
+			{"position": [0.0, 0.0, 0.0]}, "ActorGarbage", "prop")
+	if not _check(str(garbage_spawn.get("disposition", "")) == "error"
+			and garbage_spawn.get("node") == null,
+			"actor garbage spawn: %s" % [garbage_spawn]):
+		return false
+
+	# Parsed but empty entry (open sheet, no built surface): unsupported.
+	var sheet_spawn: Dictionary = bridge.spawn_actor(_open_sheet_bytes(),
+			{"position": [0.0, 0.0, 0.0]}, "ActorSheet", "prop")
+	if not _check(str(sheet_spawn.get("disposition", "")) == "error"
+			and sheet_spawn.get("node") == null
+			and str((sheet_spawn.get("error", {}) as Dictionary).get("code", ""))
+					== "unsupported",
+			"actor open sheet spawn: %s" % [sheet_spawn]):
+		return false
+
+	# Bad transforms: structured invalid_argument errors.
+	var missing_position: Dictionary = bridge.spawn_actor(_cube_bytes(false),
+			{"yaw": 10.0}, "ActorNoPos", "prop")
+	if not _check(str(missing_position.get("disposition", "")) == "error"
+			and str((missing_position.get("error", {}) as Dictionary).get("code", ""))
+					== "invalid_argument",
+			"actor missing position: %s" % [missing_position]):
+		return false
+	var nan_spawn: Dictionary = bridge.spawn_actor(_cube_bytes(false),
+			{"position": [NAN, 0.0, 0.0]}, "ActorNaN", "prop")
+	if not _check(str(nan_spawn.get("disposition", "")) == "error"
+			and str((nan_spawn.get("error", {}) as Dictionary).get("code", ""))
+					== "invalid_argument",
+			"actor NaN position: %s" % [nan_spawn]):
+		return false
+	var bad_yaw: Dictionary = bridge.spawn_actor(_cube_bytes(false),
+			{"position": [0.0, 0.0, 0.0], "yaw": "east"}, "ActorBadYaw", "prop")
+	if not _check(str(bad_yaw.get("disposition", "")) == "error"
+			and str((bad_yaw.get("error", {}) as Dictionary).get("code", ""))
+					== "invalid_argument",
+			"actor bad yaw: %s" % [bad_yaw]):
+		return false
+
+	# Empty actor name: structured error.
+	var no_name: Dictionary = bridge.spawn_actor(_cube_bytes(false),
+			{"position": [0.0, 0.0, 0.0]}, "", "prop")
+	if not _check(str(no_name.get("disposition", "")) == "error"
+			and no_name.get("node") == null,
+			"actor empty name: %s" % [no_name]):
+		return false
+
+	# Errors never allocate handles.
+	if not _check(int(bridge.actor_count()) == 0,
+			"actor errors: count %d" % [bridge.actor_count()]):
+		return false
+
+	# Determinism: identical inputs build an identically structured node;
+	# handles stay monotonic and are never reused.
+	var first: Dictionary = bridge.spawn_actor(_cube_bytes(false), transform,
+			"ActorTwice", "crate")
+	var second: Dictionary = bridge.spawn_actor(_cube_bytes(false), transform,
+			"ActorTwice", "crate")
+	if not _check(str(first.get("disposition", "")) == "ok"
+			and str(second.get("disposition", "")) == "ok"
+			and int(second.get("handle", 0)) > int(first.get("handle", 0)),
+			"actor determinism: handles %s/%s" % [
+				first.get("handle"), second.get("handle")
+			]):
+		return false
+	var first_node: Variant = first.get("node")
+	var second_node: Variant = second.get("node")
+	if not _check(str(first_node.name) == str(second_node.name)
+			and first_node.transform.origin == second_node.transform.origin
+			and first_node.mesh.get_surface_count()
+					== second_node.mesh.get_surface_count()
+			and first_node.mesh.surface_get_array_len(0)
+					== second_node.mesh.surface_get_array_len(0),
+			"actor determinism: structure %s/%s" % [first_node, second_node]):
+		return false
+	if not _check(int(bridge.actor_count()) == 2,
+			"actor determinism: count %d" % [bridge.actor_count()]):
+		return false
+	bridge.despawn_actor(int(first.get("handle", 0)))
+	bridge.despawn_actor(int(second.get("handle", 0)))
+	if not _check(int(bridge.actor_count()) == 0,
+			"actor determinism cleanup: count %d" % [bridge.actor_count()]):
+		return false
+	return true
+
+
 func _initialize() -> void:
 	if not _test_probe():
 		return
@@ -2358,6 +2601,8 @@ func _initialize() -> void:
 	if not _test_character_bridge():
 		return
 	if not _test_character_bridge_invalid():
+		return
+	if not _test_actor_bridge():
 		return
 	var probe := JCProbe.new()
 	var info: Dictionary = probe.get_build_info()
