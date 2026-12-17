@@ -304,6 +304,26 @@ target_link_libraries(jc_physics_bridge_tests PRIVATE
 
 catch_discover_tests(jc_physics_bridge_tests)
 
+# Character bridge seam tests. character_bridge.cpp also contains the
+# Godot-facing JCCharacterBridge class, so this target compiles it and links
+# godot-cpp; the tests only call the pure jc_character_skeleton /
+# jc_character_animation seam (synthetic SKL/ANIM byte fixtures, no engine)
+# and never touch the engine interface (that would crash without a running
+# Godot). The Godot-facing Skeleton3D/Animation mapping is covered by the
+# extension smoke test below.
+add_executable(jc_character_bridge_tests
+    test_character_bridge.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/character_bridge.cpp
+)
+jc_enable_warnings(jc_character_bridge_tests)
+target_link_libraries(jc_character_bridge_tests PRIVATE
+    jc_assets
+    Catch2::Catch2WithMain
+    "$<IF:$<CONFIG:Debug>,godot-cpp.template_debug,godot-cpp.template_release>"
+)
+
+catch_discover_tests(jc_character_bridge_tests)
+
 # Extension smoke test: load the built GDExtension in a headless Godot project
 # and call JCProbe.get_build_info() plus the JCMeshBridge mesh bridge and the
 # JCTerrainBridge terrain patch bridge. Skipped when Godot is not installed.

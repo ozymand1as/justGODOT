@@ -991,3 +991,28 @@ Legend for provenance of decisions:
   checkpoints, capsule terrain heightfield (bridge capsule uses static boxes).
 - Next: actor visuals seam (entity registry/factory + mesh/skinning -> Godot nodes),
   then WorldCommand consumers, then streaming/HUD/vehicles/water/FMV/saves/M9-M15.
+
+### M5 — character animation Godot bridge (JCCharacterBridge) (complete, verified)
+- Subagent added `src/extension/character_bridge.*` (pure seam `jc_character_skeleton`
+  / `jc_character_animation` + `JCCharacterBridge` RefCounted, registered) + 7 seam
+  Catch2 cases + smoke coverage. First attempt returned no output (transient); the
+  retry succeeded.
+- **API:** `build_skeleton(skl_bytes) -> {disposition, skeleton: Skeleton3D,
+  bone_count, error}` (add_bone per SKL bone, set_bone_parent from decoded parent,
+  rest = Transform3D(Basis(), bind_translation); inverse-bind preserved in the seam,
+  not applied — row/col convention unestablished); `build_animation(anim_bytes) ->
+  {disposition, animation: Animation, track_count, duration, error}`
+  (TYPE_ROTATION_3D + TYPE_POSITION_3D tracks, path ":<bone>", set_length(duration),
+  LOOP_LINEAR). Malformed bytes -> structured error, never crash. Deterministic;
+  bone-name authoritative. Provenance: SKL/ANIM decoded (§1.3).
+- **Deferred:** Skin/SkinnedMesh, AnimationPlayer/AnimationTree, IK, `.as` sets,
+  attachment-bone track filtering.
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 478/478; extension_
+  smoke passed; hygiene 0/0 (146 files); clang-format clean.
+- Caveats: smoke fixtures use hand-written f16 of exactly-representable values (C++
+  seam pins arbitrary-value decode); track paths ":bone" assume AnimationPlayer is a
+  child of Skeleton3D; duplicate/`:`-containing SKL names rejected (Skeleton3D can't
+  represent them; shipped rigs carry unique names).
+- Next: actor visuals seam (entity registry/factory + mesh/skinning -> Godot nodes)
+  for dynamic actors, then WorldCommand consumers, then streaming/HUD/vehicles/water/
+  FMV/saves/M9-M15 + the deferred rendering capstone.

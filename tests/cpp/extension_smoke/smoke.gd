@@ -263,6 +263,119 @@ func _bump_bytes() -> PackedByteArray:
 	return bytes
 
 
+# --- character bridge fixtures (SKL v1 / ANIM v2, docs sections 3.1/3.2) ------
+# Synthetic bytes only; no original assets. Writes at absolute offsets so the
+# fixed 140-byte SKL bone payload can be filled field by field.
+
+func _put_u32_at(bytes: PackedByteArray, at: int, value: int) -> void:
+	for shift in range(0, 32, 8):
+		bytes[at + (shift / 8)] = (value >> shift) & 0xFF
+
+
+func _put_i32_at(bytes: PackedByteArray, at: int, value: int) -> void:
+	_put_u32_at(bytes, at, value)
+
+
+func _put_f32_at(bytes: PackedByteArray, at: int, value: float) -> void:
+	_put_u32_at(bytes, at, _f32_bits(value))
+
+
+# A three-bone SKL v1 record: root_bone (parent -1), child_a (parent 0) and
+# child_b (parent 1) with distinct bind translations. Bind translations use
+# only floats already in the _f32_bits table. Inverse-bind payloads stay zero
+# (the reader preserves them; Skeleton3D does not expose them).
+func _character_skl_bytes() -> PackedByteArray:
+	var bytes := PackedByteArray()
+	bytes.append_array("SKL".to_utf8_buffer())
+	_put_u32(bytes, 1)  # version 1
+	_put_u32(bytes, 3)  # bone count
+	# Bone 0: root_bone, parent -1, bind (0, 0, 0).
+	_put_str(bytes, "root_bone")
+	var payload: int = bytes.size()
+	bytes.resize(payload + 140)
+	_put_i32_at(bytes, payload + 72, -1)
+	# Bone 1: child_a, parent 0, bind (1.0, 0.5, 0.25).
+	_put_str(bytes, "child_a")
+	payload = bytes.size()
+	bytes.resize(payload + 140)
+	_put_f32_at(bytes, payload + 60, 1.0)
+	_put_f32_at(bytes, payload + 64, 0.5)
+	_put_f32_at(bytes, payload + 68, 0.25)
+	_put_i32_at(bytes, payload + 72, 0)
+	# Bone 2: child_b, parent 1, bind (-1.0, 0.75, 0.5).
+	_put_str(bytes, "child_b")
+	payload = bytes.size()
+	bytes.resize(payload + 140)
+	_put_f32_at(bytes, payload + 60, -1.0)
+	_put_f32_at(bytes, payload + 64, 0.75)
+	_put_f32_at(bytes, payload + 68, 0.5)
+	_put_i32_at(bytes, payload + 72, 1)
+	return bytes
+
+
+# A two-track ANIM v2 record (duration 1.0 s): "child_a" with two rotation
+# keys (t=0 identity; t=0.5 quaternion (0, 0.5, 0, 0.5)) and two translation
+# keys (t=0 (1.0, 0.5, 0.25); t=1 (-1.0, 0.75, 0.5)), plus "child_b" with one
+# identity rotation key. Key floats are hand-written IEEE-754 binary16 bits
+# of exact values: 0x0000 = 0, 0x3000 = 0.25, 0x3800 = 0.5, 0x3A00 = 0.75,
+# 0x3C00 = 1, 0xBC00 = -1.
+func _character_anim_bytes() -> PackedByteArray:
+	const H_ZERO := 0x0000
+	const H_QUARTER := 0x3000
+	const H_HALF := 0x3800
+	const H_THREE_QUARTERS := 0x3A00
+	const H_ONE := 0x3C00
+	const H_NEG_ONE := 0xBC00
+	var bytes := PackedByteArray()
+	bytes.append_array("ANIM".to_utf8_buffer())
+	_put_u32(bytes, 2)  # version 2
+	_put_f32(bytes, 0.0)  # unknown_08 (preserved, unused)
+	_put_f32(bytes, 1.0)  # duration, seconds
+	_put_u32(bytes, 2)  # track count
+	# Track "child_a": the name is stored twice and both copies must agree.
+	_put_str(bytes, "child_a")
+	_put_str(bytes, "child_a")
+	_put_u32(bytes, 2)  # rotation key count
+	# Key t=0: identity quaternion (0, 0, 0, 1).
+	_put_u16(bytes, H_ZERO)
+	_put_u16(bytes, H_ZERO)
+	_put_u16(bytes, H_ZERO)
+	_put_u16(bytes, H_ZERO)
+	_put_u16(bytes, H_ONE)
+	# Key t=0.5: quaternion (0, 0.5, 0, 0.5).
+	_put_u16(bytes, H_HALF)
+	_put_u16(bytes, H_ZERO)
+	_put_u16(bytes, H_HALF)
+	_put_u16(bytes, H_ZERO)
+	_put_u16(bytes, H_HALF)
+	_put_u32(bytes, 2)  # translation key count
+	_put_u16(bytes, 0)  # separator before the keys
+	# Key t=0: translation (1.0, 0.5, 0.25).
+	_put_u16(bytes, H_ONE)
+	_put_u16(bytes, H_HALF)
+	_put_u16(bytes, H_QUARTER)
+	_put_u16(bytes, H_ZERO)
+	# Key t=1.0: translation (-1.0, 0.75, 0.5).
+	_put_u16(bytes, H_NEG_ONE)
+	_put_u16(bytes, H_THREE_QUARTERS)
+	_put_u16(bytes, H_HALF)
+	_put_u16(bytes, H_ONE)
+	_put_u16(bytes, 0)  # separator after the keys
+	# Track "child_b": one identity rotation key, no translations.
+	_put_str(bytes, "child_b")
+	_put_str(bytes, "child_b")
+	_put_u32(bytes, 1)  # rotation key count
+	_put_u16(bytes, H_ZERO)
+	_put_u16(bytes, H_ZERO)
+	_put_u16(bytes, H_ZERO)
+	_put_u16(bytes, H_ZERO)
+	_put_u16(bytes, H_ONE)
+	_put_u32(bytes, 0)  # translation key count
+	_put_u16(bytes, 0)  # separator before the keys
+	_put_u16(bytes, 0)  # separator after the keys
+	return bytes
+
+
 # --- test sections -------------------------------------------------------------
 
 func _test_probe() -> bool:
@@ -2033,6 +2146,178 @@ func _test_physics_bridge_populate() -> bool:
 	return true
 
 
+func _test_character_bridge() -> bool:
+	var bridge := JCCharacterBridge.new()
+
+	# SKL -> Skeleton3D: three bones with names, parents and translation-only
+	# rest poses taken from the bind translations.
+	var result: Dictionary = bridge.build_skeleton(_character_skl_bytes())
+	if not _check(str(result.get("disposition", "")) == "ok",
+			"character skeleton: disposition %s (%s)" % [
+				result.get("disposition"), result.get("error", {})
+			]):
+		return false
+	var skeleton: Skeleton3D = result.get("skeleton")
+	if not _check(skeleton != null, "character skeleton: skeleton is null"):
+		return false
+	if not _check(int(result.get("bone_count", -1)) == 3,
+			"character skeleton: bone_count %s" % [result.get("bone_count")]):
+		return false
+	if not _check(skeleton.get_bone_count() == 3,
+			"character skeleton: get_bone_count %d" % [skeleton.get_bone_count()]):
+		return false
+	if not _check(str(skeleton.get_bone_name(0)) == "root_bone"
+			and str(skeleton.get_bone_name(1)) == "child_a"
+			and str(skeleton.get_bone_name(2)) == "child_b",
+			"character skeleton: bone names %s/%s/%s" % [
+				skeleton.get_bone_name(0), skeleton.get_bone_name(1), skeleton.get_bone_name(2)
+			]):
+		return false
+	if not _check(skeleton.get_bone_parent(0) == -1
+			and skeleton.get_bone_parent(1) == 0
+			and skeleton.get_bone_parent(2) == 1,
+			"character skeleton: bone parents %d/%d/%d" % [
+				skeleton.get_bone_parent(0), skeleton.get_bone_parent(1), skeleton.get_bone_parent(2)
+			]):
+		return false
+	if not _check(skeleton.get_bone_rest(0).origin == Vector3.ZERO
+			and skeleton.get_bone_rest(1).origin == Vector3(1.0, 0.5, 0.25)
+			and skeleton.get_bone_rest(2).origin == Vector3(-1.0, 0.75, 0.5),
+			"character skeleton: rest origins %s/%s/%s" % [
+				skeleton.get_bone_rest(0).origin, skeleton.get_bone_rest(1).origin,
+				skeleton.get_bone_rest(2).origin
+			]):
+		return false
+	if not _check(skeleton.get_bone_rest(1).basis == Basis.IDENTITY
+			and skeleton.get_bone_rest(2).basis == Basis.IDENTITY,
+			"character skeleton: rest basis not identity"):
+		return false
+	if not _check((result.get("error", {}) as Dictionary).is_empty(),
+			"character skeleton: error not empty"):
+		return false
+
+	# Determinism: identical bytes build an identical structure.
+	var again: Dictionary = bridge.build_skeleton(_character_skl_bytes())
+	var again_skeleton: Skeleton3D = again.get("skeleton")
+	if not _check(str(again.get("disposition", "")) == "ok"
+			and again_skeleton != null
+			and again_skeleton.get_bone_count() == 3
+			and str(again_skeleton.get_bone_name(2)) == "child_b"
+			and again_skeleton.get_bone_rest(1).origin == Vector3(1.0, 0.5, 0.25),
+			"character skeleton: rebuild not deterministic: %s" % [again]):
+		return false
+
+	# ANIM -> Animation: two source tracks become three Animation tracks (one
+	# rotation + one position track for "child_a", one rotation for "child_b").
+	var anim_result: Dictionary = bridge.build_animation(_character_anim_bytes())
+	if not _check(str(anim_result.get("disposition", "")) == "ok",
+			"character animation: disposition %s (%s)" % [
+				anim_result.get("disposition"), anim_result.get("error", {})
+			]):
+		return false
+	var animation: Animation = anim_result.get("animation")
+	if not _check(animation != null, "character animation: animation is null"):
+		return false
+	if not _check(int(anim_result.get("track_count", -1)) == 3,
+			"character animation: track_count %s" % [anim_result.get("track_count")]):
+		return false
+	if not _check(animation.get_track_count() == 3,
+			"character animation: get_track_count %d" % [animation.get_track_count()]):
+		return false
+	if not _check(is_equal_approx(float(anim_result.get("duration", 0.0)), 1.0)
+			and is_equal_approx(float(animation.get_length()), 1.0),
+			"character animation: duration %s / %s" % [
+				anim_result.get("duration"), animation.get_length()
+			]):
+		return false
+	if not _check(int(animation.track_get_type(0)) == Animation.TYPE_ROTATION_3D
+			and str(animation.track_get_path(0)) == ":child_a",
+			"character animation: track 0 %s %s" % [
+				animation.track_get_type(0), animation.track_get_path(0)
+			]):
+		return false
+	if not _check(int(animation.track_get_type(1)) == Animation.TYPE_POSITION_3D
+			and str(animation.track_get_path(1)) == ":child_a",
+			"character animation: track 1 %s %s" % [
+				animation.track_get_type(1), animation.track_get_path(1)
+			]):
+		return false
+	if not _check(int(animation.track_get_type(2)) == Animation.TYPE_ROTATION_3D
+			and str(animation.track_get_path(2)) == ":child_b",
+			"character animation: track 2 %s %s" % [
+				animation.track_get_type(2), animation.track_get_path(2)
+			]):
+		return false
+	if not _check(animation.track_get_key_count(0) == 2
+			and animation.track_get_key_count(1) == 2
+			and animation.track_get_key_count(2) == 1,
+			"character animation: key counts %d/%d/%d" % [
+				animation.track_get_key_count(0), animation.track_get_key_count(1),
+				animation.track_get_key_count(2)
+			]):
+		return false
+	if not _check(animation.track_get_key_time(0, 0) == 0.0
+			and animation.track_get_key_time(0, 1) == 0.5
+			and animation.track_get_key_time(1, 0) == 0.0
+			and animation.track_get_key_time(1, 1) == 1.0
+			and animation.track_get_key_time(2, 0) == 0.0,
+			"character animation: key times"):
+		return false
+	if not _check((anim_result.get("error", {}) as Dictionary).is_empty(),
+			"character animation: error not empty"):
+		return false
+	return true
+
+
+func _test_character_bridge_invalid() -> bool:
+	var bridge := JCCharacterBridge.new()
+
+	# Malformed SKL bytes: structured error, null skeleton, never a crash.
+	var bad_skl: Dictionary = bridge.build_skeleton(PackedByteArray([0x01, 0x02, 0x03]))
+	if not _check(str(bad_skl.get("disposition", "")) == "error"
+			and bad_skl.get("skeleton") == null
+			and int(bad_skl.get("bone_count", -1)) == 0,
+			"character invalid skeleton: %s" % [bad_skl]):
+		return false
+	var skl_error: Dictionary = bad_skl.get("error", {})
+	if not _check(not skl_error.is_empty()
+			and str(skl_error.get("code", "")) == "malformed"
+			and str(skl_error.get("source", "")) == "SKL"
+			and int(skl_error.get("offset", -1)) >= 0
+			and str(skl_error.get("reason", "")) != ""
+			and str(skl_error.get("formatted", "")) != "",
+			"character invalid skeleton error: %s" % [skl_error]):
+		return false
+
+	# Malformed ANIM bytes: structured error, null animation.
+	var bad_anim: Dictionary = bridge.build_animation(PackedByteArray([0xFF, 0xFE]))
+	if not _check(str(bad_anim.get("disposition", "")) == "error"
+			and bad_anim.get("animation") == null
+			and int(bad_anim.get("track_count", -1)) == 0,
+			"character invalid animation: %s" % [bad_anim]):
+		return false
+	var anim_error: Dictionary = bad_anim.get("error", {})
+	if not _check(not anim_error.is_empty()
+			and str(anim_error.get("code", "")) == "malformed"
+			and str(anim_error.get("source", "")) == "ANIM"
+			and str(anim_error.get("reason", "")) != "",
+			"character invalid animation error: %s" % [anim_error]):
+		return false
+
+	# Empty bytes are also a structured error, never a crash.
+	var empty: Dictionary = bridge.build_skeleton(PackedByteArray())
+	if not _check(str(empty.get("disposition", "")) == "error"
+			and not (empty.get("error", {}) as Dictionary).is_empty(),
+			"character empty skeleton: %s" % [empty]):
+		return false
+	var empty_anim: Dictionary = bridge.build_animation(PackedByteArray())
+	if not _check(str(empty_anim.get("disposition", "")) == "error"
+			and not (empty_anim.get("error", {}) as Dictionary).is_empty(),
+			"character empty animation: %s" % [empty_anim]):
+		return false
+	return true
+
+
 func _initialize() -> void:
 	if not _test_probe():
 		return
@@ -2069,6 +2354,10 @@ func _initialize() -> void:
 	if not _test_physics_bridge_invalid():
 		return
 	if not _test_physics_bridge_populate():
+		return
+	if not _test_character_bridge():
+		return
+	if not _test_character_bridge_invalid():
 		return
 	var probe := JCProbe.new()
 	var info: Dictionary = probe.get_build_info()

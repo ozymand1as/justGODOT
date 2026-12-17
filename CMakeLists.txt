@@ -287,10 +287,14 @@ jc_enable_warnings(jc_capsule_controller)
 # (jc_mission: jc_parse_mission + MissionRuntime) as the stateful JCMissionBridge,
 # and the physics bridge (src/extension/physics_bridge.cpp) exposes the
 # deterministic physics substrate (jc_physics_world + the decoded section 7.10
-# capsule controller + jc_pfx_populate_world) as the stateful JCPhysicsBridge;
-# jc_assets supplies jc_parse_rbm, the terrain heightfield reader and the
-# texture decoder and pulls jc_core in through its own PUBLIC dependency.
+# capsule controller + jc_pfx_populate_world) as the stateful JCPhysicsBridge,
+# and the character bridge (src/extension/character_bridge.cpp) turns SKL v1 /
+# ANIM v2 bytes into Skeleton3D / Animation resources (jc_parse_skeleton +
+# jc_parse_anim_clip); jc_assets supplies jc_parse_rbm, the skeleton and anim
+# readers, the terrain heightfield reader and the texture decoder and pulls
+# jc_core in through its own PUBLIC dependency.
 add_library(just_godot SHARED
+    src/extension/character_bridge.cpp
     src/extension/jc_extension.cpp
     src/extension/mesh_bridge.cpp
     src/extension/mission_bridge.cpp
