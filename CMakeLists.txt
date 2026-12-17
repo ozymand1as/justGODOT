@@ -284,13 +284,17 @@ jc_enable_warnings(jc_capsule_controller)
 # (src/extension/world_assembler.cpp) assembles the beach-frame scene graph
 # from `.blo`/`.lod`/`.rbm` byte spans and the mission bridge
 # (src/extension/mission_bridge.cpp) exposes the deterministic mission VM
-# (jc_mission: jc_parse_mission + MissionRuntime) as the stateful JCMissionBridge;
+# (jc_mission: jc_parse_mission + MissionRuntime) as the stateful JCMissionBridge,
+# and the physics bridge (src/extension/physics_bridge.cpp) exposes the
+# deterministic physics substrate (jc_physics_world + the decoded section 7.10
+# capsule controller + jc_pfx_populate_world) as the stateful JCPhysicsBridge;
 # jc_assets supplies jc_parse_rbm, the terrain heightfield reader and the
 # texture decoder and pulls jc_core in through its own PUBLIC dependency.
 add_library(just_godot SHARED
     src/extension/jc_extension.cpp
     src/extension/mesh_bridge.cpp
     src/extension/mission_bridge.cpp
+    src/extension/physics_bridge.cpp
     src/extension/terrain_bridge.cpp
     src/extension/texture_bridge.cpp
     src/extension/world_assembler.cpp
@@ -305,8 +309,28 @@ target_compile_definitions(just_godot PRIVATE
 target_link_libraries(just_godot PRIVATE
     jc_assets
     jc_mission
+    jc_physics_world
+    jc_pfx_mapping
+    jc_capsule_controller
     "$<IF:$<CONFIG:Debug>,godot-cpp.template_debug,godot-cpp.template_release>"
 )
+# GDExtension symbol hygiene: export only the entry symbol. Godot 4.4 ships a
+# built-in JoltPhysics whose JPH::* names (PhysicsSystem, JobSolveVelocity-
+# Constraints, ...) collide with the pinned v5.7.0 this extension links
+# statically; exporting the dylib's Jolt/godot-cpp internals would let the two
+# versions interleave in the host process. An exported-symbols list confines
+# the binary interface to just_godot_library_init (the entry named in
+# godot/just_godot.gdextension); Godot reaches everything else through the
+# initialization function pointers, so no other symbol needs to be visible.
+# macOS-only here — the Linux/Windows loaders bind the entry symbol without an
+# export list.
+if(APPLE)
+    set(JC_GODOT_EXPORTED_SYMBOLS
+        "${CMAKE_CURRENT_BINARY_DIR}/just_godot_exports.list")
+    file(WRITE "${JC_GODOT_EXPORTED_SYMBOLS}" "_just_godot_library_init\n")
+    target_link_options(just_godot PRIVATE
+        "-Wl,-exported_symbols_list,${JC_GODOT_EXPORTED_SYMBOLS}")
+endif()
 
 # Godot loads the binary from godot/bin/; the path is listed in
 # godot/just_godot.gdextension. Binaries are build output and stay untracked.

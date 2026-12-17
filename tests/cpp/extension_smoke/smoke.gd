@@ -1637,6 +1637,402 @@ func _test_mission_invalid() -> bool:
 	return true
 
 
+# --- Physics bridge fixture and tests -----------------------------------------
+# Synthetic body descriptions, static boxes and a synthetic PFX byte graph only;
+# no original assets. The rigid-body world runs the pinned Jolt substrate and
+# the capsule subsystem the decoded section 7.10 controller; both are
+# deterministic, so two bridges driven by identical sequences must agree.
+
+# PFX record magics + the no-parent sentinel (pfx_reader.hpp /
+# pfx_shape_mapping.hpp); mirrored here so the smoke can build a graph.
+const PFX_MAGIC_NAME := 0xF00D5A33
+const PFX_MAGIC_NAME_END := 0xDEAD5A33
+const PFX_MAGIC_DATA_A := 0xF00D0BEC
+const PFX_MAGIC_DATA_A_END := 0xDEAD0BEC
+const PFX_NO_PARENT := 0xFFFFFFFF
+
+
+func _pfx_zeros(size: int) -> PackedByteArray:
+	var bytes := PackedByteArray()
+	for i in range(size):
+		bytes.push_back(0)
+	return bytes
+
+
+func _pfx_put_u32_at(bytes: PackedByteArray, offset: int, value: int) -> void:
+	bytes[offset + 0] = value & 0xFF
+	bytes[offset + 1] = (value >> 8) & 0xFF
+	bytes[offset + 2] = (value >> 16) & 0xFF
+	bytes[offset + 3] = (value >> 24) & 0xFF
+
+
+func _pfx_put_f32_at(bytes: PackedByteArray, offset: int, value: float) -> void:
+	_pfx_put_u32_at(bytes, offset, _f32_bits_any(value))
+
+
+func _pfx_name(bytes: PackedByteArray, index: int, name: String) -> void:
+	_put_u32(bytes, PFX_MAGIC_NAME)
+	_put_u32(bytes, 4 + name.length())
+	_put_u32(bytes, index)
+	bytes.append_array(name.to_utf8_buffer())
+	_put_u32(bytes, PFX_MAGIC_NAME_END)
+
+
+func _pfx_data_a(bytes: PackedByteArray, object: int, class_index: int,
+		payload: PackedByteArray) -> void:
+	_put_u32(bytes, PFX_MAGIC_DATA_A)
+	_put_u32(bytes, payload.size())
+	_put_u32(bytes, object)
+	_put_u32(bytes, PFX_NO_PARENT)
+	_put_u32(bytes, class_index)
+	bytes.append_array(payload)
+	_put_u32(bytes, PFX_MAGIC_DATA_A_END)
+
+
+func _pfx_rb_payload(shape_object: int, motion: int, mass: float, pos_y: float) -> PackedByteArray:
+	# A minimal hkRigidBody payload (docs section 7.2): shape reference,
+	# position, identity rotation, mass and the motion-type byte.
+	var payload := _pfx_zeros(0xC0)
+	_pfx_put_u32_at(payload, 0x04, shape_object)  # shape reference
+	_pfx_put_f32_at(payload, 0x20, 1.5)           # position x
+	_pfx_put_f32_at(payload, 0x24, pos_y)         # position y
+	_pfx_put_f32_at(payload, 0x28, -3.0)          # position z
+	_pfx_put_f32_at(payload, 0x3C, 1.0)           # rotation w (identity)
+	_pfx_put_f32_at(payload, 0xA0, mass)          # mass
+	payload[0xB4] = motion & 0xFF                 # motion type (4 = dynamic)
+	return payload
+
+
+func _pfx_box_payload(hx: float, hy: float, hz: float) -> PackedByteArray:
+	var payload := _pfx_zeros(0x20)
+	_pfx_put_f32_at(payload, 0x04, 0.05)  # margin
+	_pfx_put_f32_at(payload, 0x10, hx)    # half extents
+	_pfx_put_f32_at(payload, 0x14, hy)
+	_pfx_put_f32_at(payload, 0x18, hz)
+	return payload
+
+
+# A two-body graph: object 10 (dynamic hkRigidBody, motion 4, mass 200) with
+# box shape object 11, plus object 12 (unmapped motion 0) with box shape 13.
+# Object 10 maps; object 12 skips with a named reason.
+func _physics_pfx_bytes() -> PackedByteArray:
+	var bytes := PackedByteArray()
+	# Header: "PFX\0" + version(1) + count(1) + 56 reserved zero bytes.
+	bytes.append_array("PFX".to_utf8_buffer())
+	bytes.push_back(0)
+	_put_u32(bytes, 1)
+	_put_u32(bytes, 1)
+	for i in range(56):
+		bytes.push_back(0)
+	_pfx_name(bytes, 0, "hkRigidBody")
+	_pfx_name(bytes, 1, "hkBoxShape")
+	_pfx_data_a(bytes, 10, 0, _pfx_rb_payload(11, 4, 200.0, 2.25))
+	_pfx_data_a(bytes, 11, 1, _pfx_box_payload(0.5, 0.5, 0.5))
+	_pfx_data_a(bytes, 12, 0, _pfx_rb_payload(13, 0, 200.0, 5.0))
+	_pfx_data_a(bytes, 13, 1, _pfx_box_payload(0.25, 0.25, 0.25))
+	return bytes
+
+
+func _physics_ground_desc() -> Dictionary:
+	return {
+		"shape": "box", "motion": "static",
+		"box_half_extents": [40.0, 0.5, 40.0],
+		"position": [0.0, -0.5, 0.0],
+		"rotation": [0.0, 0.0, 0.0, 1.0],
+	}
+
+
+func _physics_box_desc(position: Array, mass: float) -> Dictionary:
+	return {
+		"shape": "box", "motion": "dynamic",
+		"box_half_extents": [0.5, 0.5, 0.5],
+		"position": position,
+		"rotation": [0.0, 0.0, 0.0, 1.0],
+		"mass": mass,
+	}
+
+
+func _physics_sphere_desc(position: Array, radius: float, mass: float) -> Dictionary:
+	return {
+		"shape": "sphere", "motion": "dynamic",
+		"sphere_radius": radius,
+		"position": position,
+		"rotation": [0.0, 0.0, 0.0, 1.0],
+		"mass": mass,
+	}
+
+
+func _test_physics_bridge() -> bool:
+	var bridge := JCPhysicsBridge.new()
+	if bridge == null:
+		_fail("JCPhysicsBridge.new() returned null")
+		return false
+	if not _check(bridge.body_count() == 0, "physics: initial body_count"):
+		return false
+
+	# Static ground (top at y=0), a dynamic box and a dynamic sphere.
+	var ground: Dictionary = bridge.add_body(_physics_ground_desc())
+	if not _check(str(ground.get("disposition", "")) == "ok"
+			and int(ground.get("handle", -1)) == 0,
+			"physics: ground add %s" % [ground]):
+		return false
+	var box: Dictionary = bridge.add_body(_physics_box_desc([0.0, 2.0, 0.0], 5.0))
+	if not _check(str(box.get("disposition", "")) == "ok"
+			and int(box.get("handle", -1)) == 1,
+			"physics: box add %s" % [box]):
+		return false
+	var sphere: Dictionary = bridge.add_body(_physics_sphere_desc([2.0, 3.0, 0.0], 0.4, 2.0))
+	if not _check(str(sphere.get("disposition", "")) == "ok"
+			and int(sphere.get("handle", -1)) == 2,
+			"physics: sphere add %s" % [sphere]):
+		return false
+	if not _check(bridge.body_count() == 3, "physics: body_count after adds"):
+		return false
+
+	# Settle: 252 ticks (2.1 s) at the fixed 1/120 s dt. Gravity pulls both
+	# dynamic bodies down and the static ground holds them at rest height — a
+	# body at rest stays at rest.
+	for i in range(252):
+		if not bridge.step():
+			_fail("physics: step returned false (cache full)")
+			return false
+
+	var box_t: Dictionary = bridge.get_transform(1)
+	if not _check(str(box_t.get("disposition", "")) == "ok",
+			"physics: box transform disposition %s" % [box_t]):
+		return false
+	var box_pos: Array = box_t.get("position", [])
+	if not _check(box_pos.size() == 3 and absf(box_pos[1] - 0.5) < 0.05,
+			"physics: box rest y %s" % [box_pos]):
+		return false
+	var box_rot: Array = box_t.get("rotation", [])
+	if not _check(box_rot.size() == 4, "physics: box rotation lanes %s" % [box_rot]):
+		return false
+	var sphere_t: Dictionary = bridge.get_transform(2)
+	var sphere_pos: Array = sphere_t.get("position", [])
+	if not _check(sphere_pos.size() == 3 and absf(sphere_pos[1] - 0.4) < 0.05,
+			"physics: sphere rest y %s" % [sphere_pos]):
+		return false
+
+	# An out-of-range handle is a structured error, never a crash.
+	var bad: Dictionary = bridge.get_transform(3)
+	if not _check(str(bad.get("disposition", "")) == "error"
+			and not (bad.get("error", {}) as Dictionary).is_empty(),
+			"physics: out-of-range handle %s" % [bad]):
+		return false
+
+	# Determinism: a second bridge driven by the identical sequence produces
+	# bit-identical transforms (deep Array equality over the raw floats).
+	var other := JCPhysicsBridge.new()
+	other.add_body(_physics_ground_desc())
+	other.add_body(_physics_box_desc([0.0, 2.0, 0.0], 5.0))
+	other.add_body(_physics_sphere_desc([2.0, 3.0, 0.0], 0.4, 2.0))
+	for i in range(252):
+		other.step()
+	var other_box: Dictionary = other.get_transform(1)
+	if not _check(box_t.get("position") == other_box.get("position")
+			and box_t.get("rotation") == other_box.get("rotation"),
+			"physics: determinism mismatch %s vs %s" % [box_t, other_box]):
+		return false
+
+	# Gravity round-trip: set then read back verbatim.
+	var g_set: Dictionary = bridge.set_gravity([0.0, -22.0, 0.0])
+	if not _check(str(g_set.get("disposition", "")) == "ok",
+			"physics: set_gravity %s" % [g_set]):
+		return false
+	if not _check(bridge.gravity() == [0.0, -22.0, 0.0],
+			"physics: gravity readback %s" % [bridge.gravity()]):
+		return false
+	return true
+
+
+func _test_physics_bridge_capsule() -> bool:
+	var bridge := JCPhysicsBridge.new()
+	# A flat static ground box, top at y=0.
+	var ground: Dictionary = bridge.add_capsule_static_box({
+		"center": [0.0, -0.5, 0.0],
+		"half_extents": [10.0, 0.5, 10.0],
+		"rotation": [0.0, 0.0, 0.0, 1.0],
+	})
+	if not _check(str(ground.get("disposition", "")) == "ok"
+			and int(ground.get("handle", -1)) == 0,
+			"physics capsule: ground %s" % [ground]):
+		return false
+	if not _check(bridge.capsule_static_box_count() == 1,
+			"physics capsule: static box count"):
+		return false
+	var created: Dictionary = bridge.create_capsule(0.35, 1.8)
+	if not _check(str(created.get("disposition", "")) == "ok"
+			and int(created.get("id", -1)) == 0,
+			"physics capsule: create %s" % [created]):
+		return false
+	# Spawn with the feet on the ground (centre y = 0.9), grounded.
+	var set_state: Dictionary = bridge.set_capsule_state(0, {
+		"position": [0.0, 0.9, 0.0],
+		"velocity": [0.0, 0.0, 0.0],
+		"grounded": true,
+	})
+	if not _check(str(set_state.get("disposition", "")) == "ok",
+			"physics capsule: set_state %s" % [set_state]):
+		return false
+
+	# Walk 120 ticks (1 s) at the decoded 6.5 m/s; grounded stays true and the
+	# capsule covers one second of walk distance.
+	var last: Dictionary = {}
+	for i in range(120):
+		last = bridge.capsule_step(0, {"direction": [1.0, 0.0, 0.0]})
+		if not _check(str(last.get("disposition", "")) == "ok",
+				"physics capsule: step %d %s" % [i, last]):
+			return false
+		var st: Dictionary = last.get("state", {})
+		if not _check(bool(st.get("grounded", false)),
+				"physics capsule: grounded lost at tick %d" % i):
+			return false
+	var final_pos: Array = (last.get("state", {}) as Dictionary).get("position", [])
+	if not _check(final_pos.size() == 3 and absf(final_pos[0] - 6.5) < 0.05,
+			"physics capsule: walk x %s" % [final_pos]):
+		return false
+
+	# Jump: an airborne arc that releases ground support and rises.
+	var jump: Dictionary = bridge.capsule_step(0, {"jump": true})
+	if not _check(str(jump.get("disposition", "")) == "ok",
+			"physics capsule: jump %s" % [jump]):
+		return false
+	var jump_state: Dictionary = jump.get("state", {})
+	if not _check(not bool(jump_state.get("grounded", true)),
+			"physics capsule: jump should release ground"):
+		return false
+	var jump_pos: Array = jump_state.get("position", [])
+	if not _check(jump_pos[1] > 0.9, "physics capsule: jump rise %s" % [jump_pos]):
+		return false
+
+	# Step-up: a fresh scene with a platform whose top is 0.5 m above the floor
+	# (within the 0.6 m step). Walking into it steps the capsule up onto the top
+	# instead of blocking; after 60 ticks it stands on the top (centre y 1.4).
+	var step_bridge := JCPhysicsBridge.new()
+	step_bridge.add_capsule_static_box({"center": [0.0, -0.5, 0.0],
+		"half_extents": [10.0, 0.5, 10.0], "rotation": [0.0, 0.0, 0.0, 1.0]})
+	step_bridge.add_capsule_static_box({"center": [3.0, 0.0, 0.0],
+		"half_extents": [1.0, 0.5, 2.0], "rotation": [0.0, 0.0, 0.0, 1.0]})
+	step_bridge.create_capsule(0.35, 1.8)
+	step_bridge.set_capsule_state(0, {"position": [0.0, 0.9, 0.0],
+		"velocity": [0.0, 0.0, 0.0], "grounded": true})
+	var saw_step := false
+	var step_last: Dictionary = {}
+	for i in range(60):
+		step_last = step_bridge.capsule_step(0, {"direction": [1.0, 0.0, 0.0]})
+		if not _check(str(step_last.get("disposition", "")) == "ok",
+				"physics capsule step-up: step %d %s" % [i, step_last]):
+			return false
+		saw_step = saw_step or bool(step_last.get("stepped_up", false))
+	if not _check(saw_step, "physics capsule: never stepped up"):
+		return false
+	var step_pos: Array = (step_last.get("state", {}) as Dictionary).get("position", [])
+	if not _check(absf(step_pos[1] - 1.4) < 0.05,
+			"physics capsule: step-up top y %s" % [step_pos]):
+		return false
+
+	# An unknown id is a structured error; capsule_state of an unknown id is
+	# empty (inspection, not an error path).
+	var bad_step: Dictionary = bridge.capsule_step(99, {"direction": [1.0, 0.0, 0.0]})
+	if not _check(str(bad_step.get("disposition", "")) == "error"
+			and not (bad_step.get("error", {}) as Dictionary).is_empty(),
+			"physics capsule: unknown id %s" % [bad_step]):
+		return false
+	if not _check((bridge.capsule_state(99) as Dictionary).is_empty(),
+			"physics capsule: unknown state not empty"):
+		return false
+	return true
+
+
+func _test_physics_bridge_invalid() -> bool:
+	var bridge := JCPhysicsBridge.new()
+	# An unknown shape kind is a structured rejection, never a crash.
+	var bad_shape: Dictionary = bridge.add_body({"shape": "banana", "motion": "dynamic"})
+	if not _check(str(bad_shape.get("disposition", "")) == "error"
+			and int(bad_shape.get("handle", 0)) == -1
+			and not (bad_shape.get("error", {}) as Dictionary).is_empty(),
+			"physics invalid: bad shape %s" % [bad_shape]):
+		return false
+	# A non-finite mass is rejected by the world (structured, no mutation).
+	var nan_mass: Dictionary = bridge.add_body({
+		"shape": "box", "motion": "dynamic",
+		"box_half_extents": [0.5, 0.5, 0.5],
+		"mass": NAN,
+	})
+	if not _check(str(nan_mass.get("disposition", "")) == "error"
+			and int(nan_mass.get("handle", 0)) == -1,
+			"physics invalid: NaN mass %s" % [nan_mass]):
+		return false
+	# A wrong-typed key is a structured rejection.
+	var wrong_type: Dictionary = bridge.add_body({"position": "not an array"})
+	if not _check(str(wrong_type.get("disposition", "")) == "error"
+			and int(wrong_type.get("handle", 0)) == -1,
+			"physics invalid: wrong type %s" % [wrong_type]):
+		return false
+	# Every rejection left the world empty.
+	if not _check(bridge.body_count() == 0, "physics invalid: world not empty"):
+		return false
+	# Degenerate capsule dimensions are rejected; the list is unchanged.
+	var bad_capsule: Dictionary = bridge.create_capsule(0.0, 1.8)
+	if not _check(str(bad_capsule.get("disposition", "")) == "error"
+			and int(bad_capsule.get("id", -1)) == -1,
+			"physics invalid: zero radius %s" % [bad_capsule]):
+		return false
+	if not _check(bridge.capsule_count() == 0, "physics invalid: capsule list not empty"):
+		return false
+	return true
+
+
+func _test_physics_bridge_populate() -> bool:
+	var bridge := JCPhysicsBridge.new()
+	var result: Dictionary = bridge.populate_from_pfx(_physics_pfx_bytes())
+	if not _check(str(result.get("disposition", "")) == "ok",
+			"physics populate: disposition %s" % [result.get("disposition")]):
+		return false
+	if not _check(int(result.get("bodies_planned", -1)) == 2,
+			"physics populate: bodies_planned %s" % [result.get("bodies_planned")]):
+		return false
+	if not _check(int(result.get("bodies_created", -1)) == 1,
+			"physics populate: bodies_created %s" % [result.get("bodies_created")]):
+		return false
+	var created: Array = result.get("created", [])
+	if not _check(created.size() == 1, "physics populate: created size %s" % [created]):
+		return false
+	var first: Dictionary = created[0]
+	if not _check(int(first.get("handle", -1)) == 0 and int(first.get("object", -1)) == 10,
+			"physics populate: created entry %s" % [first]):
+		return false
+	var skipped: Array = result.get("skipped", [])
+	if not _check(skipped.size() == 1, "physics populate: skipped size %s" % [skipped]):
+		return false
+	var skipped_entry: Dictionary = skipped[0]
+	if not _check(int(skipped_entry.get("object", -1)) == 12
+			and str(skipped_entry.get("reason", "")) != "",
+			"physics populate: skipped entry %s" % [skipped_entry]):
+		return false
+	# The created body is a real world body: it falls under gravity.
+	if not _check(bridge.body_count() == 1, "physics populate: world body_count"):
+		return false
+	for i in range(12):
+		bridge.step()
+	var t: Dictionary = bridge.get_transform(0)
+	var pos: Array = t.get("position", [])
+	if not _check(pos.size() == 3 and pos[1] < 2.25 and pos[1] > 2.0,
+			"physics populate: created body fell %s" % [pos]):
+		return false
+
+	# Malformed bytes are a structured error; the world is untouched.
+	var broken := JCPhysicsBridge.new()
+	var bad: Dictionary = broken.populate_from_pfx(PackedByteArray([0x01, 0x02, 0x03]))
+	if not _check(str(bad.get("disposition", "")) == "error"
+			and not (bad.get("error", {}) as Dictionary).is_empty()
+			and broken.body_count() == 0,
+			"physics populate: malformed %s" % [bad]):
+		return false
+	return true
+
+
 func _initialize() -> void:
 	if not _test_probe():
 		return
@@ -1665,6 +2061,14 @@ func _initialize() -> void:
 	if not _test_mission_bridge():
 		return
 	if not _test_mission_invalid():
+		return
+	if not _test_physics_bridge():
+		return
+	if not _test_physics_bridge_capsule():
+		return
+	if not _test_physics_bridge_invalid():
+		return
+	if not _test_physics_bridge_populate():
 		return
 	var probe := JCProbe.new()
 	var info: Dictionary = probe.get_build_info()
