@@ -1040,3 +1040,28 @@ Legend for provenance of decisions:
   animation path lands).
 - Next: WorldCommand consumers (spawn -> actor bridge, audio, HUD), then
   streaming/HUD/vehicles/water/FMV/saves/M9-M15 + the rendering capstone.
+
+### M6 — WorldCommand consumer / dispatcher (complete, verified)
+- Subagent added `src/mission/world_command_consumer.*` (pure C++ seam, added to
+  jc_mission) + 10 Catch2 cases (162 assertions). Engine-independent.
+- **API:** `JCWorldCommandConsumer(JCWorldCommandSinks={})`; `consume(cmd)` /
+  `consume_all(cmds)`; `counts()`; list accessors spawns/audio/music/hud/teleport/
+  checkpoints/movies/status_effects/enable_actor/unhandled; `state_hash()`.
+- Classifies all 13 WorldCommand kinds into typed effect records (order preserved;
+  record appended, then matching sink invoked). 9 std::function sinks (on_spawn/
+  on_audio/on_music/on_hud/on_teleport/on_checkpoint/on_movie/on_invulnerability/
+  on_enable_actor); empty sink = unregistered but still recorded. Unknown kinds
+  retained verbatim in unhandled() (never dropped, §6.3). Deterministic:
+  state_hash() = FNV-1a over 11 fixed sections; same sequence -> identical lists +
+  sink log + hash; no map-iteration order.
+- **Deferred:** Godot realization (sinks -> JCActorBridge mesh resolution, audio
+  playback, HUD, movie queue), mission-runtime-in-Godot integration, checkpoint
+  save codec.
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 492/492; hygiene
+  0/0 (152 files); clang-format clean.
+- Caveats: payload interpretations for not-yet-emitted kinds (hud/teleport/movie/
+  checkpoint/enable_actor/status) are native placeholders (mission_tokens.hpp:
+  "payload undefined until producer lands"); `switch_` enumerator is dead code
+  until a switch kind exists (VM expresses switch as stop+start).
+- Next: Godot realization wiring (sinks -> actor bridge / audio / HUD), then
+  streaming/HUD/vehicles/water/FMV/saves/M9-M15 + the rendering capstone.

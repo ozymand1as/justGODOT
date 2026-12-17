@@ -83,6 +83,12 @@ jc_enable_warnings(jc_assets)
 # sections 8.1/8.2/8.2.1/2.8). mission_runtime.cpp is the deterministic
 # native-reimplementation mission VM (MissionRuntime: typed MissionToken in,
 # WorldCommand out; plan sections 6.3/9.3, decoding-reference 8.3).
+# world_command_consumer.cpp is the deterministic WorldCommand consumer /
+# dispatcher (JCWorldCommandConsumer: the consumption side of the same
+# WorldCommand contract, typed effect lists + optional realization sinks;
+# plan sections 6.3/9.3) — it lives in jc_mission because its only type
+# dependency is mission_tokens.hpp (this library) and it is the consumer
+# half of the MissionRuntime producer contract.
 # Engine-independent like jc_core; builds on the archive-layer Raw Property
 # reader, so it links jc_archive (which pulls jc_core in through its own
 # PUBLIC dependency).
@@ -90,6 +96,7 @@ add_library(jc_mission STATIC
     src/mission/mission_reader.cpp
     src/mission/mission_csv.cpp
     src/mission/mission_runtime.cpp
+    src/mission/world_command_consumer.cpp
 )
 target_include_directories(jc_mission PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(jc_mission PUBLIC jc_archive)

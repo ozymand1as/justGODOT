@@ -53,6 +53,23 @@ target_link_libraries(jc_mission_tests PRIVATE jc_mission Catch2::Catch2WithMain
 
 catch_discover_tests(jc_mission_tests)
 
+# World command consumer tests (docs/implementation-plan.md sections 6.3/9.3):
+# hand-built synthetic WorldCommands only — no corpus, no Godot, no wall
+# clock, no randomness, no original assets. Covers typed classification of
+# every known command kind, consumption-order preservation, the optional
+# typed sink seam (recording sinks), verbatim unhandled retention for unknown
+# kinds, batch-vs-single equivalence and the canonical state-hash
+# determinism gates. Links jc_mission, which owns the consumer and
+# mission_tokens.hpp (and pulls jc_archive/jc_core in through its own PUBLIC
+# dependency).
+add_executable(jc_world_command_consumer_tests
+    test_world_command_consumer.cpp
+)
+jc_enable_warnings(jc_world_command_consumer_tests)
+target_link_libraries(jc_world_command_consumer_tests PRIVATE jc_mission Catch2::Catch2WithMain)
+
+catch_discover_tests(jc_world_command_consumer_tests)
+
 # Texture decoder, RBMDL model reader, `.lod`/`.blo`/`.cgd` reader, GlobalHeights
 # terrain heightfield, M7 audio bank (CSW2 `.sab` / CTF2 `.sob`) and `.ee`/`.epe`
 # entity prototype tests: synthetic byte fixtures only. The full-corpus checks
