@@ -886,3 +886,44 @@ Legend for provenance of decisions:
 - Next: skinning/rig (§3.3) for character animation, and/or the Godot/Jolt integration
   seam (actor -> visuals/physics); vehicles/buoyancy/ragdolls/streaming/HUD/FMV/saves
   still ahead.
+
+### M5 — skinning / rig reconstruction seam (complete, verified)
+- Subagent added `src/runtime/skinning.*` (new `jc_skinning` lib, links jc_core +
+  jc_assets) + 28 Catch2 cases. Pure C++ deterministic math seam; NO Godot wiring.
+- **Matrix util:** `JcMat4` (column-major std::array<float,16>, m[c*4+r]), JcVec3,
+  JcQuat; identity/translation/from_quaternion/multiply/transform_point/
+  transform_direction/inverse (cofactor 3x3 + affine; rejects singular/non-finite).
+  Quats: normalize, nlerp (shortest-sign, normalized, clamped t, antipodal fallback).
+  (Inverse test caught a real cofactor-transposition bug during dev.)
+- **Rig (§3.3, native):** `jc_humanoid_slot_table()` (21 slots), `jc_rico_extra_slots()`
+  (attach_right/chain_1/2/crusifix; kavaj_* not established -> injected),
+  `jc_build_humanoid_rig(skeleton, slot_order)` (slot order INJECTED — re-derivation
+  deferred; parents: anatomical table by NAME first -> parent_inferred=true, else
+  decoded skeleton parent, else root); `jc_rig_apply_bind_clip` (first time-zero
+  translation key wins).
+- **Pose/skinning:** `jc_sample_skin_pose(rig, clip, {time, translation_mode
+  Bind|Authored, travel_frame})` -> per-bone local/global/bind_global/skin; exact §3.3
+  formulas; `jc_skin_mesh(pose, rig, skeleton, influences, bind_positions/normals,
+  {uniform_scale})` -> JcSkinnedMesh. Bind pose at t=0 -> skinned == bind vertices.
+  Skin stream per §2.2 (weights normalized 252/255->1.0, zero-weight ignored, 21-word
+  palette <=18 entries + 0xffffffff filler -> global bone indices). Name-based remap
+  (§3.1, never slot position): missing bone -> walk decoded skeleton parent chain to
+  nearest shipped ancestor + renormalize; no ancestor -> weight dropped + bind-position
+  fallback (native, flagged). TravelFrame: root translation preserved, visual root
+  rotation suppressed; root-motion fitting drops wrapped time-zero keys (§3.2).
+- **Provenance:** rig hierarchy/slot order = native; sampled transforms + skin formulas
+  + skin stream = decoded; ancestor redistribution = native (flagged).
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 455/455; hygiene 0/0
+  (137 files); clang-format clean. 28 tests: matrix pins, bind-pose identity, 1/2-bone
+  transform math, quat nlerp, ANIM mid-key sampling, slot table, rig inference + Rico
+  extras, Bind vs Authored pelvis, TravelFrame, skin-stream normalization + palette +
+  filler, name-remap, determinism hashes.
+- Caveats: jc_skin_mesh takes the rig explicitly (pose alone lacks names); ancestor
+  redistribution is wholesale (no interpolation); fully-dropped-weight vertices fall
+  back to bind position (deterministic, not physically posed); hashes platform-stable
+  within a host (cross-platform bit-identity of the hash not claimed, only the math).
+- Deferred: Godot Skeleton3D/Skin/Animation/AnimationTree wiring, IK, blend graph,
+  vehicle socket solve, lower-body guard, attachment-seat solving, .as sets (§3.4),
+  animation pausing/one-shot replay, slot-order re-derivation.
+- Next: Godot integration seams (mission VM bridge / actor visuals+physics), then
+  streaming/HUD/vehicles/water/FMV/saves/M9-M15.
