@@ -292,6 +292,23 @@ target_include_directories(jc_capsule_controller PUBLIC "${CMAKE_CURRENT_SOURCE_
 target_link_libraries(jc_capsule_controller PUBLIC jc_core jc_assets)
 jc_enable_warnings(jc_capsule_controller)
 
+# Player controller + fixed-tick game loop seam (docs/next-steps.md step 3;
+# docs/implementation-plan.md sections 6.1/6.2/6.5). Pure C++ headless lib in
+# src/runtime (simulation seam, not collision geometry): the JCInputFrame
+# input bridge (plan section 6.2 — live and replay share the path), the
+# JCPlayerController driving the section 7.10 capsule controller, the
+# jc_third_person_camera_position native helper (reference section 7.14
+# constants) and the JCSimulationStep twelve-phase step order with only
+# phases 1/3/11 implemented and the rest documented no-op seams. Links the
+# capsule controller (which pulls jc_core/jc_assets in through its own PUBLIC
+# dependency); no Godot, no Jolt, no wall clock.
+add_library(jc_player_controller STATIC
+    src/runtime/player_controller.cpp
+)
+target_include_directories(jc_player_controller PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(jc_player_controller PUBLIC jc_capsule_controller)
+jc_enable_warnings(jc_player_controller)
+
 # Thin GDExtension wrapper compiled against the pinned godot-cpp bindings.
 # The mesh bridge (src/extension/mesh_bridge.cpp) turns parsed RBMDL into
 # ArrayMesh resources, the terrain bridge (src/extension/terrain_bridge.cpp)

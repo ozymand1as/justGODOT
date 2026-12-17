@@ -155,6 +155,25 @@ target_link_libraries(jc_capsule_controller_tests PRIVATE
 
 catch_discover_tests(jc_capsule_controller_tests)
 
+# Player controller + fixed-tick game loop tests (docs/next-steps.md step 3;
+# docs/implementation-plan.md sections 6.1/6.2/6.5): synthetic static collision
+# worlds only — no corpus, no Godot, no Jolt, no wall clock, no randomness.
+# Covers the JCInputFrame quantized bridge, walk/run distance and groundedness,
+# the jump ballistic arc, step-up over a low box, wall block stop-and-slide,
+# determinism (identical inputs -> identical tick + state + state_hash;
+# perturbed input -> different hash), non-finite state rejection, the fixed
+# tick clock and the documented camera constants.
+add_executable(jc_player_controller_tests
+    test_player_controller.cpp
+)
+jc_enable_warnings(jc_player_controller_tests)
+target_link_libraries(jc_player_controller_tests PRIVATE
+    jc_player_controller
+    Catch2::Catch2WithMain
+)
+
+catch_discover_tests(jc_player_controller_tests)
+
 # Entity registry + actor factory tests (docs/implementation-plan.md sections
 # 6.4/6.3/9.2): synthetic spawn WorldCommands and checkpoint snapshots only —
 # no corpus, no Godot, no Jolt, no wall clock, no randomness. Covers stable

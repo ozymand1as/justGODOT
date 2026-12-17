@@ -1126,3 +1126,26 @@ Legend for provenance of decisions:
   enable_actor sinks, AI, archive-resolver cache.
 - Next: complete the spawn path in Godot (JCSpawnResult -> JCActorBridge node,
   closing steps 1c/2), then step 3 (player controller + fixed-tick game loop).
+
+### Next-steps step 3 — player controller + fixed-tick game loop (complete, verified)
+- Subagent added `src/runtime/player_controller.*` (new static lib jc_player_controller,
+  links jc_capsule_controller) + 11 Catch2 cases.
+- **JCInputFrame** (plan §6.2 single input bridge): uint32 action bits (Jump/Run/Crouch/
+  Attack = 1/2/4/8) + int8-quantized axes move_x/move_z/look_pitch/look_yaw in [-127,127];
+  quantization lroundf(v*127) clamp; ints can never be non-finite.
+- **JCPlayerController:** create(world) -> step(input, state); drives the capsule controller
+  (§7.10: walk 6.5, run x1.75, jump +7.5, step-up 0.6, snap-down 2.0, gravity -22, dt 1/120);
+  produces player state (position/velocity/grounded/stepped_up/snapped_down/blocked).
+- **JCSimulationStep:** minimal deterministic fixed tick; §6.1 step order as documented
+  structure with steps 1 (input consume), 3 (player controller), 11 (hash) implemented and
+  the rest labelled no-op seams; tick+1 per step; FNV-1a state_hash.
+- Camera helper jc_third_person_camera_position uses the documented constants (1.8/3.8/0.9).
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 519/519; hygiene 0/0 (162
+  files); clang-format clean.
+- Caveats: look_pitch/yaw stored but unconsumed (camera deferred); the step-up boundary test
+  uses a box exactly at 0.6 m; hash recomputed per step (no chained history).
+- Deferred: Godot input bridge, GameRoot.step_once wiring, AI/vehicles/projectiles/
+  physics-ordering (step 4), animation cursors, checkpoint service, interpolation, camera
+  node/collision, replay input files.
+- Next: step 4 (physics simulation integration) per plan order; scope to a contained,
+  verifiable increment (step 5 HUD + step 6 AudioDirector to follow).
