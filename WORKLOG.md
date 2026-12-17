@@ -1533,3 +1533,34 @@ Legend for provenance of decisions:
   playback), M01Intro + the other 44 movies (only M01Outro converted).
 - Next: step 4 terrain collision (D1 resolved = byte collision + u16 drawn), then step 8
   vehicles (D2 = port the native planner), step 12 render parity (frontend-verified).
+
+### Next-steps step 4 (remainder) — terrain collision (complete, verified)
+- Subagent added `src/physics/terrain_collision.*` (new static lib jc_terrain_collision;
+  links jc_core + jc_assets) + extended `jc_physics_world` (JCPhysicsTerrainDesc +
+  add_terrain_heightfield) + 15 Catch2 cases.
+- **Byte heightfield (resolution D1):** byte collision heights (§5.1 decoded). byte =
+  floor(h/7.0000005) clamped [0,255]; range/scale [0, 1785.0001] m @ 7.0000005 m/step;
+  in-range per-node error [0, 7.0000005) m (collision never above analytic; truncation =
+  guest's truncating chain). Builder measures realized error; test asserts <= bound. Jolt
+  substrate adds <= ~0.0272 m (global 16-bit) + negligible per-block 16-bit (mBitsPerSample
+  = 16, labelled native).
+- **Resample:** resample_2x (512x512 @ 64 m -> 1023x1023 @ 32 m); original nodes copied
+  bit-exactly, midpoints bilinear (fixed float order).
+- **scene_origin/jolt offset:** jc_terrain_collision_terrain_origin (from terrain data,
+  never guessed, D1); jc_terrain_collision_jolt_offset = terrain.origin - scene_origin
+  including -scene_origin.y (§1007 verbatim).
+- **Jolt heightfield:** JCPhysicsWorld::add_terrain_heightfield (static body at the §1007
+  offset, default object layer so it collides, stamped ordinal terrain slot 0x100000).
+  Cap 4096 samples. Water-proxy exclusion untouched.
+- **Determinism/bit-exactness:** resample + build bit-exact across identical inputs
+  (memcmp); world recreation AND creation-order permutation bit-exact (transform memcmp) +
+  canonical FNV-1a state hash equality.
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 704/704 (existing physics
+  bit-exact/determinism tests pass UNCHANGED); hygiene 0/0 (206 files); clang-format clean.
+- Caveats: byte truncation carries up to ~7 m systematic downward bias vs the analytic/
+  drawn surface — the documented guest behavior; the u16 overlay stays separate (step 12).
+  scene_origin is caller-supplied (default zero); the world assembler supplies the real
+  scene anchor later. kReworkU16 heights can exceed the byte range by <= 6.97 m (clamp).
+- Deferred: PFX hkBvShape child shapes, ragdolls, u16 DRAWN overlay (rendering, step 12),
+  terrain-detail shader, MOPP flattening, per-quad material list, §7.6 filtering.
+- Next: step 8 vehicles (D2 = port the native planner), then step 12 render parity.

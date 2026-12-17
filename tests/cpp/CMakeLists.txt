@@ -156,6 +156,28 @@ target_link_libraries(jc_physics_world_tests PRIVATE
 
 catch_discover_tests(jc_physics_world_tests)
 
+# Step 4 terrain heightfield collision tests (docs/next-steps.md step 4;
+# docs/handoff.md decision D1 byte resolution; docs/decoding-reference.md
+# sections 5.1/7.7/1007): the pure byte/resample/placement layer plus the
+# Jolt heightfield body (capsule rest, no tunnelling, bit-exact recreation
+# and creation order, scene_origin offset, water-proxy exclusion).
+# Synthetic height data only; the shipped-payload gate in the same file is
+# an opt-in TEST_CASE that skips itself when JC_GAME_ROOT is unset (it
+# reads GlobalHeights.raw through the archive reader, so the target links
+# jc_archive alongside the collision layer and the world).
+add_executable(jc_terrain_collision_tests
+    test_terrain_collision.cpp
+)
+jc_enable_warnings(jc_terrain_collision_tests)
+target_link_libraries(jc_terrain_collision_tests PRIVATE
+    jc_terrain_collision
+    jc_physics_world
+    jc_archive
+    Catch2::Catch2WithMain
+)
+
+catch_discover_tests(jc_terrain_collision_tests)
+
 # Buoyancy math tests (step 9, docs/next-steps.md; M10): synthetic
 # sphere/params/byte payloads only — no corpus, no Godot, no Jolt, no wall
 # clock. Covers the exact guest sphere-cap formula, lift, the drag

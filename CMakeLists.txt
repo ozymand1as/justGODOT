@@ -378,6 +378,23 @@ target_include_directories(jc_stable_order PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/s
 target_link_libraries(jc_stable_order PUBLIC jc_core)
 jc_enable_warnings(jc_stable_order)
 
+# Step 4 (docs/next-steps.md): terrain heightfield collision — the pure data
+# layer (docs/handoff.md decision D1: the runtime collision heightfield is
+# BYTE, docs/decoding-reference.md sections 5.1/7.7). Analytic heights ->
+# 2x resample to 32 m nodes -> byte quantization -> section 1007 placement
+# (terrain.origin - scene_origin, terrain origin from the data). Pure C++
+# headless lib: no Jolt, no Godot, no clock — identical terrain data always
+# produces the bit-identical byte grid, samples and offset. The Jolt body
+# itself is JCPhysicsWorld::add_terrain_heightfield (jc_physics_world).
+# Links jc_assets for the decoded TerrainHeightfield + scale models (the
+# jc_capsule_controller precedent).
+add_library(jc_terrain_collision STATIC
+    src/physics/terrain_collision.cpp
+)
+target_include_directories(jc_terrain_collision PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(jc_terrain_collision PUBLIC jc_core jc_assets)
+jc_enable_warnings(jc_terrain_collision)
+
 # Step 9 (docs/next-steps.md): water, buoyancy, boats (M10) — the pure-C++
 # math core: the exact guest sphere-cap buoyancy, the drag normal/tangent
 # split, the damping tail, the boat engine/rudder and the decoded

@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace just_godot {
@@ -22,6 +23,9 @@ namespace just_godot {
 // presentation wrappers and never force a second physics world. This library
 // is pure C++20 — no Godot, no archive, no file I/O — so CTest runs it
 // headlessly (plan section 10). The public header carries no Jolt types.
+// (The step 4 terrain heightfield body added below keeps that property: its
+// description is plain float/span data; the Jolt HeightFieldShape is built
+// inside the .cpp only.)
 //
 // Determinism (plan sections 7.3/7.9/9.3, reference section 7.9): the world
 // runs single-threaded (Jolt's JobSystemSingleThreaded executes every job
@@ -52,7 +56,9 @@ namespace just_godot {
 // section 7.7 COM/shape-offset rule (shape_offset), the surface/motion
 // fields and the verbatim inertia override. Still deliberately NOT here,
 // deferred to later increments: storage-mesh/mesh-shape bodies, MOPP terrain
-// and BV child selection (reference sections 7.2-7.7), collision filters
+// flattening and BV child selection (reference sections 7.2-7.7; the step 4
+// terrain heightfield body added below covers the height-cache terrain
+// collision only), collision filters
 // (section 7.6 — step 4 adds only the water-proxy exclusion below; general
 // layer/group filtering stays deferred), the capsule controller (section
 // 7.10), land/sea vehicles and buoyancy (sections 7.4/7.5/7.12-7.16),
@@ -61,12 +67,15 @@ namespace just_godot {
 // Bodies cannot be removed at this stage; the world lifetime is the
 // simulation lifetime.
 //
-// Step 4 (docs/next-steps.md) added two contained pieces on top of this
+// Step 4 (docs/next-steps.md) added three contained pieces on top of this
 // foundation: the water-proxy body flag (JCPhysicsBodyDesc::water_proxy —
-// logical-world membership with Jolt collision exclusion) and the pure
+// logical-world membership with Jolt collision exclusion), the pure
 // stable-ordinal policy in src/physics/stable_order.hpp (the ordinal values
 // stamped into the field below; this world stays the mechanical consumer of
-// whatever ordinal the caller stamps).
+// whatever ordinal the caller stamps) and the terrain heightfield collision
+// (add_terrain_heightfield below + the pure byte/resample/placement layer in
+// src/physics/terrain_collision.*; docs/handoff.md decision D1: the runtime
+// collision heightfield is BYTE, docs/decoding-reference.md sections 5.1/7.7).
 //
 // No serialization happens here, so endianness never arises; transforms are
 // plain float arrays in a fixed (x, y, z) position and (x, y, z, w)
@@ -89,8 +98,10 @@ inline constexpr std::uint32_t kJCPhysicsWorldMaxBodies = 1024;
 
 // Collision shape kinds (stage 1: boxes and spheres; stage 2 adds the basic
 // PFX shape set of reference section 7.3/7.7 — capsules, convex hulls and
-// one-level static-style compounds. Storage-mesh bodies, MOPP terrain, BV
-// child selection, multispheres and mesh shapes remain deferred).
+// one-level static-style compounds. The step 4 terrain heightfield is not a
+// JCPhysicsBodyDesc kind: it is its own static-body entry point
+// (add_terrain_heightfield). Storage-mesh bodies, MOPP terrain flattening,
+// BV child selection, multispheres and mesh shapes remain deferred).
 enum class JCPhysicsShapeKind : std::uint8_t {
     box,         // axis-aligned box in body space; uses box_half_extents
     sphere,      // sphere; uses sphere_radius
@@ -229,6 +240,55 @@ struct JCPhysicsBodyTransform {
     std::array<float, 4> rotation{0.0f, 0.0f, 0.0f, 1.0f}; // (x, y, z, w)
 };
 
+// Terrain heightfield cap: the maximum nodes per axis of a terrain
+// heightfield body. The decoded island resample is 1023x1023 (512x512 at
+// 64 m -> 2x -> 32 m nodes, decoding-reference sections 5.1/7.7); this cap
+// leaves headroom for a future 2x (2045) without approaching Jolt's
+// sub-shape-id limit (~32767) or overflowing the size check on 32-bit
+// size_t. Later increments that need more raise it deliberately.
+inline constexpr std::uint32_t kJCPhysicsWorldMaxTerrainHeightfieldSamples = 4096;
+
+// One terrain heightfield collision body (step 4, docs/next-steps.md;
+// docs/handoff.md decision D1: the runtime collision heightfield is BYTE —
+// the samples below are the dequantized byte grid produced by
+// src/physics/terrain_collision.*). Contracts:
+// - samples is the row-major [j * sample_count + i] grid of world heights in
+//   metres (the byte-dequantized collision heights); every sample must be
+//   finite (never coerced); samples.size() must equal sample_count *
+//   sample_count;
+// - sample_count is the nodes-per-axis of the square grid and must be >= 2
+//   and <= kJCPhysicsWorldMaxTerrainHeightfieldSamples (Jolt's heightfield
+//   needs at least 2 samples per axis);
+// - node_spacing is the metres between neighbouring nodes (> 0, finite; 32 m
+//   for the decoded 64 m analytic grid resampled 2x, decoding-reference
+//   section 7.7);
+// - position is the body position = the section 1007 terrain Jolt offset
+//   `terrain.origin - scene_origin` including `-scene_origin.y`
+//   (decoding-reference section 1007; terrain_collision produces it from the
+//   terrain data). HeightFieldShape's center of mass is zero, so the body
+//   position IS the shape origin: node (i, j) lands at position +
+//   (i * node_spacing, sample, j * node_spacing);
+// - friction is the terrain surface friction (Jolt combine rule applies;
+//   negative values clamp to zero, the same labelled policy as
+//   JCPhysicsBodyDesc); the heightfield carries no per-quad material list at
+//   this stage (Jolt's default surface material);
+// - stable_ordinal is stamped into the patched Jolt body field exactly as for
+//   JCPhysicsBodyDesc; callers place the terrain body on the terrain stable
+//   slot (jc_stable_class_base(JCPhysicsBodyClass::terrain) = 0x100000,
+//   decoding-reference section 7.9).
+// The body is created static and active on the default collision object
+// layer (it collides with everything; the water-proxy exclusion of step 4
+// applies to water_proxy bodies only, and the general layer/group filter of
+// reference section 7.6 stays deferred).
+struct JCPhysicsTerrainDesc {
+    std::span<const float> samples;
+    std::uint32_t sample_count = 0;
+    float node_spacing = 0.0f;
+    std::array<float, 3> position{};
+    float friction = 0.2f; // the JCPhysicsBodyDesc default friction
+    std::uint32_t stable_ordinal = 0;
+};
+
 // A minimal deterministic rigid-body world over the pinned, patched Jolt
 // (stage 1). Move-only; non-copyable. The constructor is infallible: it
 // initializes a single-threaded Jolt system with fixed limits and the
@@ -270,6 +330,23 @@ public:
     // shape kind, or a full body pool; (unsupported): Jolt rejected the body
     // despite valid inputs. The description is never mutated.
     [[nodiscard]] JCResult<std::uint32_t> add_body(const JCPhysicsBodyDesc &desc);
+
+    // Adds one static terrain heightfield collision body per the
+    // JCPhysicsTerrainDesc contract and returns its handle (same handle
+    // rules as add_body: the body counts toward kJCPhysicsWorldMaxBodies,
+    // handles stay valid for the world lifetime). The heightfield is the
+    // step 4 terrain collision surface (docs/next-steps.md step 4,
+    // docs/handoff.md decision D1 byte resolution): bodies placed above it
+    // collide with the ground through Jolt's heightfield narrow phase. The
+    // samples are consumed once at creation (Jolt quantizes them internally
+    // — see the .cpp for the labelled 16-bit substrate choice), so the
+    // caller's buffer may be released right after the call.
+    // Errors (invalid_argument): non-finite floats, sample_count < 2 or
+    // > kJCPhysicsWorldMaxTerrainHeightfieldSamples, a samples/span size
+    // mismatch (not sample_count * sample_count), or a full body pool;
+    // (unsupported): Jolt rejected the shape or body despite valid inputs.
+    // The description is never mutated.
+    [[nodiscard]] JCResult<std::uint32_t> add_terrain_heightfield(const JCPhysicsTerrainDesc &desc);
 
     // Number of bodies added so far (handles 0..body_count()-1 are valid).
     [[nodiscard]] std::size_t body_count() const noexcept;

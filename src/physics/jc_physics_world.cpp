@@ -28,6 +28,7 @@
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
 #include <Jolt/Physics/Collision/Shape/CompoundShape.h>
 #include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
+#include <Jolt/Physics/Collision/Shape/HeightFieldShape.h>
 #include <Jolt/Physics/Collision/Shape/MutableCompoundShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
@@ -571,6 +572,102 @@ JCResult<std::uint32_t> JCPhysicsWorld::add_body(const JCPhysicsBodyDesc &desc) 
     if (body_id.IsInvalid()) // v5.7.0 BodyID exposes IsInvalid(), not IsValid()
         return JCResult<std::uint32_t>::err(
             make_error(JCErrorCode::unsupported, "Jolt rejected the body despite valid inputs"));
+
+    impl.handles.push_back(body_id);
+    return JCResult<std::uint32_t>::ok(static_cast<std::uint32_t>(impl.handles.size() - 1));
+}
+
+JCResult<std::uint32_t> JCPhysicsWorld::add_terrain_heightfield(const JCPhysicsTerrainDesc &desc) {
+    Impl &impl = *impl_;
+
+    // Validation (the JCPhysicsTerrainDesc contract): finiteness first, then
+    // the grid/spacing/position policies. The size check runs before any
+    // Jolt call; the square overflow guard rides on the cap
+    // (kJCPhysicsWorldMaxTerrainHeightfieldSamples keeps
+    // count*count inside size_t on every supported target).
+    bool finite = all_finite(desc.position) && std::isfinite(desc.node_spacing) &&
+                  std::isfinite(desc.friction);
+    for (float sample : desc.samples) {
+        if (!std::isfinite(sample)) {
+            finite = false;
+            break;
+        }
+    }
+    if (!finite)
+        return JCResult<std::uint32_t>::err(make_error(
+            JCErrorCode::invalid_argument, "terrain description contains a non-finite float"));
+
+    if (desc.sample_count < 2)
+        return JCResult<std::uint32_t>::err(
+            make_error(JCErrorCode::invalid_argument,
+                       "terrain heightfield needs at least 2 samples per axis"));
+    if (desc.sample_count > kJCPhysicsWorldMaxTerrainHeightfieldSamples)
+        return JCResult<std::uint32_t>::err(
+            make_error(JCErrorCode::invalid_argument,
+                       "terrain heightfield exceeds kJCPhysicsWorldMaxTerrainHeightfieldSamples"));
+    const std::size_t expected_samples =
+        static_cast<std::size_t>(desc.sample_count) * static_cast<std::size_t>(desc.sample_count);
+    if (desc.samples.size() != expected_samples)
+        return JCResult<std::uint32_t>::err(
+            make_error(JCErrorCode::invalid_argument,
+                       "terrain samples size must be sample_count * sample_count"));
+    if (!(desc.node_spacing > 0.0f))
+        return JCResult<std::uint32_t>::err(
+            make_error(JCErrorCode::invalid_argument, "terrain node spacing must be > 0"));
+
+    if (impl.handles.size() >= kJCPhysicsWorldMaxBodies)
+        return JCResult<std::uint32_t>::err(make_error(
+            JCErrorCode::invalid_argument, "body pool is full (kJCPhysicsWorldMaxBodies reached)"));
+
+    // The Jolt heightfield shape (the only Jolt type this step adds; the
+    // surface is offset + scale * (x, sample, y) with the samples already in
+    // world metres, so the scale carries only the node spacing on X/Z).
+    JPH::HeightFieldShapeSettings settings(desc.samples.data(), JPH::Vec3::sZero(),
+                                           JPH::Vec3(desc.node_spacing, 1.0f, desc.node_spacing),
+                                           desc.sample_count);
+    // Substrate note (labelled native, decoding-reference section 7.7 is
+    // silent on Jolt's internal compression): Jolt stores heightfield
+    // samples compressed — first globally to 16 bits (step =
+    // height_range/65534, <= 0.02724 m over the decoded 1785 m domain),
+    // then per block to mBitsPerSample bits relative to the block range.
+    // The step 4 collision resolution is the BYTE grid fed in here (D1,
+    // section 5.1); the compression is kept at the maximum precision so the
+    // collision surface stays within substrate epsilon (<= ~0.03 m over the
+    // decoded domain) of the byte grid instead of adding a second audible
+    // quantization on top of it. Deterministic: the compression is a pure
+    // function of the samples.
+    settings.mBitsPerSample = JPH::HeightFieldShapeConstants::cMaxBitsPerSample;
+    // No per-quad material list at this stage (the MOPP/material-index work
+    // stays deferred): Jolt's default surface material applies and the
+    // body friction below combines with it.
+    JPH::Shape::ShapeResult shape_result_value = settings.Create();
+    JCResult<JPH::RefConst<JPH::Shape>> shape =
+        shape_result(shape_result_value, "terrain heightfield");
+    if (!shape)
+        return JCResult<std::uint32_t>::err(std::move(shape.error()));
+
+    JPH::BodyCreationSettings body_settings;
+    body_settings.SetShape(shape.value());
+    // The section 1007 placement: the body position IS the terrain Jolt
+    // offset `terrain.origin - scene_origin` including `-scene_origin.y`
+    // (HeightFieldShape's center of mass is zero, so the shape origin and
+    // the body position coincide; node (i, j) lands at position +
+    // (i * node_spacing, sample, j * node_spacing)).
+    body_settings.mPosition = to_jolt_rvec(desc.position);
+    body_settings.mRotation = JPH::Quat::sIdentity();
+    body_settings.mMotionType = JPH::EMotionType::Static;
+    // The terrain collides with everything (default object layer): the step
+    // 4 water-proxy exclusion applies to water_proxy bodies only, and the
+    // JcWaterAwarePairFilter above still keeps water-proxy pairs out.
+    body_settings.mObjectLayer = kJcDefaultObjectLayer;
+    body_settings.mStableOrdinal = desc.stable_ordinal;
+    body_settings.mFriction = std::max(0.0f, desc.friction);
+
+    JPH::BodyID body_id =
+        impl.physics.GetBodyInterface().CreateAndAddBody(body_settings, JPH::EActivation::Activate);
+    if (body_id.IsInvalid()) // v5.7.0 BodyID exposes IsInvalid(), not IsValid()
+        return JCResult<std::uint32_t>::err(make_error(
+            JCErrorCode::unsupported, "Jolt rejected the terrain body despite valid inputs"));
 
     impl.handles.push_back(body_id);
     return JCResult<std::uint32_t>::ok(static_cast<std::uint32_t>(impl.handles.size() - 1));
