@@ -53,11 +53,11 @@ target_link_libraries(jc_mission_tests PRIVATE jc_mission Catch2::Catch2WithMain
 
 catch_discover_tests(jc_mission_tests)
 
-# Texture decoder, RBMDL model reader, `.lod`/`.blo`/`.cgd` reader and
-# GlobalHeights terrain heightfield tests: synthetic byte fixtures only. The
-# full-corpus checks live in the same files as opt-in TEST_CASEs that skip
-# themselves when JC_GAME_ROOT is unset, so they need jc_archive for the
-# bounded archive reads.
+# Texture decoder, RBMDL model reader, `.lod`/`.blo`/`.cgd` reader, GlobalHeights
+# terrain heightfield and M7 audio bank (CSW2 `.sab` / CTF2 `.sob`) tests:
+# synthetic byte fixtures only. The full-corpus checks live in the same files
+# as opt-in TEST_CASEs that skip themselves when JC_GAME_ROOT is unset, so
+# they need jc_archive for the bounded archive reads.
 add_executable(jc_assets_tests
     test_texture_decoder.cpp
     test_rbm_model_reader.cpp
@@ -67,6 +67,7 @@ add_executable(jc_assets_tests
     test_terrain_chunk_reader.cpp
     test_skeleton_reader.cpp
     test_anim_reader.cpp
+    test_audio_bank_reader.cpp
 )
 jc_enable_warnings(jc_assets_tests)
 target_link_libraries(jc_assets_tests PRIVATE jc_assets jc_archive Catch2::Catch2WithMain)
