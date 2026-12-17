@@ -1428,3 +1428,36 @@ Legend for provenance of decisions:
 - Next: step 14 (optimization + release hardening) — instrumentation/packaging; steps
   8/10 blocked, step 12 headless-limited, step-4 terrain collision needs a fidelity
   decision.
+
+### Next-steps step 14 — optimization + release hardening (testable increment, complete, verified)
+- Subagent added `src/archive/package_cache.*` (in jc_archive) + `src/runtime/diagnostics.*`
+  (in jc_runtime) + 22 Catch2 cases (13 package-cache + 9 diagnostics).
+- **Package cache invalidation:** jc_compute_package_cache_key(pc.tab bytes, ordered
+  arcs[{name,size,content_hash}], importer_schema, godot_version) -> uint64; canonical
+  FNV-1a; ORDER-SENSITIVE (a reordered arc list -> different key); format/parse ("0x" + 16
+  lower hex); jc_is_package_cache_valid (both non-zero and equal; 0 = no-cache sentinel).
+  Manifest model: JCPackageManifestEntryKind = {generated_resource, manifest} — NO
+  original_file kind exists, so the structure cannot carry original content by
+  construction; jc_validate_package_manifest_entry rejects absolute paths / drive prefixes /
+  backslashes / ./.. / empty segments / paths under source_root; canonical_hash + report.
+- **Diagnostics registry:** JCDiagnosticCounter enum = 15 fixed-order counters (archive
+  bytes read, package cache hits, jobs, meshes, mesh instances, physics bodies/islands/
+  steps/sleeps/contact pairs, audio voices/underruns, movie queue drops, mission ticks,
+  checkpoint bytes); caller-supplied mission_state_hash + frame samples (p50/p99/p1-low +
+  sim/render/io/attach — fields modelled, zero until fed); add/snapshot/reset/state_hash
+  (FNV-1a, doubles as LE bit patterns)/report. No globals, no wall clock.
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 658/658; hygiene 0/0 (195
+  files); clang-format clean. One opt-in corpus case (real pc.tab + ordered pc*.arc from
+  JC_GAME_ROOT, self-skips in CI).
+- Caveats: FNV-1a is the repo determinism hash, not cryptographic; report frame values are
+  rounded (state_hash is the exact gate); source-root check is pure string logic.
+- Deferred: rendering optimization (MultiMesh/chunk batching, async mip/LOD uploads, GPU
+  resources after readiness), frame-time p50/p99/1%-low PROFILING (headless can't measure),
+  full CI pipeline wiring, SEAM instrumentation wiring (archive/physics/audio/mission feed
+  the registry — follow-up; tests feed it synthetically), save migrations, installation
+  robustness.
+- This completes the testable portion of the next-steps plan. Remaining: step-4 terrain
+  collision (fidelity decision) + ragdoll/PFX children, step 8 vehicles (blocked on route
+  evidence), step 10 FMV (blocked on FFmpeg/Bink), step 12 parity (headless-limited), +
+  Godot node realization. Next feasible increment: the checkpoint service (completes step
+  11 — consumes step-2 recorded checkpoint requests at fixed-step boundaries).

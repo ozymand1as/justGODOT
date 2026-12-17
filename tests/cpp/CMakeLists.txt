@@ -24,11 +24,16 @@ catch_discover_tests(jc_core_tests)
 
 # Archive layer tests: synthetic byte fixtures only; the full-corpus check is
 # opt-in via JC_GAME_ROOT and skips itself when the variable is unset.
+# test_package_cache.cpp covers the step-14 packaging cache-invalidation key
+# and the generated-resources-only manifest structure model (synthetic bytes
+# only; the real-archive key check is an opt-in TEST_CASE that skips itself
+# when JC_GAME_ROOT is unset).
 add_executable(jc_archive_tests
     test_pc_tab_reader.cpp
     test_sarc_reader.cpp
     test_archive_reader.cpp
     test_raw_property_reader.cpp
+    test_package_cache.cpp
 )
 jc_enable_warnings(jc_archive_tests)
 target_link_libraries(jc_archive_tests PRIVATE jc_archive Catch2::Catch2WithMain)
@@ -214,8 +219,14 @@ catch_discover_tests(jc_player_controller_tests)
 # spawn indices, generation-tagged stale-handle rejection, tombstones, slot
 # reuse without duplication, the spawn-command seam, checkpoint reconciliation
 # and the canonical state-hash determinism gates.
+# test_diagnostics.cpp covers the step-14 instrumentation registry: the
+# fixed-order counter set, deterministic report + state hash, reset/snapshot
+# and the caller-fed frame-time fields (synthetic increments only; no wall
+# clock, no corpus, no Godot). Wiring the registry into the real seams is a
+# follow-up, so these tests feed it synthetically.
 add_executable(jc_runtime_tests
     test_entity_registry.cpp
+    test_diagnostics.cpp
 )
 jc_enable_warnings(jc_runtime_tests)
 target_link_libraries(jc_runtime_tests PRIVATE jc_runtime Catch2::Catch2WithMain)

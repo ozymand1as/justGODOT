@@ -42,12 +42,18 @@ jc_enable_warnings(jc_core)
 
 # Archive layer: pc.tab table, cumulative pc*.arc mapping, SARC v4 containers
 # and the combined read-only reader/store. Engine-independent like jc_core.
+# package_cache.cpp (docs/next-steps.md step 14, M15) is the deterministic
+# packaging cache-invalidation key (pc.tab bytes + ordered pc*.arc entries +
+# importer_schema + Godot version) and the generated-resources-only packaging
+# manifest structure model: it lives here because the cache key is defined
+# over the archive layer's inputs.
 add_library(jc_archive STATIC
     src/archive/pc_tab_reader.cpp
     src/archive/sarc_reader.cpp
     src/archive/archive_reader.cpp
     src/archive/asset_store.cpp
     src/archive/raw_property_reader.cpp
+    src/archive/package_cache.cpp
 )
 target_include_directories(jc_archive PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(jc_archive PUBLIC jc_core)
@@ -184,6 +190,13 @@ jc_enable_warnings(jc_skinning)
 # DEFAULT-OFF restore gate. It lives here (same placement rationale as the
 # spawn sink: a runtime service seam) and needs nothing beyond jc_core
 # (JCResult/JCError), which jc_runtime already links.
+# The diagnostics registry (docs/next-steps.md step 14, M15;
+# src/runtime/diagnostics.cpp) is the deterministic instrumentation counter
+# set (archive bytes/cache hits/jobs, meshes/instances, physics, audio,
+# movie drops, mission tick/hash, checkpoint bytes, caller-fed frame-time
+# fields) with a canonical report + state hash. It instruments the runtime
+# seams, so it lives here; it measures nothing itself (no wall clock) and
+# needs nothing beyond jc_core. Wiring it into every real seam is a follow-up.
 add_library(jc_runtime STATIC
     src/runtime/entity_registry.cpp
     src/runtime/actor_factory.cpp
@@ -194,6 +207,7 @@ add_library(jc_runtime STATIC
     src/runtime/chunk_streamer.cpp
     src/runtime/hud_layout.cpp
     src/runtime/world_command_realizer.cpp
+    src/runtime/diagnostics.cpp
 )
 target_include_directories(jc_runtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(jc_runtime PUBLIC jc_core jc_mission jc_assets jc_archive)
