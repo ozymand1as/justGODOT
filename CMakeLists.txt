@@ -153,6 +153,18 @@ jc_enable_warnings(jc_skinning)
 # layout/zoom math is per-frame runtime logic, not asset decoding) and needs
 # no new dependency edge: it uses only jc_core (JCResult/JCError), which
 # jc_runtime already links.
+# The world-command realizer (docs/next-steps.md step 2, WORLD COMMAND
+# CONSUMER -> REAL SIDE EFFECTS, the REMAINING sinks;
+# src/runtime/world_command_realizer.cpp) wires the consumer's on_audio /
+# on_music / on_hud / on_teleport / on_checkpoint / on_movie /
+# on_invulnerability / on_enable_actor sinks to their realizers: the
+# AudioDirector (bank-slot audio routing + completion tokens as mission
+# input), the transient HUD/status runtime flags (restore =
+# visible/vulnerable/sighted) and deterministic teleport/checkpoint/movie/
+# enable_actor request records. It lives here (same placement rationale as
+# the spawn sink: it composes jc_mission effect types with the jc_runtime
+# AudioDirector, so jc_runtime already links everything it needs) and the
+# spawn sink stays separate (a different collaborator set).
 add_library(jc_runtime STATIC
     src/runtime/entity_registry.cpp
     src/runtime/actor_factory.cpp
@@ -161,6 +173,7 @@ add_library(jc_runtime STATIC
     src/runtime/audio_director.cpp
     src/runtime/chunk_streamer.cpp
     src/runtime/hud_layout.cpp
+    src/runtime/world_command_realizer.cpp
 )
 target_include_directories(jc_runtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(jc_runtime PUBLIC jc_core jc_mission jc_assets jc_archive)

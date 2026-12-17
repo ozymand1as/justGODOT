@@ -277,6 +277,27 @@ target_link_libraries(jc_hud_layout_tests PRIVATE jc_runtime Catch2::Catch2WithM
 
 catch_discover_tests(jc_hud_layout_tests)
 
+# World-command realizer tests (docs/next-steps.md step 2, WORLD COMMAND
+# CONSUMER -> REAL SIDE EFFECTS, the remaining sinks;
+# src/runtime/world_command_realizer.cpp): synthetic sound providers (injected
+# descriptors by name and bank slot) + in-memory synthetic MissionDefinitions
+# only — no corpus, no Godot, no wall clock, no randomness, no original
+# assets. Covers play_audio -> AudioDirector voice mapping by bank slot + bus
+# with labelled unmapped/error outcomes, start/stop_music on the Music bus
+# with the 8.2 named-asset stop rule and replace semantics, completion tokens
+# as mission input (SFX filtered; end-to-end MissionRuntime feed), the
+# transient HUD/status flags (show_hud / set_invulnerability / set_blindness,
+# restore semantics), teleport/checkpoint/movie/enable_actor records, sink
+# invocation order, unhandled-kind retention and the determinism/state-hash
+# gates.
+add_executable(jc_world_command_realizer_tests
+    test_world_command_realizer.cpp
+)
+jc_enable_warnings(jc_world_command_realizer_tests)
+target_link_libraries(jc_world_command_realizer_tests PRIVATE jc_runtime Catch2::Catch2WithMain)
+
+catch_discover_tests(jc_world_command_realizer_tests)
+
 # Skinning / rig seam tests (M5, docs/implementation-plan.md section 6.6;
 # docs/decoding-reference.md sections 3.3/2.2/3.1/3.2): synthetic SKL/ANIM/
 # RBMDL byte fixtures and hand-built rigs only — no corpus, no Godot, no

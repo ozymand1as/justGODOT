@@ -1257,3 +1257,33 @@ Legend for provenance of decisions:
   resolutions, vehicle icons.
 - Next: complete step 2's audio/HUD sinks (both realizers now exist: AudioDirector +
   HUD layout); then step 4 (physics integration).
+
+### Next-steps step 2 (COMPLETE) — world command realizer (all remaining sinks, verified)
+- Subagent added `src/runtime/world_command_realizer.*` (in jc_runtime; no new edge) +
+  17 Catch2 cases (263 assertions). ONE seam for the 8 remaining sinks (shared report /
+  call log / config / state hash); spawn stays separate (different collaborator set).
+- **Wiring:** `JCWorldCommandRealizer(JCAudioDirector&)`; `sinks()` wires on_audio/
+  on_music/on_hud/on_teleport/on_checkpoint/on_movie/on_invulnerability/
+  on_enable_actor (on_spawn left unregistered); `jc_compose_world_command_sinks(base,
+  overlay)` merges spawn + realizer wiring.
+- **Audio:** play_audio subject -> injected mapping table -> JCAudioPlayRequest resolved
+  by BANK SLOT ONLY (bank_slot + sample_index; never filename, decoding-ref §9); bus from
+  mapping or forced music; outcomes played/unmapped/error; music start replaces a still-
+  active tracked voice (VM apply_music replace semantics); completion tokens filtered to
+  mission-input buses (dialogue/music) -> mission input.
+- **HUD/status:** JCTransientRuntimeFlags {hud_visible, rico_vulnerable, ai_sighted},
+  defaults visible/vulnerable/sighted, NEVER saved; restore_transient_flags().
+- **Teleport:** registered teleport points; latest_teleport_destination for the game loop.
+- **Checkpoint/movie:** requests/queue recorded with tick (save service / FMV deferred to
+  steps 11/10).
+- Determinism: report() call log (sink id + effect sequence + tick, invocation order) +
+  per-family entries + state_hash() FNV-1a; unhandled kinds retained verbatim (pinned).
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 578/578; hygiene 0/0
+  (174 files); clang-format clean.
+- Caveats: completion-token text for slot-resolved sounds = descriptor name
+  (sab:<slot>:<sample>); seam does not advance the director clock (game loop owns it);
+  enabled=false / switch_ paths unreachable via the consumer today (mapped + documented).
+- Deferred: checkpoint save/restore service (step 11), FMV playback (step 10), Godot
+  AudioStreamPlayer/bus layer, actual playback, AI, enable_actor realization.
+- Next: step 4 (physics simulation integration) — the last foundational seam; then steps
+  8-14.
