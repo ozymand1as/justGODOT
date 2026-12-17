@@ -256,6 +256,27 @@ target_link_libraries(jc_audio_director_tests PRIVATE jc_runtime Catch2::Catch2W
 
 catch_discover_tests(jc_audio_director_tests)
 
+# HUD + minimap layout tests (docs/next-steps.md step 5, HUD + MINIMAP M7;
+# docs/decoding-reference.md sections 6.1-6.6; src/runtime/hud_layout.hpp):
+# synthetic inputs only — no corpus, no Godot, no wall clock, no randomness,
+# no original assets. Covers the decoded normalized->pixel rect transform
+# (the (559,5,72,77) @ 640x480 decoded target plus a 1280x720 value), the
+# decoded panel rects at the two decoded resolutions, the decoded zoom curve
+# (target clamp, convergence, fast-approach/slow-retreat asymmetry, radius
+# formula — the recovered-state z values stay a fidelity target that needs
+# the original's hspeed sequences), marker projection (heading-up decoded
+# formula + raster inverse round trip, north-up, clamp-to-edge for
+# objectives, skip policy for others, player centring), compass/north-arrow
+# geometry, the altitude AGL/fill formulas and the canonical state-hash
+# determinism gates.
+add_executable(jc_hud_layout_tests
+    test_hud_layout.cpp
+)
+jc_enable_warnings(jc_hud_layout_tests)
+target_link_libraries(jc_hud_layout_tests PRIVATE jc_runtime Catch2::Catch2WithMain)
+
+catch_discover_tests(jc_hud_layout_tests)
+
 # Skinning / rig seam tests (M5, docs/implementation-plan.md section 6.6;
 # docs/decoding-reference.md sections 3.3/2.2/3.1/3.2): synthetic SKL/ANIM/
 # RBMDL byte fixtures and hand-built rigs only — no corpus, no Godot, no

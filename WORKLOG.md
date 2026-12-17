@@ -1223,3 +1223,37 @@ Legend for provenance of decisions:
   upload, M0 beach identity check (needs archive).
 - Next: step 5 (HUD + minimap) — pure-logic zoom/transform/rect core; then complete step
   2's audio/HUD sinks; step 4 (physics integration) to follow.
+
+### Next-steps step 5 — HUD + minimap (pure-C++ geometry/zoom, complete, verified)
+- Subagent added `src/runtime/hud_layout.*` (in jc_runtime; jc_core only) + 22 Catch2
+  cases (1371 assertions).
+- **Rect layout:** norm_rect_to_px (per-component rounded — the only rounding matching
+  the decoded target); kCguiMiniMapNormRect (0.874, 0.00995, 0.112, 0.16) -> (559,5,72,
+  77) @640x480 + (1119,7,143,115) @1280x720; decoded panel rects (action/subtitle/
+  combat/objective) @640x360 + 1280x720; font name constants (font_hud_medium/
+  font_pda_small).
+- **Zoom:** JcMinimapZoom (ctor default z=0.5, decoded); target=clamp(1.3-(hspeed-3)/20,
+  0.3, 1.3); step verbatim z += (target-z)*dt*(target>z ? 1.2 : 0.1); radius=(rect_w/2)*
+  4096/z. No ground clamp, dt is a parameter, asymmetric approach/retreat (1.2 vs 0.1).
+- **Markers:** heading-up projection formula + raster inverse round-trip; objective
+  outside radius clamps to edge, interest outside skipped, non-finite never placed;
+  player centred; compass disc + north-arrow geometry; no vehicle icons (documented).
+- **Altitude:** AGL=max(0, y-ground), fill=clamp(AGL/1000, 0, 1).
+- Determinism: build_hud_state (JCResult) + hud_state_hash FNV-1a (fixed field order,
+  doubles as bit patterns, no maps).
+- Decoded: minimap/altitude/panel rects, font names, zoom curve + default, heading-up
+  formula, raster inverse, marker policy, glyph factors, north vector, icon extents.
+  Native (labelled): px rounding, north-up projection, disc-clamp geometry, pixel
+  placement, compass inset, chevron convention. Unknown: padding 0.035, ints 200/70.
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 561/561; hygiene 0/0
+  (171 files); clang-format clean.
+- Caveats: step formula verbatim, no post-step clamp (dt*1.2 > 1 can overshoot [0.3,1.3]
+  — documented, recovered z=0.3000006 confirms asymptotic approach); "clamp to edge" is
+  a native reading (unit-disc pull-back); two reference resolutions kept as-is.
+- Deferred: Godot render layer (Control/SubViewport tile bake, hud_minimap_raster
+  additive, road polylines, MultiMeshInstance3D), tile-bake path (a), font rendering,
+  recovered-state z match (frame 4230 z=0.3000006 / walk-4600 z=0.8052009 / npc-3000
+  z=1.1857022 — need original hspeed sequences; fidelity target), panel rects at other
+  resolutions, vehicle icons.
+- Next: complete step 2's audio/HUD sinks (both realizers now exist: AudioDirector +
+  HUD layout); then step 4 (physics integration).

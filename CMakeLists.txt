@@ -144,6 +144,15 @@ jc_enable_warnings(jc_skinning)
 # and needs no new dependency edge: jc_runtime already links jc_mission
 # (MissionToken completion contract + kMissionTicksPerSecond), jc_assets
 # (SabBank/SobFile provider adapter) and jc_core (JCResult/JCError).
+# The HUD + minimap seam (docs/next-steps.md step 5, HUD + MINIMAP M7;
+# docs/decoding-reference.md sections 6.1-6.6; src/runtime/hud_layout.cpp) is
+# the deterministic pure-C++ HUD geometry: the decoded normalized rect layout
+# transform, the decoded minimap zoom curve, marker projection with the
+# decoded clamp/skip policy, the compass/altitude geometry and the canonical
+# HUD state hash. It lives here (a simulation seam like the chunk streamer;
+# layout/zoom math is per-frame runtime logic, not asset decoding) and needs
+# no new dependency edge: it uses only jc_core (JCResult/JCError), which
+# jc_runtime already links.
 add_library(jc_runtime STATIC
     src/runtime/entity_registry.cpp
     src/runtime/actor_factory.cpp
@@ -151,6 +160,7 @@ add_library(jc_runtime STATIC
     src/runtime/spawn_sink.cpp
     src/runtime/audio_director.cpp
     src/runtime/chunk_streamer.cpp
+    src/runtime/hud_layout.cpp
 )
 target_include_directories(jc_runtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(jc_runtime PUBLIC jc_core jc_mission jc_assets jc_archive)
