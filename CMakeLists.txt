@@ -67,6 +67,7 @@ add_library(jc_assets STATIC
     src/assets/skeleton_reader.cpp
     src/assets/anim_reader.cpp
     src/assets/audio_bank_reader.cpp
+    src/assets/rds_reader.cpp
 )
 target_include_directories(jc_assets PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(jc_assets PUBLIC jc_core)

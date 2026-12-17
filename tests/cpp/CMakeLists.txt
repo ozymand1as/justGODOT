@@ -68,6 +68,7 @@ add_executable(jc_assets_tests
     test_skeleton_reader.cpp
     test_anim_reader.cpp
     test_audio_bank_reader.cpp
+    test_rds_reader.cpp
 )
 jc_enable_warnings(jc_assets_tests)
 target_link_libraries(jc_assets_tests PRIVATE jc_assets jc_archive Catch2::Catch2WithMain)
