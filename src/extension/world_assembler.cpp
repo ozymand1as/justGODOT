@@ -3,11 +3,16 @@
 #include "core/provenance.hpp"
 #include "extension/mesh_bridge.hpp"
 #include "extension/terrain_bridge.hpp"
+#include "extension/texture_bridge.hpp"
 
+#include <godot_cpp/classes/base_material3d.hpp>
 #include <godot_cpp/classes/camera3d.hpp>
+#include <godot_cpp/classes/image.hpp>
+#include <godot_cpp/classes/image_texture.hpp>
 #include <godot_cpp/classes/mesh.hpp>
 #include <godot_cpp/classes/mesh_instance3d.hpp>
 #include <godot_cpp/classes/node3d.hpp>
+#include <godot_cpp/classes/standard_material3d.hpp>
 #include <godot_cpp/core/math.hpp>
 #include <godot_cpp/core/memory.hpp>
 #include <godot_cpp/variant/string.hpp>
@@ -339,16 +344,23 @@ JcWorldScenePlan jc_plan_world_scene(const BloFile &file, const JcWorldAssetLook
 namespace godot {
 
 using just_godot::jc_blo_record_kind_name;
+using just_godot::jc_build_texture_index;
 using just_godot::jc_error_code_name;
 using just_godot::jc_frame_camera_params;
 using just_godot::jc_lod_basename;
 using just_godot::jc_parse_blo;
+using just_godot::jc_plan_material_texture;
 using just_godot::jc_plan_world_scene;
 using just_godot::jc_provenance_name;
+using just_godot::jc_texture_disposition_name;
+using just_godot::JcMaterialTextureAssignment;
+using just_godot::JcTextureAssetIndex;
+using just_godot::JcTextureDisposition;
 using just_godot::JcWorldAssetLookup;
 using just_godot::JcWorldPlacement;
 using just_godot::JcWorldScenePlan;
 using just_godot::JcWorldTransform;
+using just_godot::TextureLevel;
 
 namespace {
 
@@ -384,6 +396,166 @@ std::optional<PackedByteArray> find_asset(const Dictionary &assets, std::string_
         return std::nullopt;
     }
     return PackedByteArray(assets[key]);
+}
+
+std::string string_from_godot(const String &value) {
+    // Keep the CharString buffer alive past the pointer: get_data() points
+    // into the temporary returned by utf8() otherwise.
+    const CharString utf8 = value.utf8();
+    const char *data = utf8.get_data();
+    return data != nullptr ? std::string(data) : std::string();
+}
+
+PackedByteArray packed_from_rgba(const std::vector<std::uint8_t> &rgba) {
+    PackedByteArray array;
+    if (rgba.empty()) {
+        return array;
+    }
+    array.resize(static_cast<int64_t>(rgba.size()));
+    std::memcpy(array.ptrw(), rgba.data(), rgba.size());
+    return array;
+}
+
+// Texture assignment context of one scene build; exists only when texture
+// assets were supplied. Holds the deterministic asset index, the byte
+// provider and the per-material report sink with its counts. Stack-owned by
+// build_beach_frame_scene; nothing here outlives the call.
+struct JcWorldTextureContext {
+    JcTextureAssetIndex index;
+    just_godot::JcTextureBytesLookup bytes;
+    Array entries;
+    std::size_t decoded_count = 0;
+    std::size_t missing_count = 0;
+    std::size_t decode_failed_count = 0;
+    std::size_t no_slot_count = 0;
+};
+
+// Applies the diagnostic 8x8 magenta checker (docs section 4.3) to one
+// surface material: the `fallback` provenance marker, never presented as
+// original art. Returns "fallback" when applied, "" on the defensive path
+// (missing surface material or engine refusal) so the report stays honest.
+String apply_missing_albedo(const Ref<Mesh> &mesh, int64_t surface_index,
+                            const JcMaterialTextureAssignment &assignment) {
+    Ref<Material> surface_material =
+        mesh->surface_get_material(static_cast<int32_t>(surface_index));
+    Ref<StandardMaterial3D> material = surface_material; // safe downcast; null when not one
+    Ref<ImageTexture> missing = JCTextureBridge::make_missing_texture();
+    if (material.is_valid() && missing.is_valid()) {
+        material->set_texture(BaseMaterial3D::TEXTURE_ALBEDO, missing);
+        material->set_meta(StringName("albedo_provenance"), String("fallback"));
+        material->set_meta(StringName("albedo_texture_slot"), String(assignment.slot_name.c_str()));
+        material->set_meta(StringName("albedo_missing_reason"), String(assignment.reason.c_str()));
+        return String("fallback");
+    }
+    return String();
+}
+
+// Assigns albedo textures to one placed instance's built surface materials.
+// For every built material the pure seam plans the assignment (first
+// non-empty slot, docs section 4.3): Decoded -> ImageTexture from decoded
+// level 0 (face 0, mip 0; cube/mip completeness deferred, reported in the
+// entry "note"); Missing/DecodeFailed -> the diagnostic checker; NoSlot ->
+// the material stays untextured and no fallback is invented. Every material
+// yields exactly one report entry with reason and applied provenance; the
+// counts follow the seam disposition. Deterministic: same bytes and assets in
+// the same order -> same entries. The defensive paths (surface material
+// missing, engine refusal) append to the reason instead of crashing.
+void assign_instance_textures(const Ref<Mesh> &mesh, const Array &descriptors,
+                              std::uint32_t instance_id, JcWorldTextureContext &context) {
+    for (int64_t i = 0; i < descriptors.size(); ++i) {
+        const Dictionary descriptor = descriptors[i];
+        if (!descriptor.get("built", false).booleanize()) {
+            continue; // skipped surfaces carry no material
+        }
+        const int64_t surface_index =
+            static_cast<int64_t>(descriptor.get("surface_index", static_cast<int64_t>(-1)));
+        if (surface_index < 0) {
+            continue;
+        }
+        std::array<std::string, 4> slots{};
+        const Array slot_names = descriptor.get("textures", Array());
+        for (int64_t s = 0; s < slot_names.size() && s < 4; ++s) {
+            slots[static_cast<std::size_t>(s)] = string_from_godot(String(slot_names[s]));
+        }
+        const JcMaterialTextureAssignment assignment =
+            jc_plan_material_texture(slots, context.index, context.bytes);
+
+        String applied_provenance;
+        String applied_reason = String(assignment.reason.c_str());
+        if (assignment.disposition == JcTextureDisposition::Decoded) {
+            context.decoded_count += 1;
+            Ref<Material> surface_material =
+                mesh->surface_get_material(static_cast<int32_t>(surface_index));
+            Ref<StandardMaterial3D> material = surface_material; // safe downcast
+            Ref<ImageTexture> albedo;
+            if (assignment.decoded.has_value() && !assignment.decoded->levels.empty()) {
+                // Level 0 is face 0, mip 0 (levels[face * mip_count + mip],
+                // docs section 4.1). The decoded mip chain and the other cube
+                // faces stay deferred; the entry note reports that.
+                const TextureLevel &level = assignment.decoded->levels[0];
+                albedo = JCTextureBridge::texture_from_rgba8_level(
+                    packed_from_rgba(level.rgba), static_cast<int64_t>(level.width),
+                    static_cast<int64_t>(level.height));
+            }
+            if (material.is_valid() && albedo.is_valid()) {
+                material->set_texture(BaseMaterial3D::TEXTURE_ALBEDO, albedo);
+                material->set_meta(StringName("albedo_provenance"), String("decoded"));
+                material->set_meta(StringName("albedo_texture_slot"),
+                                   String(assignment.slot_name.c_str()));
+                applied_provenance = String("decoded");
+            } else {
+                // Defensive: the mesh bridge always sets a StandardMaterial3D
+                // on built surfaces and the decoder bounds every level, so this
+                // path is unreachable in practice; the entry records that no
+                // albedo was applied rather than crashing or pretending.
+                if (!applied_reason.is_empty()) {
+                    applied_reason += "; ";
+                }
+                applied_reason += "albedo not applied (defensive)";
+            }
+        } else if (assignment.disposition == JcTextureDisposition::Missing) {
+            context.missing_count += 1;
+            applied_provenance = apply_missing_albedo(mesh, surface_index, assignment);
+        } else if (assignment.disposition == JcTextureDisposition::DecodeFailed) {
+            context.decode_failed_count += 1;
+            applied_provenance = apply_missing_albedo(mesh, surface_index, assignment);
+        } else {
+            context.no_slot_count += 1; // untextured material: no fallback invented
+        }
+
+        String note;
+        if (assignment.disposition == JcTextureDisposition::Decoded) {
+            if (assignment.cube) {
+                note = "cube map: only face 0 (+X) uploaded; full cube upload deferred (docs 4.1)";
+            }
+            if (assignment.mip_count > 1) {
+                if (!note.is_empty()) {
+                    note += "; ";
+                }
+                note += "mip chain not uploaded (level 0 only)";
+            }
+        }
+
+        Dictionary entry;
+        entry["instance_id"] = static_cast<int64_t>(instance_id);
+        entry["material_index"] = i;
+        entry["material_name"] = descriptor.get("name", String());
+        entry["surface_index"] = surface_index;
+        entry["slot_index"] = static_cast<int64_t>(assignment.slot_index);
+        entry["slot_name"] = String(assignment.slot_name.c_str());
+        entry["matched_key"] = String(assignment.matched_key.c_str());
+        entry["disposition"] = String(jc_texture_disposition_name(assignment.disposition));
+        entry["reason"] = applied_reason;
+        entry["provenance"] = applied_provenance;
+        entry["width"] = static_cast<int64_t>(assignment.width);
+        entry["height"] = static_cast<int64_t>(assignment.height);
+        entry["mip_count"] = static_cast<int64_t>(assignment.mip_count);
+        entry["face_count"] = static_cast<int64_t>(assignment.face_count);
+        entry["cube"] = assignment.cube;
+        entry["format_name"] = String(assignment.format_name.c_str());
+        entry["note"] = note;
+        context.entries.push_back(entry);
+    }
 }
 
 Dictionary make_error_dictionary(const just_godot::JCError &error) {
@@ -445,13 +617,16 @@ Dictionary make_plan_dictionary(const JcWorldScenePlan &plan) {
 }
 
 // Builds one placed record's MeshInstance3D: the mesh comes from
-// JCMeshBridge (basic "native" placeholder materials, no textures invented)
-// and the transform is the plan's column-major basis plus translation.
-// Returns null when the asset is unexpectedly missing (the plan only places
-// references that resolved, so this is a defensive guard, not a path). The
-// node is unparented: the caller adds it to the scene (tree ownership).
-MeshInstance3D *make_instance_node(const JcWorldPlacement &placement,
-                                   const Dictionary &rbm_assets) {
+// JCMeshBridge (basic "native" placeholder materials) and the transform is the
+// plan's column-major basis plus translation. When `textures` is non-null, the
+// material albedos are assigned from the supplied texture assets (see
+// assign_instance_textures); when null, no albedo is assigned and no fallback
+// is invented. Returns null when the asset is unexpectedly missing (the plan
+// only places references that resolved, so this is a defensive guard, not a
+// path). The node is unparented: the caller adds it to the scene (tree
+// ownership).
+MeshInstance3D *make_instance_node(const JcWorldPlacement &placement, const Dictionary &rbm_assets,
+                                   JcWorldTextureContext *textures) {
     const std::optional<PackedByteArray> rbm =
         find_asset(rbm_assets, jc_lod_basename(placement.rbm_reference));
     if (!rbm.has_value()) {
@@ -483,6 +658,9 @@ MeshInstance3D *make_instance_node(const JcWorldPlacement &placement,
     instance->set_meta(StringName("surface_count"), static_cast<int64_t>(placement.surface_count));
     instance->set_meta(StringName("disposition"), String("placed"));
     instance->set_meta(StringName("material_provenance"), String("native"));
+    if (textures != nullptr) {
+        assign_instance_textures(mesh, built["materials"], placement.instance_id, *textures);
+    }
     return instance;
 }
 
@@ -613,14 +791,15 @@ Dictionary build_terrain_node(Node3D *root, const Dictionary &terrain_request) {
 void JCWorldAssembler::_bind_methods() {
     ClassDB::bind_static_method("JCWorldAssembler",
                                 D_METHOD("build_beach_frame_scene", "blo_bytes", "lod_assets",
-                                         "rbm_assets", "terrain_request"),
-                                &JCWorldAssembler::build_beach_frame_scene);
+                                         "rbm_assets", "terrain_request", "texture_assets"),
+                                &JCWorldAssembler::build_beach_frame_scene, DEFVAL(Dictionary()));
 }
 
 Dictionary JCWorldAssembler::build_beach_frame_scene(const PackedByteArray &blo_bytes,
                                                      const Dictionary &lod_assets,
                                                      const Dictionary &rbm_assets,
-                                                     const Dictionary &terrain_request) {
+                                                     const Dictionary &terrain_request,
+                                                     const Dictionary &texture_assets) {
     // Structured result; every failure path returns a null root plus a
     // reason instead of crashing or printing. Node creation is main-thread
     // only (plan sections 4.3/13.2).
@@ -632,6 +811,7 @@ Dictionary JCWorldAssembler::build_beach_frame_scene(const PackedByteArray &blo_
     result["camera"] = Dictionary();
     result["terrain"] = Dictionary();
     result["material_provenance"] = String();
+    result["textures"] = Dictionary();
     result["error"] = Dictionary();
 
     const std::span<const std::uint8_t> input = span_from_packed(blo_bytes);
@@ -663,6 +843,27 @@ Dictionary JCWorldAssembler::build_beach_frame_scene(const PackedByteArray &blo_
     root->set_meta(StringName("provenance"),
                    string_from_view(just_godot::jc_provenance_name(blo.provenance)));
 
+    // Texture assignment context: only when the caller supplied texture
+    // assets. The index normalizes the asset keys in insertion order (first
+    // wins on duplicates); the byte provider resolves matched keys back to the
+    // Dictionary entries. Empty assets -> no context: materials keep the
+    // untextured "native" placeholders and no fallback is invented.
+    JcWorldTextureContext texture_context;
+    JcWorldTextureContext *textures = nullptr;
+    if (!texture_assets.is_empty()) {
+        std::vector<std::string> asset_keys;
+        const Array keys = texture_assets.keys();
+        asset_keys.reserve(static_cast<std::size_t>(keys.size()));
+        for (int64_t i = 0; i < keys.size(); ++i) {
+            asset_keys.push_back(string_from_godot(String(keys[i])));
+        }
+        texture_context.index = jc_build_texture_index(asset_keys);
+        texture_context.bytes = [&texture_assets](std::string_view key) {
+            return find_asset_span(texture_assets, key);
+        };
+        textures = &texture_context;
+    }
+
     // Terrain first, then the world instances in record order, then the
     // camera: a deterministic child order for a deterministic scene.
     Dictionary terrain_report = build_terrain_node(root, terrain_request);
@@ -672,7 +873,7 @@ Dictionary JCWorldAssembler::build_beach_frame_scene(const PackedByteArray &blo_
         if (!placement.placed) {
             continue;
         }
-        MeshInstance3D *instance = make_instance_node(placement, rbm_assets);
+        MeshInstance3D *instance = make_instance_node(placement, rbm_assets, textures);
         if (instance == nullptr) {
             continue; // defensive: the plan only places resolved references
         }
@@ -683,6 +884,19 @@ Dictionary JCWorldAssembler::build_beach_frame_scene(const PackedByteArray &blo_
     Camera3D *camera = make_frame_camera_node();
     root->add_child(camera);
 
+    Dictionary texture_report;
+    if (textures == nullptr) {
+        texture_report["disposition"] = String("absent");
+    } else {
+        texture_report["disposition"] = String("ok");
+        texture_report["entries"] = texture_context.entries;
+        texture_report["decoded_count"] = static_cast<int64_t>(texture_context.decoded_count);
+        texture_report["missing_count"] = static_cast<int64_t>(texture_context.missing_count);
+        texture_report["decode_failed_count"] =
+            static_cast<int64_t>(texture_context.decode_failed_count);
+        texture_report["no_slot_count"] = static_cast<int64_t>(texture_context.no_slot_count);
+    }
+
     result["root"] = root;
     result["disposition"] = String("ok");
     result["provenance"] = string_from_view(just_godot::jc_provenance_name(blo.provenance));
@@ -690,6 +904,7 @@ Dictionary JCWorldAssembler::build_beach_frame_scene(const PackedByteArray &blo_
     result["camera"] = make_camera_report(camera);
     result["terrain"] = terrain_report;
     result["material_provenance"] = any_mesh ? String("native") : String();
+    result["textures"] = texture_report;
     return result;
 }
 

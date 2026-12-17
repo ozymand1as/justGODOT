@@ -43,7 +43,8 @@
 //   instance determinant reverses apparent winding; that too is a loader
 //   concern. There is never a global flip.
 // - Materials map to a basic StandardMaterial3D with "native" provenance;
-//   texture images are NOT loaded (texture resolution is a later step) and
+//   texture images are NOT loaded here — texture assignment lives in
+//   JCTextureBridge + JCWorldAssembler (the texture bridge seam) — and
 //   ShaderMaterial translation is plan section 5.4, later.
 // ---------------------------------------------------------------------------
 

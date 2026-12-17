@@ -1022,7 +1022,7 @@ func _test_world_assembler() -> bool:
 	var z_img: Vector3 = basis_flip * Vector3(0, 0, 1)
 	if not _check(x_img == Vector3(-1, 0, 0) and y_img == Vector3(0, 1, 0)
 			and z_img == Vector3(0, 0, 1),
-			"world: instance flip basis %s" % [x_img, y_img, z_img]):
+			"world: instance flip basis %s %s %s" % [x_img, y_img, z_img]):
 		return false
 	if not _check(x_img.cross(y_img).dot(z_img) == -1.0, "world: instance flip determinant"):
 		return false
@@ -1110,6 +1110,276 @@ func _test_world_assembler() -> bool:
 	return true
 
 
+# --- texture bridge fixtures (synthetic) --------------------------------------
+
+# Synthetic uncompressed DDS: A8R8G8B8 (DDPF_RGB | DDPF_ALPHAPIXELS, 32 bpp,
+# BGRA memory), single mip, 128-byte header span (docs 4.1). Stored texel
+# (x, y) = (B = 16*x, G = 16*y, R = 128, A = 255); the decoder swizzles BGRA
+# to RGBA, so a decoded pixel (x, y) = (128, 16*y, 16*x, 255).
+func _dds_a8r8g8b8(width: int, height: int) -> PackedByteArray:
+	var bytes := PackedByteArray()
+	bytes.append_array("DDS ".to_ascii_buffer())
+	_put_u32(bytes, 124)  # dwSize
+	_put_u32(bytes, 0)    # dwFlags (no mipmap flag)
+	_put_u32(bytes, height)
+	_put_u32(bytes, width)
+	_put_u32(bytes, 0)    # pitch
+	_put_u32(bytes, 0)    # depth
+	_put_u32(bytes, 0)    # mip count (unused without the flag)
+	for i in 11:
+		_put_u32(bytes, 0)  # reserved1
+	_put_u32(bytes, 32)     # DDS_PIXELFORMAT dwSize
+	_put_u32(bytes, 0x41)   # DDPF_RGB | DDPF_ALPHAPIXELS
+	_put_u32(bytes, 0)      # fourCC
+	_put_u32(bytes, 32)     # bit count
+	_put_u32(bytes, 0x00ff0000)  # R mask
+	_put_u32(bytes, 0x0000ff00)  # G mask
+	_put_u32(bytes, 0x000000ff)  # B mask
+	_put_u32(bytes, 0xff000000)  # A mask
+	_put_u32(bytes, 0)      # caps
+	_put_u32(bytes, 0)      # caps2
+	_put_u32(bytes, 0)      # caps3
+	_put_u32(bytes, 0)      # caps4
+	_put_u32(bytes, 0)      # reserved2
+	for y in height:
+		for x in width:
+			bytes.append_array(PackedByteArray([16 * x, 16 * y, 128, 255]))  # B,G,R,A
+	return bytes
+
+
+func _test_texture_bridge() -> bool:
+	var dds := _dds_a8r8g8b8(4, 4)
+	var result: Dictionary = JCTextureBridge.decode_image_bytes(dds)
+	if not _check(str(result.get("disposition", "")) == "ok",
+			"texture: disposition %s" % [result.get("disposition")]):
+		return false
+	var error: Dictionary = result.get("error", {})
+	if not _check(error.is_empty(), "texture: error dict not empty"):
+		return false
+	if not _check(str(result.get("provenance", "")) == "decoded", "texture: provenance"):
+		return false
+	if not _check(int(result.get("width", -1)) == 4 and int(result.get("height", -1)) == 4,
+			"texture: dimensions"):
+		return false
+	if not _check(int(result.get("mip_count", -1)) == 1 and int(result.get("face_count", -1)) == 1
+			and not bool(result.get("cube", true)),
+			"texture: mip/face/cube"):
+		return false
+	if not _check(str(result.get("format_name", "")) == "A8R8G8B8",
+			"texture: format_name %s" % [result.get("format_name")]):
+		return false
+	var levels: Array = result.get("levels", [])
+	if not _check(levels.size() == 1, "texture: levels size %d" % [levels.size()]):
+		return false
+	var level: PackedByteArray = levels[0]
+	if not _check(level.size() == 64, "texture: level size %d" % [level.size()]):
+		return false
+	# Pixel (1, 2): stored BGRA (B = 16, G = 32, R = 128, A = 255) -> RGBA out.
+	var at: int = (2 * 4 + 1) * 4
+	if not _check(level[at] == 128 and level[at + 1] == 32 and level[at + 2] == 16
+			and level[at + 3] == 255,
+			"texture: pixel parity %s" % [level.slice(at, at + 4)]):
+		return false
+	# Malformed bytes: structured error, never a crash.
+	var empty: Dictionary = JCTextureBridge.decode_image_bytes(PackedByteArray())
+	if not _check(str(empty.get("disposition", "")) == "error"
+			and str(empty.get("error", {}).get("code", "")) == "unsupported"
+			and empty.get("levels", []).size() == 0,
+			"texture: empty bytes %s" % [empty.get("error", {})]):
+		return false
+	var garbage: Dictionary = JCTextureBridge.decode_image_bytes("not an image".to_utf8_buffer())
+	if not _check(str(garbage.get("disposition", "")) == "error"
+			and str(garbage.get("error", {}).get("code", "")) == "unsupported",
+			"texture: garbage bytes %s" % [garbage.get("error", {})]):
+		return false
+	# The source label is echoed in the error.
+	var sourced: Dictionary = JCTextureBridge.decode_image_bytes(PackedByteArray(), "synth.dds")
+	if not _check(str(sourced.get("error", {}).get("source", "")) == "synth.dds",
+			"texture: source label %s" % [sourced.get("error", {})]):
+		return false
+	# The diagnostic missing-texture bytes: 8x8 magenta/black checker, parity
+	# with godot/scripts/texture_material.gd missing_texture(): pixel (x, y) is
+	# magenta when (x/4 + y/4) is even, black otherwise (docs 4.3).
+	var missing_bytes: PackedByteArray = JCTextureBridge.missing_texture_rgba8()
+	if not _check(missing_bytes.size() == 256,
+			"texture: missing bytes size %d" % [missing_bytes.size()]):
+		return false
+	for y in 8:
+		for x in 8:
+			var checker_at: int = (y * 8 + x) * 4
+			var magenta: bool = ((x / 4 + y / 4) % 2) == 0
+			var expected_r: int = 255 if magenta else 0
+			if not _check(missing_bytes[checker_at] == expected_r
+					and missing_bytes[checker_at + 1] == 0
+					and missing_bytes[checker_at + 2] == expected_r
+					and missing_bytes[checker_at + 3] == 255,
+					"texture: checker pixel (%d, %d)" % [x, y]):
+				return false
+	var missing_texture: Variant = JCTextureBridge.make_missing_texture()
+	if not _check(missing_texture != null and missing_texture is ImageTexture
+			and missing_texture.get_width() == 8 and missing_texture.get_height() == 8
+			and str(missing_texture.get_meta("provenance")) == "fallback",
+			"texture: missing texture resource"):
+		return false
+	# A decoded level becomes an ImageTexture with the expected dimensions.
+	var level_texture: Variant = JCTextureBridge.texture_from_rgba8_level(level, 4, 4)
+	if not _check(level_texture != null and level_texture is ImageTexture
+			and level_texture.get_width() == 4 and level_texture.get_height() == 4,
+			"texture: level texture"):
+		return false
+	# Invalid level input yields null, never a crash.
+	if not _check(JCTextureBridge.texture_from_rgba8_level(level, 8, 8) == null,
+			"texture: bad level size -> null"):
+		return false
+	return true
+
+
+# --- world texture assignment (synthetic; docs 4.3) ----------------------------
+
+# The synthetic RBM material (_put_material_prefix) names "a.dds" as its first
+# texture slot, so texture_assets keyed "a.dds" resolve exactly.
+func _test_world_textures() -> bool:
+	var dds := _dds_a8r8g8b8(4, 4)
+	# Resolved: every placed material's first non-empty slot decodes to the
+	# asset's ImageTexture albedo.
+	var result: Dictionary = JCWorldAssembler.build_beach_frame_scene(
+		_world_blo_bytes(), _world_lod_assets(), _world_rbm_assets(), {}, {"a.dds": dds})
+	if not _check(str(result.get("disposition", "")) == "ok",
+			"world textures: disposition %s" % [result.get("disposition")]):
+		return false
+	var textures: Dictionary = result.get("textures", {})
+	if not _check(str(textures.get("disposition", "")) == "ok",
+			"world textures: report disposition %s" % [textures.get("disposition")]):
+		return false
+	var entries: Array = textures.get("entries", [])
+	# Two placed records (crate_a, flip), one material each.
+	if not _check(entries.size() == 2, "world textures: entries %d" % [entries.size()]):
+		return false
+	if not _check(int(textures.get("decoded_count", -1)) == 2
+			and int(textures.get("missing_count", -1)) == 0
+			and int(textures.get("decode_failed_count", -1)) == 0
+			and int(textures.get("no_slot_count", -1)) == 0,
+			"world textures: counts %s" % [textures]):
+		return false
+	for entry in entries:
+		if not _check(str(entry.get("disposition")) == "decoded"
+				and str(entry.get("provenance")) == "decoded"
+				and str(entry.get("slot_name")) == "a.dds"
+				and str(entry.get("matched_key")) == "a.dds"
+				and int(entry.get("slot_index")) == 0
+				and int(entry.get("width")) == 4 and int(entry.get("height")) == 4
+				and int(entry.get("mip_count")) == 1 and int(entry.get("face_count")) == 1
+				and not bool(entry.get("cube"))
+				and str(entry.get("format_name")) == "A8R8G8B8"
+				and str(entry.get("reason")) == "",
+				"world textures: entry %s" % [entry]):
+			return false
+	var world: Variant = result.get("root")
+	if not _check(world != null and world is Node3D, "world textures: root"):
+		return false
+	root.add_child(world)
+	var instance: Variant = world.get_node("WorldInstance_%d" % 0x11110001)
+	if not _check(instance != null and instance is MeshInstance3D, "world textures: instance"):
+		return false
+	var material: Variant = instance.mesh.surface_get_material(0)
+	if not _check(material != null and material is StandardMaterial3D, "world textures: material"):
+		return false
+	var albedo: Variant = material.albedo_texture
+	if not _check(albedo != null and albedo is ImageTexture, "world textures: albedo texture"):
+		return false
+	if not _check(albedo.get_width() == 4 and albedo.get_height() == 4,
+			"world textures: albedo dimensions %dx%d" % [albedo.get_width(), albedo.get_height()]):
+		return false
+	if not _check(str(material.get_meta("albedo_provenance")) == "decoded"
+			and str(material.get_meta("albedo_texture_slot")) == "a.dds",
+			"world textures: material meta"):
+		return false
+
+	# Unresolvable: the asset is keyed differently; the slot falls back to the
+	# diagnostic checker with a reported reason (never silently original).
+	var missing_result: Dictionary = JCWorldAssembler.build_beach_frame_scene(
+		_world_blo_bytes(), _world_lod_assets(), _world_rbm_assets(), {}, {"other.dds": dds})
+	var missing_textures: Dictionary = missing_result.get("textures", {})
+	var missing_entries: Array = missing_textures.get("entries", [])
+	if not _check(str(missing_textures.get("disposition", "")) == "ok"
+			and missing_entries.size() == 2
+			and int(missing_textures.get("missing_count", -1)) == 2,
+			"world textures: missing counts %s" % [missing_textures]):
+		return false
+	for entry in missing_entries:
+		if not _check(str(entry.get("disposition")) == "missing"
+				and str(entry.get("provenance")) == "fallback"
+				and str(entry.get("slot_name")) == "a.dds"
+				and str(entry.get("matched_key")) == ""
+				and str(entry.get("reason")).find("a.dds") >= 0,
+				"world textures: missing entry %s" % [entry]):
+			return false
+	var missing_world: Variant = missing_result.get("root")
+	if not _check(missing_world != null, "world textures: missing root"):
+		return false
+	var missing_instance: Variant = missing_world.get_node("WorldInstance_%d" % 0x11110001)
+	var missing_material: Variant = missing_instance.mesh.surface_get_material(0)
+	var missing_albedo: Variant = missing_material.albedo_texture
+	if not _check(missing_albedo != null and missing_albedo is ImageTexture
+			and missing_albedo.get_width() == 8 and missing_albedo.get_height() == 8,
+			"world textures: missing albedo is the 8x8 checker"):
+		return false
+	if not _check(str(missing_material.get_meta("albedo_provenance")) == "fallback"
+			and str(missing_material.get_meta("albedo_missing_reason")) != "",
+			"world textures: missing material meta"):
+		return false
+	missing_world.free()
+
+	# Malformed DDS at the resolvable key: decode failure -> checker + reason.
+	var broken_dds := _dds_a8r8g8b8(4, 4)
+	broken_dds[0] = 0x00  # break the "DDS " magic
+	var broken_result: Dictionary = JCWorldAssembler.build_beach_frame_scene(
+		_world_blo_bytes(), _world_lod_assets(), _world_rbm_assets(), {}, {"a.dds": broken_dds})
+	var broken_textures: Dictionary = broken_result.get("textures", {})
+	var broken_entries: Array = broken_textures.get("entries", [])
+	if not _check(broken_entries.size() == 2
+			and int(broken_textures.get("decode_failed_count", -1)) == 2,
+			"world textures: decode failed counts %s" % [broken_textures]):
+		return false
+	for entry in broken_entries:
+		if not _check(str(entry.get("disposition")) == "decode_failed"
+				and str(entry.get("provenance")) == "fallback"
+				and str(entry.get("reason")).find("decode failed") >= 0,
+				"world textures: broken entry %s" % [entry]):
+			return false
+	var broken_world: Variant = broken_result.get("root")
+	broken_world.free()
+
+	# No texture assets: assignment is skipped, materials stay untextured and
+	# the report says "absent" (no fallback invented).
+	var absent_result: Dictionary = JCWorldAssembler.build_beach_frame_scene(
+		_world_blo_bytes(), _world_lod_assets(), _world_rbm_assets(), {})
+	if not _check(str(absent_result.get("textures", {}).get("disposition", "")) == "absent",
+			"world textures: absent report"):
+		return false
+	var absent_world: Variant = absent_result.get("root")
+	var absent_instance: Variant = absent_world.get_node("WorldInstance_%d" % 0x11110001)
+	var absent_material: Variant = absent_instance.mesh.surface_get_material(0)
+	if not _check(absent_material.albedo_texture == null, "world textures: absent albedo null"):
+		return false
+	absent_world.free()
+
+	# Determinism: the same inputs rebuild the same scene hash and the same
+	# texture assignments.
+	var again: Dictionary = JCWorldAssembler.build_beach_frame_scene(
+		_world_blo_bytes(), _world_lod_assets(), _world_rbm_assets(), {}, {"a.dds": dds})
+	if not _check(int(again.get("plan", {}).get("scene_hash", -1))
+			== int(result.get("plan", {}).get("scene_hash", -2)),
+			"world textures: scene_hash determinism"):
+		return false
+	if not _check(again.get("textures", {}).get("entries", []) == entries,
+			"world textures: entry determinism"):
+		return false
+	var again_root: Variant = again.get("root")
+	again_root.free()
+	return true
+
+
 func _initialize() -> void:
 	if not _test_probe():
 		return
@@ -1130,6 +1400,10 @@ func _initialize() -> void:
 	if not _test_terrain_invalid():
 		return
 	if not _test_world_assembler():
+		return
+	if not _test_texture_bridge():
+		return
+	if not _test_world_textures():
 		return
 	var probe := JCProbe.new()
 	var info: Dictionary = probe.get_build_info()

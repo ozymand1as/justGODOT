@@ -63,9 +63,16 @@
 //   skipped with a reported reason trail; a record with no placeable level
 //   is skipped, never fabricated.
 // - Materials are the basic StandardMaterial3D placeholders of JCMeshBridge
-//   ("native" provenance, plan section 1.3); no textures are invented.
-//   Skinned bind poses are not placed (world instances are static; the
-//   skinned path is milestone M5).
+//   ("native" provenance, plan section 1.3). When the caller supplies
+//   texture_assets, the texture bridge seam (JCTextureBridge, docs section
+//   4.3) assigns each placed material's FIRST non-empty texture slot: a
+//   resolvable, decodable asset becomes a decoded ImageTexture albedo
+//   ("decoded" provenance); an unresolvable slot, missing bytes or a decode
+//   failure becomes the 8x8 magenta diagnostic checker ("fallback"
+//   provenance) with a reported reason — a fallback is never presented as
+//   original. Without texture_assets no albedo is assigned and no fallback is
+//   invented. Skinned bind poses are not placed (world instances are static;
+//   the skinned path is milestone M5).
 // - Scene mutation is main-thread only (plan sections 4.3/13.2):
 //   build_beach_frame_scene creates nodes and MUST be called on the Godot
 //   main thread. The pure planning seam has no such restriction.
@@ -223,6 +230,16 @@ public:
     //     the cell grid), "size" (int64, cells per side, >= 1) and optionally
     //     "source_slot" (String, default "drawn"); it is forwarded to
     //     JCTerrainBridge.build_patch_from_heightfield_bytes unchanged.
+    //   texture_assets: optional Dictionary (default empty) texture name or
+    //     basename -> PackedByteArray of complete encoded images (DDS/BMP/
+    //     TGA). Empty skips texture assignment entirely: materials keep the
+    //     untextured "native" placeholders and the "textures" report is
+    //     "absent". Non-empty: every placed material's FIRST non-empty
+    //     texture slot (docs section 4.3) is resolved case-insensitively with
+    //     '\' == '/' and basename matching against the keys, decoded through
+    //     jc_decode_image and assigned to the surface material's albedo. The
+    //     archive name->bytes lookup (JC_GAME_ROOT) is a deferred follow-up;
+    //     bytes are always caller-supplied.
     // Returns a Dictionary:
     //   "root":                Node3D "WorldScene" (children: optional
     //                          "TerrainPatch" MeshInstance3D, one
@@ -261,6 +278,21 @@ public:
     //                          the whole scene;
     //   "material_provenance": "native" when at least one instance mesh was
     //                          placed (basic placeholder materials), else "";
+    //   "textures":            Dictionary {"disposition": "absent" (no
+    //                          texture_assets supplied) or "ok" (assignment
+    //                          ran), "entries": one Dictionary per placed
+    //                          material (instance_id, material_index,
+    //                          material_name, surface_index, slot_index,
+    //                          slot_name, matched_key, disposition
+    //                          "decoded"/"missing"/"decode_failed"/"no_slot",
+    //                          reason, provenance "decoded"/"fallback"/"",
+    //                          width, height, mip_count, face_count, cube,
+    //                          format_name), "decoded_count", "missing_count",
+    //                          "decode_failed_count", "no_slot_count"};
+    //                          empty when texture_assets is empty. The
+    //                          scene_hash covers the placement plan only; the
+    //                          texture entries are deterministic per material
+    //                          and slot (same inputs -> same entries);
     //   "error":               empty Dictionary on success, otherwise
     //                          {code, source, offset, reason, formatted}.
     // On any failure the root is null and the error Dictionary explains the
@@ -269,7 +301,8 @@ public:
     static Dictionary build_beach_frame_scene(const PackedByteArray &blo_bytes,
                                               const Dictionary &lod_assets,
                                               const Dictionary &rbm_assets,
-                                              const Dictionary &terrain_request);
+                                              const Dictionary &terrain_request,
+                                              const Dictionary &texture_assets);
 };
 
 } // namespace godot

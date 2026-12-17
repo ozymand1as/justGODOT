@@ -112,15 +112,18 @@ jc_enable_warnings(jc_physics)
 # The mesh bridge (src/extension/mesh_bridge.cpp) turns parsed RBMDL into
 # ArrayMesh resources, the terrain bridge (src/extension/terrain_bridge.cpp)
 # turns a decoded GlobalHeights heightfield into the shared drawn/collision
-# terrain patch mesh and the world assembler
+# terrain patch mesh, the texture bridge
+# (src/extension/texture_bridge.cpp) decodes DDS/BMP/TGA image bytes with
+# jc_decode_image and resolves material texture slots, and the world assembler
 # (src/extension/world_assembler.cpp) assembles the beach-frame scene graph
-# from `.blo`/`.lod`/`.rbm` byte spans; jc_assets supplies jc_parse_rbm and
-# the terrain heightfield reader and pulls jc_core in through its own PUBLIC
-# dependency.
+# from `.blo`/`.lod`/`.rbm` byte spans; jc_assets supplies jc_parse_rbm, the
+# terrain heightfield reader and the texture decoder and pulls jc_core in
+# through its own PUBLIC dependency.
 add_library(just_godot SHARED
     src/extension/jc_extension.cpp
     src/extension/mesh_bridge.cpp
     src/extension/terrain_bridge.cpp
+    src/extension/texture_bridge.cpp
     src/extension/world_assembler.cpp
     src/extension/register_types.cpp
 )
