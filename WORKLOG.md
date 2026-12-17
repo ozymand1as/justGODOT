@@ -1184,3 +1184,42 @@ Legend for provenance of decisions:
   candidate policy.
 - Next: step 7 (world/chunk streaming), then step 5 (HUD), then complete step 2's
   audio/HUD sinks (audio sink now unblocked by AudioDirector).
+
+### Next-steps step 7 — world/chunk streaming (complete, verified)
+- Subagent added `src/runtime/chunk_streamer.*` (in jc_runtime; no new edge — pure C++,
+  jc_core only) + 11 Catch2 cases.
+- **Identity:** `JcChunkKey{int32 x,z; JcChunkKind Terrain|Instances}`; canonical order
+  (z, x, kind); no unordered containers anywhere.
+- **State machine:** Unloaded -> Queued -> Reading -> Decoding -> ReadyToAttach -> Live
+  -> Retiring -> Unloaded. `advance()` = one fixed tick, fixed stage order (retire
+  completions -> usage touch -> eviction marks -> attaches -> decode ops -> loader reads
+  -> selection/enqueue). Reading/Decoding are side-effect-free background; ReadyToAttach
+  -> Live is the main-thread attach (observer models the future call_deferred).
+- **Loader seam:** `JcChunkLoader::load(key) -> bytes` (spawn-resolver style); synthetic
+  for tests; real terrain_chunk_reader/blo_reader adapter deferred.
+- **Selection:** `JcChunkStreamerView{has_player, player cell, focus cells}`; focus
+  cells stream regardless of radius + enqueue first; player-radius cells (Chebyshev)
+  enqueue by distance tier; both kinds per cell; explicit request(key).
+- **Hysteresis:** keep zone = load_radius + live_margin; Live chunks inside it are
+  touched + never eviction candidates (no boundary thrash).
+- **Eviction:** out-of-zone Live chunks LRU (fixed-tick last_used, never wall clock);
+  over-capacity fallback to in-zone LRU; pinned chunks never evicted (but count toward
+  capacity); rearm_ticks anti-thrash guard.
+- **Budget:** ctor-settable caps enqueues/reads/decode_ops/attaches/evictions_per_tick,
+  enforced every tick; whole-island decode impossible (attach cap 1/tick in the 98-chunk
+  test).
+- Determinism: ordered map + canonical comparator; state_hash() FNV-1a over tick, live
+  count, every entry (key/state/pinned/abandoned/failures/last-used/payload hash) in
+  canonical order.
+- **Bug caught by tests:** pinned chunks were excluded from the capacity live-count, so
+  over-capacity eviction never fired with pins present; fixed (pinned count toward
+  capacity, are just never evicted).
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 539/539; hygiene 0/0
+  (168 files); clang-format clean.
+- Caveats: loader runs to completion within one read op (no partial-read progress model);
+  pinned live chunks over capacity -> stays over (pinned wins); decoder stage structural.
+- Deferred: real terrain/blo loader adapter, Godot node/MultiMeshInstance3D/Resource +
+  call_deferred attach (observer is the hook), real worker threads, rendering/texture
+  upload, M0 beach identity check (needs archive).
+- Next: step 5 (HUD + minimap) — pure-logic zoom/transform/rect core; then complete step
+  2's audio/HUD sinks; step 4 (physics integration) to follow.

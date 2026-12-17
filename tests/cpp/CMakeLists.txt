@@ -188,6 +188,22 @@ target_link_libraries(jc_runtime_tests PRIVATE jc_runtime Catch2::Catch2WithMain
 
 catch_discover_tests(jc_runtime_tests)
 
+# Chunk streaming tests (docs/next-steps.md step 7, WORLD/CHUNK STREAMING M4):
+# the deterministic pure-C++ streaming seam (src/runtime/chunk_streamer.hpp).
+# Synthetic JcChunkLoader bytes only — no corpus, no Godot, no threads, no
+# wall clock, no randomness, no original assets. Covers the chunk state
+# machine progression within the per-tick budgets, selection (player cell +
+# focus cells), LRU eviction with pinned-mission protection, hysteresis at
+# cell boundaries, budget caps, and the canonical state-hash determinism
+# gates.
+add_executable(jc_chunk_streamer_tests
+    test_chunk_streamer.cpp
+)
+jc_enable_warnings(jc_chunk_streamer_tests)
+target_link_libraries(jc_chunk_streamer_tests PRIVATE jc_runtime Catch2::Catch2WithMain)
+
+catch_discover_tests(jc_chunk_streamer_tests)
+
 # Spawn realization tests (docs/next-steps.md step 1): synthetic
 # MissionDefinitions + synthetic `.epe`/`.lod`/`.rbm` bytes via an in-memory
 # AssetResolver — no corpus, no Godot, no wall clock, no randomness, no

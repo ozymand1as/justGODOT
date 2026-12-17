@@ -150,6 +150,7 @@ add_library(jc_runtime STATIC
     src/runtime/spawn_realizer.cpp
     src/runtime/spawn_sink.cpp
     src/runtime/audio_director.cpp
+    src/runtime/chunk_streamer.cpp
 )
 target_include_directories(jc_runtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(jc_runtime PUBLIC jc_core jc_mission jc_assets jc_archive)
