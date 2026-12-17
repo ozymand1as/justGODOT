@@ -1149,3 +1149,38 @@ Legend for provenance of decisions:
   node/collision, replay input files.
 - Next: step 4 (physics simulation integration) per plan order; scope to a contained,
   verifiable increment (step 5 HUD + step 6 AudioDirector to follow).
+
+### Next-steps step 6 — AudioDirector (complete, verified)
+- Subagent added `src/runtime/audio_director.*` (in jc_runtime; zero new edges —
+  composes existing public jc_assets/jc_mission/jc_core) + 9 Catch2 cases (388
+  assertions).
+- **Resolution:** `JCSoundProvider` interface (resolve by bank slot or sample name ->
+  JCSoundDescriptor); `JCBankSoundProvider` adapts parsed SabBank/SobFile (decoded;
+  first-bank-wins for ambiguous slots, documented native policy).
+- **Voice allocation:** bounded capacity (default 32, ctor-settable); full -> reclaim
+  lowest priority, then earliest start_tick, then lowest voice_id (deterministic);
+  emits voice_reclaimed before voice_started.
+- **Routing:** `JCAudioRoute{bus, dimension, attenuation}` as data; buses
+  Master/SFX/Music/Dialogue; sfx->3D default (10/100/1), music/dialogue/master->2D
+  (native interpretation, labelled); `jc_audio_resolve_route` pure + testable.
+- **Completion feeds the mission clock:** duration_ticks = llround(frames*120/rate);
+  advance_to_tick(t) reaps end_tick <= t voices, emits voice_completed stamped exactly
+  at start+D (even on overshoot); jc_audio_completion_token -> MissionToken (dialogue/
+  music = mission input, not cosmetic). Test proves dialog start token -> play_audio ->
+  completion at tick 240 -> MissionRuntime::process -> dialog finished.
+- **Radio cue chain:** register_cue_chain + fire_cue_trigger; reference chain
+  `50m Trigger -> mission_sheldon_m01_39 -> 120 ticks -> mission_sheldon_m01_38`
+  resolves (A duration 92,991 frames @ 22,050 Hz = 506 ticks); unresolvable -> cue_error.
+- Determinism: canonical FNV-1a state_hash (clock/counters/voices/chains/pending; no
+  hash-container order); identical sequence -> identical voice state + events + hash.
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 528/528; hygiene 0/0
+  (165 files); clang-format clean.
+- Caveats: dialogue 2D default is a native interpretation (world-attached dialogue
+  overrides via request/sob 3D block); cue_fired carries no voice id; event log is a
+  bounded inspection window (authoritative stream = returned events + counter).
+- Deferred: Godot layer (AudioStreamPlayer3D/2D + buses — unverifiable headless, no
+  audio device; routing data is the exposed contract), FMV audio (needs step-10 Bink
+  reader), actual playback, per-object attenuation tuning, crossfade, language/bank
+  candidate policy.
+- Next: step 7 (world/chunk streaming), then step 5 (HUD), then complete step 2's
+  audio/HUD sinks (audio sink now unblocked by AudioDirector).

@@ -221,6 +221,25 @@ jc_enable_warnings(jc_spawn_sink_tests)
 target_link_libraries(jc_spawn_sink_tests PRIVATE jc_runtime Catch2::Catch2WithMain)
 catch_discover_tests(jc_spawn_sink_tests)
 
+# AudioDirector tests (docs/next-steps.md step 6, M7; docs/implementation-plan.md
+# section 8.1 audio architecture; docs/decoding-reference.md sections 8.2/9):
+# synthetic sound providers only — no corpus, no Godot, no wall clock, no
+# randomness, no original assets — plus synthetic CSW2 `.sab`/CTF2 `.sob` byte
+# fixtures for the bank-backed provider adapter and one synthetic
+# MissionDefinition for the completion -> mission-token feed. Covers resolution
+# by name + by bank slot, bounded priority voice allocation with the documented
+# deterministic reclaim order, SFX/Music/Dialogue + 3D/2D routing as data,
+# completion events exactly at start + duration that feed the mission clock as
+# mission input, the radio cue chain (trigger -> A -> 120 ticks -> B), stop /
+# stop-bus, and the determinism/state-hash gates.
+add_executable(jc_audio_director_tests
+    test_audio_director.cpp
+)
+jc_enable_warnings(jc_audio_director_tests)
+target_link_libraries(jc_audio_director_tests PRIVATE jc_runtime Catch2::Catch2WithMain)
+
+catch_discover_tests(jc_audio_director_tests)
+
 # Skinning / rig seam tests (M5, docs/implementation-plan.md section 6.6;
 # docs/decoding-reference.md sections 3.3/2.2/3.1/3.2): synthetic SKL/ANIM/
 # RBMDL byte fixtures and hand-built rigs only — no corpus, no Godot, no

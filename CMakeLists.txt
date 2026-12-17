@@ -134,11 +134,22 @@ jc_enable_warnings(jc_skinning)
 # on_spawn sink to the realizer and collects the spawn results/skips; it
 # lives here (not in jc_mission) because jc_runtime already depends on
 # jc_mission and the reverse edge would be a cycle.
+# The AudioDirector (docs/next-steps.md step 6, M7;
+# src/runtime/audio_director.cpp) is the centralized pure-C++ mixer/director:
+# sound resolution through a provider seam (synthetic injection or the M7
+# audio bank reader in jc_assets), bounded priority voice allocation, bus /
+# 3D-2D routing as data, fixed-tick completion events that feed the mission
+# clock as mission input, and the radio cue chain (trigger -> A -> N ticks ->
+# B). It lives here (a simulation seam like the spawn sink; plan section 8.1)
+# and needs no new dependency edge: jc_runtime already links jc_mission
+# (MissionToken completion contract + kMissionTicksPerSecond), jc_assets
+# (SabBank/SobFile provider adapter) and jc_core (JCResult/JCError).
 add_library(jc_runtime STATIC
     src/runtime/entity_registry.cpp
     src/runtime/actor_factory.cpp
     src/runtime/spawn_realizer.cpp
     src/runtime/spawn_sink.cpp
+    src/runtime/audio_director.cpp
 )
 target_include_directories(jc_runtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(jc_runtime PUBLIC jc_core jc_mission jc_assets jc_archive)
