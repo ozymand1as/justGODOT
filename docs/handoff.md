@@ -112,3 +112,40 @@ Not a blocker.
   acceptance verified in the frontend (you run it), since headless has no display.
 - **Step 4 PFX child shapes / ragdoll, step 8 planner+RPM+VehicleConstraint:** proceed
   under the caveats above.
+---
+
+# Resolution (educated, principle-guided)
+
+Principles applied: **(a)** precision vs speed = balanced (mixed precision, or the faster option if measured error < 0.3 m in scaled units); **(b)** unknown values dug out of the original `jcause/` source project + `docs/decoding-reference.md` (the oracle); **(c)** human-based evaluation = if the difference is subpixel at HD, choose the fastest/most stable option, else match the oracle.
+
+## D1. Terrain collision height model -> MIXED PRECISION (byte collision + u16 drawn)
+- **Decision:** byte collision heightfield + u16 drawn overlay.
+- **Why (a+b+c):** the original is itself mixed precision — decoding-reference §5.1: "Runtime collision/cache is **byte**; the drawn/streamed overlay is **u16** (M71 captured overlay evidence)". That is exactly principle (a)'s balanced option AND it matches the oracle. Byte collision is faster (less memory); u16 drawn keeps render precision.
+- **Heightfield shape:** procedural **144x144 @ 4 m**. Jolt offset = `terrain.origin - scene_origin` including `-scene_origin.y` (§1007). Analytic surface resampled **2x to 32 m nodes** (4x rejected by ragdoll-settling evidence).
+- **scene_origin:** derived from the terrain data, NOT guessed — map raster + heightfield share origin/span `(-16384, 32768 m)`, one texel per 64 m cell (§826); `HeightFieldShape` offset = `terrain.origin - source_origin` on X/Z.
+- If a later measurement shows the byte-collision error vs the analytic surface exceeds 0.3 m, that is the oracle's own error — I match it rather than deviate.
+- **Unblocks:** terrain heightfield collision (byte), player/vehicle ground contact; ragdoll + PFX child-shape work proceeds.
+
+## D2. Vehicle route evidence -> the planner EXISTS in the original code; PORT it
+- **Decision:** port the native route planner from the original source `jcause/remaster/src/viewer/route_planner.{hpp,cpp}` and verify against its tests (`route_planner_tests.cpp`, 45 checks).
+- It is **native A\*** (NOT the original patrol graph — per the plan, "never call the native route an original patrol graph"): 10 m grid over the decoded 512x512 heightfield + inflated static OBBs; 400k cells, 6 km max range, 36 m start/goal margin (§1113); road graph from `.rds`.
+- **Why (b):** the planner exists in the original code — I found it, so I port it and verify against its tests (oracle-measured). Nothing to guess or defer.
+- **Unblocks:** step 8 route planner (native A*), verified against the original's tests.
+
+## D3. COM sign convention -> shape offset -c, render shift +c (DECODED)
+- **Decision:** shape offset = `-c`, render shift = `+c`, where `c = decoded_com - mesh_local_centre`; `OffsetCenterOfMassShape(-shapeCOM)`.
+- **Why (b):** §1005 states it verbatim: "shape offset is `-c` where `c = decoded_com - mesh_local_centre`; the rendered mesh shifts by `+c`". Not ambiguous. The Part-3 "literal vs natural" worry is settled by §1005. Match the oracle.
+
+## D4. Water plane-gate sign -> OUTWARD expansion (min.y - 0.15)
+- **Decision:** `water_level > AABB.min.y - 0.15`.
+- **Why (b+c):** "expansion" of an AABB means expanding it **outward**, which lowers `min.y` (decoded doc: "expansion 0.1 + margin 0.05" = 0.15). The strict `min.y + 0.15` reading currently in `buoyancy.cpp` flips to outward. The 0.3 m spread between the two readings is small and likely subpixel at HD, but "expansion" reads outward; if oracle measurement shows a body floating/sinking wrongly, revisit.
+- **Minor:** one-line change in the buoyancy plane gate; re-run the buoyancy tests.
+
+## D5. Delayed-checkpoint delay -> keep native default (0)
+- **Decision:** keep `delayed_delay_ticks` as a labelled native stand-in (default 0 = identity).
+- **Why (b):** no decoded delay value exists in the original code or docs (the dig returned nothing). Keep the native default; set it if a decoded value surfaces.
+
+---
+
+**Bottom line:** no decision is left blocked. D1 = mixed precision (byte collision + u16 drawn); D2 = port the existing native route planner; D3 = shape offset -c / render shift +c; D4 = outward expansion; D5 = native default.
+Implementation order: finish step 10 (FMV — already unblocked), then step 4 terrain collision (D1), step 8 vehicles (D2), step 12 render parity, applying D3/D4/D5 inline.
