@@ -152,6 +152,20 @@ target_link_libraries(jc_runtime_tests PRIVATE jc_runtime Catch2::Catch2WithMain
 
 catch_discover_tests(jc_runtime_tests)
 
+# Skinning / rig seam tests (M5, docs/implementation-plan.md section 6.6;
+# docs/decoding-reference.md sections 3.3/2.2/3.1/3.2): synthetic SKL/ANIM/
+# RBMDL byte fixtures and hand-built rigs only — no corpus, no Godot, no
+# wall clock, no randomness. Covers the matrix utility, quaternion sampling,
+# the §3.3 bone-transform formulas, the skin stream + name-based remap,
+# TravelFrame, bind-pose identity and the determinism hash gates.
+add_executable(jc_skinning_tests
+    test_skinning.cpp
+)
+jc_enable_warnings(jc_skinning_tests)
+target_link_libraries(jc_skinning_tests PRIVATE jc_skinning Catch2::Catch2WithMain)
+
+catch_discover_tests(jc_skinning_tests)
+
 # Texture corpus gate: opt-in full-corpus decode check over the shipped
 # images. Enabled only via JC_GAME_ROOT; the test skips itself when the
 # variable is unset, so base CI stays green and fast without assets.

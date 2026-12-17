@@ -95,6 +95,21 @@ target_include_directories(jc_mission PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(jc_mission PUBLIC jc_archive)
 jc_enable_warnings(jc_mission)
 
+# Skinning / rig seam (M5, docs/implementation-plan.md section 6.6;
+# docs/decoding-reference.md sections 3.3/2.2/3.1/3.2): the deterministic
+# reconstruction of the humanoid rig (21-slot order, native parent links) and
+# the §3.3 skinning formulas over the SKL/ANIM/RBMDL readers' typed data.
+# Pure C++ headless lib — no Godot — so CTest runs it. Links jc_assets for
+# the reader types (which pulls jc_core in through its own PUBLIC
+# dependency; jc_core is linked directly because this library uses
+# JCResult/JCError and JCProvenance itself).
+add_library(jc_skinning STATIC
+    src/runtime/skinning.cpp
+)
+target_include_directories(jc_skinning PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(jc_skinning PUBLIC jc_core jc_assets)
+jc_enable_warnings(jc_skinning)
+
 # Entity registry + actor factory (docs/implementation-plan.md sections 6.4,
 # 6.3 and 9.2): the spawn-path spine — stable spawn indices, generation-
 # tagged ActorHandles, tombstones, slot reuse and the spawn-WorldCommand
