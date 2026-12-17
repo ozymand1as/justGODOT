@@ -760,3 +760,49 @@ Legend for provenance of decisions:
   wrapper, body removal, kinematic bodies, variable-dt, authored inertia.
 - Next: PFX->Jolt shape mapping (§7.2/§7.3) on this foundation, then capsule
   controller (§7.10) for player/agents; then skinning / mission-VM Godot wiring.
+
+### M8 physics — PFX->Jolt shape mapping stage 2 (complete, verified)
+- Subagent added `src/physics/pfx_shape_mapping.*` (new `jc_pfx_mapping` lib, pure
+  C++ no Jolt/Godot/IO) + 24 synthetic tests + opt-in corpus gate; extended
+  `jc_physics_world` minimally (+capsule/convex_hull/compound shape kinds,
+  shape_offset, inertia override, rotation normalization — required, additive).
+- **Three layers:** decoders (`jc_pfx_decode_rigid_body` §7.2 members verbatim incl
+  9-word tensor + both bytes; `jc_pfx_decode_shape_tree` box/sphere/capsule/convex/
+  compound/deferred, lists+transform wrappers flattened, cycle/depth-guarded) ->
+  plan seam (`jc_pfx_plan_bodies` record-order w/ per-body skip_reason; `jc_pfx_com_rule`
+  c/-c/+c; `jc_pfx_assign_stable_ordinals` §7.9 statics 0x110000+n / dynamics
+  0x150000+n) -> populator (`jc_pfx_populate_world`, deterministic).
+- **Offsets:** §7.2/§7.3 exactly as documented; every read bounds-checked; too-short
+  -> out_of_range, non-finite -> invalid_argument, bad refs/cycles -> malformed. One
+  offset ADDED beyond the task list: shape-object ref u32 @0x04 (provenance:
+  jcause-rework executable reflection kShapeRef; corpus-validated 13,217/13,217).
+- **COM rule (§7.7):** c = decoded_com - mesh_local_centre (centre=0 this stage);
+  shape_offset = -c as RotatedTranslatedShape; mesh_shift = +c exposed for the future
+  renderer. **Jolt mapping:** box/sphere direct; capsule endpoints -> midpoint + half
+  height |B-A|/2 - radius + rotation from +Y (degenerate rejected, never clamped);
+  convex -> ConvexHullShapeSettings (4..256 pts); list/transform -> MutableCompoundShape
+  (v5.7.0 CompoundShape abstract). Inertia tensor DIAGONAL verbatim via
+  MassAndInertiaProvided (M61 rule); zero/degenerate -> labelled CalculateInertia
+  fallback. Found+fixed latent trap: Jolt debug asserts unit quaternions -> add_body
+  now normalizes every rotation deterministically (identity stays bit-exact).
+- **Corpus (opt-in, orchestrator re-ran, reproducible): 13,217 rigid bodies** (9,399
+  pfxFloatingRigidBody @0xD0 + 3,818 hkRigidBody @0xC0, zero other sizes); ZERO
+  structural/non-finite/decode failures — every documented offset validated. Shape
+  refs @0x04 13,217/13,217 resolve 100% shape-class. Motion bytes: 4 -> 9,443 dynamic
+  (positive mass+tensor), 7 -> 3,774 static_ (zero mass+tensor, deactivator 1). Shapes
+  reached: compound 7,745, convex 1,511 (16-byte vector4 exact-fit 1,511/1,511), box
+  149 (margin 0.05 149/149), capsule 5, deferred 3,807 (MOPP 3,628, hkBv 103,
+  hKExtendedBv 75, nested 1). No body tree reached hkStorageMeshShape. Lists 1..2,897
+  children; 230,847 transform objects.
+- Caveats: motion 7=static_ is a LABELLED INFERENCE (zero mass+inertia fits static and
+  kinematic equally; stage 1 has no kinematic) — unmapped bytes skip with reason; 2/5
+  shipped capsules degenerate (rejected not clamped); **COM sign convention OPEN**
+  (implemented literally; the "natural" reading differs by sign of C; unresolvable
+  without meshes/render consumer — pinned by exact tests, one-line fix documented);
+  transform conversion drops scale/shear (labelled), raw 4x4 preserved; convex element
+  size 16 corpus-validated not documented; stage 2 maps <=9,436/13,217 bodies (rest
+  deferred-shape/degenerate).
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 394/394; corpus gate
+  reproducible; hygiene 0/0 (126 files); clang-format clean.
+- Next: capsule controller (§7.10) for player/agents, then skinning / mission-VM Godot
+  wiring toward playable A1M1; vehicles/buoyancy/ragdolls still deferred.
