@@ -953,3 +953,41 @@ Legend for provenance of decisions:
 - Next: actor visuals+physics integration seam (entity registry/factory + mesh/
   terrain/skinning/physics bridges -> Godot nodes/bodies), then WorldCommand
   consumers, then streaming/HUD/vehicles/water/FMV/saves/M9-M15.
+
+### M8 — physics Godot bridge (JCPhysicsBridge) (complete, verified)
+- Subagent added `src/extension/physics_bridge.*` (`JCPhysicsSession` pure seam
+  owning one JCPhysicsWorld + lazy capsule collision world/controllers, + thin
+  `JCPhysicsBridge` RefCounted) + 10 seam Catch2 cases + 4 smoke tests. Links
+  jc_physics_world + jc_pfx_mapping + jc_capsule_controller into just_godot.
+- **API:** rigid `add_body(desc)->{disposition,handle,error}`, `step()->bool`,
+  `get_transform(h)->{position,rotation}`, `body_count`, `set_gravity/gravity`;
+  capsule `add_capsule_static_box`, `create_capsule(radius,height)`,
+  `capsule_step(id,input)->{state,stepped_up,snapped_down,blocked}`, state get/set;
+  **PFX populate INCLUDED**: `populate_from_pfx(bytes)->{bodies_planned,
+  bodies_created,created,skipped,error}` (wires jc_parse_pfx_graph +
+  jc_pfx_populate_world). Body/capsule dicts mirror the C++ structs field-for-field;
+  wrong-typed/sized keys rejected structurally, never coerced. Deterministic
+  (identical sequences -> bit-identical transforms). Provenance labelled (§1.3).
+- **KEY FIX — Jolt symbol collision:** Godot 4.4 ships a built-in JoltPhysics; the
+  dylib statically links a DIFFERENT Jolt (v5.7.0 + stable-ordering patch). Both
+  exported identical `JPH::*` symbols (incl. JobSolveVelocityConstraints); in the
+  Godot process contact resolution crashed EXC_BAD_ACCESS/PAC — dylib-only (fresh
+  zero-page test binaries masked it). Fix: exported-symbols list confining the dylib
+  to `_just_godot_library_init` (CMake, `if(APPLE)`). After: contact works in Godot.
+  **Linux/Windows still need the equivalent (version script / .def);** Windows likely
+  already safe (only GDE_EXPORT dllexported).
+- **ENV side-effect (user-level, revertible, NOT a repo file):** to unblock headless
+  Godot from a post-crash "reopen windows" modal, set `defaults write
+  org.godotengine.godot ApplePersistenceIgnoreState -bool YES` and `NSQuitAlwaysKeeps
+  Windows -bool NO`. Revert: `defaults delete org.godotengine.godot
+  ApplePersistenceIgnoreState` (+ the other key).
+- Benign linker warnings: duplicate libjc_assets.a / libjc_physics_world.a (direct
+  deps also re-exported PUBLIC by jc_capsule_controller/jc_pfx_mapping); explicit
+  links kept (honest graph), ld dedups.
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 471/471; extension_
+  smoke passed; hygiene 0/0 (143 files); clang-format clean.
+- Deferred: Godot physics-server/scene-node integration, joints, vehicles, buoyancy,
+  ragdolls, body removal, kinematic motion kind, collision filters, sleep/warm-state/
+  checkpoints, capsule terrain heightfield (bridge capsule uses static boxes).
+- Next: actor visuals seam (entity registry/factory + mesh/skinning -> Godot nodes),
+  then WorldCommand consumers, then streaming/HUD/vehicles/water/FMV/saves/M9-M15.
