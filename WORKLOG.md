@@ -595,3 +595,43 @@ Legend for provenance of decisions:
   0/0 (110 files); clang-format clean.
 - Next: fix duplicate-library link warning; then physics/PFX (M8); rendering
   capstone still deferred.
+
+### Build fix — duplicate libjc_core.a link (complete)
+- Dropped the redundant direct `jc_core` link from `just_godot` (jc_assets
+  already PUBLIC-links it). `ld: ignoring duplicate libraries` warning gone;
+  327/327 still green. Commit 9eb8c22.
+
+### M8 step 1 — PFX graph reader (complete, verified)
+- Subagent added `src/physics/pfx_reader.*` (new `jc_physics` lib, links jc_core)
+  + 9 Catch2 cases + opt-in corpus gate. Tagged PFX graph ONLY (§7.1); member/
+  shape interpretation deferred.
+- `jc_parse_pfx_graph` / `jc_parse_pfx_entry` (direct PFX or 64-byte `.pfs`
+  wrapper) -> `PfxGraph {header (version/count raw/reserved[56] raw), names
+  (sparse index->name), objects (object/class/parent indices + resolved class
+  name + raw payload span + record_offset), graph-owned source_bytes}`.
+  `jc_pfx_objects_by_class`, `find_object`/`class_name`, `jc_pfx_array_view`.
+- **Array safety:** `jc_pfx_array_view` bounds-checks the 12-byte header, keeps
+  the stale pointer but IGNORES it, computes count*element_bytes in 64-bit
+  against the inline tail; oversized count -> out_of_range, never OOB. capacity
+  preserved raw. Caps: name 4096, payload 4 MiB, name index 65535, objects 1 Mi.
+- **Corpus probes that shaped the reader:** records are CONTIGUOUS (no inter-
+  record padding; "4-byte padded" = 0-3 trailing zero bytes at EOF). DATA-A =
+  24+len, DATA-B = 12+len (len includes the 8-byte obj,class header). All 773
+  wrapper `.pfs` carry PFX at offset exactly 64; the 774th (a1m2_mission.pfs) is
+  a bare 64-byte matrix (no PFX); 302 `.pfx` are size-0. The 40 non-SARC top-level
+  records are PFX **version 2** wrapping raw `.hke` XML — rejected by the version
+  pin, out of scope.
+- **Corpus (opt-in, orchestrator re-ran, reproducible, ~55 s): EXACT §7.1
+  baseline** — 12,746 `.pfx` (1,432 unique names) + 774 `.pfs`; 13,217 parsed
+  files; **385,526 objects** (381,897 DATA-A + 3,629 DATA-B, matching the MOPP
+  code-object census); **0 malformed**; specials counted separately (302 empty,
+  1 bare matrix).
+- Caveats: `.pfs` wrapper-at-64 corpus-proven (773/773) but universality
+  unproven (strict rule, tested); unresolved class index -> object kept with empty
+  class_name (visible, not an error); duplicate name indices -> first wins. One
+  intermittent SIGBUS during dev was a real test bug (OOB on a 2-element vector);
+  fixed, stable over 8/8 repeat runs.
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 336/336; hygiene
+  0/0 (113 files); clang-format clean.
+- Next: physics member layouts (§7.2 hkRigidBody / §7.3 shapes) on this graph;
+  then skinning (M5 step 2), HUD/minimap, and the deferred rendering capstone.
