@@ -82,6 +82,25 @@ target_include_directories(jc_assets PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(jc_assets PUBLIC jc_core jc_archive)
 jc_enable_warnings(jc_assets)
 
+# FMV manifest + mission-clock timing (M11, docs/next-steps.md step 10;
+# docs/decoding-reference.md section 5.12): the pure-C++ metadata seam for
+# the offline FFmpeg conversion of the original Bink movies (source .bik
+# hash, frame size/count, authored fps as a rational, the FULL audio-track
+# mapping, output hashes, FFmpeg version) plus the mission-clock timing
+# helpers ("decode never advances mission state": mission steps span the
+# movie duration, frame N is due at wall_start + N/fps, and the playback
+# cursor has no path to the mission clock). It lives in src/assets because
+# it describes converted import-pipeline output (the same reason
+# package_cache.cpp lives in the archive layer), and it is engine-
+# independent — no Godot, no FFmpeg, no wall clock — so CTest runs it
+# headless. Links jc_core for JCResult/JCError only.
+add_library(jc_fmv STATIC
+    src/assets/fmv_manifest.cpp
+)
+target_include_directories(jc_fmv PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(jc_fmv PUBLIC jc_core)
+jc_enable_warnings(jc_fmv)
+
 # Mission definitions: decodes mission `.bl` Raw Property payloads into
 # typed MissionDefinition objects for the well-documented A1M1 classes and the
 # mission CSV text table (mission_csv.cpp) into MissionCsvTable (docs/

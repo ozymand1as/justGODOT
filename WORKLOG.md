@@ -1498,3 +1498,38 @@ Legend for provenance of decisions:
   9,11,13,14). Remaining: step-4 terrain collision (fidelity decision byte-vs-u16) +
   ragdoll/PFX children; step 8 vehicles (blocked on route evidence); step 10 FMV (blocked
   on FFmpeg/Bink); step 12 parity (headless-limited); Godot node realization.
+
+### Next-steps step 10 — FMV + presentation (M11, testable core, complete, verified)
+- Subagent added `src/assets/fmv_manifest.*` (new static lib jc_fmv; links only jc_core)
+  + `tools/convert_fmv.py` (FFmpeg driver) + 14 Catch2 cases (13 synthetic + 1 opt-in
+  corpus).
+- **FMV manifest:** JCFmvManifest / JCFmvAudioTrack — schema_version, source path +
+  content hash, frame w/h/count, fps as a rational (2997/100), duration, video name/
+  size/hash, ffmpeg_version, audio_tracks (EVERY source track, list order significant).
+  jc_build_fmv_manifest (derives duration = frame_count*fps_den/fps_num, validates),
+  jc_validate_fmv_manifest (JCResult), jc_fmv_manifest_canonical_hash (FNV-1a), JSON
+  serialize/parse (strict schema, unknown/duplicate/missing keys rejected).
+- **Mission-clock timing:** kJcMissionTickSeconds = 1/120; jc_mission_steps_for_duration
+  = llround(d*120); jc_fmv_frame_due_wall_time = wall_start + frame*den/num (no clock
+  reads); invariant seam JCFmvPlaybackCursor (presentation only, latches finished) vs
+  JCFmvMissionClock — no code path connects them; test asserts the clock stays 0 after
+  decoding all 2470 frames ("decode never advances mission state").
+- **Conversion driver (tools/convert_fmv.py):** ffprobe enumerates streams -> video
+  (binkvideo) + ALL audio streams mapped by source index (audio-<index>.wav at native
+  rate/channels, pcm_s16le); FNV-1a-64 source hash -> build/import/video/<16hex>/;
+  metadata.json in the exact C++ schema; idempotent (never re-encodes an intact output).
+- **Reference run:** M01Outro.bik -> build/import/video/e5dbfbd6b8d4ec6e/: video.webm
+  9,836,453 B (VP8 1280x720, 52.152 s, decodes clean), 5 wavs (audio-1 @48k, audio-2..5
+  @44.1k, stereo), metadata.json (frame_count 1563, fps 2997/100, 5 track mappings +
+  hashes). Round-trips through the C++ parser. Mission steps: 82.416 s -> 9890, 52.152 s
+  -> 6258 (exact). Second run = up-to-date, metadata byte-identical.
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 689/689; hygiene 0/0
+  (203 files); clang-format clean. Corpus test self-skips without JC_GAME_ROOT.
+- Caveats: libvpx is not bit-exact across re-encodes in this FFmpeg build (driver never
+  re-encodes an intact output dir; manifest hashes record actual bytes; audio wavs ARE
+  deterministic). x264->mp4 is deterministic but departs from video.ogv|webm.
+- Deferred: frontend menu flow, mission-runtime wiring of the invariant, sequence fades,
+  settings/save slots, Godot VideoStreamPlayer playback seam (headless cannot verify
+  playback), M01Intro + the other 44 movies (only M01Outro converted).
+- Next: step 4 terrain collision (D1 resolved = byte collision + u16 drawn), then step 8
+  vehicles (D2 = port the native planner), step 12 render parity (frontend-verified).

@@ -105,6 +105,21 @@ target_link_libraries(jc_assets_tests PRIVATE jc_assets jc_archive Catch2::Catch
 
 catch_discover_tests(jc_assets_tests)
 
+# FMV manifest + mission-clock timing tests (M11, docs/next-steps.md step
+# 10): synthetic manifest data only — no FFmpeg run, no original assets, no
+# wall clock. The M01Outro conversion check is an opt-in TEST_CASE in the
+# same file that runs tools/convert_fmv.py and skips itself when
+# JC_GAME_ROOT (or python3/ffmpeg/ffprobe) is unavailable. JC_SOURCE_ROOT
+# points the corpus case at the repository root for the driver script.
+add_executable(jc_fmv_tests
+    test_fmv_manifest.cpp
+)
+jc_enable_warnings(jc_fmv_tests)
+target_compile_definitions(jc_fmv_tests PRIVATE JC_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(jc_fmv_tests PRIVATE jc_fmv Catch2::Catch2WithMain)
+
+catch_discover_tests(jc_fmv_tests)
+
 # PFX graph reader tests: synthetic byte fixtures only; the full-corpus check
 # is an opt-in TEST_CASE in the same file that skips itself when JC_GAME_ROOT
 # is unset. The corpus case enumerates the shipped SARC containers through
