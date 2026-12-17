@@ -76,6 +76,18 @@ target_link_libraries(jc_assets_tests PRIVATE jc_assets jc_archive Catch2::Catch
 
 catch_discover_tests(jc_assets_tests)
 
+# PFX graph reader tests: synthetic byte fixtures only; the full-corpus check
+# is an opt-in TEST_CASE in the same file that skips itself when JC_GAME_ROOT
+# is unset. The corpus case enumerates the shipped SARC containers through
+# jc_archive, so the target links it alongside jc_physics.
+add_executable(jc_physics_tests
+    test_pfx_reader.cpp
+)
+jc_enable_warnings(jc_physics_tests)
+target_link_libraries(jc_physics_tests PRIVATE jc_physics jc_archive Catch2::Catch2WithMain)
+
+catch_discover_tests(jc_physics_tests)
+
 # Texture corpus gate: opt-in full-corpus decode check over the shipped
 # images. Enabled only via JC_GAME_ROOT; the test skips itself when the
 # variable is unset, so base CI stays green and fast without assets.

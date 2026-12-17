@@ -95,6 +95,19 @@ target_include_directories(jc_mission PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(jc_mission PUBLIC jc_archive)
 jc_enable_warnings(jc_mission)
 
+# Physics: the M8 tagged PFX graph reader (docs/implementation-plan.md section
+# 3.2 physics/pfx_reader, sections 3.4/10 and milestone M8;
+# docs/decoding-reference.md section 7.1). Pure and engine-independent like
+# jc_core: `.pfx`/`.pfs` byte payloads parse into typed object graphs with raw
+# payload spans; member interpretation (sections 7.2-7.6) is deferred to later
+# steps, so this library only needs jc_core (errors + provenance).
+add_library(jc_physics STATIC
+    src/physics/pfx_reader.cpp
+)
+target_include_directories(jc_physics PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(jc_physics PUBLIC jc_core)
+jc_enable_warnings(jc_physics)
+
 # Thin GDExtension wrapper compiled against the pinned godot-cpp bindings.
 # The mesh bridge (src/extension/mesh_bridge.cpp) turns parsed RBMDL into
 # ArrayMesh resources and the terrain bridge (src/extension/terrain_bridge.cpp)
