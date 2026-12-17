@@ -115,7 +115,6 @@ target_compile_definitions(just_godot PRIVATE
 )
 target_link_libraries(just_godot PRIVATE
     jc_assets
-    jc_core
     "$<IF:$<CONFIG:Debug>,godot-cpp.template_debug,godot-cpp.template_release>"
 )
 
