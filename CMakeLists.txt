@@ -95,6 +95,22 @@ target_include_directories(jc_mission PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(jc_mission PUBLIC jc_archive)
 jc_enable_warnings(jc_mission)
 
+# Entity registry + actor factory (docs/implementation-plan.md sections 6.4,
+# 6.3 and 9.2): the spawn-path spine — stable spawn indices, generation-
+# tagged ActorHandles, tombstones, slot reuse and the spawn-WorldCommand
+# seam. Pure C++ headless lib, no Godot/Jolt: visuals and physics attach
+# later through the integration seam documented on jc_create_actor_record.
+# Links jc_mission for WorldCommand/WorldCommandKind (mission_tokens.hpp) and
+# jc_core directly for JCResult/JCError (jc_archive pulls jc_core in through
+# jc_mission's own PUBLIC dependency, but this library uses it directly).
+add_library(jc_runtime STATIC
+    src/runtime/entity_registry.cpp
+    src/runtime/actor_factory.cpp
+)
+target_include_directories(jc_runtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(jc_runtime PUBLIC jc_core jc_mission)
+jc_enable_warnings(jc_runtime)
+
 # Physics: the M8 tagged PFX graph reader (docs/implementation-plan.md section
 # 3.2 physics/pfx_reader, sections 3.4/10 and milestone M8;
 # docs/decoding-reference.md section 7.1). Pure and engine-independent like

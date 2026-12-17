@@ -138,6 +138,20 @@ target_link_libraries(jc_capsule_controller_tests PRIVATE
 
 catch_discover_tests(jc_capsule_controller_tests)
 
+# Entity registry + actor factory tests (docs/implementation-plan.md sections
+# 6.4/6.3/9.2): synthetic spawn WorldCommands and checkpoint snapshots only —
+# no corpus, no Godot, no Jolt, no wall clock, no randomness. Covers stable
+# spawn indices, generation-tagged stale-handle rejection, tombstones, slot
+# reuse without duplication, the spawn-command seam, checkpoint reconciliation
+# and the canonical state-hash determinism gates.
+add_executable(jc_runtime_tests
+    test_entity_registry.cpp
+)
+jc_enable_warnings(jc_runtime_tests)
+target_link_libraries(jc_runtime_tests PRIVATE jc_runtime Catch2::Catch2WithMain)
+
+catch_discover_tests(jc_runtime_tests)
+
 # Texture corpus gate: opt-in full-corpus decode check over the shipped
 # images. Enabled only via JC_GAME_ROOT; the test skips itself when the
 # variable is unset, so base CI stays green and fast without assets.

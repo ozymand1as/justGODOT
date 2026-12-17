@@ -1,0 +1,384 @@
+#include "runtime/entity_registry.hpp"
+
+#include "runtime/actor_factory.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <string>
+#include <string_view>
+#include <utility>
+
+namespace just_godot {
+
+// Entity registry and actor-factory implementation (docs/implementation-plan.md
+// 6.4, 6.3 and 9.2). Pure C++: no Godot, no Jolt, no wall clock, no hidden
+// globals. Provenance: native reimplementation (see entity_registry.hpp).
+
+// --- error helper --------------------------------------------------------------
+
+// Builds a registry error with the stable source label. Offsets are always 0:
+// the registry decodes no byte payloads (docs/implementation-plan.md 4.4).
+JCError make_registry_error(JCErrorCode code, std::string reason) {
+    JCError error;
+    error.code = code;
+    error.source = "entity_registry";
+    error.offset = 0;
+    error.reason = std::move(reason);
+    return error;
+}
+
+// --- canonical hash helpers (FNV-1a, plan 9.3) ---------------------------------
+
+constexpr std::uint64_t kFnvOffsetBasis = 0xcbf29ce484222325ull;
+constexpr std::uint64_t kFnvPrime = 0x100000003b3ull;
+
+void mix_byte(std::uint64_t &hash, std::uint8_t byte) noexcept {
+    hash ^= byte;
+    hash *= kFnvPrime;
+}
+
+void mix_u32(std::uint64_t &hash, std::uint32_t value) noexcept {
+    for (int shift = 0; shift < 32; shift += 8) {
+        mix_byte(hash, static_cast<std::uint8_t>(value >> shift));
+    }
+}
+
+void mix_u64(std::uint64_t &hash, std::uint64_t value) noexcept {
+    for (int shift = 0; shift < 64; shift += 8) {
+        mix_byte(hash, static_cast<std::uint8_t>(value >> shift));
+    }
+}
+
+void mix_bool(std::uint64_t &hash, bool value) noexcept {
+    mix_byte(hash, value ? 1 : 0);
+}
+
+// Length-prefixed and complete: strings are never truncated in the hash.
+void mix_text(std::uint64_t &hash, std::string_view text) noexcept {
+    mix_u64(hash, static_cast<std::uint64_t>(text.size()));
+    for (const char character : text) {
+        mix_byte(hash, static_cast<std::uint8_t>(character));
+    }
+}
+
+// Floats hash by IEEE-754 bit pattern (platform-independent on the supported
+// targets; plan 9.3 forbids wall-clock/pointer/iteration-order dependence,
+// not value hashing).
+void mix_f32(std::uint64_t &hash, float value) noexcept {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    mix_u32(hash, bits);
+}
+
+// --- stable names ---------------------------------------------------------------
+
+const char *jc_actor_kind_name(ActorKind kind) noexcept {
+    switch (kind) {
+    case ActorKind::agent:
+        return "agent";
+    case ActorKind::vehicle:
+        return "vehicle";
+    case ActorKind::object:
+        return "object";
+    }
+    return "unknown";
+}
+
+const char *jc_actor_status_name(ActorStatus status) noexcept {
+    switch (status) {
+    case ActorStatus::live:
+        return "live";
+    case ActorStatus::tombstoned:
+        return "tombstoned";
+    }
+    return "unknown";
+}
+
+const char *jc_actor_lookup_status_name(ActorLookupStatus status) noexcept {
+    switch (status) {
+    case ActorLookupStatus::ok:
+        return "ok";
+    case ActorLookupStatus::stale:
+        return "stale";
+    case ActorLookupStatus::tombstoned:
+        return "tombstoned";
+    case ActorLookupStatus::kind_mismatch:
+        return "kind_mismatch";
+    case ActorLookupStatus::never_existed:
+        return "never_existed";
+    }
+    return "unknown";
+}
+
+const char *jc_tombstone_outcome_name(TombstoneOutcome outcome) noexcept {
+    switch (outcome) {
+    case TombstoneOutcome::tombstoned:
+        return "tombstoned";
+    case TombstoneOutcome::already_tombstoned:
+        return "already_tombstoned";
+    }
+    return "unknown";
+}
+
+const char *jc_checkpoint_reconcile_action_name(CheckpointReconcileAction action) noexcept {
+    switch (action) {
+    case CheckpointReconcileAction::untouched:
+        return "untouched";
+    case CheckpointReconcileAction::tombstoned:
+        return "tombstoned";
+    case CheckpointReconcileAction::already_tombstoned:
+        return "already_tombstoned";
+    }
+    return "unknown";
+}
+
+// --- spawn-command mapping (plan 6.4/6.3) ---------------------------------------
+
+// Maps a spawn WorldCommandKind onto an ActorKind (spawn_agent -> agent,
+// spawn_vehicle -> vehicle, spawn_object -> object); nullopt for any other
+// kind. The mapping is explicit and total — never inferred from anything
+// else.
+std::optional<ActorKind> actor_kind_from_command(WorldCommandKind kind) noexcept {
+    switch (kind) {
+    case WorldCommandKind::spawn_agent:
+        return ActorKind::agent;
+    case WorldCommandKind::spawn_vehicle:
+        return ActorKind::vehicle;
+    case WorldCommandKind::spawn_object:
+        return ActorKind::object;
+    default:
+        return std::nullopt;
+    }
+}
+
+// Builds the factory definition for one spawn command: the command's subject
+// becomes the prototype reference verbatim, its source object and tick carry
+// over, and the world-layer transform rides along (WorldCommand carries no
+// transform of its own).
+ActorDefinition definition_from_command(const SpawnCommand &command, ActorKind kind) {
+    ActorDefinition definition;
+    definition.spawn_index = command.spawn_index;
+    definition.kind = kind;
+    definition.prototype_reference = command.command.subject;
+    definition.source_object = command.command.source_object;
+    definition.tick = command.command.tick;
+    definition.transform = command.transform;
+    return definition;
+}
+
+// --- EntityRegistry ----------------------------------------------------------------
+
+JCResult<ActorHandle> EntityRegistry::apply_spawn_command(const SpawnCommand &command) {
+    const std::optional<ActorKind> mapped_kind = actor_kind_from_command(command.command.kind);
+    if (!mapped_kind.has_value()) {
+        return JCResult<ActorHandle>::err(make_registry_error(
+            JCErrorCode::invalid_argument, std::string("command kind ") +
+                                               jc_world_command_kind_name(command.command.kind) +
+                                               " is not a spawn command"));
+    }
+    if (command.spawn_index == kInvalidSpawnIndex) {
+        return JCResult<ActorHandle>::err(
+            make_registry_error(JCErrorCode::invalid_argument, "spawn index is invalid"));
+    }
+    const auto slot = records_.find(command.spawn_index);
+    if (slot == records_.end()) {
+        // New slot: register at generation 0 (capacity checked inside).
+        return insert_new(definition_from_command(command, *mapped_kind));
+    }
+    if (slot->second.kind != *mapped_kind) {
+        // A spawn index is stable identity (plan 6.3): it is never repurposed
+        // for a different kind.
+        return JCResult<ActorHandle>::err(make_registry_error(
+            JCErrorCode::invalid_argument, std::string("spawn index is already registered as ") +
+                                               jc_actor_kind_name(slot->second.kind) +
+                                               "; a spawn index is never repurposed"));
+    }
+    // Existing slot (live or tombstoned): reuse it — one record per slot,
+    // generation bumped (plan 6.4 slot reuse). Kind/spawn-index/generation
+    // checks live inside bump_existing.
+    return bump_existing(slot->second, definition_from_command(command, *mapped_kind));
+}
+
+JCResult<ActorHandle> EntityRegistry::register_actor(const ActorDefinition &definition) {
+    if (records_.find(definition.spawn_index) != records_.end()) {
+        return JCResult<ActorHandle>::err(make_registry_error(
+            JCErrorCode::out_of_range,
+            "spawn index is already registered; use respawn_actor to reuse the slot"));
+    }
+    return insert_new(definition);
+}
+
+JCResult<ActorHandle> EntityRegistry::respawn_actor(const ActorDefinition &definition) {
+    const auto slot = records_.find(definition.spawn_index);
+    if (slot == records_.end()) {
+        return JCResult<ActorHandle>::err(make_registry_error(
+            JCErrorCode::out_of_range,
+            "spawn index is not registered; use register_actor for a new slot"));
+    }
+    return bump_existing(slot->second, definition);
+}
+
+JCResult<TombstoneOutcome> EntityRegistry::tombstone(SpawnIndex spawn_index, std::uint64_t tick) {
+    const auto slot = records_.find(spawn_index);
+    if (slot == records_.end()) {
+        // A tombstone only exists for something that did exist: unknown
+        // indices stay "never existed" (plan 9.2).
+        return JCResult<TombstoneOutcome>::err(make_registry_error(
+            JCErrorCode::out_of_range, "spawn index was never registered; nothing to tombstone"));
+    }
+    if (slot->second.status == ActorStatus::tombstoned) {
+        // Idempotent re-tombstone: nothing changes (plan 9.2 determinism).
+        return JCResult<TombstoneOutcome>::ok(TombstoneOutcome::already_tombstoned);
+    }
+    slot->second.status = ActorStatus::tombstoned;
+    slot->second.tombstoned_tick = tick;
+    return JCResult<TombstoneOutcome>::ok(TombstoneOutcome::tombstoned);
+}
+
+std::vector<CheckpointReconcileEntry>
+EntityRegistry::reconcile_checkpoint(const std::vector<SpawnIndex> &snapshot_indices,
+                                     std::uint64_t tick) {
+    // Canonicalize the snapshot first: sorted, deduplicated. The outcome and
+    // the report then depend only on the SET, never the input order (plan 9.3).
+    std::vector<SpawnIndex> sorted = snapshot_indices;
+    std::sort(sorted.begin(), sorted.end());
+    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+
+    // Walk the ordered slot map in ascending spawn-index order: one report
+    // row per registered slot. Slots present in the snapshot are untouched;
+    // absent slots are tombstoned (or left as already-tombstoned); snapshot
+    // indices that were never registered are ignored (never fabricated).
+    std::vector<CheckpointReconcileEntry> entries;
+    entries.reserve(records_.size());
+    for (auto &slot : records_) {
+        CheckpointReconcileEntry entry;
+        entry.spawn_index = slot.first;
+        if (std::binary_search(sorted.begin(), sorted.end(), slot.first)) {
+            entry.action = CheckpointReconcileAction::untouched;
+        } else if (slot.second.status == ActorStatus::tombstoned) {
+            entry.action = CheckpointReconcileAction::already_tombstoned;
+        } else {
+            // The slot exists by construction, so this is exactly the
+            // tombstone() path (which can only fail for unknown indices).
+            slot.second.status = ActorStatus::tombstoned;
+            slot.second.tombstoned_tick = tick;
+            entry.action = CheckpointReconcileAction::tombstoned;
+        }
+        entries.push_back(entry);
+    }
+    return entries;
+}
+
+std::optional<ActorRecord> EntityRegistry::lookup(SpawnIndex spawn_index) const {
+    const auto slot = records_.find(spawn_index);
+    if (slot == records_.end()) {
+        return std::nullopt;
+    }
+    return slot->second;
+}
+
+ActorResolve EntityRegistry::resolve(const ActorHandle &handle) const {
+    ActorResolve result;
+    result.handle = handle;
+    const auto slot = records_.find(handle.spawn_index);
+    if (slot == records_.end()) {
+        result.status = ActorLookupStatus::never_existed;
+        return result;
+    }
+    if (slot->second.kind != handle.kind) {
+        // Identity conflict: the slot exists but is a different kind. Never
+        // report the other entity as the handle's target.
+        result.status = ActorLookupStatus::kind_mismatch;
+        return result;
+    }
+    if (slot->second.generation != handle.generation) {
+        // Stale reference (plan 6.4): the handle names an older — or an
+        // unknown/future — lifetime. It must never resolve to the current
+        // entity, so no record is carried.
+        result.status = ActorLookupStatus::stale;
+        return result;
+    }
+    if (slot->second.status == ActorStatus::tombstoned) {
+        // The handle names the tombstoned lifetime itself: the record is the
+        // handle's own (dead) entity, so carrying it is safe (plan 9.2).
+        result.status = ActorLookupStatus::tombstoned;
+        result.record = slot->second;
+        return result;
+    }
+    result.status = ActorLookupStatus::ok;
+    result.record = slot->second;
+    return result;
+}
+
+std::uint64_t EntityRegistry::state_hash() const noexcept {
+    std::uint64_t hash = kFnvOffsetBasis;
+    mix_u64(hash, records_.size());
+    // Ascending spawn-index order (std::map): canonical, no hash-iteration-
+    // order dependence, insertion order irrelevant (plan 9.3).
+    for (const auto &[index, record] : records_) {
+        mix_u64(hash, index);
+        mix_u32(hash, static_cast<std::uint32_t>(record.kind));
+        mix_u64(hash, record.generation);
+        mix_u32(hash, static_cast<std::uint32_t>(record.status));
+        mix_text(hash, record.prototype_reference);
+        mix_u64(hash, record.source_object);
+        mix_u64(hash, record.spawned_tick);
+        mix_u64(hash, record.tombstoned_tick);
+        mix_bool(hash, record.transform.authored);
+        for (const float value : record.transform.values) {
+            mix_f32(hash, value);
+        }
+    }
+    return hash;
+}
+
+JCResult<ActorHandle> EntityRegistry::insert_new(const ActorDefinition &definition) {
+    if (definition.spawn_index == kInvalidSpawnIndex) {
+        return JCResult<ActorHandle>::err(
+            make_registry_error(JCErrorCode::invalid_argument, "spawn index is invalid"));
+    }
+    // Bounds before allocation (docs/implementation-plan.md 13.3): the cap is
+    // checked before the factory call and the insert.
+    if (records_.size() >= kMaxRegistryActors) {
+        return JCResult<ActorHandle>::err(
+            make_registry_error(JCErrorCode::out_of_range, "registry capacity exceeded"));
+    }
+    JCResult<ActorRecord> created = jc_create_actor_record(definition, 0);
+    if (!created.has_value()) {
+        return JCResult<ActorHandle>::err(std::move(created.error()));
+    }
+    records_.emplace(definition.spawn_index, std::move(created.value()));
+    ActorHandle handle{definition.kind, definition.spawn_index, 0};
+    return JCResult<ActorHandle>::ok(handle);
+}
+
+JCResult<ActorHandle> EntityRegistry::bump_existing(ActorRecord &record,
+                                                    const ActorDefinition &definition) {
+    if (definition.spawn_index != record.spawn_index) {
+        return JCResult<ActorHandle>::err(make_registry_error(
+            JCErrorCode::invalid_argument, "definition spawn index does not match the slot"));
+    }
+    if (record.kind != definition.kind) {
+        return JCResult<ActorHandle>::err(make_registry_error(
+            JCErrorCode::invalid_argument, std::string("slot is registered as ") +
+                                               jc_actor_kind_name(record.kind) +
+                                               "; a spawn index is never repurposed"));
+    }
+    if (record.generation >= kMaxGeneration) {
+        // The counter cannot advance again without wrapping into the invalid
+        // generation; fail closed (plan 6.4 generation tagging).
+        return JCResult<ActorHandle>::err(
+            make_registry_error(JCErrorCode::invalid_argument, "generation counter exhausted"));
+    }
+    JCResult<ActorRecord> created = jc_create_actor_record(definition, record.generation + 1);
+    if (!created.has_value()) {
+        return JCResult<ActorHandle>::err(std::move(created.error()));
+    }
+    // Replaces the lifetime fields wholesale: the old lifetime's reference,
+    // source, tick and transform are gone; status returns to live.
+    record = std::move(created.value());
+    ActorHandle handle{record.kind, record.spawn_index, record.generation};
+    return JCResult<ActorHandle>::ok(handle);
+}
+
+} // namespace just_godot

@@ -1,0 +1,329 @@
+#pragma once
+
+#include "core/jc_error.hpp"
+#include "mission/mission_tokens.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace just_godot {
+
+// Entity registry and actor-factory types (docs/implementation-plan.md 6.4,
+// 6.3 and 9.2; docs section 3.4 typed representations).
+//
+// Provenance: NATIVE REIMPLEMENTATION. This module is the pure C++ identity/
+// lifetime spine of the spawn path: stable spawn indices, generation-tagged
+// ActorHandles, tombstones and the spawn-WorldCommand seam. It creates no
+// Godot nodes, no Jolt bodies and no animation state — visuals and physics
+// attach later through the integration seam documented on
+// jc_create_actor_record (src/runtime/actor_factory.hpp).
+//
+// Guarantees:
+//  - Stable identity (plan 6.3/13.2): a spawn index is the authoritative
+//    identity of an actor. Vector order, pointers, Node paths and wall-clock
+//    values are never identity (plan 3.4/13.2); the registry never invents,
+//    renumbers or repurposes a spawn index.
+//  - Generation-tagged lifetimes (plan 6.4): every slot carries a generation
+//    counter; a handle from an older lifetime resolves stale and never
+//    silently targets the respawned entity.
+//  - Tombstones (plan 9.2): entities absent from a restored checkpoint
+//    snapshot are tombstoned, not erased, while a route/controller may still
+//    hold a reference; a later legitimate spawn cue reuses the slot without
+//    duplication.
+//  - Deterministic (plan 9.3): no wall clock, no randomness, no hidden
+//    globals, no hash-container iteration order. state_hash() is canonical
+//    over the ordered slot map; identical spawn/checkpoint sequences produce
+//    identical hashes in any insertion order.
+//
+// The registry is single-threaded and not reentrant: one public call at a
+// time, no concurrent calls, no calls from inside another call.
+
+// Hard cap on registered actor slots (live and tombstoned), checked before
+// every insertion so a runaway spawn sequence cannot grow the registry
+// without bound (docs/implementation-plan.md 13.3). A shipped world is far
+// below this; the cap is a safety rail, not a semantic limit.
+inline constexpr std::size_t kMaxRegistryActors = 65536;
+
+// Stable spawn identity (plan 6.3/6.4): the authoritative identity of an
+// actor, assigned by the world layer (spawn-point root index, world
+// allocator or decoded spawn table — the registry's seam takes it as input
+// and never derives one). Never a vector position, pointer, Node path or
+// wall-clock value (plan 3.4/13.2).
+using SpawnIndex = std::uint64_t;
+inline constexpr SpawnIndex kInvalidSpawnIndex = ~static_cast<SpawnIndex>(0);
+
+// Generation counter of one slot lifetime (plan 6.4): 0 for the first
+// lifetime, bumped by every legitimate respawn/slot reuse. kInvalidGeneration
+// marks a default-constructed handle; kMaxGeneration is the last generation a
+// slot can reach before the counter is exhausted (respawn then fails closed).
+using Generation = std::uint64_t;
+inline constexpr Generation kInvalidGeneration = ~static_cast<Generation>(0);
+inline constexpr Generation kMaxGeneration = ~static_cast<Generation>(0) - 1;
+
+// Actor kind (plan 6.4/3.4): the gameplay class of an actor record. The
+// spawn_* WorldCommandKinds map 1:1 onto these (spawn_agent -> agent,
+// spawn_vehicle -> vehicle, spawn_object -> object); the mapping is explicit
+// on apply_spawn_command and never inferred from anything else.
+enum class ActorKind : std::uint8_t {
+    agent,
+    vehicle,
+    object,
+};
+
+// Returns the stable lowercase name of a kind ("agent", "vehicle", "object");
+// any out-of-range value returns "unknown". Deterministic and
+// allocation-free.
+const char *jc_actor_kind_name(ActorKind kind) noexcept;
+
+// Actor lifetime status (plan 9.2). `tombstoned` keeps the slot: a later
+// reference reports tombstoned, never "never existed" (plan 9.2), and a later
+// legitimate spawn cue reuses the slot without duplication (plan 6.4).
+enum class ActorStatus : std::uint8_t {
+    live,
+    tombstoned,
+};
+
+// Returns the stable lowercase name of a status ("live", "tombstoned"); any
+// out-of-range value returns "unknown".
+const char *jc_actor_status_name(ActorStatus status) noexcept;
+
+// Spawn transform of an actor record: the 12 Matrix4x3 floats in shipped
+// order — the same layout MissionTransform::values carries (docs sections
+// 2.8/1.3). `authored` is false when the spawn definition carried no
+// transform; the values then stay zero and are never guessed. Hashed by
+// IEEE-754 bit pattern (plan 9.3).
+struct ActorTransform {
+    std::array<float, 12> values{};
+    bool authored = false;
+};
+
+// ActorHandle (plan 3.4): {kind, stable_spawn_index, generation}. A value
+// type — the only safe way to reference an actor across time. Resolving a
+// handle validates kind and generation (EntityRegistry::resolve); a stale
+// handle fails and never silently targets a respawned entity (plan 6.4).
+struct ActorHandle {
+    ActorKind kind = ActorKind::agent;
+    SpawnIndex spawn_index = kInvalidSpawnIndex;
+    Generation generation = kInvalidGeneration;
+};
+
+// Value equality on all fields; used by tests and deterministic checks.
+inline bool operator==(const ActorHandle &lhs, const ActorHandle &rhs) {
+    return lhs.kind == rhs.kind && lhs.spawn_index == rhs.spawn_index &&
+           lhs.generation == rhs.generation;
+}
+
+// One actor record (plan 6.4): the logical actor state the registry stores
+// and hands out. No engine state — the integration seam for visuals/physics/
+// animation is documented on jc_create_actor_record.
+// `prototype_reference` is the `.ee` template reference verbatim as the VM
+// emitted it ("" when the spawn point carries none); `.ee` -> `.epe`
+// resolution belongs to the asset/archive layer (jc_resolve_epe_reference),
+// not to this module.
+struct ActorRecord {
+    SpawnIndex spawn_index = kInvalidSpawnIndex;
+    ActorKind kind = ActorKind::agent;
+    Generation generation = 0; // lifetime of the current record
+    ActorStatus status = ActorStatus::live;
+    std::string prototype_reference; // verbatim `.ee` reference, "" when absent
+    std::uint64_t source_object =
+        0; // MissionObject::root_index of the producer; 0 = external caller
+    std::uint64_t spawned_tick = 0;    // tick of the current lifetime
+    std::uint64_t tombstoned_tick = 0; // tick of the tombstone; 0 while live
+    ActorTransform transform;          // spawn transform from the definition
+};
+
+// Actor-factory input (plan 6.4): everything one lifetime needs. The
+// generation is NOT part of the definition — the registry owns the slot's
+// generation counter and passes the requested lifetime to the factory.
+struct ActorDefinition {
+    SpawnIndex spawn_index = kInvalidSpawnIndex;
+    ActorKind kind = ActorKind::agent;
+    std::string prototype_reference; // verbatim `.ee` reference, "" when absent
+    std::uint64_t source_object = 0; // producing MissionObject root index; 0 = external caller
+    std::uint64_t tick = 0;
+    ActorTransform transform;
+};
+
+// Result of resolving an ActorHandle (plan 6.4/9.2).
+enum class ActorLookupStatus : std::uint8_t {
+    ok,            // live actor; handle.generation == record.generation
+    stale,         // slot exists; handle.generation names an older (or unknown)
+                   // lifetime — never the current entity (plan 6.4)
+    tombstoned,    // slot exists and is tombstoned; handle names the
+                   // tombstoned lifetime (plan 9.2)
+    kind_mismatch, // slot exists; record.kind != handle.kind (identity conflict)
+    never_existed, // no slot for handle.spawn_index
+};
+
+// Returns the stable lowercase name of a status ("ok", "stale",
+// "tombstoned", "kind_mismatch", "never_existed"); any out-of-range value
+// returns "unknown".
+const char *jc_actor_lookup_status_name(ActorLookupStatus status) noexcept;
+
+// Resolve outcome. `record` is set only for ok and tombstoned: a stale or
+// mismatched resolve never carries the new/other entity's record, so a
+// caller cannot accidentally target it (plan 6.4). `handle` echoes the
+// queried handle verbatim.
+struct ActorResolve {
+    ActorLookupStatus status = ActorLookupStatus::never_existed;
+    ActorHandle handle;
+    std::optional<ActorRecord> record;
+};
+
+// Result of EntityRegistry::tombstone (plan 9.2).
+enum class TombstoneOutcome : std::uint8_t {
+    tombstoned,         // the slot was live and is now tombstoned
+    already_tombstoned, // idempotent re-tombstone; nothing changed
+};
+
+// Returns the stable lowercase name of an outcome; any out-of-range value
+// returns "unknown".
+const char *jc_tombstone_outcome_name(TombstoneOutcome outcome) noexcept;
+
+// Per-slot action of EntityRegistry::reconcile_checkpoint (plan 9.2).
+enum class CheckpointReconcileAction : std::uint8_t {
+    untouched,          // live slot present in the snapshot
+    tombstoned,         // absent slot, newly tombstoned
+    already_tombstoned, // absent slot, already tombstoned (idempotent)
+};
+
+// Returns the stable lowercase name of an action; any out-of-range value
+// returns "unknown".
+const char *jc_checkpoint_reconcile_action_name(CheckpointReconcileAction action) noexcept;
+
+// One row of a reconcile_checkpoint report: the slot's spawn index and what
+// the reconciliation did to it.
+struct CheckpointReconcileEntry {
+    SpawnIndex spawn_index = kInvalidSpawnIndex;
+    CheckpointReconcileAction action = CheckpointReconcileAction::untouched;
+};
+
+// One spawn-path command (plan 6.4): a spawn WorldCommand exactly as the VM
+// emitted it (subject = `.ee` template reference verbatim, source_object =
+// producing MissionObject root index, tick = emission tick), plus the stable
+// spawn index the world layer assigned to it. The assignment policy (spawn-
+// point root index, world allocator, decoded spawn table) belongs to the
+// world layer; the registry never invents or renumbers a spawn index (plan
+// 6.3). `transform` comes from the spawn definition when authored — a
+// WorldCommand carries no transform.
+struct SpawnCommand {
+    WorldCommand command;
+    SpawnIndex spawn_index = kInvalidSpawnIndex;
+    ActorTransform transform;
+};
+
+// The entity registry (plan 6.4): stable spawn index -> actor record, with
+// generation-tagged lifetimes, tombstones and the spawn-WorldCommand seam.
+// Fallible operations return JCResult (invalid_argument for malformed
+// inputs, out_of_range for slot-state conflicts and capacity); total
+// operations (lookup, resolve, reconcile_checkpoint, queries) never fail.
+class EntityRegistry {
+public:
+    // --- spawn-command seam (plan 6.4/6.3) -----------------------------------
+
+    // Consumes one spawn command. The command kind must be spawn_agent,
+    // spawn_vehicle or spawn_object (mapped 1:1 onto ActorKind); anything
+    // else is rejected. Then:
+    //  - no slot for spawn_index: registers a new record (generation 0);
+    //  - live slot with the same kind: respawns it — bumps the generation,
+    //    replaces the lifetime fields (reference, source, tick, transform),
+    //    clears any tombstone. One record per slot, never a duplicate (plan
+    //    6.4 slot reuse);
+    //  - tombstoned slot with the same kind: reuses the slot — bumps the
+    //    generation, status live;
+    //  - slot with a different kind: rejected — a spawn index is stable
+    //    identity (plan 6.3) and is never repurposed.
+    // Errors: invalid_argument (non-spawn kind, kInvalidSpawnIndex, kind
+    // conflict, generation exhausted); out_of_range (registry at
+    // kMaxRegistryActors). Returns the new ActorHandle {kind, spawn_index,
+    // generation}.
+    JCResult<ActorHandle> apply_spawn_command(const SpawnCommand &command);
+
+    // --- registration ---------------------------------------------------------
+
+    // Registers a NEW actor for a spawn index (first lifetime, generation 0).
+    // Errors: invalid_argument (kInvalidSpawnIndex, generation exhausted —
+    // unreachable on a fresh slot, kept for the shared record path);
+    // out_of_range (slot already exists — use respawn_actor to reuse a slot,
+    // or the registry is at kMaxRegistryActors). Returns the new handle.
+    JCResult<ActorHandle> register_actor(const ActorDefinition &definition);
+
+    // Respawns an EXISTING slot (live or tombstoned): bumps the generation,
+    // replaces the lifetime fields, status live. The definition's kind must
+    // match the slot's kind (a spawn index is stable identity, plan 6.3) and
+    // its spawn index must match the slot's. Errors: invalid_argument (kind
+    // or spawn-index mismatch, generation exhausted); out_of_range (no slot —
+    // use register_actor for a new slot). Returns the new handle.
+    JCResult<ActorHandle> respawn_actor(const ActorDefinition &definition);
+
+    // Tombstones one slot (plan 9.2): the slot keeps its record and its
+    // generation, status becomes tombstoned and `tick` is stamped. Idempotent:
+    // re-tombstoning a tombstoned slot changes nothing (already_tombstoned).
+    // Errors: out_of_range when the spawn index was never registered — a
+    // tombstone only exists for something that did exist, so "never existed"
+    // stays a distinct answer for unknown indices.
+    JCResult<TombstoneOutcome> tombstone(SpawnIndex spawn_index, std::uint64_t tick);
+
+    // Checkpoint-restore reconciliation (plan 9.2): `snapshot_indices` is the
+    // set of spawn indices the restored checkpoint carries. Every registered
+    // slot whose index is NOT in the snapshot is tombstoned at `tick`; slots
+    // in the snapshot are untouched; snapshot indices that were never
+    // registered are ignored (never fabricated). Input order is irrelevant —
+    // the snapshot is canonicalized (sorted, deduplicated) and the walk runs
+    // in ascending spawn-index order, so the outcome and the returned entries
+    // are deterministic. Entries: one per registered slot, ascending. Total
+    // (never fails).
+    std::vector<CheckpointReconcileEntry>
+    reconcile_checkpoint(const std::vector<SpawnIndex> &snapshot_indices, std::uint64_t tick);
+
+    // --- queries ---------------------------------------------------------------
+
+    // Lookup by stable spawn index: the slot's record (live or tombstoned),
+    // or nullopt when no slot exists. Does NOT validate kind/generation —
+    // use resolve() for handle checks.
+    std::optional<ActorRecord> lookup(SpawnIndex spawn_index) const;
+
+    // Resolves an ActorHandle: validates slot existence, kind and generation
+    // (see ActorLookupStatus). Never fails; a stale or mismatched resolve
+    // carries no record, so it can never silently target another entity.
+    ActorResolve resolve(const ActorHandle &handle) const;
+
+    // Number of registered slots (live and tombstoned).
+    std::size_t size() const noexcept { return records_.size(); }
+
+    // True when no slot is registered.
+    bool empty() const noexcept { return records_.empty(); }
+
+    // All slots in ascending spawn-index order (std::map: canonical order,
+    // no hash-iteration-order dependence).
+    const std::map<SpawnIndex, ActorRecord> &records() const noexcept { return records_; }
+
+    // --- determinism (plan 9.3) ------------------------------------------------
+
+    // Canonical 64-bit FNV-1a hash over the whole registry in fixed field
+    // order: slot count, then each slot in ascending spawn-index order —
+    // index, kind, generation, status, prototype reference (length-prefixed,
+    // never truncated), source object, spawned/tombstoned ticks, transform
+    // (authored flag + 12 floats by IEEE-754 bit pattern). Two identical
+    // spawn/checkpoint sequences produce identical hashes, in any insertion
+    // order; no hash-container iteration order feeds it.
+    std::uint64_t state_hash() const noexcept;
+
+private:
+    // Shared record paths: insert_new builds a fresh slot (generation 0)
+    // after the capacity check; bump_existing replaces an existing slot's
+    // lifetime at generation+1 after the kind/spawn-index/generation checks.
+    // Both delegate record production to jc_create_actor_record.
+    JCResult<ActorHandle> insert_new(const ActorDefinition &definition);
+    JCResult<ActorHandle> bump_existing(ActorRecord &record, const ActorDefinition &definition);
+
+    std::map<SpawnIndex, ActorRecord> records_;
+};
+
+} // namespace just_godot
