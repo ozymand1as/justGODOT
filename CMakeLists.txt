@@ -298,6 +298,21 @@ target_include_directories(jc_physics_world PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/
 target_link_libraries(jc_physics_world PUBLIC jc_core Jolt)
 jc_enable_warnings(jc_physics_world)
 
+# Step 4 (docs/next-steps.md): the stable body-ordering policy — the pure
+# ordinal layer of docs/implementation-plan.md section 7.3 and
+# docs/decoding-reference.md section 7.9 (terrain/static/player/agent/
+# vehicle/prop/ragdoll/joint stable ranges, effective-ordinal rule, pair
+# orientation and captured-pair keys, post-restore append allocator). Pure
+# C++ headless lib: no Jolt, no Godot, no clock — the same inputs always
+# produce the same ordinals, so the ordering is permutation-stable by
+# construction. jc_core supplies JCResult/JCError.
+add_library(jc_stable_order STATIC
+    src/physics/stable_order.cpp
+)
+target_include_directories(jc_stable_order PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(jc_stable_order PUBLIC jc_core)
+jc_enable_warnings(jc_stable_order)
+
 # Physics stage 2 (M8): the PFX rigid-body + basic-shape mapping bridge
 # (docs/implementation-plan.md sections 7.2/7.3/10; docs/decoding-reference.md
 # sections 7.2/7.3/7.7). Pure C++ headless lib — no Godot, no Jolt types in

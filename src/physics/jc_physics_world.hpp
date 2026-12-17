@@ -53,11 +53,20 @@ namespace just_godot {
 // fields and the verbatim inertia override. Still deliberately NOT here,
 // deferred to later increments: storage-mesh/mesh-shape bodies, MOPP terrain
 // and BV child selection (reference sections 7.2-7.7), collision filters
-// (section 7.6), the capsule controller (section 7.10), land/sea vehicles
-// and buoyancy (sections 7.4/7.5/7.12-7.16), ragdolls (section 7.11), warm
-// state / sleep serialization / checkpoints (section 7.9, plan section 9.2),
-// and the Godot GDExtension wrapper. Bodies cannot be removed at this stage;
-// the world lifetime is the simulation lifetime.
+// (section 7.6 — step 4 adds only the water-proxy exclusion below; general
+// layer/group filtering stays deferred), the capsule controller (section
+// 7.10), land/sea vehicles and buoyancy (sections 7.4/7.5/7.12-7.16),
+// ragdolls (section 7.11), warm state / sleep serialization / checkpoints
+// (section 7.9, plan section 9.2), and the Godot GDExtension wrapper.
+// Bodies cannot be removed at this stage; the world lifetime is the
+// simulation lifetime.
+//
+// Step 4 (docs/next-steps.md) added two contained pieces on top of this
+// foundation: the water-proxy body flag (JCPhysicsBodyDesc::water_proxy —
+// logical-world membership with Jolt collision exclusion) and the pure
+// stable-ordinal policy in src/physics/stable_order.hpp (the ordinal values
+// stamped into the field below; this world stays the mechanical consumer of
+// whatever ordinal the caller stamps).
 //
 // No serialization happens here, so endianness never arises; transforms are
 // plain float arrays in a fixed (x, y, z) position and (x, y, z, w)
@@ -193,6 +202,22 @@ struct JCPhysicsBodyDesc {
     // Verbatim inertia override (see the contract above).
     bool provided_inertia = false;
     std::array<float, 3> inertia_diagonal{};
+
+    // --- Step 4 additive fields (defaults preserve the earlier behaviour) ---
+
+    // Water proxy (docs/next-steps.md step 4; docs/implementation-plan.md
+    // section 7.2, M75: "Water proxy filtering differs between the main
+    // collision world and the Jolt copy"): the body exists in the logical
+    // world — it gets a handle, its transform stays queryable and the
+    // broadphase still tracks it — but it is placed on a dedicated Jolt
+    // object layer that the world's pair filter excludes from every
+    // collision pair, so no body ever rests on it (a hull must not rest on
+    // a solid sea plane). The flag changes nothing else: mass, surface and
+    // motion fields still apply, and a non-water body collides exactly as
+    // before. Buoyancy itself (reference sections 7.5/7.15/7.16) is a
+    // later increment; this flag only removes the body from Jolt
+    // collision. Default false preserves the stage 1/2 behaviour.
+    bool water_proxy = false;
 };
 
 // One body transform snapshot. `position` is the world-space center of mass
@@ -214,8 +239,10 @@ public:
     // initialization (default allocator, Factory instance, type/
     // collision-dispatch registration), then a single-threaded job system,
     // fixed body/pair/contact caps, all-object/all-collision broadphase
-    // mapping (collision filters are deferred, reference section 7.6) and
-    // gravity kJCPhysicsWorldDefaultGravity. Infallible.
+    // mapping (collision filters are deferred, reference section 7.6 —
+    // except the step 4 water-proxy object layer, which the pair filter
+    // excludes from every collision pair) and gravity
+    // kJCPhysicsWorldDefaultGravity. Infallible.
     JCPhysicsWorld();
     ~JCPhysicsWorld();
 

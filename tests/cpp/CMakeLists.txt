@@ -110,11 +110,22 @@ catch_discover_tests(jc_physics_tests)
 # 7.9/9.3, docs/decoding-reference.md section 7.9). Synthetic scenes only: a
 # static ground box, a dynamic box and a dynamic sphere under the documented
 # fixed gravity (-22 m/s^2) and fixed dt (1/120 s); no corpus, no Godot.
+# Step 4 (docs/next-steps.md) adds two files to this target:
+# test_stable_order.cpp (the pure ordinal policy of decoding-reference
+# section 7.9 plus a world-level permutation gate) and test_water_proxy.cpp
+# (the water-proxy body: logical-world membership, Jolt collision
+# exclusion, bit-exact against a water-free world).
 add_executable(jc_physics_world_tests
     test_physics_world.cpp
+    test_stable_order.cpp
+    test_water_proxy.cpp
 )
 jc_enable_warnings(jc_physics_world_tests)
-target_link_libraries(jc_physics_world_tests PRIVATE jc_physics_world Catch2::Catch2WithMain)
+target_link_libraries(jc_physics_world_tests PRIVATE
+    jc_physics_world
+    jc_stable_order
+    Catch2::Catch2WithMain
+)
 
 catch_discover_tests(jc_physics_world_tests)
 

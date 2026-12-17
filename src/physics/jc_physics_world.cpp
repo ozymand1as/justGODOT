@@ -71,6 +71,30 @@ public:
 #endif
 };
 
+// Water-proxy object layers (docs/next-steps.md step 4;
+// docs/implementation-plan.md section 7.2, M75: water-proxy filtering
+// differs between the main collision world and the Jolt copy). Water-proxy
+// bodies live on kJcWaterObjectLayer; JcWaterAwarePairFilter excludes that
+// layer from every collision pair, so the body exists in the logical world
+// (the broadphase still tracks it and its transform stays queryable) but no
+// body ever rests on it — BroadPhase::FindCollidingPairs consults the pair
+// filter before any narrow-phase contact, so the exclusion happens with no
+// solver cost. Non-water bodies stay on kJcDefaultObjectLayer, so every
+// pre-existing pair keeps colliding exactly as before.
+constexpr JPH::ObjectLayer kJcDefaultObjectLayer = 0;
+constexpr JPH::ObjectLayer kJcWaterObjectLayer = 1;
+
+class JcWaterAwarePairFilter final : public JPH::ObjectLayerPairFilter {
+public:
+    // Returns false for any pair touching the water layer (step 4 water
+    // proxy: hulls must not rest on a solid sea plane); every other pair
+    // collides (the general layer/group filter of reference section 7.6
+    // stays deferred).
+    bool ShouldCollide(JPH::ObjectLayer layer1, JPH::ObjectLayer layer2) const override {
+        return layer1 != kJcWaterObjectLayer && layer2 != kJcWaterObjectLayer;
+    }
+};
+
 JPH::Vec3 to_jolt_vec(const std::array<float, 3> &v) {
     return JPH::Vec3(v[0], v[1], v[2]);
 }
@@ -286,7 +310,7 @@ struct JCPhysicsWorld::Impl {
     // destroyed in reverse declaration order (physics first).
     JcAllBroadPhaseLayerInterface broadphase_layers;
     JPH::ObjectVsBroadPhaseLayerFilter object_vs_broadphase; // default: collide all
-    JPH::ObjectLayerPairFilter object_pair_filter;           // default: collide all
+    JcWaterAwarePairFilter object_pair_filter;               // step 4: excludes water-proxy pairs
     JPH::JobSystemSingleThreaded jobs;
     JPH::TempAllocatorImpl temp_allocator;
     JPH::PhysicsSystem physics;
@@ -507,7 +531,10 @@ JCResult<std::uint32_t> JCPhysicsWorld::add_body(const JCPhysicsBodyDesc &desc) 
     settings.mRotation = to_jolt_quat(rotation.value());
     settings.mMotionType = desc.motion == JCPhysicsMotionKind::dynamic ? JPH::EMotionType::Dynamic
                                                                        : JPH::EMotionType::Static;
-    settings.mObjectLayer = 0;
+    // Step 4 water proxy: water-proxy bodies get their own object layer and
+    // the pair filter above excludes them from every collision pair; every
+    // other body stays on the default layer (stage 1/2 behaviour).
+    settings.mObjectLayer = desc.water_proxy ? kJcWaterObjectLayer : kJcDefaultObjectLayer;
     // The stable-ordering patch field: stamped ordinals drive contact sort
     // keys, pair orientation and CCD tie-breaks instead of BodyIDs
     // (reference section 7.9). 0 keeps the upstream legacy ordering.

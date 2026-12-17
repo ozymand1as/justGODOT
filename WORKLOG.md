@@ -1287,3 +1287,37 @@ Legend for provenance of decisions:
   AudioStreamPlayer/bus layer, actual playback, AI, enable_actor realization.
 - Next: step 4 (physics simulation integration) — the last foundational seam; then steps
   8-14.
+
+### Next-steps step 4 (increment) — physics stable ordering + water proxy (complete, verified)
+- Subagent added `src/physics/stable_order.*` (new static lib jc_stable_order; pure
+  ordinal policy, no Jolt/Godot/clock) + extended `jc_physics_world` (water_proxy flag +
+  JcWaterAwarePairFilter) + 14 Catch2 cases (9 stable-order + 5 water-proxy). Existing
+  test_physics_world.cpp untouched; prior behaviour bit-identical.
+- **Stable ordering (§7.9):** JCPhysicsBodyClass (terrain/static_/player/agent/vehicle/
+  prop/ragdoll_part/vehicle_constraint/hinge/ragdoll_joint); decoded bases as constants
+  (terrain 0x100000, statics 0x110000+i, player 0x120000, agents 0x130000+i, vehicle
+  0x140000, props 0x150000+i, ragdoll parts 0x200000+logical*64+part, vehicle constraint
+  0x300000, hinges 0x310000+i, ragdoll joints 0x400000+logical*64+joint);
+  jc_stable_ordinal pure -> permutation-stable by construction; jc_stable_effective_
+  ordinal; jc_stable_pair_less (pair orientation by effective ordinal + BodyID tie-break,
+  total); JCStableOrdinalAllocator (append; seed(cls, highest_restored) -> post-restore
+  creation appends logical slots without renumbering).
+- **Water proxy:** water_proxy=true -> Jolt object layer 1; JcWaterAwarePairFilter drops
+  any pair touching layer 1 at broadphase (logical world keeps handle/transform/broadphase
+  tracking, zero contacts). Gate: water-proxy world steps a hull BIT-IDENTICAL (raw
+  memcmp) to a water-free world over 240 ticks; control scene proves unflagged planes
+  still support.
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 592/592 (existing physics
+  bit-exact/determinism tests pass UNCHANGED); hygiene 0/0 (178 files); clang-format clean.
+- Caveats: world-level permutation gate uses a 7-body synthetic scene (inter-ragdoll
+  contacts uncovered — ragdolls deferred); decoded §7.9 ranges can overlap at large
+  ragdoll logical indices (totality via body-id tie-break); water proxy excludes from ALL
+  collision pairs (query-only buoyancy casts still hit it — intended).
+- Deferred: terrain collision heightfield (fidelity decision needed — reference §5.1
+  "runtime collision/cache is byte" vs M72 kDrawnU16/kGuestByte unwired; §7.7 Jolt offset
+  needs scene_origin; MOPP flatten), ragdolls (11-part/10-joint + native masses +
+  GroupFilterTable + warm state), PFX hkBvShape child @0x08 vs bounding @0x04, COM offset
+  rules, dynamic storage mesh -> convex hull / static -> MeshShape, capture/mutate/restore
+  + cross-process verification (needs step-11 save system).
+- Next: step 8 (land vehicles) per plan order; step 11 (saves) to unblock step-4 restore
+  verification + the checkpoint sink.
