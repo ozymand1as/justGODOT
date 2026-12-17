@@ -165,11 +165,21 @@ jc_enable_warnings(jc_skinning)
 # the spawn sink: it composes jc_mission effect types with the jc_runtime
 # AudioDirector, so jc_runtime already links everything it needs) and the
 # spawn sink stays separate (a different collaborator set).
+# The save system (docs/next-steps.md step 11, SAVES + CHECKPOINTS M12;
+# src/runtime/save_system.cpp) is the deterministic, engine-independent
+# capture/serialize/validate/restore seam for the versioned native save/
+# checkpoint format: a small little-endian header + bounded record sections +
+# payload hash, validation-first rejects (named reasons, never partial
+# apply), appended + independently versioned checkpoint schemas and a
+# DEFAULT-OFF restore gate. It lives here (same placement rationale as the
+# spawn sink: a runtime service seam) and needs nothing beyond jc_core
+# (JCResult/JCError), which jc_runtime already links.
 add_library(jc_runtime STATIC
     src/runtime/entity_registry.cpp
     src/runtime/actor_factory.cpp
     src/runtime/spawn_realizer.cpp
     src/runtime/spawn_sink.cpp
+    src/runtime/save_system.cpp
     src/runtime/audio_director.cpp
     src/runtime/chunk_streamer.cpp
     src/runtime/hud_layout.cpp

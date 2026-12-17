@@ -1321,3 +1321,39 @@ Legend for provenance of decisions:
   + cross-process verification (needs step-11 save system).
 - Next: step 8 (land vehicles) per plan order; step 11 (saves) to unblock step-4 restore
   verification + the checkpoint sink.
+
+### Next-steps step 11 — saves + checkpoints (complete, verified)
+- Subagent added `src/runtime/save_system.*` (in jc_runtime; jc_core only) + 9 Catch2
+  cases (537 assertions).
+- **Format:** 32-byte LE header (magic "JCSV", format_version=1, header_size, backend_id,
+  record_count, payload_size, payload_hash FNV-1a, reserved) + bounded record sections
+  (kind u16, schema u16, stable_id u32, payload_size u16, payload). Hard bounds: 4096
+  records, 1 MiB payload.
+- **API:** jc_serialize_state_records (validate-first, deterministic bit-exact LE, floats
+  by IEEE-754 bits); jc_deserialize_state_records (full validation on raw bytes BEFORE any
+  record object exists; named-reason JCError, offset = failing byte); jc_state_set_hash;
+  jc_apply_state_restore (deserialize + gate + atomic replace; any failure leaves target
+  untouched); JCStateRestoreGate {restore_enabled=false DEFAULT-OFF, expected_backend,
+  required_mission_id}; refusals named (restore_not_requested/backend_mismatch/
+  mission_mismatch).
+- **Validation reasons:** bad_magic, unknown_format_version, bad_header_size,
+  unknown_backend, reserved_nonzero, truncated_data, excessive_count, excessive_payload,
+  hash_mismatch, unknown_record_kind, unknown_schema_version, bad_record_size,
+  duplicate_identity, non_finite_value, trailing_bytes, kind_payload_mismatch.
+- **Records:** mission_cursor, player_state (health/armour/ammo/weapon), spawn_mask,
+  agent_entry, vehicle_entry (stable index), rng_state, checkpoint_immediate,
+  checkpoint_delayed (distinct kinds).
+- **Checkpoint schema versioning:** per-kind schema_version independent of format version;
+  checkpoint kinds v1 (id only, 4 B) -> v2 (id + mission_tick, 8 B); older schema still
+  reads (test hand-builds a conforming v1 file); appending v2 did not bump other kinds.
+- **Native v1 byte-identity: NOT achievable — fidelity target.** JC26SAVE is named in
+  decoding-reference §8.3 but its layout is decoded nowhere in the repo; JCSaves.sav is
+  explicitly a different format (not reinterpreted). Test pins the versioned round-trip +
+  header constants + documents the target; no v1 layout fabricated.
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 601/601; hygiene 0/0 (181
+  files); clang-format clean.
+- Deferred: real game-state capture/restore wiring (synthetic records only), cross-process
+  export/import (opt-in, exclusive-create), JCSaves.sav reinterpretation (never), the
+  checkpoint service consuming step-2 recorded requests, multi-schema migration.
+- Next: step 13 (broader mission support); steps 8/9/10 (vehicles/water/FMV) are complex/
+  partly blocked; step-4 terrain collision needs a fidelity decision.

@@ -247,6 +247,24 @@ add_executable(jc_spawn_sink_tests
 jc_enable_warnings(jc_spawn_sink_tests)
 target_link_libraries(jc_spawn_sink_tests PRIVATE jc_runtime Catch2::Catch2WithMain)
 catch_discover_tests(jc_spawn_sink_tests)
+# Save system tests (docs/next-steps.md step 11, SAVES + CHECKPOINTS M12):
+# the versioned native save/checkpoint format + capture/serialize/validate/
+# restore seam (src/runtime/save_system.hpp). Synthetic record sets only —
+# no corpus, no Godot, no wall clock, no randomness, no original assets, no
+# JCSaves.sav reinterpretation. Covers format round-trip, payload-hash
+# determinism, validation-first rejection with named reasons (unknown
+# version, truncation, excessive count/size, hash mismatch, unknown
+# kind/schema, duplicate identity, non-finite value, trailing bytes),
+# appended + independently versioned checkpoint schemas (older checkpoint
+# schemas still read), the native v1 byte-identity fidelity target, capture
+# -> mutate -> restore == uninterrupted, and the DEFAULT-OFF restore gate
+# (refusals leave the target untouched).
+add_executable(jc_save_system_tests
+    test_save_system.cpp
+)
+jc_enable_warnings(jc_save_system_tests)
+target_link_libraries(jc_save_system_tests PRIVATE jc_runtime Catch2::Catch2WithMain)
+catch_discover_tests(jc_save_system_tests)
 
 # AudioDirector tests (docs/next-steps.md step 6, M7; docs/implementation-plan.md
 # section 8.1 audio architecture; docs/decoding-reference.md sections 8.2/9):
