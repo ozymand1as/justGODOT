@@ -110,14 +110,18 @@ jc_enable_warnings(jc_physics)
 
 # Thin GDExtension wrapper compiled against the pinned godot-cpp bindings.
 # The mesh bridge (src/extension/mesh_bridge.cpp) turns parsed RBMDL into
-# ArrayMesh resources and the terrain bridge (src/extension/terrain_bridge.cpp)
+# ArrayMesh resources, the terrain bridge (src/extension/terrain_bridge.cpp)
 # turns a decoded GlobalHeights heightfield into the shared drawn/collision
-# terrain patch mesh; jc_assets supplies jc_parse_rbm and the terrain
-# heightfield reader and pulls jc_core in through its own PUBLIC dependency.
+# terrain patch mesh and the world assembler
+# (src/extension/world_assembler.cpp) assembles the beach-frame scene graph
+# from `.blo`/`.lod`/`.rbm` byte spans; jc_assets supplies jc_parse_rbm and
+# the terrain heightfield reader and pulls jc_core in through its own PUBLIC
+# dependency.
 add_library(just_godot SHARED
     src/extension/jc_extension.cpp
     src/extension/mesh_bridge.cpp
     src/extension/terrain_bridge.cpp
+    src/extension/world_assembler.cpp
     src/extension/register_types.cpp
 )
 jc_enable_warnings(just_godot)

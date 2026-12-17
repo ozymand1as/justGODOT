@@ -1,0 +1,696 @@
+#include "extension/world_assembler.hpp"
+
+#include "core/provenance.hpp"
+#include "extension/mesh_bridge.hpp"
+#include "extension/terrain_bridge.hpp"
+
+#include <godot_cpp/classes/camera3d.hpp>
+#include <godot_cpp/classes/mesh.hpp>
+#include <godot_cpp/classes/mesh_instance3d.hpp>
+#include <godot_cpp/classes/node3d.hpp>
+#include <godot_cpp/core/math.hpp>
+#include <godot_cpp/core/memory.hpp>
+#include <godot_cpp/variant/string.hpp>
+#include <godot_cpp/variant/transform3d.hpp>
+#include <godot_cpp/variant/vector3.hpp>
+
+#include <cstring>
+#include <utility>
+
+// ---------------------------------------------------------------------------
+// Pure planning seam (no Godot types): see world_assembler.hpp for the
+// contract. The seam parses `.lod`/`.rbm` entries through the supplied
+// lookups, decides every record's disposition and hashes the plan
+// deterministically; it creates no Godot resources.
+// ---------------------------------------------------------------------------
+
+namespace just_godot {
+
+namespace {
+
+// FNV-1a (64-bit) over the canonical plan bytes: no pointers, no map
+// iteration and no run-dependent state enter the hash, so identical inputs
+// always produce identical hashes.
+class JcSceneHasher {
+public:
+    void u8(std::uint8_t value) noexcept {
+        hash_ ^= value;
+        hash_ *= kPrime;
+    }
+
+    void u16(std::uint16_t value) noexcept {
+        for (int shift = 0; shift < 16; shift += 8) {
+            u8(static_cast<std::uint8_t>(value >> shift));
+        }
+    }
+
+    void u32(std::uint32_t value) noexcept {
+        for (int shift = 0; shift < 32; shift += 8) {
+            u8(static_cast<std::uint8_t>(value >> shift));
+        }
+    }
+
+    void u64(std::uint64_t value) noexcept {
+        for (int shift = 0; shift < 64; shift += 8) {
+            u8(static_cast<std::uint8_t>(value >> shift));
+        }
+    }
+
+    // Raw little-endian bits: float comparisons in the plan are exact-equality
+    // comparisons, so hashing the stored bits is the faithful canonical form.
+    void f32(float value) noexcept {
+        std::uint32_t bits = 0;
+        std::memcpy(&bits, &value, sizeof(bits));
+        u32(bits);
+    }
+
+    void f64(double value) noexcept {
+        std::uint64_t bits = 0;
+        std::memcpy(&bits, &value, sizeof(bits));
+        u64(bits);
+    }
+
+    // Length-prefixed text: the prefix keeps adjacent fields unambiguous.
+    void text(std::string_view value) noexcept {
+        u64(value.size());
+        for (const char character : value) {
+            u8(static_cast<std::uint8_t>(character));
+        }
+    }
+
+    std::uint64_t value() const noexcept { return hash_; }
+
+private:
+    static constexpr std::uint64_t kOffsetBasis = 0xcbf29ce484222325ULL;
+    static constexpr std::uint64_t kPrime = 0x100000001b3ULL;
+    std::uint64_t hash_ = kOffsetBasis;
+};
+
+std::uint64_t jc_hash_world_scene(const JcWorldScenePlan &plan) noexcept {
+    JcSceneHasher hasher;
+    for (const char character : JcWorldScenePlan::kHashVersion) {
+        hasher.u8(static_cast<std::uint8_t>(character));
+    }
+    hasher.u64(plan.placed_count);
+    hasher.u64(plan.skipped_count);
+    hasher.u64(plan.nested_reported_count);
+    hasher.u64(plan.unclassified_count);
+    for (const JcWorldPlacement &placement : plan.placements) {
+        hasher.u64(placement.record_index);
+        hasher.u8(static_cast<std::uint8_t>(placement.kind));
+        hasher.u32(placement.instance_id);
+        hasher.u16(placement.flags);
+        hasher.u64(placement.marker_offset);
+        for (const float value : placement.transform.basis_columns) {
+            hasher.f32(value);
+        }
+        for (const float value : placement.transform.translation) {
+            hasher.f32(value);
+        }
+        hasher.f64(placement.transform.determinant);
+        hasher.u8(placement.placed ? 1 : 0);
+        hasher.text(placement.disposition);
+        hasher.text(placement.reason);
+        hasher.text(placement.lod_reference);
+        hasher.text(placement.rbm_reference);
+        hasher.u64(placement.lod_level_index);
+        hasher.u32(placement.surface_count);
+        hasher.u64(placement.additional_references.size());
+        for (const std::string &reference : placement.additional_references) {
+            hasher.text(reference);
+        }
+    }
+    return hasher.value();
+}
+
+// Cap on one skipped record's reason trail: a long trail is never worth an
+// unbounded string, and 32 entries already identify the failure.
+constexpr std::size_t kMaxReasonTrail = 32;
+
+void add_trail(std::vector<std::string> &trail, std::size_t &dropped, std::string entry) {
+    if (trail.size() < kMaxReasonTrail) {
+        trail.push_back(std::move(entry));
+    } else {
+        ++dropped;
+    }
+}
+
+std::string join_trail(const std::vector<std::string> &trail, std::size_t dropped) {
+    std::string joined;
+    for (std::size_t i = 0; i < trail.size(); ++i) {
+        if (i > 0) {
+            joined += "; ";
+        }
+        joined += trail[i];
+    }
+    if (dropped > 0) {
+        if (!joined.empty()) {
+            joined += "; ";
+        }
+        joined += "+";
+        joined += std::to_string(dropped);
+        joined += " more";
+    }
+    return joined;
+}
+
+} // namespace
+
+JcWorldTransform jc_blo_transform_to_godot(const BloTransform &transform) noexcept {
+    JcWorldTransform result;
+    const std::array<float, 9> &basis = transform.basis;
+    // The stored basis is row-major (basis[row * 3 + col], world = basis *
+    // local + translation). Column c of that matrix is the image of local
+    // axis c, and the Godot basis columns are exactly those axis images, so
+    // the Godot basis reproduces basis * local without any further flip.
+    result.basis_columns = {basis[0], basis[3], basis[6],  // column 0: image of local X
+                            basis[1], basis[4], basis[7],  // column 1: image of local Y
+                            basis[2], basis[5], basis[8]}; // column 2: image of local Z
+    result.translation = transform.translation;
+    // Standard determinant of the stored 3x3; a negative value reverses
+    // apparent winding and is preserved, never corrected (docs 2.4/2.5).
+    const double a = basis[0];
+    const double b = basis[1];
+    const double c = basis[2];
+    const double d = basis[3];
+    const double e = basis[4];
+    const double f = basis[5];
+    const double g = basis[6];
+    const double h = basis[7];
+    const double i = basis[8];
+    result.determinant = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+    return result;
+}
+
+JcFrameCameraParams jc_frame_camera_params() noexcept {
+    // docs/decoding-reference.md section 5.11, frame 4230 visible pass
+    // 0x20995740: effective per-draw shader constants (D3DTS_VIEW is not
+    // necessarily the visible camera). Values are copied exactly; the native
+    // Vulkan projection uses right-handed [0,1] clip depth and a Y flip.
+    JcFrameCameraParams params;
+    params.frame = 4230;
+    params.eye = {14803.628, 123.680, -13790.794};
+    params.target = {14607.6937, -103.3252, -13799.6454};
+    params.forward = {-0.6531, -0.7567, -0.0295};
+    params.fov_degrees = 65.0;
+    params.pitch_degrees = -49.17;
+    params.roll_degrees = -0.71;
+    params.clip_depth = "vulkan_right_handed_0_1";
+    params.y_flip = true;
+    return params;
+}
+
+JcWorldScenePlan jc_plan_world_scene(const BloFile &file, const JcWorldAssetLookup &lookup) {
+    JcWorldScenePlan plan;
+    plan.unclassified_count = file.unclassified_count;
+    plan.placements.reserve(file.records.size());
+    for (std::size_t index = 0; index < file.records.size(); ++index) {
+        const BloRecord &record = file.records[index];
+        JcWorldPlacement placement;
+        placement.record_index = index;
+        placement.kind = record.kind;
+        placement.instance_id = record.instance_id;
+        placement.flags = record.flags;
+        placement.marker_offset = record.marker_offset;
+        placement.transform = jc_blo_transform_to_godot(record.transform);
+
+        if (record.kind == BloRecordKind::Nested) {
+            // Reported with its own transform; composition with the parent is
+            // undecoded and never applied (docs section 2.5).
+            placement.disposition = "nested_reported";
+            placement.reason =
+                "nested record: composition not decoded (docs 2.5); reported, not composed";
+            plan.nested_reported_count += 1;
+            plan.placements.push_back(std::move(placement));
+            continue;
+        }
+        if (record.kind == BloRecordKind::Unclassified) {
+            placement.disposition = "skipped";
+            placement.reason = "unclassified marker: excluded by default (docs 2.5)";
+            plan.skipped_count += 1;
+            plan.placements.push_back(std::move(placement));
+            continue;
+        }
+
+        if (record.lod_references.empty()) {
+            placement.disposition = "skipped";
+            placement.reason = "no .lod reference";
+            plan.skipped_count += 1;
+            plan.placements.push_back(std::move(placement));
+            continue;
+        }
+
+        // First placeable level wins: the first listed level whose basename
+        // resolves, parses and builds at least one mesh surface. Every
+        // rejection is recorded in a deterministic reason trail.
+        std::vector<std::string> trail;
+        std::size_t dropped = 0;
+        bool placed = false;
+        for (const std::string &lod_reference : record.lod_references) {
+            const std::string lod_basename(jc_lod_basename(lod_reference));
+            const std::optional<std::span<const std::uint8_t>> lod_bytes =
+                lookup.lod ? lookup.lod(lod_basename) : std::nullopt;
+            if (!lod_bytes.has_value()) {
+                add_trail(trail, dropped, "lod '" + lod_reference + "' not found");
+                continue;
+            }
+            const auto lod_parsed = jc_parse_lod(*lod_bytes, lod_basename);
+            if (!lod_parsed.has_value()) {
+                add_trail(trail, dropped,
+                          "lod '" + lod_reference + "' unparseable: " + lod_parsed.error().reason);
+                continue;
+            }
+            const LodFile &lod = lod_parsed.value();
+            if (lod.levels.empty()) {
+                add_trail(trail, dropped, "lod '" + lod_reference + "' lists no levels");
+                continue;
+            }
+            for (std::size_t level = 0; level < lod.levels.size(); ++level) {
+                const LodLevel &entry = lod.levels[level];
+                if (entry.placeholder) {
+                    add_trail(trail, dropped,
+                              "lod '" + lod_reference + "' level " + std::to_string(level) +
+                                  " is a placeholder");
+                    continue;
+                }
+                const std::string rbm_basename(jc_lod_basename(entry.reference));
+                const std::optional<std::span<const std::uint8_t>> rbm_bytes =
+                    lookup.rbm ? lookup.rbm(rbm_basename) : std::nullopt;
+                if (!rbm_bytes.has_value()) {
+                    add_trail(trail, dropped,
+                              "level " + std::to_string(level) + " rbm '" + entry.reference +
+                                  "' not found");
+                    continue;
+                }
+                const auto rbm_parsed = jc_parse_rbm(*rbm_bytes, rbm_basename);
+                if (!rbm_parsed.has_value()) {
+                    add_trail(trail, dropped,
+                              "level " + std::to_string(level) + " rbm '" + entry.reference +
+                                  "' unparseable: " + rbm_parsed.error().reason);
+                    continue;
+                }
+                const RbmMeshPlan mesh_plan = jc_rbm_plan_mesh(rbm_parsed.value());
+                if (mesh_plan.built_count == 0) {
+                    add_trail(trail, dropped,
+                              "level " + std::to_string(level) + " rbm '" + entry.reference +
+                                  "' builds no surfaces");
+                    continue;
+                }
+                placement.placed = true;
+                placement.lod_reference = lod_reference;
+                placement.rbm_reference = entry.reference;
+                placement.lod_level_index = level;
+                placement.surface_count = mesh_plan.built_count;
+                placement.disposition = "placed";
+                placed = true;
+                break;
+            }
+            if (placed) {
+                break;
+            }
+        }
+        if (placed) {
+            // The record's other `.lod` references (e.g. a destroyed-state
+            // lod) are reported, not placed, by this increment.
+            for (const std::string &reference : record.lod_references) {
+                if (reference != placement.lod_reference) {
+                    placement.additional_references.push_back(reference);
+                }
+            }
+            plan.placed_count += 1;
+        } else {
+            placement.disposition = "skipped";
+            placement.reason = "no placeable .lod level: " + join_trail(trail, dropped);
+            plan.skipped_count += 1;
+        }
+        plan.placements.push_back(std::move(placement));
+    }
+    plan.scene_hash = jc_hash_world_scene(plan);
+    return plan;
+}
+
+} // namespace just_godot
+
+// ---------------------------------------------------------------------------
+// Godot-facing assembler: consumes the plan, creates the scene nodes and
+// returns the scene plus a report. MAIN THREAD ONLY (plan sections 4.3/13.2).
+// ---------------------------------------------------------------------------
+
+namespace godot {
+
+using just_godot::jc_blo_record_kind_name;
+using just_godot::jc_error_code_name;
+using just_godot::jc_frame_camera_params;
+using just_godot::jc_lod_basename;
+using just_godot::jc_parse_blo;
+using just_godot::jc_plan_world_scene;
+using just_godot::jc_provenance_name;
+using just_godot::JcWorldAssetLookup;
+using just_godot::JcWorldPlacement;
+using just_godot::JcWorldScenePlan;
+using just_godot::JcWorldTransform;
+
+namespace {
+
+String string_from_view(std::string_view view) {
+    return String(std::string(view).c_str());
+}
+
+std::span<const std::uint8_t> span_from_packed(const PackedByteArray &bytes) {
+    return bytes.size() > 0
+               ? std::span<const std::uint8_t>(bytes.ptr(), static_cast<std::size_t>(bytes.size()))
+               : std::span<const std::uint8_t>{};
+}
+
+// Exact-basename lookup over a Dictionary of String basename ->
+// PackedByteArray. The returned span points into the Dictionary-owned bytes
+// and stays valid while the Dictionary lives.
+std::optional<std::span<const std::uint8_t>> find_asset_span(const Dictionary &assets,
+                                                             std::string_view basename) {
+    const String key(std::string(basename).c_str());
+    if (!assets.has(key)) {
+        return std::nullopt;
+    }
+    const PackedByteArray bytes = assets[key];
+    if (bytes.size() <= 0) {
+        return std::nullopt;
+    }
+    return std::span<const std::uint8_t>(bytes.ptr(), static_cast<std::size_t>(bytes.size()));
+}
+
+std::optional<PackedByteArray> find_asset(const Dictionary &assets, std::string_view basename) {
+    const String key(std::string(basename).c_str());
+    if (!assets.has(key)) {
+        return std::nullopt;
+    }
+    return PackedByteArray(assets[key]);
+}
+
+Dictionary make_error_dictionary(const just_godot::JCError &error) {
+    Dictionary error_info;
+    error_info["code"] = string_from_view(jc_error_code_name(error.code));
+    error_info["source"] = String(error.source.c_str());
+    error_info["offset"] = static_cast<int64_t>(error.offset);
+    error_info["reason"] = String(error.reason.c_str());
+    error_info["formatted"] = String(error.format().c_str());
+    return error_info;
+}
+
+Dictionary make_placement_dictionary(const JcWorldPlacement &placement) {
+    Dictionary entry;
+    entry["record_index"] = static_cast<int64_t>(placement.record_index);
+    entry["kind"] = string_from_view(jc_blo_record_kind_name(placement.kind));
+    entry["instance_id"] = static_cast<int64_t>(placement.instance_id);
+    entry["flags"] = static_cast<int64_t>(placement.flags);
+    entry["marker_offset"] = static_cast<int64_t>(placement.marker_offset);
+    entry["placed"] = placement.placed;
+    entry["disposition"] = String(placement.disposition.c_str());
+    entry["reason"] = String(placement.reason.c_str());
+    entry["lod_reference"] = String(placement.lod_reference.c_str());
+    entry["rbm_reference"] = String(placement.rbm_reference.c_str());
+    entry["lod_level_index"] = static_cast<int64_t>(placement.lod_level_index);
+    entry["surface_count"] = static_cast<int64_t>(placement.surface_count);
+    Array additional;
+    for (const std::string &reference : placement.additional_references) {
+        additional.push_back(String(reference.c_str()));
+    }
+    entry["additional_references"] = additional;
+    Array columns;
+    for (const float value : placement.transform.basis_columns) {
+        columns.push_back(value);
+    }
+    entry["basis_columns"] = columns;
+    Array translation;
+    for (const float value : placement.transform.translation) {
+        translation.push_back(value);
+    }
+    entry["translation"] = translation;
+    entry["determinant"] = placement.transform.determinant;
+    return entry;
+}
+
+Dictionary make_plan_dictionary(const JcWorldScenePlan &plan) {
+    Dictionary dictionary;
+    Array placements;
+    for (const JcWorldPlacement &placement : plan.placements) {
+        placements.push_back(make_placement_dictionary(placement));
+    }
+    dictionary["placements"] = placements;
+    dictionary["placed_count"] = static_cast<int64_t>(plan.placed_count);
+    dictionary["skipped_count"] = static_cast<int64_t>(plan.skipped_count);
+    dictionary["nested_reported_count"] = static_cast<int64_t>(plan.nested_reported_count);
+    dictionary["unclassified_count"] = static_cast<int64_t>(plan.unclassified_count);
+    dictionary["scene_hash"] = static_cast<int64_t>(plan.scene_hash);
+    return dictionary;
+}
+
+// Builds one placed record's MeshInstance3D: the mesh comes from
+// JCMeshBridge (basic "native" placeholder materials, no textures invented)
+// and the transform is the plan's column-major basis plus translation.
+// Returns null when the asset is unexpectedly missing (the plan only places
+// references that resolved, so this is a defensive guard, not a path). The
+// node is unparented: the caller adds it to the scene (tree ownership).
+MeshInstance3D *make_instance_node(const JcWorldPlacement &placement,
+                                   const Dictionary &rbm_assets) {
+    const std::optional<PackedByteArray> rbm =
+        find_asset(rbm_assets, jc_lod_basename(placement.rbm_reference));
+    if (!rbm.has_value()) {
+        return nullptr;
+    }
+    const Dictionary built = JCMeshBridge::build_from_rbm_bytes(*rbm, false);
+    Ref<Mesh> mesh = built["mesh"];
+    if (!mesh.is_valid()) {
+        return nullptr;
+    }
+    const JcWorldTransform &transform = placement.transform;
+    MeshInstance3D *instance = memnew(MeshInstance3D);
+    instance->set_name(String("WorldInstance_") + String::num_int64(placement.instance_id));
+    instance->set_mesh(mesh);
+    const Basis basis(
+        Vector3(transform.basis_columns[0], transform.basis_columns[3], transform.basis_columns[6]),
+        Vector3(transform.basis_columns[1], transform.basis_columns[4], transform.basis_columns[7]),
+        Vector3(transform.basis_columns[2], transform.basis_columns[5],
+                transform.basis_columns[8]));
+    instance->set_transform(
+        Transform3D(basis, Vector3(transform.translation[0], transform.translation[1],
+                                   transform.translation[2])));
+    instance->set_meta(StringName("record_index"), static_cast<int64_t>(placement.record_index));
+    instance->set_meta(StringName("instance_id"), static_cast<int64_t>(placement.instance_id));
+    instance->set_meta(StringName("marker_offset"), static_cast<int64_t>(placement.marker_offset));
+    instance->set_meta(StringName("lod_reference"), String(placement.lod_reference.c_str()));
+    instance->set_meta(StringName("rbm_reference"), String(placement.rbm_reference.c_str()));
+    instance->set_meta(StringName("determinant"), placement.transform.determinant);
+    instance->set_meta(StringName("surface_count"), static_cast<int64_t>(placement.surface_count));
+    instance->set_meta(StringName("disposition"), String("placed"));
+    instance->set_meta(StringName("material_provenance"), String("native"));
+    return instance;
+}
+
+// Builds the frame-4230 camera node (docs/decoding-reference.md section
+// 5.11). The camera looks along local -Z, so the basis Z column is
+// -forward; the up hint is world +Y; the documented roll is applied as a
+// right-handed rotation about the normalized forward direction, which
+// preserves the view direction and rotates X/Y about it. The node carries
+// the exact documented parameters as metadata; the float32 node properties
+// cannot represent them exactly. The node is unparented: the caller adds it
+// to the scene (tree ownership).
+Camera3D *make_frame_camera_node() {
+    const just_godot::JcFrameCameraParams params = jc_frame_camera_params();
+    Camera3D *camera = memnew(Camera3D);
+    camera->set_name(String("Frame4230Camera"));
+    const Vector3 eye(params.eye[0], params.eye[1], params.eye[2]);
+    const Vector3 forward(params.forward[0], params.forward[1], params.forward[2]);
+    const Vector3 direction = forward.normalized();
+    const Vector3 z_axis = -direction;
+    const Vector3 up(0.0, 1.0, 0.0);
+    Vector3 x_axis = up.cross(z_axis);
+    if (x_axis.length_squared() < 1e-12) {
+        // Degenerate up hint (view straight up/down): fall back to world +X.
+        x_axis = Vector3(1.0, 0.0, 0.0);
+    } else {
+        x_axis = x_axis.normalized();
+    }
+    const Vector3 y_axis = z_axis.cross(x_axis);
+    const Basis look_at(x_axis, y_axis, z_axis);
+    const Basis roll(direction, Math::deg_to_rad(params.roll_degrees));
+    camera->set_transform(Transform3D(roll * look_at, eye));
+    camera->set_fov(static_cast<float>(params.fov_degrees));
+    camera->set_meta(StringName("frame"), static_cast<int64_t>(params.frame));
+    camera->set_meta(StringName("fov_degrees"), params.fov_degrees);
+    camera->set_meta(StringName("pitch_degrees"), params.pitch_degrees);
+    camera->set_meta(StringName("roll_degrees"), params.roll_degrees);
+    camera->set_meta(StringName("clip_depth"), string_from_view(params.clip_depth));
+    camera->set_meta(StringName("y_flip"), params.y_flip);
+    camera->set_meta(StringName("provenance"), String("decoded"));
+    return camera;
+}
+
+Dictionary make_camera_report(Camera3D *camera) {
+    const just_godot::JcFrameCameraParams params = jc_frame_camera_params();
+    Dictionary report;
+    report["frame"] = static_cast<int64_t>(params.frame);
+    Array eye;
+    for (const double value : params.eye) {
+        eye.push_back(value);
+    }
+    report["eye"] = eye;
+    Array target;
+    for (const double value : params.target) {
+        target.push_back(value);
+    }
+    report["target"] = target;
+    Array forward;
+    for (const double value : params.forward) {
+        forward.push_back(value);
+    }
+    report["forward"] = forward;
+    report["fov_degrees"] = params.fov_degrees;
+    report["pitch_degrees"] = params.pitch_degrees;
+    report["roll_degrees"] = params.roll_degrees;
+    report["clip_depth"] = string_from_view(params.clip_depth);
+    report["y_flip"] = params.y_flip;
+    report["provenance"] = String("decoded");
+    report["node"] = camera;
+    return report;
+}
+
+// Terrain request -> JCTerrainBridge call. A missing or malformed request is
+// reported as an error disposition; a terrain failure never fails the whole
+// scene. Returns the report Dictionary (with the built node under "node"
+// when the patch built). The terrain node is parented to `root` here (tree
+// ownership); `root` itself stays unparented for the caller.
+Dictionary build_terrain_node(Node3D *root, const Dictionary &terrain_request) {
+    Dictionary report;
+    report["disposition"] = String("absent");
+    report["error"] = Dictionary();
+    report["node"] = Variant();
+    report["material_provenance"] = String();
+    if (terrain_request.is_empty()) {
+        return report;
+    }
+    const Variant bytes_value = terrain_request.get(String("bytes"), Variant());
+    const Variant origin_x_value = terrain_request.get(String("origin_x"), Variant());
+    const Variant origin_z_value = terrain_request.get(String("origin_z"), Variant());
+    const Variant size_value = terrain_request.get(String("size"), Variant());
+    const Variant slot_value = terrain_request.get(String("source_slot"), Variant());
+    if (bytes_value.get_type() == Variant::NIL || origin_x_value.get_type() == Variant::NIL ||
+        origin_z_value.get_type() == Variant::NIL || size_value.get_type() == Variant::NIL) {
+        report["disposition"] = String("error");
+        const just_godot::JCError error{
+            .code = just_godot::JCErrorCode::invalid_argument,
+            .source = "terrain_request",
+            .offset = 0,
+            .reason = "terrain_request must carry bytes, origin_x, origin_z and size",
+        };
+        report["error"] = make_error_dictionary(error);
+        return report;
+    }
+    const String source_slot =
+        slot_value.get_type() == Variant::NIL ? String("drawn") : String(slot_value);
+    const Dictionary terrain = JCTerrainBridge::build_patch_from_heightfield_bytes(
+        bytes_value, static_cast<float>(origin_x_value), static_cast<float>(origin_z_value),
+        static_cast<int64_t>(size_value), source_slot);
+    report["disposition"] = terrain["disposition"];
+    report["error"] = terrain["error"];
+    Ref<Mesh> terrain_mesh = terrain["mesh"];
+    if (terrain_mesh.is_valid()) {
+        MeshInstance3D *terrain_node = memnew(MeshInstance3D);
+        terrain_node->set_name(String("TerrainPatch"));
+        terrain_node->set_mesh(terrain_mesh);
+        // The patch vertices are already world-space metres (the bridge
+        // places them): identity transform, no node offset.
+        terrain_node->set_meta(StringName("material_provenance"), String("native"));
+        root->add_child(terrain_node);
+        report["node"] = terrain_node;
+        report["material_provenance"] = String("native");
+        report["plan"] = terrain["plan"];
+    }
+    return report;
+}
+
+} // namespace
+
+void JCWorldAssembler::_bind_methods() {
+    ClassDB::bind_static_method("JCWorldAssembler",
+                                D_METHOD("build_beach_frame_scene", "blo_bytes", "lod_assets",
+                                         "rbm_assets", "terrain_request"),
+                                &JCWorldAssembler::build_beach_frame_scene);
+}
+
+Dictionary JCWorldAssembler::build_beach_frame_scene(const PackedByteArray &blo_bytes,
+                                                     const Dictionary &lod_assets,
+                                                     const Dictionary &rbm_assets,
+                                                     const Dictionary &terrain_request) {
+    // Structured result; every failure path returns a null root plus a
+    // reason instead of crashing or printing. Node creation is main-thread
+    // only (plan sections 4.3/13.2).
+    Dictionary result;
+    result["root"] = Variant();
+    result["disposition"] = String("error");
+    result["provenance"] = String();
+    result["plan"] = Dictionary();
+    result["camera"] = Dictionary();
+    result["terrain"] = Dictionary();
+    result["material_provenance"] = String();
+    result["error"] = Dictionary();
+
+    const std::span<const std::uint8_t> input = span_from_packed(blo_bytes);
+    auto parsed = jc_parse_blo(input, "blo");
+    if (!parsed.has_value()) {
+        result["error"] = make_error_dictionary(parsed.error());
+        return result;
+    }
+    const just_godot::BloFile blo = std::move(parsed.value());
+
+    // Asset lookups over the supplied Dictionaries: exact basenames, no
+    // filesystem, no archive (the optional JC_GAME_ROOT path is deferred).
+    JcWorldAssetLookup lookup;
+    lookup.lod = [&lod_assets](std::string_view basename) {
+        return find_asset_span(lod_assets, basename);
+    };
+    lookup.rbm = [&rbm_assets](std::string_view basename) {
+        return find_asset_span(rbm_assets, basename);
+    };
+    const JcWorldScenePlan plan = jc_plan_world_scene(blo, lookup);
+
+    // Nodes are created unparented; the caller takes ownership by adding the
+    // root to the scene tree (Godot tree ownership is destructive for the
+    // whole subtree). A root that is never parented must be deleted by the
+    // caller.
+    Node3D *root = memnew(Node3D);
+    root->set_name(String("WorldScene"));
+    root->set_meta(StringName("scene_hash"), static_cast<int64_t>(plan.scene_hash));
+    root->set_meta(StringName("provenance"),
+                   string_from_view(just_godot::jc_provenance_name(blo.provenance)));
+
+    // Terrain first, then the world instances in record order, then the
+    // camera: a deterministic child order for a deterministic scene.
+    Dictionary terrain_report = build_terrain_node(root, terrain_request);
+
+    bool any_mesh = false;
+    for (const JcWorldPlacement &placement : plan.placements) {
+        if (!placement.placed) {
+            continue;
+        }
+        MeshInstance3D *instance = make_instance_node(placement, rbm_assets);
+        if (instance == nullptr) {
+            continue; // defensive: the plan only places resolved references
+        }
+        root->add_child(instance);
+        any_mesh = true;
+    }
+
+    Camera3D *camera = make_frame_camera_node();
+    root->add_child(camera);
+
+    result["root"] = root;
+    result["disposition"] = String("ok");
+    result["provenance"] = string_from_view(just_godot::jc_provenance_name(blo.provenance));
+    result["plan"] = make_plan_dictionary(plan);
+    result["camera"] = make_camera_report(camera);
+    result["terrain"] = terrain_report;
+    result["material_provenance"] = any_mesh ? String("native") : String();
+    return result;
+}
+
+} // namespace godot

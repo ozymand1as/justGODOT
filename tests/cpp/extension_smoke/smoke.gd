@@ -734,6 +734,382 @@ func _test_terrain_invalid() -> bool:
 	return true
 
 
+# --- world assembler fixtures (synthetic .blo/.lod/.rbm; docs 2.3/2.5) -------
+
+# Encodes a finite dyadic float as IEEE 754 single-precision bits. The world
+# fixture transforms use exactly representable values (small integers and
+# halves); the repeated halving/doubling is exact in float64, so the encoded
+# bits are exact too. Subnormals and non-dyadic values are not supported.
+func _f32_bits_any(value: float) -> int:
+	var sign := 0
+	if value < 0.0:
+		sign = 1
+		value = -value
+	if value == 0.0:
+		return sign << 31
+	var exponent := 0
+	while value >= 2.0:
+		value *= 0.5
+		exponent += 1
+	while value < 1.0:
+		value *= 2.0
+		exponent -= 1
+	var biased := exponent + 127
+	if biased >= 255:
+		return (sign << 31) | 0x7F800000  # infinity
+	var mantissa := int(round((value - 1.0) * 8388608.0))
+	if mantissa == 8388608:
+		mantissa = 0
+		biased += 1
+	return (sign << 31) | (biased << 23) | mantissa
+
+
+func _put_f32_any(bytes: PackedByteArray, value: float) -> void:
+	_put_u32(bytes, _f32_bits_any(value))
+
+
+func _put_marker_any(bytes: PackedByteArray) -> void:
+	for b in [0xb1, 0xef, 0xca, 0x0a, 0x08]:
+		_put_u8(bytes, b)
+
+
+# Marker + 12 floats: row-major basis[9] then translation[3] (docs 2.5).
+func _put_transform_any(bytes: PackedByteArray, basis: Array, translation: Array) -> void:
+	_put_marker_any(bytes)
+	for v in basis:
+		_put_f32_any(bytes, v)
+	for v in translation:
+		_put_f32_any(bytes, v)
+
+
+# String form 1: 03 <u16 len> <text>.
+func _put_string_form1_any(bytes: PackedByteArray, text: String) -> void:
+	_put_u8(bytes, 0x03)
+	_put_u16(bytes, text.length())
+	bytes.append_array(text.to_utf8_buffer())
+
+
+# The instance-tree terminator: 01 03 00 04 00 "inst".
+func _put_inst_terminator_any(bytes: PackedByteArray) -> void:
+	_put_u8(bytes, 0x01)
+	_put_u8(bytes, 0x03)
+	_put_u8(bytes, 0x00)
+	_put_u16(bytes, 4)
+	bytes.append_array("inst".to_utf8_buffer())
+
+
+# A top-level record; when written first, its first nine bytes double as the
+# file header (tag + header_hash == instance_id), matching shipped files.
+func _put_top_level_any(bytes: PackedByteArray, instance_id: int, flags: int,
+		basis: Array, translation: Array, property: PackedByteArray) -> void:
+	for b in [0x01, 0x04, 0x00, 0x01, 0x00]:
+		_put_u8(bytes, b)
+	_put_u32(bytes, instance_id)
+	for b in [0x01, 0x05, 0x00]:
+		_put_u8(bytes, b)
+	_put_u16(bytes, flags)
+	_put_transform_any(bytes, basis, translation)
+	bytes.append_array(property)
+
+
+# A nested record with the common prefix: node tag + flags + child tag +
+# before-marker tag + transform + property.
+func _put_nested_any(bytes: PackedByteArray, flags: int, child_tag: int,
+		before_marker: Array, basis: Array, translation: Array,
+		property: PackedByteArray) -> void:
+	_put_u8(bytes, 0x01)
+	_put_u8(bytes, 0x05)
+	_put_u8(bytes, 0x00)
+	_put_u16(bytes, flags)
+	_put_u32(bytes, child_tag)
+	for b in before_marker:
+		_put_u8(bytes, b)
+	_put_transform_any(bytes, basis, translation)
+	bytes.append_array(property)
+
+
+# One synthetic .blo scene: two placeable top-level records (one with a
+# negative-determinant basis and a lod that falls past a missing level), one
+# empty lod, one record without a lod reference, one nested record and one
+# unclassified marker (docs 2.5).
+func _world_blo_bytes() -> PackedByteArray:
+	var bytes := PackedByteArray()
+	var identity := [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+	var property_a := PackedByteArray()
+	_put_string_form1_any(property_a, "models\\crate_a.lod")
+	_put_inst_terminator_any(property_a)
+	_put_top_level_any(bytes, 0x11110001, 0x000c, identity, [10.0, 20.0, 30.0], property_a)
+	var mirrored := [-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+	var property_flip := PackedByteArray()
+	_put_string_form1_any(property_flip, "models\\flip.lod")
+	_put_inst_terminator_any(property_flip)
+	_put_top_level_any(bytes, 0x22220002, 0x0001, mirrored, [1.0, 2.0, 3.0], property_flip)
+	var property_broken := PackedByteArray()
+	_put_string_form1_any(property_broken, "models\\broken.lod")
+	_put_inst_terminator_any(property_broken)
+	_put_top_level_any(bytes, 0x33330003, 0x0000, identity, [0.0, 0.0, 0.0], property_broken)
+	var property_bare := PackedByteArray()
+	_put_inst_terminator_any(property_bare)
+	_put_top_level_any(bytes, 0x44440004, 0x0000, identity, [0.0, 0.0, 0.0], property_bare)
+	var common := [0x01, 0x01, 0x00, 0x00, 0x00]
+	_put_nested_any(bytes, 0x0021, 0x05d434b9, common, identity, [5.0, 5.0, 5.0], property_a)
+	# An unclassified transform marker: 16 opaque bytes then the marker.
+	for i in 16:
+		_put_u8(bytes, 0xa0 + i)
+	_put_marker_any(bytes)
+	for i in 12:
+		_put_f32_any(bytes, 1.0 if i in [0, 4, 8] else 0.0)
+	return bytes
+
+
+func _world_lod_assets() -> Dictionary:
+	var assets := {}
+	assets["crate_a.lod"] = "models\\crate_a.rbm\n".to_utf8_buffer()
+	# Level 0 names a mesh that is not supplied; level 1 is the placeable cube.
+	assets["flip.lod"] = "models\\missing.rbm\nmodels\\flip.rbm\n".to_utf8_buffer()
+	assets["broken.lod"] = PackedByteArray()
+	return assets
+
+
+func _world_rbm_assets() -> Dictionary:
+	return {
+		"crate_a.rbm": _cube_bytes(false),
+		"flip.rbm": _cube_bytes(false),
+	}
+
+
+func _world_terrain_request() -> Dictionary:
+	return {
+		"bytes": _terrain_bytes(),
+		"origin_x": -16384.0,
+		"origin_z": -16384.0,
+		"size": 3,
+		"source_slot": "drawn",
+	}
+
+
+func _test_world_assembler() -> bool:
+	var result: Dictionary = JCWorldAssembler.build_beach_frame_scene(
+		_world_blo_bytes(), _world_lod_assets(), _world_rbm_assets(), _world_terrain_request())
+	if not _check(str(result.get("disposition", "")) == "ok",
+			"world: disposition %s" % [result.get("disposition")]):
+		return false
+	var error: Dictionary = result.get("error", {})
+	if not _check(error.is_empty(), "world: error dict not empty"):
+		return false
+	if not _check(str(result.get("provenance", "")) == "decoded", "world: provenance"):
+		return false
+	if not _check(str(result.get("material_provenance", "")) == "native",
+			"world: material_provenance"):
+		return false
+	var world: Variant = result.get("root")
+	if not _check(world != null and world is Node3D, "world: root Node3D"):
+		return false
+	if not _check(int(world.get_meta("scene_hash")) == int(result.get("plan", {}).get("scene_hash", -1)),
+			"world: root scene_hash meta"):
+		return false
+	root.add_child(world)
+
+	# Plan: 4 top-level + 1 nested record; the unclassified marker is only counted.
+	var plan: Dictionary = result.get("plan", {})
+	var counts := {
+		"placed_count": 2, "skipped_count": 2,
+		"nested_reported_count": 1, "unclassified_count": 1,
+	}
+	for key in counts:
+		if not _check(int(plan.get(key, -1)) == counts[key], "world: plan %s %s" % [key, plan.get(key)]):
+			return false
+	var placements: Array = plan.get("placements", [])
+	if not _check(placements.size() == 5, "world: placements size %d" % [placements.size()]):
+		return false
+
+	# Placement 0: placed via the first lod level.
+	var first: Dictionary = placements[0]
+	if not _check(bool(first.get("placed")) and str(first.get("disposition")) == "placed"
+			and str(first.get("lod_reference")) == "models\\crate_a.lod"
+			and str(first.get("rbm_reference")) == "models\\crate_a.rbm"
+			and int(first.get("lod_level_index")) == 0
+			and int(first.get("surface_count")) == 1
+			and float(first.get("determinant")) == 1.0,
+			"world: placement 0 %s" % [first]):
+		return false
+	if not _check(first.get("translation") == [10.0, 20.0, 30.0]
+			and first.get("basis_columns") == [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+			"world: placement 0 transform"):
+		return false
+
+	# Placement 1: negative determinant preserved; first placeable level wins
+	# (level 0 names a mesh that is not supplied).
+	var second: Dictionary = placements[1]
+	if not _check(bool(second.get("placed"))
+			and int(second.get("lod_level_index")) == 1
+			and str(second.get("rbm_reference")) == "models\\flip.rbm"
+			and float(second.get("determinant")) == -1.0,
+			"world: placement 1 %s" % [second]):
+		return false
+	if not _check(second.get("basis_columns") == [-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+			"world: placement 1 mirrored basis"):
+		return false
+
+	# Placements 2-4: skipped with reasons; the nested record is reported only.
+	var third: Dictionary = placements[2]
+	if not _check(not bool(third.get("placed"))
+			and str(third.get("disposition")) == "skipped"
+			and str(third.get("reason")) != "",
+			"world: placement 2 skip %s" % [third]):
+		return false
+	var fourth: Dictionary = placements[3]
+	if not _check(str(fourth.get("reason")).find("no .lod reference") >= 0,
+			"world: placement 3 reason %s" % [fourth]):
+		return false
+	var fifth: Dictionary = placements[4]
+	if not _check(str(fifth.get("disposition")) == "nested_reported"
+			and not bool(fifth.get("placed")),
+			"world: placement 4 nested %s" % [fifth]):
+		return false
+
+	# Scene graph: terrain, two instances, camera — in that child order.
+	if not _check(world.get_child_count() == 4, "world: child count %d" % [world.get_child_count()]):
+		return false
+	if not _check(world.get_child(0).get_name() == "TerrainPatch", "world: child 0 terrain"):
+		return false
+	if not _check(world.get_child(3).get_name() == "Frame4230Camera", "world: child 3 camera"):
+		return false
+	var terrain_report: Dictionary = result.get("terrain", {})
+	if not _check(str(terrain_report.get("disposition", "")) == "ok"
+			and terrain_report.get("node") != null
+			and str(terrain_report.get("material_provenance", "")) == "native",
+			"world: terrain report %s" % [terrain_report.get("disposition")]):
+		return false
+	var terrain_mesh: Variant = world.get_child(0).mesh
+	if not _check(terrain_mesh != null and terrain_mesh is ArrayMesh
+			and terrain_mesh.get_surface_count() == 1, "world: terrain mesh"):
+		return false
+
+	# Instance A: transform basis/translation match the .blo record exactly.
+	var instance_a: Variant = world.get_node("WorldInstance_%d" % 0x11110001)
+	if not _check(instance_a != null and instance_a is MeshInstance3D, "world: instance A"):
+		return false
+	var transform_a: Transform3D = instance_a.transform
+	if not _check(transform_a.origin == Vector3(10.0, 20.0, 30.0),
+			"world: instance A origin %s" % [transform_a.origin]):
+		return false
+	var basis_a: Basis = transform_a.basis
+	if not _check(basis_a * Vector3(1, 0, 0) == Vector3(1, 0, 0)
+			and basis_a * Vector3(0, 1, 0) == Vector3(0, 1, 0)
+			and basis_a * Vector3(0, 0, 1) == Vector3(0, 0, 1),
+			"world: instance A basis"):
+		return false
+	var mesh_a: Variant = instance_a.mesh
+	if not _check(mesh_a != null and mesh_a is ArrayMesh
+			and mesh_a.get_surface_count() == 1
+			and int(instance_a.get_meta("instance_id")) == 0x11110001
+			and str(instance_a.get_meta("material_provenance")) == "native",
+			"world: instance A mesh/meta"):
+		return false
+
+	# Instance flip: mirrored basis preserved (negative determinant, no flip).
+	var instance_flip: Variant = world.get_node("WorldInstance_%d" % 0x22220002)
+	if not _check(instance_flip != null and instance_flip is MeshInstance3D, "world: instance flip"):
+		return false
+	var transform_flip: Transform3D = instance_flip.transform
+	if not _check(transform_flip.origin == Vector3(1.0, 2.0, 3.0),
+			"world: instance flip origin %s" % [transform_flip.origin]):
+		return false
+	var basis_flip: Basis = transform_flip.basis
+	var x_img: Vector3 = basis_flip * Vector3(1, 0, 0)
+	var y_img: Vector3 = basis_flip * Vector3(0, 1, 0)
+	var z_img: Vector3 = basis_flip * Vector3(0, 0, 1)
+	if not _check(x_img == Vector3(-1, 0, 0) and y_img == Vector3(0, 1, 0)
+			and z_img == Vector3(0, 0, 1),
+			"world: instance flip basis %s" % [x_img, y_img, z_img]):
+		return false
+	if not _check(x_img.cross(y_img).dot(z_img) == -1.0, "world: instance flip determinant"):
+		return false
+
+	# Camera: the exact frame-4230 parameters of docs section 5.11.
+	var camera: Variant = world.get_node("Frame4230Camera")
+	if not _check(camera != null and camera is Camera3D, "world: camera node"):
+		return false
+	var camera_transform: Transform3D = camera.transform
+	var eye := Vector3(14803.628, 123.680, -13790.794)
+	if not _check(camera_transform.origin.distance_to(eye) < 0.01,
+			"world: camera eye %s" % [camera_transform.origin]):
+		return false
+	if not _check(camera.get_fov() == 65.0, "world: camera fov %f" % [camera.get_fov()]):
+		return false
+	var forward := Vector3(-0.6531, -0.7567, -0.0295).normalized()
+	var view := camera_transform.basis * Vector3(0, 0, -1)
+	if not _check(view.distance_to(forward) < 1e-4, "world: camera view %s" % [view]):
+		return false
+	var cam_x: Vector3 = camera_transform.basis * Vector3(1, 0, 0)
+	var cam_y: Vector3 = camera_transform.basis * Vector3(0, 1, 0)
+	var cam_z: Vector3 = camera_transform.basis * Vector3(0, 0, 1)
+	if not _check(abs(cam_x.dot(cam_x) - 1.0) < 1e-4
+			and abs(cam_x.cross(cam_y).dot(cam_z) - 1.0) < 1e-4,
+			"world: camera basis orthonormal"):
+		return false
+	if not _check(int(camera.get_meta("frame")) == 4230
+			and float(camera.get_meta("fov_degrees")) == 65.0
+			and float(camera.get_meta("pitch_degrees")) == -49.17
+			and float(camera.get_meta("roll_degrees")) == -0.71
+			and str(camera.get_meta("clip_depth")) == "vulkan_right_handed_0_1"
+			and bool(camera.get_meta("y_flip"))
+			and str(camera.get_meta("provenance")) == "decoded",
+			"world: camera metadata"):
+		return false
+	var camera_report: Dictionary = result.get("camera", {})
+	if not _check(int(camera_report.get("frame", -1)) == 4230
+			and camera_report.get("eye") == [14803.628, 123.680, -13790.794]
+			and camera_report.get("target") == [14607.6937, -103.3252, -13799.6454]
+			and camera_report.get("forward") == [-0.6531, -0.7567, -0.0295],
+			"world: camera report params"):
+		return false
+
+	# Determinism: the same input bytes rebuild the same scene structure.
+	var again: Dictionary = JCWorldAssembler.build_beach_frame_scene(
+		_world_blo_bytes(), _world_lod_assets(), _world_rbm_assets(), {})
+	if not _check(str(again.get("disposition", "")) == "ok", "world: rebuild disposition"):
+		return false
+	if not _check(int(again.get("plan", {}).get("scene_hash", -1))
+			== int(plan.get("scene_hash", -2)), "world: scene_hash determinism"):
+		return false
+	if not _check(str(again.get("terrain", {}).get("disposition", "")) == "absent"
+			and again.get("terrain", {}).get("node") == null,
+			"world: no terrain request -> absent"):
+		return false
+	var world_again: Variant = again.get("root")
+	if not _check(world_again.get_child_count() == 3, "world: rebuild child count"):
+		return false
+	var instance_again: Variant = world_again.get_node("WorldInstance_%d" % 0x11110001)
+	var transform_again: Transform3D = instance_again.transform
+	if not _check(transform_again.origin == transform_a.origin, "world: rebuild origin"):
+		return false
+	var basis_again: Basis = transform_again.basis
+	if not _check(basis_again * Vector3(1, 0, 0) == Vector3(1, 0, 0)
+			and basis_again * Vector3(0, 1, 0) == Vector3(0, 1, 0)
+			and basis_again * Vector3(0, 0, 1) == Vector3(0, 0, 1),
+			"world: rebuild basis"):
+		return false
+	var indices_a: PackedInt32Array = mesh_a.surface_get_arrays(0)[Mesh.ARRAY_INDEX]
+	var indices_again: PackedInt32Array = instance_again.mesh.surface_get_arrays(0)[Mesh.ARRAY_INDEX]
+	if not _check(indices_again == indices_a, "world: rebuild mesh indices"):
+		return false
+
+	# A malformed .blo yields a structured error, never a crash.
+	var broken: Dictionary = JCWorldAssembler.build_beach_frame_scene(
+		PackedByteArray(), {}, {}, {})
+	if not _check(broken.get("root") == null
+			and str(broken.get("disposition", "")) == "error"
+			and str(broken.get("error", {}).get("code", "")) == "malformed",
+			"world: broken blo %s" % [broken.get("error", {})]):
+		return false
+	# The rebuilt scene was never parented: free it explicitly (the first
+	# scene belongs to the tree and is freed with the Window at quit).
+	world_again.free()
+	return true
+
+
 func _initialize() -> void:
 	if not _test_probe():
 		return
@@ -752,6 +1128,8 @@ func _initialize() -> void:
 	if not _test_terrain_patch():
 		return
 	if not _test_terrain_invalid():
+		return
+	if not _test_world_assembler():
 		return
 	var probe := JCProbe.new()
 	var info: Dictionary = probe.get_build_info()

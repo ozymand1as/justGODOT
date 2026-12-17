@@ -139,6 +139,28 @@ target_link_libraries(jc_terrain_bridge_tests PRIVATE
 
 catch_discover_tests(jc_terrain_bridge_tests)
 
+# World assembler planning-seam tests. world_assembler.cpp also contains the
+# Godot-facing JCWorldAssembler class, so this target compiles it (plus the
+# mesh/terrain bridge translation units its Godot half references) and links
+# godot-cpp; the tests only call the pure planning functions and never touch
+# the engine interface (that would crash without a running Godot). The
+# Godot-facing behavior (scene nodes, camera, materials) is covered by the
+# extension smoke test below.
+add_executable(jc_world_assembler_tests
+    test_world_assembler.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/world_assembler.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/mesh_bridge.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/terrain_bridge.cpp
+)
+jc_enable_warnings(jc_world_assembler_tests)
+target_link_libraries(jc_world_assembler_tests PRIVATE
+    jc_assets
+    Catch2::Catch2WithMain
+    "$<IF:$<CONFIG:Debug>,godot-cpp.template_debug,godot-cpp.template_release>"
+)
+
+catch_discover_tests(jc_world_assembler_tests)
+
 # Extension smoke test: load the built GDExtension in a headless Godot project
 # and call JCProbe.get_build_info() plus the JCMeshBridge mesh bridge and the
 # JCTerrainBridge terrain patch bridge. Skipped when Godot is not installed.
