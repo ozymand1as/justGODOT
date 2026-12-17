@@ -527,3 +527,30 @@ Legend for provenance of decisions:
 - Next: entity prototypes (§2.6 .ee/.epe agent/vehicle fields) — decoded, needed
   for the spawn/actor path; then physics/PFX (M8) and the deferred rendering
   capstone.
+
+### M7 step 2 — RDS roads reader (complete, verified)
+- Subagent added `src/assets/rds_reader.*` (jc_assets) + 16 synthetic tests +
+  opt-in corpus gate. Pure §2.9 grammar parser + link resolution.
+- `jc_parse_rds_file` -> `RdsFile` (ROAD/ROA2, splines with name/width/flags/
+  texture/kind + 16 B points + ROA2-only 12 B branches, junction footer with
+  (spline_index,point_index) links, 0-5 B trailing zero padding). Helpers
+  `jc_rds_find_point` (nullptr when dangling, never clamped), `jc_resolve_rds_links`
+  (per-link + 3D distance), `jc_rds_link_stats`.
+- **Judgments:** point scale / 8-byte branch key / flags / texture sentinels
+  (-1/-2) / kind 0-7 preserved RAW (unknown, never coerced). declared_splines
+  mismatch -> structured `malformed` both directions (count-driven grammar;
+  documented inherent ambiguity). Link resolution separate from parse (authored
+  links incl. dangling preserved); distance = 3D Euclidean junction->control
+  point inclusive of 1 m (reproduces corpus 5,113 exactly).
+- **Corpus (opt-in, orchestrator re-ran, reproducible, ~8.5 s):** 599 entries
+  parsed = 563 ROAD / 36 ROA2; 3,273 splines, 46,012 points, 13,592 branches,
+  2,511 junctions, 5,286 links; 5,285 resolved / 1 dangling (loadingkey_tracks.rds
+  spline 0 point 38, matches jcause); 5,113 within 1 m; padding total 787/max 3.
+  A1M1 probe: ROA2, 18 splines/1,047 points/32 junctions/36 links, 0 dangling.
+- **Doc reconciliation (finding):** the §1.1/§10 "92 `.rds`" distinct-name figure
+  appears transcribed from the `.dmf` row (also 92); actual `.rds` distinct = 90,
+  and 599 = every SARC entry instance named `*.rds` across 351 containers (road
+  files bundled redundantly). Gate INFOs the observed distinct count, not pinned.
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 312/312; hygiene
+  0/0 (107 files); clang-format clean.
+- Next: entity prototypes (§2.6) then physics/PFX (M8); rendering capstone deferred.
