@@ -844,3 +844,45 @@ Legend for provenance of decisions:
   vehicle seats, AI nav, accel/air-control, coyote time.
 - Next: skinning/rig (M5 step 2, §3.3) or mission-VM Godot wiring toward playable
   A1M1; vehicles/buoyancy/ragdolls/streaming/HUD/FMV/saves still ahead.
+
+### M6/M8 runtime — entity registry + actor factory (complete, verified)
+- **Decision (Judgment):** chose the spawn-path spine (§6.4 entity registry + actor
+  factory) over skinning — it is the "working game" integration point (mission VM
+  spawn WorldCommands -> actors) and is contained/pure-C++/deterministic.
+- Subagent added `src/runtime/entity_registry.*` + `actor_factory.*` (new `jc_runtime`
+  lib, links jc_core + jc_mission for WorldCommand) + 18 Catch2 cases.
+- **Identity (§3.4/§6.3):** SpawnIndex (u64) is the ONLY identity (never vector order/
+  pointer/Node path). ActorHandle {kind, spawn_index, generation}; ActorRecord;
+  ActorStatus {live, tombstoned}; std::map ordered (no hash-iteration-order dep).
+  Cap kMaxRegistryActors=65536 checked before insert.
+- **Generation tagging:** fresh slot gen 0, every respawn bumps; resolve() checks
+  slot->kind->generation; stale handle returns `stale` with NO record (can never
+  silently target a respawned entity); wrong kind -> kind_mismatch (before generation).
+- **Tombstones (§9.2):** tombstone keeps slot+generation, stamps tombstoned_tick;
+  resolving same-gen handle reports `tombstoned` (not never_existed); double-tombstone
+  idempotent (zero state change); never-registered index -> out_of_range (no slot
+  fabricated). reconcile_checkpoint(snapshot): canonicalizes (sort+dedupe), walks
+  slots ascending, absent->tombstoned / present->untouched / unknown->ignored;
+  order-independent + idempotent.
+- **Slot reuse:** spawn cue for live slot -> respawn (gen+1, one record); tombstoned
+  slot -> reuse (gen+1, back to live); two cues same index -> one record, second gen.
+- **Spawn-command seam:** SpawnCommand {WorldCommand, spawn_index, transform} — spawn
+  index assigned by WORLD layer (explicit; registry never derives it, §6.3). Kind 1:1
+  (spawn_agent->agent etc.); non-spawn kind / invalid index / kind conflict rejected.
+- **Determinism:** state_hash() = FNV-1a over count + slots ascending (index/kind/gen/
+  status/len-prefixed ref/source/ticks/transform IEEE-754 bits); insertion-order-
+  independent; identical sequence -> equal hash, perturbed tick -> different.
+- **Factory:** pure record production jc_create_actor_record(definition, generation);
+  registry owns the counter. Integration seam documented: later increment stores
+  Godot node/mesh + Jolt body + animation in its own storage keyed by ActorHandle;
+  resolve() validates before attach so stale/tombstoned never attach. No engine state.
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 427/427; hygiene 0/0
+  (134 files); clang-format clean.
+- Caveats: spawn-index assignment policy is the world layer's job (seam takes it as
+  input); .ee->.epe resolution stays in the asset layer; capacity test fills 65536
+  slots (~0.1 s); generation-exhaustion guard untestable but fails closed.
+- Deferred: Godot node/mesh/Skeleton3D + Jolt body + animation creation (integration
+  seam), AI/nav, networking, checkpoint save CODEC (§9.2 format; tombstone LOGIC done).
+- Next: skinning/rig (§3.3) for character animation, and/or the Godot/Jolt integration
+  seam (actor -> visuals/physics); vehicles/buoyancy/ragdolls/streaming/HUD/FMV/saves
+  still ahead.
