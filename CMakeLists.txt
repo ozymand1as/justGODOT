@@ -214,6 +214,20 @@ target_include_directories(jc_physics_world PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/
 target_link_libraries(jc_physics_world PUBLIC jc_core Jolt)
 jc_enable_warnings(jc_physics_world)
 
+# Physics stage 2 (M8): the PFX rigid-body + basic-shape mapping bridge
+# (docs/implementation-plan.md sections 7.2/7.3/10; docs/decoding-reference.md
+# sections 7.2/7.3/7.7). Pure C++ headless lib — no Godot, no Jolt types in
+# the public header — that turns parsed PfxGraphs into JCPhysicsWorld bodies:
+# member decoders, the plan seam (COM/shape-offset rule, motion mapping,
+# stable ordinals) and the world populator. Links the reader (jc_physics) and
+# the world (jc_physics_world).
+add_library(jc_pfx_mapping STATIC
+    src/physics/pfx_shape_mapping.cpp
+)
+target_include_directories(jc_pfx_mapping PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(jc_pfx_mapping PUBLIC jc_physics jc_physics_world)
+jc_enable_warnings(jc_pfx_mapping)
+
 # Thin GDExtension wrapper compiled against the pinned godot-cpp bindings.
 # The mesh bridge (src/extension/mesh_bridge.cpp) turns parsed RBMDL into
 # ArrayMesh resources, the terrain bridge (src/extension/terrain_bridge.cpp)

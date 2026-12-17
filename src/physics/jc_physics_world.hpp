@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace just_godot {
 
@@ -46,15 +47,17 @@ namespace just_godot {
 // original engine's values); the world itself is native substrate (plan
 // section 7.1 option B).
 //
-// Stage 1 scope — deliberately NOT here, deferred to later increments:
-// PFX -> Jolt shape and COM mapping (reference sections 7.2-7.7; note that a
-// Jolt body position IS its center of mass, so the decoded "-c" shape-offset
-// rule lands with the mapping step), collision filters (section 7.6), the
-// capsule controller (section 7.10), land/sea vehicles and buoyancy
-// (sections 7.4/7.5/7.12-7.16), ragdolls (section 7.11), warm state / sleep
-// serialization / checkpoints (section 7.9, plan section 9.2), heightfield
-// terrain collision, and the Godot GDExtension wrapper. Bodies cannot be
-// removed at this stage; the world lifetime is the simulation lifetime.
+// Stage 2 (the PFX mapping increment, src/physics/pfx_shape_mapping.*) added
+// the basic shape set (capsule, convex hull, one-level compound), the
+// section 7.7 COM/shape-offset rule (shape_offset), the surface/motion
+// fields and the verbatim inertia override. Still deliberately NOT here,
+// deferred to later increments: storage-mesh/mesh-shape bodies, MOPP terrain
+// and BV child selection (reference sections 7.2-7.7), collision filters
+// (section 7.6), the capsule controller (section 7.10), land/sea vehicles
+// and buoyancy (sections 7.4/7.5/7.12-7.16), ragdolls (section 7.11), warm
+// state / sleep serialization / checkpoints (section 7.9, plan section 9.2),
+// and the Godot GDExtension wrapper. Bodies cannot be removed at this stage;
+// the world lifetime is the simulation lifetime.
 //
 // No serialization happens here, so endianness never arises; transforms are
 // plain float arrays in a fixed (x, y, z) position and (x, y, z, w)
@@ -75,12 +78,21 @@ inline constexpr float kJCPhysicsWorldDefaultDt = 1.0f / 120.0f;
 // increments that need more bodies raise this deliberately.
 inline constexpr std::uint32_t kJCPhysicsWorldMaxBodies = 1024;
 
-// Collision shape kinds (stage 1 subset of the reference section 7.2/7.3
-// shape set; boxes and spheres only).
+// Collision shape kinds (stage 1: boxes and spheres; stage 2 adds the basic
+// PFX shape set of reference section 7.3/7.7 — capsules, convex hulls and
+// one-level static-style compounds. Storage-mesh bodies, MOPP terrain, BV
+// child selection, multispheres and mesh shapes remain deferred).
 enum class JCPhysicsShapeKind : std::uint8_t {
-    box,    // axis-aligned box in body space; uses box_half_extents
-    sphere, // sphere; uses sphere_radius
+    box,         // axis-aligned box in body space; uses box_half_extents
+    sphere,      // sphere; uses sphere_radius
+    capsule,     // Y-axis capsule; uses the capsule_* fields
+    convex_hull, // convex hull; uses convex_vertices + convex_radius
+    compound,    // primitive children; uses compound_children
 };
+
+// Convex-hull vertex cap: Jolt v5.7.0 ConvexHullShape::cMaxPointsInHull.
+// add_body rejects beyond it; the PFX mapping layer checks the same bound.
+inline constexpr std::size_t kJCPhysicsWorldMaxConvexHullPoints = 256;
 
 // Body motion kinds. `static_` is spelled with a trailing underscore because
 // `static` is a C++ keyword; it maps to Jolt's EMotionType::Static.
@@ -91,16 +103,42 @@ enum class JCPhysicsMotionKind : std::uint8_t {
 
 // One body description. Contracts:
 // - every float in position/rotation/mass must be finite (non-finite values
-//   are rejected, never coerced);
+//   are rejected, never coerced); the stage 2 fields follow the same rule;
 // - box bodies need all three box_half_extents > 0; sphere bodies need
-//   sphere_radius > 0; the unused dimension field of the other shape is
-//   ignored;
+//   sphere_radius > 0; capsule bodies need capsule_radius > 0 and
+//   capsule_half_height > 0 (the Jolt cylinder half height; the PFX mapping
+//   derives it from the authored endpoints); convex-hull bodies need
+//   4..kJCPhysicsWorldMaxConvexHullPoints convex_vertices and a finite
+//   convex_radius >= 0; compound bodies need at least one compound_children
+//   entry and every child is a validated primitive (box/sphere/capsule;
+//   nested compounds are not supported at this stage); the unused dimension
+//   fields of the other shape kinds are ignored;
 // - dynamic bodies need mass > 0 (kg); static_ bodies ignore mass;
-// - rotation is a world-space quaternion in (x, y, z, w) order; it is not
-//   renormalized here (Jolt accepts it as authored);
+// - rotation is a world-space quaternion in (x, y, z, w) order; Jolt asserts
+//   unit quaternions in its rotation paths (tolerance 1e-5), so every
+//   rotation (body, capsule axis, compound child) is normalized once at
+//   body creation — deterministically, and bit-identical for the identity
+//   quaternion; a zero-length quaternion is rejected;
 // - position is the world-space body position, which in Jolt IS the center
-//   of mass (a Jolt body position is its COM; the decoded "-c" shape-offset
-//   rule of reference section 7.7 lands with the PFX mapping step);
+//   of mass of the placed shape (a Jolt body position is its COM: Jolt adds
+//   the shape's own center-of-mass offset to the position it is given, so
+//   with shape_offset zero and a centered primitive the COM equals
+//   position);
+// - shape_offset is the reference section 7.7 COM/shape-offset rule: the
+//   whole shape is translated by shape_offset relative to the body position
+//   (the PFX mapping sets it to -c, c = decoded_com - mesh_local_centre);
+//   zero leaves the shape centered on the body (the stage 1 behavior);
+// - friction/restitution/linear_damping/angular_damping default to the Jolt
+//   defaults so stage 1 descriptions behave exactly as before; negative
+//   values are clamped to zero (labelled policy: Jolt requires non-negative
+//   combine inputs);
+// - linear_velocity/angular_velocity are set on the body (ignored by
+//   static bodies);
+// - provided_inertia false (the stage 1 default) keeps the CalculateInertia
+//   path; true takes mass and the inertia_diagonal verbatim via Jolt's
+//   MassAndInertiaProvided (the PFX tensor diagonal of reference section
+//   7.2, M61 Unicorn trace: scalar tensor bytes reach motion verbatim). All
+//   three diagonal lanes must then be finite and > 0;
 // - stable_ordinal is stamped into the patched Jolt body field; 0 means
 //   unstamped and falls back to the upstream BodyID ordering (the patch's
 //   legacy path). Callers that need recreation/permutation determinism stamp
@@ -114,6 +152,47 @@ struct JCPhysicsBodyDesc {
     std::array<float, 4> rotation{0.0f, 0.0f, 0.0f, 1.0f}; // (x, y, z, w)
     float mass = 1.0f;
     std::uint32_t stable_ordinal = 0;
+
+    // --- Stage 2 additive fields (defaults preserve the stage 1 behavior) ----
+
+    // Capsule (JCPhysicsShapeKind::capsule): the capsule is centered on
+    // capsule_offset with its axis along capsule_axis_rotation * +Y; the
+    // cylinder half height plus the radius bound each end.
+    float capsule_radius = 0.0f;
+    float capsule_half_height = 0.0f;
+    std::array<float, 4> capsule_axis_rotation{0.0f, 0.0f, 0.0f, 1.0f};
+    std::array<float, 3> capsule_offset{};
+    // Convex hull (JCPhysicsShapeKind::convex_hull): body-local vertices and
+    // the Jolt convex radius (the PFX shape margin flows in here; the Jolt
+    // default is 0.05, matching the corpus margin).
+    float convex_radius = 0.05f;
+    std::vector<std::array<float, 3>> convex_vertices;
+    // Compound (JCPhysicsShapeKind::compound): one level of primitive
+    // children, each placed by offset/rotation in body space.
+    struct CompoundChild {
+        JCPhysicsShapeKind shape = JCPhysicsShapeKind::box; // box/sphere/capsule only
+        std::array<float, 3> half_extents{};
+        float radius = 0.0f; // sphere radius or capsule radius
+        float capsule_half_height = 0.0f;
+        std::array<float, 4> capsule_axis_rotation{0.0f, 0.0f, 0.0f, 1.0f};
+        std::array<float, 3> offset{};
+        std::array<float, 4> rotation{0.0f, 0.0f, 0.0f, 1.0f};
+        std::vector<std::array<float, 3>> convex_vertices;
+        float convex_radius = 0.05f;
+    };
+    std::vector<CompoundChild> compound_children;
+    // Reference section 7.7 COM/shape-offset rule (see the contract above).
+    std::array<float, 3> shape_offset{};
+    // Surface and motion (Jolt defaults; see the contract above).
+    float friction = 0.2f;
+    float restitution = 0.0f;
+    float linear_damping = 0.05f;
+    float angular_damping = 0.05f;
+    std::array<float, 3> linear_velocity{};
+    std::array<float, 3> angular_velocity{};
+    // Verbatim inertia override (see the contract above).
+    bool provided_inertia = false;
+    std::array<float, 3> inertia_diagonal{};
 };
 
 // One body transform snapshot. `position` is the world-space center of mass

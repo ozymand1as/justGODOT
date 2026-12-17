@@ -101,6 +101,27 @@ target_link_libraries(jc_physics_world_tests PRIVATE jc_physics_world Catch2::Ca
 
 catch_discover_tests(jc_physics_world_tests)
 
+# Physics stage 2 mapping tests (M8): synthetic PFX byte graphs covering the
+# hkRigidBody member decode, the basic shape decodes, the structured
+# rejection paths, the COM/shape-offset rule and deterministic world building
+# from a graph (docs/implementation-plan.md sections 7.2/7.3/10;
+# docs/decoding-reference.md sections 7.2/7.3/7.7). Plus one opt-in corpus
+# gate in the same file that skips itself when JC_GAME_ROOT is unset; the
+# corpus case enumerates the shipped SARC containers through jc_archive, so
+# the target links it alongside the mapping library.
+add_executable(jc_pfx_mapping_tests
+    test_pfx_shape_mapping.cpp
+)
+jc_enable_warnings(jc_pfx_mapping_tests)
+target_link_libraries(jc_pfx_mapping_tests PRIVATE
+    jc_pfx_mapping
+    jc_physics_world
+    jc_archive
+    Catch2::Catch2WithMain
+)
+
+catch_discover_tests(jc_pfx_mapping_tests)
+
 # Texture corpus gate: opt-in full-corpus decode check over the shipped
 # images. Enabled only via JC_GAME_ROOT; the test skips itself when the
 # variable is unset, so base CI stays green and fast without assets.
