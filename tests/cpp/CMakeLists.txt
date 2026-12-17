@@ -88,6 +88,19 @@ target_link_libraries(jc_physics_tests PRIVATE jc_physics jc_archive Catch2::Cat
 
 catch_discover_tests(jc_physics_tests)
 
+# Physics world determinism tests (M8 stage 1): headless bit-exact gates over
+# the pinned, patched JoltPhysics v5.7.0 (docs/implementation-plan.md sections
+# 7.9/9.3, docs/decoding-reference.md section 7.9). Synthetic scenes only: a
+# static ground box, a dynamic box and a dynamic sphere under the documented
+# fixed gravity (-22 m/s^2) and fixed dt (1/120 s); no corpus, no Godot.
+add_executable(jc_physics_world_tests
+    test_physics_world.cpp
+)
+jc_enable_warnings(jc_physics_world_tests)
+target_link_libraries(jc_physics_world_tests PRIVATE jc_physics_world Catch2::Catch2WithMain)
+
+catch_discover_tests(jc_physics_world_tests)
+
 # Texture corpus gate: opt-in full-corpus decode check over the shipped
 # images. Enabled only via JC_GAME_ROOT; the test skips itself when the
 # variable is unset, so base CI stays green and fast without assets.

@@ -1,0 +1,675 @@
+diff --git a/Jolt/Physics/Body/Body.cpp b/Jolt/Physics/Body/Body.cpp
+index 3cd11a3..d505de5 100644
+--- a/Jolt/Physics/Body/Body.cpp
++++ b/Jolt/Physics/Body/Body.cpp
+@@ -339,6 +339,7 @@ BodyCreationSettings Body::GetBodyCreationSettings() const
+ 	result.mAngularVelocity = mMotionProperties != nullptr? mMotionProperties->GetAngularVelocity() : Vec3::sZero();
+ 	result.mObjectLayer = GetObjectLayer();
+ 	result.mUserData = mUserData;
++	result.mStableOrdinal = mStableOrdinal; // JC2026 patch
+ 	result.mCollisionGroup = GetCollisionGroup();
+ 	result.mMotionType = GetMotionType();
+ 	result.mAllowedDOFs = mMotionProperties != nullptr? mMotionProperties->GetAllowedDOFs() : EAllowedDOFs::All;
+@@ -401,6 +402,7 @@ void Body::ApplyBodyCreationSettings(const BodyCreationSettings &inBodyCreationS
+ 
+ 	mShape = inBodyCreationSettings.GetShape();
+ 	mUserData = inBodyCreationSettings.mUserData;
++	mStableOrdinal = inBodyCreationSettings.mStableOrdinal; // JC2026 patch
+ 	SetFriction(inBodyCreationSettings.mFriction);
+ 	SetRestitution(inBodyCreationSettings.mRestitution);
+ 	mMotionType = inBodyCreationSettings.mMotionType;
+diff --git a/Jolt/Physics/Body/Body.h b/Jolt/Physics/Body/Body.h
+index 373ed0e..7708b66 100644
+--- a/Jolt/Physics/Body/Body.h
++++ b/Jolt/Physics/Body/Body.h
+@@ -331,6 +331,11 @@ public:
+ 	uint64					GetUserData() const												{ return mUserData; }
+ 	void					SetUserData(uint64 inUserData)									{ mUserData = inUserData; }
+ 
++	/// JC2026 patch (see JC2026_STABLE_ORDERING.md in the jcause tree): application-assigned
++	/// stable ordinal used for deterministic solver ordering. 0 = unstamped.
++	uint32					GetStableOrdinal() const										{ return mStableOrdinal; }
++	void					SetStableOrdinal(uint32 inOrdinal)								{ mStableOrdinal = inOrdinal; }
++
+ 	/// Get surface normal of a particular sub shape and its world space surface position on this body
+ 	inline Vec3				GetWorldSpaceSurfaceNormal(const SubShapeID &inSubShapeID, RVec3Arg inPosition) const;
+ 
+@@ -451,6 +456,7 @@ private:
+ 	float					mFriction;														///< Friction of the body (dimensionless number, usually between 0 and 1, 0 = no friction, 1 = friction force equals force that presses the two bodies together). Note that bodies can have negative friction but the combined friction (see PhysicsSystem::SetCombineFriction) should never go below zero.
+ 	float					mRestitution;													///< Restitution of body (dimensionless number, usually between 0 and 1, 0 = completely inelastic collision response, 1 = completely elastic collision response). Note that bodies can have negative restitution but the combined restitution (see PhysicsSystem::SetCombineRestitution) should never go below zero.
+ 	BodyID					mID;															///< ID of the body (index in the bodies array)
++	uint32					mStableOrdinal = 0;												///< JC2026 patch: stable solver-ordering ordinal, 0 = unstamped
+ 
+ 	// 2 or 4 bytes aligned
+ 	ObjectLayer				mObjectLayer;													///< The collision layer this body belongs to (determines if two objects can collide)
+diff --git a/Jolt/Physics/Body/BodyCreationSettings.h b/Jolt/Physics/Body/BodyCreationSettings.h
+index c4f2ad7..f61803c 100644
+--- a/Jolt/Physics/Body/BodyCreationSettings.h
++++ b/Jolt/Physics/Body/BodyCreationSettings.h
+@@ -89,6 +89,9 @@ public:
+ 	/// User data value (can be used by application)
+ 	uint64					mUserData = 0;
+ 
++	/// JC2026 patch: stable solver-ordering ordinal copied to the Body (0 = unstamped).
++	uint32					mStableOrdinal = 0;
++
+ 	///@name Collision settings
+ 	ObjectLayer				mObjectLayer = 0;												///< The collision layer this body belongs to (determines if two objects can collide)
+ 	CollisionGroup			mCollisionGroup;												///< The collision group this body belongs to (determines if two objects can collide)
+diff --git a/Jolt/Physics/Constraints/Constraint.h b/Jolt/Physics/Constraints/Constraint.h
+index d5e5bae..9b03615 100644
+--- a/Jolt/Physics/Constraints/Constraint.h
++++ b/Jolt/Physics/Constraints/Constraint.h
+@@ -159,6 +159,12 @@ public:
+ 	uint64						GetUserData() const							{ return mUserData; }
+ 	void						SetUserData(uint64 inUserData)				{ mUserData = inUserData; }
+ 
++	/// JC2026 patch: application-assigned stable ordinal used as the
++	/// constraint solver-order tie-break when both constraints are stamped
++	/// (ordinal in [cStableOrdinalBase, 0x80000000)). 0 = unstamped.
++	uint32						GetStableOrdinal() const					{ return mStableOrdinal; }
++	void						SetStableOrdinal(uint32 inOrdinal)			{ mStableOrdinal = inOrdinal; }
++
+ 	/// Notify the constraint that the shape of a body has changed and that its center of mass has moved by inDeltaCOM.
+ 	/// Bodies don't know which constraints are connected to them so the user is responsible for notifying the relevant constraints when a body changes.
+ 	/// @param inBodyID ID of the body that has changed
+@@ -227,6 +233,9 @@ private:
+ 	/// Priority of the constraint when solving. Higher numbers have are more likely to be solved correctly.
+ 	uint32						mConstraintPriority = 0;
+ 
++	/// JC2026 patch: stable solver-ordering ordinal, 0 = unstamped
++	uint32						mStableOrdinal = 0;
++
+ 	/// Used only when the constraint is active. Override for the number of solver velocity iterations to run, 0 means use the default in PhysicsSettings::mNumVelocitySteps. The number of iterations to use is the max of all contacts and constraints in the island.
+ 	uint8						mNumVelocityStepsOverride = 0;
+ 
+diff --git a/Jolt/Physics/Constraints/ConstraintManager.cpp b/Jolt/Physics/Constraints/ConstraintManager.cpp
+index 509bddb..cbe3d2c 100644
+--- a/Jolt/Physics/Constraints/ConstraintManager.cpp
++++ b/Jolt/Physics/Constraints/ConstraintManager.cpp
+@@ -111,6 +111,17 @@ void ConstraintManager::sSortConstraints(Constraint **inActiveConstraints, uint3
+ 		if (lhs->GetConstraintPriority() != rhs->GetConstraintPriority())
+ 			return lhs->GetConstraintPriority() < rhs->GetConstraintPriority();
+ 
++		// JC2026 patch: when both constraints carry an application-stamped
++		// stable ordinal in [0x100000, 0x80000000), order by it so solver
++		// order survives constraint recreation/permutation. Otherwise keep
++		// the upstream constraint-index order unchanged.
++		const uint32 lhs_ord = lhs->GetStableOrdinal();
++		const uint32 rhs_ord = rhs->GetStableOrdinal();
++		if (lhs_ord >= 0x100000u && lhs_ord < 0x80000000u
++			&& rhs_ord >= 0x100000u && rhs_ord < 0x80000000u
++			&& lhs_ord != rhs_ord)
++			return lhs_ord < rhs_ord;
++
+ 		return lhs->mConstraintIndex < rhs->mConstraintIndex;
+ 	});
+ }
+diff --git a/Jolt/Physics/Constraints/ContactConstraintManager.cpp b/Jolt/Physics/Constraints/ContactConstraintManager.cpp
+index 7bc0140..9df8d07 100644
+--- a/Jolt/Physics/Constraints/ContactConstraintManager.cpp
++++ b/Jolt/Physics/Constraints/ContactConstraintManager.cpp
+@@ -21,6 +21,61 @@
+ 
+ JPH_NAMESPACE_BEGIN
+ 
++// JC2026 patch (stable solver ordering): a contact sort key derived from
++// application-stamped body stable ordinals instead of BodyIDs. Used only
++// when at least one body carries a stamped ordinal in
++// [0x100000, 0x80000000); unstamped bodies fall back to an ID-based
++// effective ordinal so the key stays a pure function of the pair. The
++// pair is canonicalized by (ordinal, BodyID) so the key does not depend
++// on which body happens to be body 1. All other contacts keep the
++// upstream BodyID-hash sort key byte-for-byte.
++namespace
++{
++	inline bool sJC2026IsStamped(uint32 inOrdinal)
++	{
++		return inOrdinal >= 0x100000u && inOrdinal < 0x80000000u;
++	}
++
++	inline uint32 sJC2026EffectiveOrdinal(const Body &inBody)
++	{
++		const uint32 ordinal = inBody.GetStableOrdinal();
++		return ordinal != 0 ? ordinal : (0x80000000u | inBody.GetID().GetIndexAndSequenceNumber());
++	}
++
++	inline uint64 sJC2026StableSortKey(const Body &inBody1, uint32 inSubShape1, const Body &inBody2, uint32 inSubShape2)
++	{
++		struct Key { uint32 mOrd1; uint32 mSub1; uint32 mOrd2; uint32 mSub2; };
++		const uint32 ord1 = sJC2026EffectiveOrdinal(inBody1);
++		const uint32 ord2 = sJC2026EffectiveOrdinal(inBody2);
++		Key key;
++		if (ord1 < ord2 || (ord1 == ord2 && inBody1.GetID() < inBody2.GetID()))
++			key = { ord1, inSubShape1, ord2, inSubShape2 };
++		else
++			key = { ord2, inSubShape2, ord1, inSubShape1 };
++		return HashBytes(&key, sizeof(Key));
++	}
++
++	// JC2026 patch: canonical pair order by (effective ordinal, BodyID).
++	// For unstamped pairs the effective ordinal is 0x80000000|rawID, which
++	// preserves the upstream BodyID order exactly; stamped bodies order
++	// by their stable ordinal in both processes.
++	inline bool sJC2026PairLess(const Body &inBody1, const Body &inBody2)
++	{
++		const uint32 ord1 = sJC2026EffectiveOrdinal(inBody1);
++		const uint32 ord2 = sJC2026EffectiveOrdinal(inBody2);
++		if (ord1 != ord2)
++			return ord1 < ord2;
++		return inBody1.GetID() < inBody2.GetID();
++	}
++
++	inline uint64 sJC2026SortKey(const Body &inBody1, uint32 inSubShape1, const Body &inBody2, uint32 inSubShape2, uint64 inUpstreamKey)
++	{
++		if (sJC2026IsStamped(inBody1.GetStableOrdinal()) || sJC2026IsStamped(inBody2.GetStableOrdinal()))
++			return sJC2026StableSortKey(inBody1, inSubShape1, inBody2, inSubShape2);
++		return inUpstreamKey;
++	}
++}
++
+ using namespace literals;
+ 
+ #ifdef JPH_DEBUG_RENDERER
+@@ -915,8 +970,9 @@ void ContactConstraintManager::TemplatedGetContactsFromCache(ContactAllocator &i
+ 			&& ((Type1 == EMotionType::Dynamic && settings.mInvMassScale1 != 0.0f) // One of the bodies must have mass to be able to create a contact constraint
+ 				|| (Type2 == EMotionType::Dynamic && settings.mInvMassScale2 != 0.0f)))
+ 		{
+-			// Create a new constraint
+-			ContactConstraint<Type1, Type2> *constraint = CreateConstraint<Type1, Type2>(link_bodies, inBody1, inBody2, input_hash, output_handle, world_space_normal, settings, output_cm->mNumContactPoints);
++			// Create a new constraint (JC2026 patch: stable sort key when stamped)
++			const uint64 sort_key = sJC2026SortKey(inBody1, input_key.GetSubShapeID1().GetValue(), inBody2, input_key.GetSubShapeID2().GetValue(), input_hash);
++			ContactConstraint<Type1, Type2> *constraint = CreateConstraint<Type1, Type2>(link_bodies, inBody1, inBody2, sort_key, output_handle, world_space_normal, settings, output_cm->mNumContactPoints);
+ 			if (constraint == nullptr)
+ 			{
+ 				ioContactAllocator.mErrors |= EPhysicsUpdateError::ContactConstraintsFull;
+@@ -1006,9 +1062,10 @@ void ContactConstraintManager::GetContactsFromCache(ContactAllocator &ioContactA
+ 	// Start with not handled
+ 	outPairHandled = false;
+ 
+-	// Swap bodies so that body 1 id < body 2 id
++	// Swap bodies so that body 1 id < body 2 id (JC2026 patch: canonical
++	// stable-ordinal order, identical to BodyID order when unstamped)
+ 	Body *body1, *body2;
+-	if (inBody1.GetID() < inBody2.GetID())
++	if (sJC2026PairLess(inBody1, inBody2))
+ 	{
+ 		body1 = &inBody1;
+ 		body2 = &inBody2;
+@@ -1092,9 +1149,10 @@ void ContactConstraintManager::GetContactsFromCache(ContactAllocator &ioContactA
+ 
+ ContactConstraintManager::BodyPairHandle ContactConstraintManager::AddBodyPair(ContactAllocator &ioContactAllocator, const Body &inBody1, const Body &inBody2)
+ {
+-	// Swap bodies so that body 1 id < body 2 id
++	// Swap bodies so that body 1 id < body 2 id (JC2026 patch: canonical
++	// stable-ordinal order, identical to BodyID order when unstamped)
+ 	const Body *body1, *body2;
+-	if (inBody1.GetID() < inBody2.GetID())
++	if (sJC2026PairLess(inBody1, inBody2))
+ 	{
+ 		body1 = &inBody1;
+ 		body2 = &inBody2;
+@@ -1201,8 +1259,9 @@ void ContactConstraintManager::TemplatedAddContactConstraint(ContactAllocator &i
+ 		&& ((Type1 == EMotionType::Dynamic && settings.mInvMassScale1 != 0.0f) // One of the bodies must have mass to be able to create a contact constraint
+ 			|| (Type2 == EMotionType::Dynamic && settings.mInvMassScale2 != 0.0f)))
+ 	{
+-		// Create a new constraint
+-		ContactConstraint<Type1, Type2> *constraint = CreateConstraint<Type1, Type2>(ioActivateAndLinkBodies, inBody1, inBody2, key_hash, new_manifold_handle, inManifold.mWorldSpaceNormal, settings, num_contact_points);
++		// Create a new constraint (JC2026 patch: stable sort key when stamped)
++		const uint64 sort_key = sJC2026SortKey(inBody1, inManifold.mSubShapeID1.GetValue(), inBody2, inManifold.mSubShapeID2.GetValue(), key_hash);
++		ContactConstraint<Type1, Type2> *constraint = CreateConstraint<Type1, Type2>(ioActivateAndLinkBodies, inBody1, inBody2, sort_key, new_manifold_handle, inManifold.mWorldSpaceNormal, settings, num_contact_points);
+ 		if (constraint == nullptr)
+ 		{
+ 			ioContactAllocator.mErrors |= EPhysicsUpdateError::ContactConstraintsFull;
+@@ -1353,11 +1412,12 @@ void ContactConstraintManager::AddContactConstraint(ContactAllocator &ioContactA
+ 
+ 	JPH_ASSERT(inManifold.mWorldSpaceNormal.IsNormalized());
+ 
+-	// Swap bodies so that body 1 id < body 2 id
++	// Swap bodies so that body 1 id < body 2 id (JC2026 patch: canonical
++	// stable-ordinal order, identical to BodyID order when unstamped)
+ 	const ContactManifold *manifold;
+ 	Body *body1, *body2;
+ 	ContactManifold temp;
+-	if (inBody2.GetID() < inBody1.GetID())
++	if (sJC2026PairLess(inBody2, inBody1))
+ 	{
+ 		body1 = &inBody2;
+ 		body2 = &inBody1;
+@@ -1408,11 +1468,12 @@ void ContactConstraintManager::OnCCDContactAdded(ContactAllocator &ioContactAllo
+ 	// The remainder of this function only deals with calling contact callbacks, if there's no contact callback we also don't need to do this work
+ 	if (mContactListener != nullptr)
+ 	{
+-		// Swap bodies so that body 1 id < body 2 id
++		// Swap bodies so that body 1 id < body 2 id (JC2026 patch:
++		// canonical stable-ordinal order, identical when unstamped)
+ 		const ContactManifold *manifold;
+ 		const Body *body1, *body2;
+ 		ContactManifold temp;
+-		if (inBody2.GetID() < inBody1.GetID())
++		if (sJC2026PairLess(inBody2, inBody1))
+ 		{
+ 			body1 = &inBody2;
+ 			body2 = &inBody1;
+@@ -1496,10 +1557,19 @@ void ContactConstraintManager::SortContacts(uint32 *ioConstraintOffsetBegin, uin
+ 		if (lhs.mSortKey != rhs.mSortKey)
+ 			return lhs.mSortKey < rhs.mSortKey;
+ 
++		// JC2026 patch: on a sort-key tie order by stable ordinal first
++		// (only reached on hash collisions), then by BodyID as upstream.
++		if (sJC2026EffectiveOrdinal(*lhs.mBody1) != sJC2026EffectiveOrdinal(*rhs.mBody1))
++			return sJC2026EffectiveOrdinal(*lhs.mBody1) < sJC2026EffectiveOrdinal(*rhs.mBody1);
++
+ 		// If they're equal we use the IDs of body 1 to order
+ 		if (lhs.mBody1 != rhs.mBody1)
+ 			return lhs.mBody1->GetID() < rhs.mBody1->GetID();
+ 
++		// JC2026 patch: stable ordinal of body 2 before BodyID
++		if (sJC2026EffectiveOrdinal(*lhs.mBody2) != sJC2026EffectiveOrdinal(*rhs.mBody2))
++			return sJC2026EffectiveOrdinal(*lhs.mBody2) < sJC2026EffectiveOrdinal(*rhs.mBody2);
++
+ 		// If they're still equal we use the IDs of body 2 to order
+ 		if (lhs.mBody2 != rhs.mBody2)
+ 			return lhs.mBody2->GetID() < rhs.mBody2->GetID();
+diff --git a/Jolt/Physics/PhysicsSystem.cpp b/Jolt/Physics/PhysicsSystem.cpp
+index 6cf2b07..fd6b858 100644
+--- a/Jolt/Physics/PhysicsSystem.cpp
++++ b/Jolt/Physics/PhysicsSystem.cpp
+@@ -1089,8 +1089,19 @@ void PhysicsSystem::ProcessBodyPair(ContactAllocator &ioContactAllocator, const
+ 	// Ensure that body1 has the higher motion type (i.e. dynamic trumps kinematic), this ensures that we do the collision detection in the space of a moving body,
+ 	// which avoids accuracy problems when testing a very large static object against a small dynamic object
+ 	// Ensure that body1 id < body2 id when motion types are the same.
++	// JC2026 patch: the same-motion tie-break uses the canonical stable
++	// ordinal order (effective ordinal = stamped ordinal, or
++	// 0x80000000|raw BodyID when unstamped, which preserves BodyID order)
++	// so collision detection runs in the same body space in every process.
++	const auto jc2026_effective_ordinal = [](const Body &inBody) {
++		const uint32 ordinal = inBody.GetStableOrdinal();
++		return ordinal != 0 ? ordinal : (0x80000000u | inBody.GetID().GetIndexAndSequenceNumber());
++	};
+ 	if (body1->GetMotionType() < body2->GetMotionType()
+-		|| (body1->GetMotionType() == body2->GetMotionType() && inBodyPair.mBodyB < inBodyPair.mBodyA))
++		|| (body1->GetMotionType() == body2->GetMotionType()
++			&& (jc2026_effective_ordinal(*body2) < jc2026_effective_ordinal(*body1)
++				|| (jc2026_effective_ordinal(*body2) == jc2026_effective_ordinal(*body1)
++					&& inBodyPair.mBodyB < inBodyPair.mBodyA))))
+ 		std::swap(body1, body2);
+ 
+ 	// Check if the contact points from the previous frame are reusable and if so copy them
+@@ -1675,7 +1686,7 @@ void PhysicsSystem::JobIntegrateVelocity(const PhysicsUpdateContext *ioContext,
+ 						uint32 ccd_body_idx = ioStep->mNumCCDBodies++;
+ 						JPH_ASSERT(active_body_idx < ioStep->mNumActiveBodyToCCDBody);
+ 						ioStep->mActiveBodyToCCDBody[active_body_idx] = ccd_body_idx;
+-						new (&ioStep->mCCDBodies[ccd_body_idx]) CCDBody(body_id, delta_pos, linear_cast_threshold_sq, min(mPhysicsSettings.mPenetrationSlop, mPhysicsSettings.mLinearCastMaxPenetration * inner_radius));
++						new (&ioStep->mCCDBodies[ccd_body_idx]) CCDBody(body_id, delta_pos, linear_cast_threshold_sq, min(mPhysicsSettings.mPenetrationSlop, mPhysicsSettings.mLinearCastMaxPenetration * inner_radius), body.GetStableOrdinal()); // JC2026 patch
+ 
+ 						update_position = false;
+ 					}
+@@ -2212,6 +2223,19 @@ void PhysicsSystem::JobResolveCCDContacts(PhysicsUpdateContext *ioContext, Physi
+ 					if (inBody1->mFractionPlusSlop != inBody2->mFractionPlusSlop)
+ 						return inBody1->mFractionPlusSlop < inBody2->mFractionPlusSlop;
+ 
++					// JC2026 patch: when either body carries a stamped stable
++					// ordinal, break the tie by it (effective ordinal with the
++					// same ID fallback as the contact sort key) before BodyID.
++					const bool stamped1 = inBody1->mStableOrdinal >= 0x100000u && inBody1->mStableOrdinal < 0x80000000u;
++					const bool stamped2 = inBody2->mStableOrdinal >= 0x100000u && inBody2->mStableOrdinal < 0x80000000u;
++					if (stamped1 || stamped2)
++					{
++						const uint32 eff1 = inBody1->mStableOrdinal != 0 ? inBody1->mStableOrdinal : (0x80000000u | inBody1->mBodyID1.GetIndexAndSequenceNumber());
++						const uint32 eff2 = inBody2->mStableOrdinal != 0 ? inBody2->mStableOrdinal : (0x80000000u | inBody2->mBodyID1.GetIndexAndSequenceNumber());
++						if (eff1 != eff2)
++							return eff1 < eff2;
++					}
++
+ 					return inBody1->mBodyID1 < inBody2->mBodyID1;
+ 				});
+ 		}
+diff --git a/Jolt/Physics/PhysicsUpdateContext.h b/Jolt/Physics/PhysicsUpdateContext.h
+index 01f4a14..10e7166 100644
+--- a/Jolt/Physics/PhysicsUpdateContext.h
++++ b/Jolt/Physics/PhysicsUpdateContext.h
+@@ -99,7 +99,7 @@ public:
+ 		/// Contains the information needed to cast a body through the scene to do continuous collision detection
+ 		struct CCDBody
+ 		{
+-							CCDBody(BodyID inBodyID1, Vec3Arg inDeltaPosition, float inLinearCastThresholdSq, float inMaxPenetration) : mDeltaPosition(inDeltaPosition), mBodyID1(inBodyID1), mLinearCastThresholdSq(inLinearCastThresholdSq), mMaxPenetration(inMaxPenetration) { }
++							CCDBody(BodyID inBodyID1, Vec3Arg inDeltaPosition, float inLinearCastThresholdSq, float inMaxPenetration, uint32 inStableOrdinal = 0) : mDeltaPosition(inDeltaPosition), mBodyID1(inBodyID1), mLinearCastThresholdSq(inLinearCastThresholdSq), mMaxPenetration(inMaxPenetration), mStableOrdinal(inStableOrdinal) { }
+ 
+ 			Vec3			mDeltaPosition;											///< Desired position step
+ 			Vec3			mContactNormal;											///< World space normal of closest hit (only valid if mFractionPlusSlop < 1)
+@@ -111,6 +111,7 @@ public:
+ 			float			mFractionPlusSlop = 1.0f;								///< Fraction at which the hit occurred + extra delta to allow body to penetrate by mMaxPenetration
+ 			float			mLinearCastThresholdSq;									///< Maximum allowed squared movement before doing a linear cast (determined by inner radius of shape)
+ 			float			mMaxPenetration;										///< Maximum allowed penetration (determined by inner radius of shape)
++			uint32			mStableOrdinal = 0;										///< JC2026 patch: stamped stable ordinal of body 1, 0 = unstamped
+ 			ContactSettings	mContactSettings;										///< The contact settings for this contact
+ 		};
+ 		atomic<uint32>		mIntegrateVelocityReadIdx { 0 };						///< Next active body index to take when integrating velocities
+diff --git a/Jolt/Physics/Vehicle/VehicleTransmission.cpp b/Jolt/Physics/Vehicle/VehicleTransmission.cpp
+index 43336a5..2da7271 100644
+--- a/Jolt/Physics/Vehicle/VehicleTransmission.cpp
++++ b/Jolt/Physics/Vehicle/VehicleTransmission.cpp
+@@ -20,6 +20,9 @@ JPH_IMPLEMENT_SERIALIZABLE_NON_VIRTUAL(VehicleTransmissionSettings)
+ 	JPH_ADD_ATTRIBUTE(VehicleTransmissionSettings, mShiftUpRPM)
+ 	JPH_ADD_ATTRIBUTE(VehicleTransmissionSettings, mShiftDownRPM)
+ 	JPH_ADD_ATTRIBUTE(VehicleTransmissionSettings, mClutchStrength)
++	JPH_ADD_ATTRIBUTE(VehicleTransmissionSettings, mMaxClutchTorque) // JC2026 patch (M36 capped clutch)
++	JPH_ADD_ATTRIBUTE(VehicleTransmissionSettings, mClutchCapCurve) // JC2026 patch (M36 capped clutch)
++	JPH_ADD_ATTRIBUTE(VehicleTransmissionSettings, mClutchLockSlipOmega) // JC2026 patch (M38 clutch lock-up)
+ }
+ 
+ void VehicleTransmissionSettings::SaveBinaryState(StreamOut &inStream) const
+@@ -33,6 +36,9 @@ void VehicleTransmissionSettings::SaveBinaryState(StreamOut &inStream) const
+ 	inStream.Write(mShiftUpRPM);
+ 	inStream.Write(mShiftDownRPM);
+ 	inStream.Write(mClutchStrength);
++	inStream.Write(mMaxClutchTorque); // JC2026 patch (M36 capped clutch)
++	mClutchCapCurve.SaveBinaryState(inStream); // JC2026 patch (M36 capped clutch)
++	inStream.Write(mClutchLockSlipOmega); // JC2026 patch (M38 clutch lock-up)
+ }
+ 
+ void VehicleTransmissionSettings::RestoreBinaryState(StreamIn &inStream)
+@@ -46,6 +52,9 @@ void VehicleTransmissionSettings::RestoreBinaryState(StreamIn &inStream)
+ 	inStream.Read(mShiftUpRPM);
+ 	inStream.Read(mShiftDownRPM);
+ 	inStream.Read(mClutchStrength);
++	inStream.Read(mMaxClutchTorque); // JC2026 patch (M36 capped clutch)
++	mClutchCapCurve.RestoreBinaryState(inStream); // JC2026 patch (M36 capped clutch)
++	inStream.Read(mClutchLockSlipOmega); // JC2026 patch (M38 clutch lock-up)
+ }
+ 
+ void VehicleTransmission::Update(float inDeltaTime, float inCurrentRPM, float inForwardInput, bool inCanShiftUp)
+diff --git a/Jolt/Physics/Vehicle/VehicleTransmission.h b/Jolt/Physics/Vehicle/VehicleTransmission.h
+index 3360217..c4328bd 100644
+--- a/Jolt/Physics/Vehicle/VehicleTransmission.h
++++ b/Jolt/Physics/Vehicle/VehicleTransmission.h
+@@ -5,6 +5,7 @@
+ #pragma once
+ 
+ #include <Jolt/ObjectStream/SerializableObject.h>
++#include <Jolt/Core/LinearCurve.h>
+ #include <Jolt/Core/StreamIn.h>
+ #include <Jolt/Core/StreamOut.h>
+ #include <Jolt/Physics/StateRecorder.h>
+@@ -39,6 +40,23 @@ public:
+ 	float					mShiftUpRPM = 4000.0f;						///< If RPM of engine is bigger then this we will shift a gear up, only used in auto mode
+ 	float					mShiftDownRPM = 2000.0f;					///< If RPM of engine is smaller then this we will shift a gear down, only used in auto mode
+ 	float					mClutchStrength = 10.0f;					///< Strength of the clutch when fully engaged. Total torque a clutch applies is Torque = ClutchStrength * (Velocity Engine - Avg Velocity Wheels At Clutch) (units: k m^2 s^-1)
++	/// JC2026 patch (M36/M37 capped clutch, M38 lock-up branch; see
++	/// docs/m36-jolt-capped-clutch.md, docs/m37-implicit-capped-clutch.md
++	/// and docs/m38-clutch-lockup.md in the jcause tree): when
++	/// mMaxClutchTorque > 0, WheeledVehicleController iterates the
++	/// effective clutch strength in its implicit solve so the post-step
++	/// clutch torque equals the pre-step viscous torque S * d_omega
++	/// clamped to |forward input| * mMaxClutchTorque *
++	/// mClutchCapCurve(engine RPM / engine mMaxRPM) (Nm, engine side).
++	/// When mClutchLockSlipOmega > 0 as well and the capped solve would
++	/// leave |d_omega_next| below that threshold (rad/s, engine side),
++	/// the step is re-solved locked: d_omega_next = 0 through the
++	/// inertia partition, hold torque clamped to +/- that same cap.
++	/// The defaults 0 disable cap and lock-up, keeping upstream
++	/// viscous-only behaviour bit-identical.
++	float					mMaxClutchTorque = 0.0f;					///< Max clutch torque at curve value 1 and full forward input (Nm), 0 = uncapped upstream behaviour
++	LinearCurve				mClutchCapCurve;							///< Normalized cap curve vs engine RPM / engine mMaxRPM (same X convention as VehicleEngine::GetTorque)
++	float					mClutchLockSlipOmega = 0.0f;				///< JC2026 patch (M38): lock-up threshold on |d_omega_next| after the capped solve (rad/s, engine side), 0 = locked branch off
+ };
+ 
+ /// Runtime data for transmission
+diff --git a/Jolt/Physics/Vehicle/WheeledVehicleController.cpp b/Jolt/Physics/Vehicle/WheeledVehicleController.cpp
+index 8f9448e..673cc03 100644
+--- a/Jolt/Physics/Vehicle/WheeledVehicleController.cpp
++++ b/Jolt/Physics/Vehicle/WheeledVehicleController.cpp
+@@ -483,10 +483,6 @@ void WheeledVehicleController::PostCollide(float inDeltaTime, PhysicsSystem &inP
+ 		// Last column of w is for the engine angular velocity
+ 		int engine = n - 1;
+ 
+-		// Define a and b
+-		DynMatrix a(n, n);
+-		DynMatrix b(n, 1);
+-
+ 		// Get number of driven wheels as a float
+ 		float num_driven_wheels_float = float(driven_wheels.size());
+ 
+@@ -495,6 +491,40 @@ void WheeledVehicleController::PostCollide(float inDeltaTime, PhysicsSystem &inP
+ 
+ 		// Calculate the total strength of the clutch
+ 		float clutch_strength = transmission_ratio != 0.0f? mTransmission.GetClutchFriction() * mTransmission.mClutchStrength : 0.0f;
++		// JC2026 patch (M37 implicit capped clutch): capped pre-step
++		// target tc_target = clamp(S * d_omega_pre, -cap, +cap) where
++		// S = clutch_strength, d_omega_pre is the pre-step slip speed
++		// we - avg(R_j * ww_j) and cap uses the pre-step RPM. The
++		// matrix solve below iterates S_eff (see the solve loop) so
++		// the post-step torque equals this target. Inactive when no
++		// cap is configured, no forward input, or zero target.
++		float clutch_tc_target = 0.0f;
++		float clutch_tc_magnitude = 0.0f;
++		float clutch_tc_sign = 1.0f;
++		float clutch_cap_value = 0.0f; // JC2026 patch (M38): cap(rpm_pre), kept for the locked branch even when the M37 target is zero
++		bool clutch_cap_active = false;
++		if (transmission_ratio != 0.0f && mTransmission.mMaxClutchTorque > 0.0f
++			&& mEngine.mMaxRPM > 0.0f && inDeltaTime > 0.0f && clutch_strength != 0.0f)
++		{
++			float wheel_at_clutch_pre = 0.0f;
++			for (const DrivenWheel &w : driven_wheels)
++				wheel_at_clutch_pre += w.mWheel->GetAngularVelocity() * w.mClutchToWheelRatio;
++			wheel_at_clutch_pre /= float(driven_wheels.size());
++			float delta_omega_pre = w_engine - wheel_at_clutch_pre;
++			float cap = forward_input * mTransmission.mMaxClutchTorque
++				* mTransmission.mClutchCapCurve.GetValue(mEngine.GetCurrentRPM() / mEngine.mMaxRPM);
++			if (cap > 0.0f)
++			{
++				clutch_cap_value = cap; // JC2026 patch (M38)
++				clutch_tc_target = Clamp(clutch_strength * delta_omega_pre, -cap, cap);
++				if (clutch_tc_target != 0.0f)
++				{
++					clutch_cap_active = true;
++					clutch_tc_magnitude = abs(clutch_tc_target);
++					clutch_tc_sign = Sign(clutch_tc_target);
++				}
++			}
++		}
+ 
+ 		// dt / Ie
+ 		float dt_div_ie = inDeltaTime / mEngine.mInertia;
+@@ -502,6 +532,26 @@ void WheeledVehicleController::PostCollide(float inDeltaTime, PhysicsSystem &inP
+ 		// Calculate scale factor for impulses based on previous delta time
+ 		float impulse_scale = mPreviousDeltaTime > 0.0f? inDeltaTime / mPreviousDeltaTime : 0.0f;
+ 
++		// JC2026 patch (M37): iteration state for the implicit capped
++		// solve. The matrix is rebuilt per iteration from
++		// clutch_solve_strength; b and the TW estimates do not depend
++		// on S. cJC2026ClutchIterationMax bounds the solves per step
++		// (nominal + expansions + false-position steps); see the
++		// convergence rule at the solve below.
++		Array<float> clutch_solution;
++		clutch_solution.resize(n);
++		float clutch_solve_strength = clutch_strength;
++		float clutch_lo_strength = 0.0f; // tc_next(0) = 0 exactly: valid bracket end
++		float clutch_lo_tc = 0.0f;
++		float clutch_hi_strength = 0.0f;
++		float clutch_hi_tc = 0.0f;
++		bool clutch_have_hi = false;
++		bool clutch_solved = false;
++		constexpr int cJC2026ClutchIterationMax = 8; // JC2026ClutchIterationMax (M37)
++		for (int clutch_iter = 0; clutch_iter < cJC2026ClutchIterationMax; ++clutch_iter)
++		{
++			DynMatrix a(n, n);
++			DynMatrix b(n, 1);
+ 		// Iterate the rows for the wheels
+ 		for (int i = 0; i < (int)driven_wheels.size(); ++i)
+ 		{
+@@ -512,7 +562,7 @@ void WheeledVehicleController::PostCollide(float inDeltaTime, PhysicsSystem &inP
+ 			float inertia = settings->mInertia;
+ 
+ 			// S * R(i)
+-			float s_r = clutch_strength * w_i.mClutchToWheelRatio;
++			float s_r = clutch_solve_strength * w_i.mClutchToWheelRatio;
+ 
+ 			// dt * S * R(i) * F(i) / Iw
+ 			float dt_s_r_f_div_iw = inDeltaTime * s_r * w_i.mClutchToWheelTorqueRatio / inertia;
+@@ -565,11 +615,135 @@ void WheeledVehicleController::PostCollide(float inDeltaTime, PhysicsSystem &inP
+ 		}
+ 
+ 		// Finalize the engine row
+-		a(engine, engine) = (1.0f + dt_div_ie * clutch_strength);
++		a(engine, engine) = (1.0f + dt_div_ie * clutch_solve_strength);
+ 		b(engine, 0) = w_engine + dt_div_ie * engine_torque;
+ 
+-		// Solve the linear equation
+-		if (GaussianElimination(a, b))
++		// Solve the linear equation. JC2026 patch (M37 implicit capped
++		// clutch, docs/m37-implicit-capped-clutch.md): with a cap
++		// configured, re-solve on S_eff so the post-step torque
++		// tc_next = S_eff * (we_next - avg(R_j * ww_j_next)), evaluated
++		// on the solver solution before the TW impulse is added back
++		// (the torque actually applied to engine and wheels this
++		// step), equals clutch_tc_target. Bracketed false position on
++		// sgn(target) * tc_next(S_eff); x4 expansion while the target
++		// is undershot. Converged when |tc_next - target| <= 1e-3 *
++		// max(|target|, 1). If the target exceeds the locked-clutch
++		// asymptote as S_eff -> infinity, the last iterate (largest
++		// S_eff reached within the solve bound) is used. Without a
++		// cap the loop breaks after one solve at S_eff == S,
++		// bit-identical to upstream.
++		if (!GaussianElimination(a, b))
++		{
++			JPH_ASSERT(false, "New engine/wheel speeds could not be calculated!");
++			break;
++		}
++		for (int i = 0; i < n; ++i)
++			clutch_solution[i] = b(i, 0);
++		clutch_solved = true;
++		if (!clutch_cap_active)
++			break;
++		float avg_wheel_next = 0.0f;
++		for (int j = 0; j < (int)driven_wheels.size(); ++j)
++			avg_wheel_next += driven_wheels[j].mClutchToWheelRatio * clutch_solution[j];
++		avg_wheel_next /= num_driven_wheels_float;
++		float tc_next = clutch_solve_strength * (clutch_solution[engine] - avg_wheel_next);
++		float tc_signed = clutch_tc_sign * tc_next;
++		if (abs(tc_next - clutch_tc_target) <= 1.0e-3f * max(abs(clutch_tc_target), 1.0f))
++			break;
++		if (tc_signed < clutch_tc_magnitude)
++		{
++			clutch_lo_strength = clutch_solve_strength;
++			clutch_lo_tc = tc_signed;
++			if (!clutch_have_hi)
++			{
++				clutch_solve_strength *= 4.0f;
++				continue;
++			}
++		}
++		else
++		{
++			clutch_hi_strength = clutch_solve_strength;
++			clutch_hi_tc = tc_signed;
++			clutch_have_hi = true;
++		}
++		if (!clutch_have_hi)
++			continue;
++		float clutch_next_strength = 0.5f * (clutch_lo_strength + clutch_hi_strength);
++		float clutch_denom = clutch_hi_tc - clutch_lo_tc;
++		if (clutch_denom > 0.0f)
++		{
++			float false_position = clutch_lo_strength + (clutch_tc_magnitude - clutch_lo_tc)
++				* (clutch_hi_strength - clutch_lo_strength) / clutch_denom;
++			if (false_position > clutch_lo_strength && false_position < clutch_hi_strength)
++				clutch_next_strength = false_position;
++		}
++		clutch_solve_strength = clutch_next_strength;
++		} // JC2026 patch (M37): end implicit capped iteration loop
++
++		// JC2026 patch (M38 clutch lock-up branch, JC2026ClutchLockup,
++		// docs/m38-clutch-lockup.md): when a cap is configured, a lock
++		// threshold is set, and the capped solve above would leave
++		// |d_omega_next| below that threshold, re-solve this step
++		// locked instead of targeting S * d_omega_pre. In solver
++		// coordinates (before the TW impulse add-back below) the wheel
++		// rows are ww_i = b_i + dt * R_i * F_i * tc / Iw_i with
++		// b_i = ww_i(pre) - TW_i_est / Iw_i, and the engine row is
++		// we = we(pre) + dt * (TE - tc) / Ie. Imposing the lock
++		// constraint d_omega_next = we - avg(R_j * ww_j) = 0 gives the
++		// hold torque tc_lock = (we(pre) - avg(R_i * b_i) + dt * TE / Ie)
++		// / (dt / Ie + dt * avg(R_i^2 * F_i / Iw_i)): the inertia
++		// partition of engine torque against the estimated external
++		// wheel impulse TW. The transmitted torque is that hold torque
++		// clamped to +/- cap(rpm_pre) (clutch_cap_value, the M36/M37
++		// cap): unsaturated the constraint holds exactly (locked),
++		// saturated the clutch slips at the cap. The same tc_hold
++		// formulas therefore produce both branches. Inactive (and
++		// bit-identical upstream/M37) when no cap or no lock threshold
++		// is configured.
++		if (clutch_solved && clutch_cap_value > 0.0f
++			&& mTransmission.mClutchLockSlipOmega > 0.0f)
++		{
++			float avg_wheel_next_locked = 0.0f;
++			for (int j = 0; j < (int)driven_wheels.size(); ++j)
++				avg_wheel_next_locked += driven_wheels[j].mClutchToWheelRatio * clutch_solution[j];
++			avg_wheel_next_locked /= num_driven_wheels_float;
++			float delta_omega_next = clutch_solution[engine] - avg_wheel_next_locked;
++			if (abs(delta_omega_next) < mTransmission.mClutchLockSlipOmega)
++			{
++				float avg_r_b = 0.0f;
++				float avg_r2_f_div_iw = 0.0f;
++				for (int i = 0; i < (int)driven_wheels.size(); ++i)
++				{
++					DrivenWheel &w_i = driven_wheels[i];
++					const WheelSettingsWV *settings = w_i.mWheel->GetSettings();
++					float b_i = w_i.mWheel->GetAngularVelocity()
++						- w_i.mEstimatedAngularImpulse / settings->mInertia;
++					avg_r_b += w_i.mClutchToWheelRatio * b_i;
++					float r_i = w_i.mClutchToWheelRatio;
++					avg_r2_f_div_iw += r_i * r_i * w_i.mClutchToWheelTorqueRatio / settings->mInertia;
++				}
++				avg_r_b /= num_driven_wheels_float;
++				avg_r2_f_div_iw /= num_driven_wheels_float;
++				float lock_denom = dt_div_ie + inDeltaTime * avg_r2_f_div_iw;
++				if (lock_denom > 0.0f)
++				{
++					float tc_lock = (w_engine - avg_r_b + dt_div_ie * engine_torque) / lock_denom;
++					float tc_hold = Clamp(tc_lock, -clutch_cap_value, clutch_cap_value);
++					for (int i = 0; i < (int)driven_wheels.size(); ++i)
++					{
++						DrivenWheel &w_i = driven_wheels[i];
++						const WheelSettingsWV *settings = w_i.mWheel->GetSettings();
++						float b_i = w_i.mWheel->GetAngularVelocity()
++							- w_i.mEstimatedAngularImpulse / settings->mInertia;
++						clutch_solution[i] = b_i + inDeltaTime * w_i.mClutchToWheelRatio
++							* w_i.mClutchToWheelTorqueRatio * tc_hold / settings->mInertia;
++					}
++					clutch_solution[engine] = w_engine + dt_div_ie * (engine_torque - tc_hold);
++				}
++			}
++		}
++
++		if (clutch_solved)
+ 		{
+ 			// Update the angular velocities for the wheels
+ 			for (int i = 0; i < (int)driven_wheels.size(); ++i)
+@@ -578,7 +752,7 @@ void WheeledVehicleController::PostCollide(float inDeltaTime, PhysicsSystem &inP
+ 				const WheelSettingsWV *settings = w_i.mWheel->GetSettings();
+ 
+ 				// Get solved wheel angular velocity
+-				float angular_velocity = b(i, 0);
++				float angular_velocity = clutch_solution[i];
+ 
+ 				// We estimated TW and applied it in the equation above, but we haven't actually applied this torque yet so we undo it here.
+ 				// It will be applied when we solve the actual braking / the constraints with the floor.
+@@ -589,15 +763,11 @@ void WheeledVehicleController::PostCollide(float inDeltaTime, PhysicsSystem &inP
+ 			}
+ 
+ 			// Update the engine RPM
+-			mEngine.SetCurrentRPM(b(engine, 0) * VehicleEngine::cAngularVelocityToRPM);
++			mEngine.SetCurrentRPM(clutch_solution[engine] * VehicleEngine::cAngularVelocityToRPM);
+ 
+ 			// The speeds have been solved
+ 			solved = true;
+ 		}
+-		else
+-		{
+-			JPH_ASSERT(false, "New engine/wheel speeds could not be calculated!");
+-		}
+ 	}
+ 
+ 	if (!solved)

@@ -108,6 +108,112 @@ target_include_directories(jc_physics PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(jc_physics PUBLIC jc_core)
 jc_enable_warnings(jc_physics)
 
+# --- Pinned JoltPhysics (M8 physics foundation, stage 1) ---------------------
+# docs/implementation-plan.md section 7.1 (option B: a dedicated JCPhysicsWorld
+# using a pinned Jolt library directly), sections 7.3/7.9 (stable solver
+# ordering) and docs/decoding-reference.md sections 7.7/7.9. Pinned to the
+# exact v5.7.0 tag commit — never a floating branch or tag. The
+# stable-ordering patch is vendored under cmake/ as a byte-identical copy of
+# the patch verified in the jcause-rework tree (sha256
+# e792004618bf281d5b5828611ce3aae2193213901758ea6fab7601fc0bf0de4e); the
+# read-only sibling path is not usable in CI, so the copy is vendored and
+# applied at configure time below (idempotent; see the apply step). The
+# patch also carries the default-off M36 capped-clutch additions; they are
+# inert until the vehicle increments. Jolt builds as a static library, with
+# its own warnings-as-errors policy disabled (that flag policy is not ours),
+# LTO off (reproducible, deterministic builds) and no install rules.
+set(JC_JOLT_COMMIT "cf16769bb0ede9c45d57d06068ff0689e9702f5c" CACHE STRING
+    "Exact JoltPhysics commit (tag v5.7.0)")
+set(JC_JOLT_PATCH "${CMAKE_CURRENT_SOURCE_DIR}/cmake/jolt-v5.7.0-stable-ordering.patch")
+if(NOT EXISTS "${JC_JOLT_PATCH}")
+    message(FATAL_ERROR
+        "jc_physics_world: stable-ordering patch not found at '${JC_JOLT_PATCH}'")
+endif()
+find_package(Git REQUIRED)
+
+# Jolt build options, set before MakeAvailable: static lib, no
+# warnings-as-errors (Jolt's flag policy is not ours), no LTO, no install.
+# Renderer backends off: stage 1 is physics-only, and the shader backends
+# would drag dxc/spirv-cross/Metal toolchains into every build for code we
+# never link (same proven set as the jcause-rework tree).
+set(JPH_BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set(ENABLE_ALL_WARNINGS OFF CACHE BOOL "" FORCE)
+set(INTERPROCEDURAL_OPTIMIZATION OFF CACHE BOOL "" FORCE)
+set(ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+set(JPH_USE_DX12 OFF CACHE BOOL "" FORCE)
+set(JPH_USE_VK OFF CACHE BOOL "" FORCE)
+set(JPH_USE_MTL OFF CACHE BOOL "" FORCE)
+set(JPH_USE_CPU_COMPUTE OFF CACHE BOOL "" FORCE)
+
+FetchContent_Declare(
+    JoltPhysics
+    GIT_REPOSITORY https://github.com/jrouwe/JoltPhysics.git
+    GIT_TAG ${JC_JOLT_COMMIT}
+    GIT_SHALLOW TRUE
+    SOURCE_SUBDIR Build
+)
+FetchContent_MakeAvailable(JoltPhysics)
+message(STATUS
+    "jc_physics_world: JoltPhysics v5.7.0 (${JC_JOLT_COMMIT}) + stable-ordering patch")
+
+# Apply the stable-ordering patch at configure time (docs/
+# implementation-plan.md section 7.3: "the patch applied and verified at
+# configure time"). Deliberately NOT a FetchContent PATCH_COMMAND: CMake
+# re-runs populate steps across reconfigures (stamp invalidation) and
+# `git apply` fails on an already-patched tree, which would wedge every
+# reconfigure. This is the idempotent reverse-check-then-apply pattern
+# proven in the jcause-rework tree: an already-patched tree is detected
+# (reverse-check succeeds) and skipped; a pristine tree gets the patch.
+execute_process(
+    COMMAND ${GIT_EXECUTABLE} -C "${joltphysics_SOURCE_DIR}"
+            apply --reverse --check "${JC_JOLT_PATCH}"
+    RESULT_VARIABLE JC_JOLT_PATCH_REVERSE_RC
+    OUTPUT_QUIET ERROR_QUIET)
+if(NOT JC_JOLT_PATCH_REVERSE_RC EQUAL 0)
+    execute_process(
+        COMMAND ${GIT_EXECUTABLE} -C "${joltphysics_SOURCE_DIR}"
+                apply --whitespace=nowarn "${JC_JOLT_PATCH}"
+        RESULT_VARIABLE JC_JOLT_PATCH_RC
+        OUTPUT_VARIABLE JC_JOLT_PATCH_OUT
+        ERROR_VARIABLE JC_JOLT_PATCH_ERR)
+    if(NOT JC_JOLT_PATCH_RC EQUAL 0)
+        message(FATAL_ERROR
+            "jc_physics_world: failed to apply the Jolt stable-ordering patch "
+            "to '${joltphysics_SOURCE_DIR}':\n"
+            "${JC_JOLT_PATCH_OUT}${JC_JOLT_PATCH_ERR}\n"
+            "The checkout must be at ${JC_JOLT_COMMIT} or already patched. "
+            "Reset it (git -C '${joltphysics_SOURCE_DIR}' checkout -- .) or "
+            "delete the FetchContent download and reconfigure.")
+    endif()
+    message(STATUS "jc_physics_world: applied Jolt stable-ordering patch")
+endif()
+
+# Verify the patch landed at configure time (docs/implementation-plan.md
+# section 7.3: "the patch applied and verified at configure time"). The
+# marker is the contact-pair comparator the patch adds to
+# ContactConstraintManager.cpp. FetchContent exposes the populated root as
+# the lowercase <name>_SOURCE_DIR variable.
+file(READ "${joltphysics_SOURCE_DIR}/Jolt/Physics/Constraints/ContactConstraintManager.cpp"
+     JC_JOLT_PATCH_MARKER LIMIT 262144)
+if(NOT JC_JOLT_PATCH_MARKER MATCHES "sJC2026PairLess")
+    message(FATAL_ERROR
+        "jc_physics_world: Jolt stable-ordering patch verification failed in "
+        "'${joltphysics_SOURCE_DIR}'. The checkout must be at ${JC_JOLT_COMMIT} "
+        "or already patched; delete the FetchContent download and reconfigure.")
+endif()
+
+# Physics world foundation (M8 stage 1): the minimal deterministic
+# JCPhysicsWorld over the pinned, patched Jolt (see above). Pure C++ headless
+# lib — no Godot — so CTest runs it (docs/implementation-plan.md sections
+# 7.1/7.9, 10). jc_core supplies JCResult/JCError; Jolt is linked PUBLIC so
+# later increments keep working, but the public header carries no Jolt types.
+add_library(jc_physics_world STATIC
+    src/physics/jc_physics_world.cpp
+)
+target_include_directories(jc_physics_world PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(jc_physics_world PUBLIC jc_core Jolt)
+jc_enable_warnings(jc_physics_world)
+
 # Thin GDExtension wrapper compiled against the pinned godot-cpp bindings.
 # The mesh bridge (src/extension/mesh_bridge.cpp) turns parsed RBMDL into
 # ArrayMesh resources, the terrain bridge (src/extension/terrain_bridge.cpp)
