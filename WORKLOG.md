@@ -927,3 +927,29 @@ Legend for provenance of decisions:
   animation pausing/one-shot replay, slot-order re-derivation.
 - Next: Godot integration seams (mission VM bridge / actor visuals+physics), then
   streaming/HUD/vehicles/water/FMV/saves/M9-M15.
+
+### M6 — mission VM Godot bridge (complete, verified)
+- Subagent added `src/extension/mission_bridge.*` (`JCMissionSession` pure seam +
+  `JCMissionBridge` RefCounted, registered) + 6 seam Catch2 cases + smoke coverage.
+  Links `jc_mission` into `just_godot`. Additive; no existing bridge touched.
+- **API (stateful instance, main-thread, deterministic):** `load_mission(bytes) ->
+  {disposition, object_count, objective_count, error}` (malformed -> "error" +
+  structured error, never crash); `start_level() -> Array[Dictionary]` (present
+  spawns); `advance(ticks) -> Array` (negative clamps 0); `process_token({text,
+  origin, sequence, tick}) -> Array`; `state_hash() -> int` (canonical, may read
+  negative above 2^63 — compare, not order); `unhandled_report() -> {tokens[],
+  counts{}}`; `reset()`.
+- WorldCommand dicts carry exactly the 5 mission_tokens.hpp fields (kind via
+  `jc_world_command_kind_name`, tick, sequence, subject, source_object); no
+  invented fields. Bridge adds zero state logic (forwards to JCMissionSession ->
+  MissionRuntime); no wall-clock, no map-iteration order in outputs. Provenance
+  labelled "native reimplementation" (§1.3).
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 461/461; hygiene
+  0/0 (140 files); clang-format clean. Smoke builds a synthetic Raw Property
+  mission (CObjective + CAgentSpawnPoint + CDialog + CTimerObject) in GDScript.
+- Deferred: WorldCommand CONSUMERS (spawn/audio/HUD side effects) — bridge returns
+  commands, does not act; `sample_triggers` (needs world transforms); per-object
+  state accessors (add with consumers).
+- Next: actor visuals+physics integration seam (entity registry/factory + mesh/
+  terrain/skinning/physics bridges -> Godot nodes/bodies), then WorldCommand
+  consumers, then streaming/HUD/vehicles/water/FMV/saves/M9-M15.
