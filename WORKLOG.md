@@ -715,3 +715,48 @@ Legend for provenance of decisions:
   0/0 (119 files); clang-format clean.
 - Next: world/chunk streaming increment, then physics members (§7.2/§7.3) /
   skinning (M5 step 2) / mission-VM Godot wiring toward playable A1M1.
+
+### M8 physics foundation — Jolt integration stage 1 (complete, verified)
+- **Decision (Judgment):** after the rendering-capstone increments, pivoted to
+  M8 physics (foundational for player/vehicles/collision, highly verifiable via
+  bit-exact determinism) rather than streaming first. Plan §7.1 option B
+  (dedicated JCPhysicsWorld on pinned Jolt) — "evidence strongly suggests B."
+- Subagent added `src/physics/jc_physics_world.*` (new `jc_physics_world` lib,
+  pure/headless, pimpl — public header carries NO Jolt types) + 8 Catch2 cases +
+  vendored `cmake/jolt-v5.7.0-stable-ordering.patch`.
+- **Jolt pin:** v5.7.0 commit `cf16769bb0ede9c45d57d06068ff0689e9702f5c` (verified
+  = v5.7.0 tag) via FetchContent, static lib, renderer backends off (no Metal
+  toolchain here; physics-only). Patch = byte-identical vendored copy of
+  ../jcause-rework/remaster/cmake/jolt-v5.7.0-stable-ordering.patch (sha256 match;
+  sibling path unusable in CI -> vendored). 675 lines / 33 hunks / 11 Jolt files;
+  also carries default-off M36 capped-clutch hunks (inert until vehicles).
+- **Judgment (patch apply):** CMake 4.4 re-runs populate across reconfigures +
+  `git apply` is not idempotent (second configure wedged "patch does not apply").
+  Replaced with jcause-rework-proven configure-time reverse-check-then-apply +
+  marker verification (`sJC2026PairLess` in ContactConstraintManager.cpp, FATAL
+  if missing). Idempotent across reconfigures; satisfies §7.3 "applied and
+  verified at configure time."
+- **API/values:** gravity (0,-22,0) m/s^2 + dt 1/120 s (original-engine values,
+  §7.8/§7.10); JCPhysicsWorld {add_body(desc)->handle, step(), get_transform,
+  set_gravity}; box/sphere, dynamic/static, stable_ordinal stamped into the
+  patch's mStableOrdinal (0 = upstream legacy ordering). One-time process init
+  (magic static): RegisterDefaultAllocator -> Factory -> RegisterTypes.
+- **Determinism (bit-exact YES):** same setup x2 -> memcmp identical raw transform
+  bytes (catches ±0.0/NaN/ULP); permuted creation order + same ordinals -> bit-
+  exact (the §7.9 recreation/permutation gate); canonical FNV-1a hash equal across
+  runs, differs on radius change (§9.3 sensitivity); cross-process (3 throwaway
+  processes, raw hex of all 21 floats) identical. Gravity sanity + 9 rejection
+  tests + move-semantics.
+- **Verification (orchestrator re-ran debug; subagent ran debug+release):**
+  `ctest --preset debug` 369/369 (release 369/369, CI parity); hygiene 0/0 (123
+  files); clang-format clean. Release full build 10.2 s wall (Jolt ~140 TUs).
+- Caveats: Jolt's project() caches `JoltPhysics_SOURCE_DIR`=<root>/Build vs repo-
+  root lowercase `joltphysics_SOURCE_DIR` (commented); Jolt headers need
+  <Jolt/Jolt.h> first; renderer-backends-off means a future debug-renderer/
+  serialization increment must re-enable them + provide toolchains.
+- Deferred: PFX->Jolt shape/COM mapping (§7.2-7.7), collision filters (§7.6),
+  capsule controller (§7.10), vehicles+buoyancy (§7.4/7.12/7.15/7.16), ragdolls
+  (§7.11), warm state/sleep/checkpoints (§7.9/§9.2), heightfield terrain, Godot
+  wrapper, body removal, kinematic bodies, variable-dt, authored inertia.
+- Next: PFX->Jolt shape mapping (§7.2/§7.3) on this foundation, then capsule
+  controller (§7.10) for player/agents; then skinning / mission-VM Godot wiring.
