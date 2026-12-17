@@ -228,6 +228,21 @@ target_include_directories(jc_pfx_mapping PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/sr
 target_link_libraries(jc_pfx_mapping PUBLIC jc_physics jc_physics_world)
 jc_enable_warnings(jc_pfx_mapping)
 
+# Capsule controller (M8 stage 3): the deterministic kinematic capsule
+# controller for player/agents (docs/implementation-plan.md sections 6.5/7.2
+# and milestone M8; docs/decoding-reference.md section 7.10). Pure C++
+# headless lib — no Godot, no Jolt — so CTest runs it without the rigid-body
+# world: terrain ground sampling goes through the jc_assets heightfield
+# reader (jc_terrain_sample_bilinear) and static proxies are simple injected
+# box/OBB descriptions. The Jolt MoveKinematic integration seam is documented
+# in the public header for a later increment.
+add_library(jc_capsule_controller STATIC
+    src/physics/capsule_controller.cpp
+)
+target_include_directories(jc_capsule_controller PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(jc_capsule_controller PUBLIC jc_core jc_assets)
+jc_enable_warnings(jc_capsule_controller)
+
 # Thin GDExtension wrapper compiled against the pinned godot-cpp bindings.
 # The mesh bridge (src/extension/mesh_bridge.cpp) turns parsed RBMDL into
 # ArrayMesh resources, the terrain bridge (src/extension/terrain_bridge.cpp)
