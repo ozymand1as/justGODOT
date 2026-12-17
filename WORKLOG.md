@@ -1357,3 +1357,38 @@ Legend for provenance of decisions:
   checkpoint service consuming step-2 recorded requests, multi-schema migration.
 - Next: step 13 (broader mission support); steps 8/9/10 (vehicles/water/FMV) are complex/
   partly blocked; step-4 terrain collision needs a fidelity decision.
+
+### Next-steps step 13 — broader mission support (concrete increment, complete, verified)
+- Subagent added `src/mission/token_coverage.*` + `src/mission/mission_catalog.*` (in
+  jc_mission) + 8 synthetic Catch2 cases + 1 opt-in corpus test.
+- **Token coverage audit:** jc_token_coverage_base() + jc_audit_token_coverage(extras).
+  63 fixed-order rows: 13 command.* (every WorldCommandKind) + 22 handled token rows (all
+  8 VM systems: objective/trigger/timer/relay/counter/dialog/music/spawn) + 7
+  deferred-list rows + 20 class-level deferrals + 1 catch-all (token.unmatched.unknown).
+  Classifications: 27 handled, 36 named-unhandled. EVERY unhandled row carries a NAMED
+  disposition reason; unhandled_unnamed_count must be 0 (base map gates at 0); the
+  ceiling only decreases. Canonical FNV-1a hash changes when a token is named. Behaviour
+  unchanged — existing silent drops are now NAMED, not re-wired.
+- **Mission catalog:** MissionCatalog — add(id, MissionDefinition), find/resolve(id)
+  (miss -> out_of_range naming the id), ids() (registration order), canonical_hash().
+  Vector + std::map index (no hash-iteration order). NO fabricated A1M1 — grep confirmed
+  no A1M1 special-case; the reader was already data-driven (jc_parse_mission parses any
+  .bl); the catalog wraps it. Resolves on id (the only stable identity decoded data
+  carries).
+- **A1M1 green:** all 40 pre-existing mission tests unchanged + passing. New opt-in corpus
+  test (JC_GAME_ROOT, self-skips in CI) registers the real a1m1_mission.bl + gates VM
+  determinism (two runtimes, identical state_hash). Synthetic catalog->mission->VM smoke
+  runs a 9-object reference mission through all 8 systems to completion with zero silent
+  drops (unknown token retained verbatim).
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 610/610; hygiene 0/0 (186
+  files); clang-format clean.
+- Caveats: coverage rows are documentation-grade labels of the seam's surface (not decoded
+  facts); catalog hash treats registration order as identity (swapped order -> different
+  hash); corpus test requires JC_GAME_ROOT.
+- Deferred: generic player/AI navigation incl. multi-level interiors (needs route
+  planner/evidence), additional decoded mission classes + actor mechanics (needs evidence),
+  per-mission acceptance scenarios with named routes (needs route evidence), the
+  unhandled-token IMPLEMENTATIONS (vehicles step 8, etc.) — named, not implemented.
+- Next: step 14 (optimization + release hardening) — instrumentation/packaging; steps
+  8/9/10 complex/blocked, step 12 headless-limited, step-4 terrain collision needs a
+  fidelity decision.

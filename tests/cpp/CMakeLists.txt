@@ -43,10 +43,17 @@ catch_discover_tests(jc_archive_tests)
 # plus one reader->VM integration case (CI-safe, no corpus). Links jc_mission
 # (which pulls jc_archive/jc_core in through its own PUBLIC dependency) for the
 # archive reads in the corpus cases.
+# test_mission_support.cpp covers the M14 step-13 mission support seam: the
+# token coverage audit (every token class handled or named-unhandled,
+# deterministic canonical hash, zero unnamed unhandled) and the data-driven
+# mission catalog (id -> decoded MissionDefinition, structured miss,
+# catalog->mission->VM smoke). Synthetic definitions only; the A1M1 corpus
+# case is an opt-in TEST_CASE that skips itself when JC_GAME_ROOT is unset.
 add_executable(jc_mission_tests
     test_mission_reader.cpp
     test_mission_csv.cpp
     test_mission_runtime.cpp
+    test_mission_support.cpp
 )
 jc_enable_warnings(jc_mission_tests)
 target_link_libraries(jc_mission_tests PRIVATE jc_mission Catch2::Catch2WithMain)

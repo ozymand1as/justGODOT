@@ -92,11 +92,21 @@ jc_enable_warnings(jc_assets)
 # Engine-independent like jc_core; builds on the archive-layer Raw Property
 # reader, so it links jc_archive (which pulls jc_core in through its own
 # PUBLIC dependency).
+# token_coverage.cpp is the mission token coverage audit (M14 step 13): a
+# deterministic map of every token class / WorldCommandKind the reader+VM can
+# encounter, each handled or carrying a NAMED unhandled disposition (the
+# unhandled-token ceiling); mission_catalog.cpp is the data-driven mission
+# catalog (M14 step 13): id -> decoded MissionDefinition from registered data,
+# no hardcoded mission script (the mission path was already data-driven — the
+# catalog wraps jc_parse_mission output). Both live in jc_mission: their only
+# dependencies are mission_reader.hpp / mission_tokens.hpp (this library).
 add_library(jc_mission STATIC
     src/mission/mission_reader.cpp
     src/mission/mission_csv.cpp
     src/mission/mission_runtime.cpp
     src/mission/world_command_consumer.cpp
+    src/mission/token_coverage.cpp
+    src/mission/mission_catalog.cpp
 )
 target_include_directories(jc_mission PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(jc_mission PUBLIC jc_archive)
