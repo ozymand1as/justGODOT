@@ -54,9 +54,11 @@ target_link_libraries(jc_archive PUBLIC jc_core)
 jc_enable_warnings(jc_archive)
 
 # Asset decoders: engine-independent DDS/BMP/TGA texture decoding, RBMDL
-# geometry reading, `.lod`/`.blo`/`.cgd` world-instance reading and the
-# GlobalHeights terrain heightfield for the import pipeline (docs/
-# implementation-plan.md section 3.2, assets/).
+# geometry reading, `.lod`/`.blo`/`.cgd` world-instance reading, `.ee`/`.epe`
+# entity prototype decoding and the GlobalHeights terrain heightfield for the
+# import pipeline (docs/implementation-plan.md section 3.2, assets/).
+# prototype_reader builds on the archive-layer Raw Property reader (same
+# pattern as jc_mission), so jc_assets links jc_archive.
 add_library(jc_assets STATIC
     src/assets/texture_decoder.cpp
     src/assets/rbm_model_reader.cpp
@@ -68,9 +70,10 @@ add_library(jc_assets STATIC
     src/assets/anim_reader.cpp
     src/assets/audio_bank_reader.cpp
     src/assets/rds_reader.cpp
+    src/assets/prototype_reader.cpp
 )
 target_include_directories(jc_assets PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(jc_assets PUBLIC jc_core)
+target_link_libraries(jc_assets PUBLIC jc_core jc_archive)
 jc_enable_warnings(jc_assets)
 
 # Mission definitions: decodes mission `.bl` Raw Property payloads into
