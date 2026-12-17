@@ -282,12 +282,15 @@ jc_enable_warnings(jc_capsule_controller)
 # (src/extension/texture_bridge.cpp) decodes DDS/BMP/TGA image bytes with
 # jc_decode_image and resolves material texture slots, and the world assembler
 # (src/extension/world_assembler.cpp) assembles the beach-frame scene graph
-# from `.blo`/`.lod`/`.rbm` byte spans; jc_assets supplies jc_parse_rbm, the
-# terrain heightfield reader and the texture decoder and pulls jc_core in
-# through its own PUBLIC dependency.
+# from `.blo`/`.lod`/`.rbm` byte spans and the mission bridge
+# (src/extension/mission_bridge.cpp) exposes the deterministic mission VM
+# (jc_mission: jc_parse_mission + MissionRuntime) as the stateful JCMissionBridge;
+# jc_assets supplies jc_parse_rbm, the terrain heightfield reader and the
+# texture decoder and pulls jc_core in through its own PUBLIC dependency.
 add_library(just_godot SHARED
     src/extension/jc_extension.cpp
     src/extension/mesh_bridge.cpp
+    src/extension/mission_bridge.cpp
     src/extension/terrain_bridge.cpp
     src/extension/texture_bridge.cpp
     src/extension/world_assembler.cpp
@@ -301,6 +304,7 @@ target_compile_definitions(just_godot PRIVATE
 )
 target_link_libraries(just_godot PRIVATE
     jc_assets
+    jc_mission
     "$<IF:$<CONFIG:Debug>,godot-cpp.template_debug,godot-cpp.template_release>"
 )
 

@@ -1380,6 +1380,263 @@ func _test_world_textures() -> bool:
 	return true
 
 
+# --- Mission VM bridge fixture and tests ------------------------------------
+# Synthetic Raw Property mission `.bl` bytes only (same nested-hashed-child
+# layout as the shipped missions); no original assets. Hashed ids are the
+# documented mission_property ids (docs/decoding-reference.md sections 8.1/
+# 8.2/8.2.1/2.8); they stay numeric everywhere.
+
+const MISSION_CLASS_ID := 4019264788            # 0xEF91 1D14 (class)
+const MISSION_OBJECTIVE_KEY_ID := 2804470155    # 0xA728 D18B
+const MISSION_OBJECTIVE_ADD_ID := 3089924544    # 0xB82C 81C0
+const MISSION_OBJECTIVE_COMPLETE_ID := 1590075717 # 0x5EC6 A145
+const MISSION_SPAWN_TEMPLATE_ID := 0x8EB5AFF2   # `.ee` template
+const MISSION_DIALOG_SOUND_ID := 0xA2731689     # sound asset
+const MISSION_DIALOG_START_ID := 0xB22EAFFD     # start tokens
+const MISSION_TIMER_LISTEN_ID := 0xDB362651     # listened events
+const MISSION_TIMER_FIRE_ID := 0x2B42CEE8       # fired events
+const MISSION_TIMER_DELAY_ID := 0xEB84C689      # delay seconds (f32)
+
+
+func _mission_var_string(text: String) -> PackedByteArray:
+	var bytes := PackedByteArray()
+	_put_u8(bytes, 3) # variant type 3: u16 length + bytes
+	_put_u16(bytes, text.length())
+	bytes.append_array(text.to_ascii_buffer())
+	return bytes
+
+
+func _mission_var_f32(value: float) -> PackedByteArray:
+	var bytes := PackedByteArray()
+	_put_u8(bytes, 2) # variant type 2: Float32
+	_put_f32(bytes, value)
+	return bytes
+
+
+func _mission_field(id: int, variant: PackedByteArray) -> PackedByteArray:
+	var bytes := PackedByteArray()
+	_put_u32(bytes, id)
+	bytes.append_array(variant)
+	return bytes
+
+
+func _mission_root(fields: Array) -> PackedByteArray:
+	# Inner node: the hashed-variant field list.
+	var inner := PackedByteArray()
+	_put_u8(inner, 1) # section_count
+	_put_u16(inner, 5) # type 5: hashed variants
+	_put_u16(inner, fields.size())
+	for field: PackedByteArray in fields:
+		inner.append_array(field)
+	# Outer node: one hashed child holding the fields (the shipped layout).
+	var outer := PackedByteArray()
+	_put_u8(outer, 1) # section_count
+	_put_u16(outer, 4) # type 4: hashed children
+	_put_u16(outer, 1)
+	_put_u32(outer, 0x1FF2AF9A) # arbitrary hashed child id
+	outer.append_array(inner)
+	return outer
+
+
+func _mission_bytes() -> PackedByteArray:
+	var bytes := PackedByteArray()
+	# Root 0: CObjective (key + add/complete event lists).
+	bytes.append_array(_mission_root([
+		_mission_field(MISSION_CLASS_ID, _mission_var_string("CObjective")),
+		_mission_field(MISSION_OBJECTIVE_KEY_ID, _mission_var_string("smoke_key")),
+		_mission_field(MISSION_OBJECTIVE_ADD_ID, _mission_var_string("smoke_add_1")),
+		_mission_field(MISSION_OBJECTIVE_COMPLETE_ID, _mission_var_string("smoke_done")),
+	]))
+	# Root 1: CAgentSpawnPoint (present spawn: no spawn trigger tokens).
+	bytes.append_array(_mission_root([
+		_mission_field(MISSION_CLASS_ID, _mission_var_string("CAgentSpawnPoint")),
+		_mission_field(MISSION_SPAWN_TEMPLATE_ID, _mission_var_string("smoke_agent.ee")),
+	]))
+	# Root 2: CDialog (sound asset + start tokens).
+	bytes.append_array(_mission_root([
+		_mission_field(MISSION_CLASS_ID, _mission_var_string("CDialog")),
+		_mission_field(MISSION_DIALOG_SOUND_ID, _mission_var_string("smoke_line.sob")),
+		_mission_field(MISSION_DIALOG_START_ID, _mission_var_string("smoke_talk")),
+	]))
+	# Root 3: CTimerObject (listen/fire tokens, 0.5 s delay).
+	bytes.append_array(_mission_root([
+		_mission_field(MISSION_CLASS_ID, _mission_var_string("CTimerObject")),
+		_mission_field(MISSION_TIMER_LISTEN_ID, _mission_var_string("smoke_listen")),
+		_mission_field(MISSION_TIMER_FIRE_ID, _mission_var_string("smoke_fired")),
+		_mission_field(MISSION_TIMER_DELAY_ID, _mission_var_f32(0.5)),
+	]))
+	return bytes
+
+
+func _test_mission_bridge() -> bool:
+	# A fresh bridge before load: every step returns empty, hash is 0.
+	var bridge := JCMissionBridge.new()
+	if bridge == null:
+		_fail("JCMissionBridge.new() returned null")
+		return false
+	if not _check(bridge.state_hash() == 0, "mission: unloaded state_hash"):
+		return false
+	if not _check(bridge.start_level().is_empty(), "mission: unloaded start_level"):
+		return false
+	if not _check(bridge.advance(10).is_empty(), "mission: unloaded advance"):
+		return false
+	if not _check(bridge.process_token({}).is_empty(), "mission: unloaded process_token"):
+		return false
+	bridge.reset() # no-op while unloaded
+
+	var result: Dictionary = bridge.load_mission(_mission_bytes())
+	if not _check(str(result.get("disposition", "")) == "ok",
+			"mission: disposition %s" % [result.get("disposition")]):
+		return false
+	if not _check(int(result.get("object_count", -1)) == 4,
+			"mission: object_count %s" % [result.get("object_count")]):
+		return false
+	if not _check(int(result.get("objective_count", -1)) == 1,
+			"mission: objective_count %s" % [result.get("objective_count")]):
+		return false
+	if not _check((result.get("error", {}) as Dictionary).is_empty(),
+			"mission: error dict not empty"):
+		return false
+
+	# start_level emits the present spawn as a Dictionary with exactly the
+	# five WorldCommand fields from mission_tokens.hpp.
+	var spawns: Array = bridge.start_level()
+	if not _check(spawns.size() == 1, "mission: start_level size %d" % [spawns.size()]):
+		return false
+	var spawn: Dictionary = spawns[0]
+	if not _check(str(spawn.get("kind", "")) == "spawn_agent"
+			and str(spawn.get("subject", "")) == "smoke_agent.ee"
+			and int(spawn.get("source_object", -1)) == 1
+			and int(spawn.get("tick", -1)) == 0
+			and int(spawn.get("sequence", -1)) == 0,
+			"mission: spawn command %s" % [spawn]):
+		return false
+	if not _check(bridge.start_level().is_empty(), "mission: start_level not idempotent"):
+		return false
+
+	# process_token: a dialog start emits play_audio with the sound asset.
+	var hash_after_load: int = bridge.state_hash()
+	var talk: Array = bridge.process_token(
+		{"text": "smoke_talk", "origin": "", "sequence": 1, "tick": 0})
+	if not _check(talk.size() == 1, "mission: talk size %d" % [talk.size()]):
+		return false
+	var audio: Dictionary = talk[0]
+	if not _check(str(audio.get("kind", "")) == "play_audio"
+			and str(audio.get("subject", "")) == "smoke_line.sob"
+			and int(audio.get("source_object", -1)) == 2
+			and int(audio.get("sequence", -1)) == 1,
+			"mission: audio command %s" % [audio]):
+		return false
+	if not _check(bridge.process_token({"text": "smoke_add_1"}).is_empty(),
+			"mission: objective add commands"):
+		return false
+	if not _check(bridge.process_token({"text": "smoke_listen"}).is_empty(),
+			"mission: timer listen commands"):
+		return false
+	# State-changing tokens are visible in the canonical hash.
+	if not _check(bridge.state_hash() != hash_after_load,
+			"mission: hash unchanged after state change"):
+		return false
+
+	# advance: the 0.5 s timer at 120 Hz fires at tick 60, one tick short of
+	# the deadline changes nothing.
+	if not _check(bridge.advance(59).is_empty(), "mission: early advance emitted commands"):
+		return false
+	if not _check(bridge.advance(1).is_empty(), "mission: timer advance emitted commands"):
+		return false
+
+	# An unknown token is retained verbatim in the unhandled report; the
+	# timer's fire token chains through the pending queue the same way.
+	if not _check(bridge.process_token({"text": "bogus"}).is_empty(),
+			"mission: bogus token commands"):
+		return false
+	var report: Dictionary = bridge.unhandled_report()
+	var retained: Array = report.get("tokens", [])
+	if not _check(retained.size() == 2, "mission: unhandled tokens %s" % [retained]):
+		return false
+	var fired: Dictionary = retained[0]
+	if not _check(str(fired.get("text", "")) == "smoke_fired"
+			and int(fired.get("tick", -1)) == 60
+			and str(fired.get("system", "")) == "unknown",
+			"mission: retained fire token %s" % [fired]):
+		return false
+	var bogus: Dictionary = retained[1]
+	if not _check(str(bogus.get("text", "")) == "bogus"
+			and str(bogus.get("origin", "")) == ""
+			and int(bogus.get("sequence", -1)) == 0
+			and int(bogus.get("tick", -1)) == 0
+			and str(bogus.get("system", "")) == "unknown",
+			"mission: retained bogus token %s" % [bogus]):
+		return false
+	var counts: Dictionary = report.get("counts", {})
+	if not _check(int(counts.get("unknown", -1)) == 2, "mission: unhandled counts %s" % [counts]):
+		return false
+
+	# Determinism: two fresh bridges driven by identical sequences produce
+	# identical command logs and identical state hashes.
+	var logs: Array = []
+	for unused in range(2):
+		var inst := JCMissionBridge.new()
+		inst.load_mission(_mission_bytes())
+		var log: Array = inst.start_level()
+		log.append_array(inst.process_token({"text": "smoke_talk"}))
+		log.append_array(inst.process_token({"text": "smoke_add_1"}))
+		log.append_array(inst.process_token({"text": "smoke_listen"}))
+		log.append_array(inst.advance(60))
+		log.append_array(inst.process_token({"text": "bogus"}))
+		logs.append([log, inst.state_hash()])
+	if not _check(logs[0] == logs[1], "mission: determinism mismatch %s" % [logs]):
+		return false
+
+	# reset() returns the session to fresh post-load state.
+	var fresh := JCMissionBridge.new()
+	fresh.load_mission(_mission_bytes())
+	bridge.reset()
+	if not _check(bridge.state_hash() == fresh.state_hash(), "mission: reset hash"):
+		return false
+	if not _check(bridge.start_level().size() == 1, "mission: reset start_level"):
+		return false
+	if not _check(bridge.unhandled_report().get("tokens", []).is_empty(),
+			"mission: reset unhandled report"):
+		return false
+	return true
+
+
+func _test_mission_invalid() -> bool:
+	# Malformed bytes: disposition "error" + a structured error, never a
+	# crash. The failed load leaves the session unloaded.
+	var bridge := JCMissionBridge.new()
+	var broken: Dictionary = bridge.load_mission(PackedByteArray([0x01, 0x05]))
+	if not _check(str(broken.get("disposition", "")) == "error",
+			"mission broken: disposition %s" % [broken.get("disposition")]):
+		return false
+	var error: Dictionary = broken.get("error", {})
+	if not _check(not error.is_empty()
+			and str(error.get("source", "")) == "mission"
+			and str(error.get("reason", "")) != ""
+			and str(error.get("formatted", "")) != ""
+			and str(error.get("code", "")) in [
+				"invalid_argument", "out_of_range", "malformed",
+				"unsupported", "io", "unknown",
+			],
+			"mission broken: structured error %s" % [error]):
+		return false
+	if not _check(bridge.state_hash() == 0 and bridge.start_level().is_empty()
+			and bridge.advance(5).is_empty()
+			and bridge.process_token({"text": "x"}).is_empty(),
+			"mission broken: failed load unloads session"):
+		return false
+
+	# Empty bytes are valid: an empty mission, not an error.
+	var empty: Dictionary = JCMissionBridge.new().load_mission(PackedByteArray())
+	if not _check(str(empty.get("disposition", "")) == "ok"
+			and int(empty.get("object_count", -1)) == 0
+			and int(empty.get("objective_count", -1)) == 0,
+			"mission empty: %s" % [empty]):
+		return false
+	return true
+
+
 func _initialize() -> void:
 	if not _test_probe():
 		return
@@ -1404,6 +1661,10 @@ func _initialize() -> void:
 	if not _test_texture_bridge():
 		return
 	if not _test_world_textures():
+		return
+	if not _test_mission_bridge():
+		return
+	if not _test_mission_invalid():
 		return
 	var probe := JCProbe.new()
 	var info: Dictionary = probe.get_build_info()

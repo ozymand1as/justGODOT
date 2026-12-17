@@ -261,6 +261,25 @@ target_link_libraries(jc_world_assembler_tests PRIVATE
 
 catch_discover_tests(jc_world_assembler_tests)
 
+# Mission bridge seam tests. mission_bridge.cpp also contains the
+# Godot-facing JCMissionBridge class, so this target compiles it and links
+# godot-cpp; the tests only call the pure JCMissionSession seam (synthetic Raw
+# Property mission bytes, no engine) and never touch the engine interface
+# (that would crash without a running Godot). The Godot-facing Dictionary
+# mapping is covered by the extension smoke test below.
+add_executable(jc_mission_bridge_tests
+    test_mission_bridge.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/mission_bridge.cpp
+)
+jc_enable_warnings(jc_mission_bridge_tests)
+target_link_libraries(jc_mission_bridge_tests PRIVATE
+    jc_mission
+    Catch2::Catch2WithMain
+    "$<IF:$<CONFIG:Debug>,godot-cpp.template_debug,godot-cpp.template_release>"
+)
+
+catch_discover_tests(jc_mission_bridge_tests)
+
 # Extension smoke test: load the built GDExtension in a headless Godot project
 # and call JCProbe.get_build_info() plus the JCMeshBridge mesh bridge and the
 # JCTerrainBridge terrain patch bridge. Skipped when Godot is not installed.
