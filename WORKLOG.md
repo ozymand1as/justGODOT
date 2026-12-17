@@ -1461,3 +1461,40 @@ Legend for provenance of decisions:
   evidence), step 10 FMV (blocked on FFmpeg/Bink), step 12 parity (headless-limited), +
   Godot node realization. Next feasible increment: the checkpoint service (completes step
   11 — consumes step-2 recorded checkpoint requests at fixed-step boundaries).
+
+### Next-steps step 11 (complete) — checkpoint service (complete, verified)
+- Subagent added `src/runtime/checkpoint_service.*` (in jc_runtime) + 17 Catch2 cases (189
+  assertions). Completes the checkpoint path deferred in step 11.
+- **API:** JCCheckpointService — submit()/submit_all() ingests JCCheckpointRequest
+  {checkpoint_id u32, tick u64, kind immediate|delayed} (duplicate ids lifetime-unique ->
+  invalid_argument/duplicate_checkpoint_id; bad kind -> unknown_request_kind);
+  service_due(current_tick, current_state) -> JCResult<vector<JCServicedCheckpoint>>
+  (services all pending requests whose servicing tick <= current_tick, submission order,
+  atomically — invalid record set -> named save-system reason, no partial service).
+- **Capture:** jc_serialize_state_records(current_state) once per call; every due request
+  stores the same blob + jc_state_set_hash + 1-based store sequence in service order.
+- **Store:** checkpoints()/find_checkpoint(id) (linear scan, no hash container), pending(),
+  state_hash() (canonical FNV-1a over policy + pending + store).
+- **Restore:** restore(target, id, gate) forwards to jc_apply_state_restore — default gate
+  = DEFAULT-OFF refusal (restore_not_requested, target untouched); unknown id ->
+  out_of_range/checkpoint_not_found.
+- **Immediate vs delayed + fixed-step boundary:** servicing tick = request tick (immediate)
+  or request tick + policy.delayed_delay_ticks (delayed). The delay is a caller-supplied
+  LABELLED NATIVE policy knob — decoded value unknown, none fabricated (default 0 =
+  identity knob). served_tick = the boundary service_due ran at. Kinds stay distinct end to
+  end (matches the save system's checkpoint_immediate/checkpoint_delayed record kinds).
+- **Realizer:** consumes an INJECTED list, not the realizer's — report().checkpoints exposes
+  JCCheckpointEffect = {tick, sequence} with no kind/id fields; bridging (assign kind+id)
+  documented as later integration.
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 675/675; hygiene 0/0 (198
+  files); clang-format clean.
+- Caveats: service_due captures the caller-injected state once per boundary — all requests
+  due at one boundary share one blob (distinct captures per boundary need distinct
+  service_due calls).
+- Deferred: real game-state capture/restore wiring (synthetic records), cross-process
+  export/import, save-file I/O (in-memory blobs), the specific delayed delay in ticks,
+  direct consumption of the realizer's effect list.
+- STATUS: the testable portion of the next-steps plan is COMPLETE (steps 1,2,3,4-inc,5,6,7,
+  9,11,13,14). Remaining: step-4 terrain collision (fidelity decision byte-vs-u16) +
+  ragdoll/PFX children; step 8 vehicles (blocked on route evidence); step 10 FMV (blocked
+  on FFmpeg/Bink); step 12 parity (headless-limited); Godot node realization.

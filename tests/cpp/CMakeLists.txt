@@ -299,6 +299,26 @@ add_executable(jc_save_system_tests
 jc_enable_warnings(jc_save_system_tests)
 target_link_libraries(jc_save_system_tests PRIVATE jc_runtime Catch2::Catch2WithMain)
 catch_discover_tests(jc_save_system_tests)
+# Checkpoint service tests (docs/next-steps.md step 11, SAVES + CHECKPOINTS
+# M12): the fixed-step checkpoint servicing seam (src/runtime/checkpoint_service.hpp).
+# Synthetic record sets + synthetic checkpoint requests only — no corpus, no
+# Godot, no wall clock, no randomness, no original assets, no realizer
+# consumption (the injected request list is the documented input). Covers
+# fixed-step servicing (immediate at its own tick; delayed not early; the
+# delay knob is labelled policy), immediate vs delayed remain distinct
+# records, blob round-trip through the save system, restore is explicit +
+# DEFAULT-OFF (unrequested restore refused, target untouched), gated restore
+# returns the captured state, gate refusals forwarded with named reasons,
+# determinism (identical sequences -> identical blobs/store/state_hash;
+# perturbed -> different), un-serviced requests stay pending, duplicate /
+# unknown-kind rejection with batch atomicity, overflow never services, and
+# atomic rejection of an invalid current state.
+add_executable(jc_checkpoint_service_tests
+    test_checkpoint_service.cpp
+)
+jc_enable_warnings(jc_checkpoint_service_tests)
+target_link_libraries(jc_checkpoint_service_tests PRIVATE jc_runtime Catch2::Catch2WithMain)
+catch_discover_tests(jc_checkpoint_service_tests)
 
 # AudioDirector tests (docs/next-steps.md step 6, M7; docs/implementation-plan.md
 # section 8.1 audio architecture; docs/decoding-reference.md sections 8.2/9):

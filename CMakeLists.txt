@@ -197,12 +197,24 @@ jc_enable_warnings(jc_skinning)
 # fields) with a canonical report + state hash. It instruments the runtime
 # seams, so it lives here; it measures nothing itself (no wall clock) and
 # needs nothing beyond jc_core. Wiring it into every real seam is a follow-up.
+# The checkpoint service (docs/next-steps.md step 11, SAVES + CHECKPOINTS M12;
+# src/runtime/checkpoint_service.cpp) is the deterministic, engine-independent
+# fixed-step checkpoint servicing seam: it consumes checkpoint requests (an
+# injected {id, tick, kind} list — the step-2 realizer records
+# JCCheckpointEffect = {tick, sequence} without a kind/id, so bridging is a
+# later integration), services them at fixed-step boundaries (immediate at
+# its request tick, delayed at request tick + the labelled policy delay knob),
+# captures the current record set through the save system into in-memory
+# blobs and restores them through the DEFAULT-OFF restore gate. It lives here
+# (same placement rationale as the save system: a runtime service seam) and
+# needs nothing beyond jc_core and jc_runtime's own save system.
 add_library(jc_runtime STATIC
     src/runtime/entity_registry.cpp
     src/runtime/actor_factory.cpp
     src/runtime/spawn_realizer.cpp
     src/runtime/spawn_sink.cpp
     src/runtime/save_system.cpp
+    src/runtime/checkpoint_service.cpp
     src/runtime/audio_director.cpp
     src/runtime/chunk_streamer.cpp
     src/runtime/hud_layout.cpp
