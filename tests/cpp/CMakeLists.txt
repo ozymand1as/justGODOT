@@ -136,6 +136,22 @@ target_link_libraries(jc_physics_world_tests PRIVATE
 
 catch_discover_tests(jc_physics_world_tests)
 
+# Buoyancy math tests (step 9, docs/next-steps.md; M10): synthetic
+# sphere/params/byte payloads only — no corpus, no Godot, no Jolt, no wall
+# clock. Covers the exact guest sphere-cap formula, lift, the drag
+# normal/tangent split + epsilon skip, the plane gate, the Sigma V
+# accumulator, the pfxBoyancy byte decode, the damping tail, the boat
+# thrust/displacement gate, the rudder speed/upright gates + curve table,
+# the SeaVehicle tail, the dispatch order and the canonical-hash
+# determinism gate.
+add_executable(jc_buoyancy_tests
+    test_buoyancy.cpp
+)
+jc_enable_warnings(jc_buoyancy_tests)
+target_link_libraries(jc_buoyancy_tests PRIVATE jc_buoyancy Catch2::Catch2WithMain)
+
+catch_discover_tests(jc_buoyancy_tests)
+
 # Physics stage 2 mapping tests (M8): synthetic PFX byte graphs covering the
 # hkRigidBody member decode, the basic shape decodes, the structured
 # rejection paths, the COM/shape-offset rule and deterministic world building

@@ -333,6 +333,21 @@ target_include_directories(jc_stable_order PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/s
 target_link_libraries(jc_stable_order PUBLIC jc_core)
 jc_enable_warnings(jc_stable_order)
 
+# Step 9 (docs/next-steps.md): water, buoyancy, boats (M10) — the pure-C++
+# math core: the exact guest sphere-cap buoyancy, the drag normal/tangent
+# split, the damping tail, the boat engine/rudder and the decoded
+# Boyancy -> boat -> tail -> integrate dispatch (docs/decoding-reference.md
+# sections 7.15/7.16). Pure C++ headless lib: no Godot, no Jolt, no clock —
+# every function is deterministic in its arguments. New lib (not jc_physics_
+# world) so the math stays Jolt-free, mirroring jc_stable_order. jc_core
+# supplies JCResult/JCError.
+add_library(jc_buoyancy STATIC
+    src/physics/buoyancy.cpp
+)
+target_include_directories(jc_buoyancy PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(jc_buoyancy PUBLIC jc_core)
+jc_enable_warnings(jc_buoyancy)
+
 # Physics stage 2 (M8): the PFX rigid-body + basic-shape mapping bridge
 # (docs/implementation-plan.md sections 7.2/7.3/10; docs/decoding-reference.md
 # sections 7.2/7.3/7.7). Pure C++ headless lib — no Godot, no Jolt types in

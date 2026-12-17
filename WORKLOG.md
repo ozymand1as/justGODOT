@@ -1392,3 +1392,39 @@ Legend for provenance of decisions:
 - Next: step 14 (optimization + release hardening) — instrumentation/packaging; steps
   8/9/10 complex/blocked, step 12 headless-limited, step-4 terrain collision needs a
   fidelity decision.
+
+### Next-steps step 9 — water/buoyancy/boats (math core, complete, verified)
+- Subagent added `src/physics/buoyancy.*` (new static lib jc_buoyancy; links only jc_core
+  — keeps the math Jolt/Godot-free, mirroring jc_stable_order) + 26 Catch2 cases (212
+  assertions).
+- **Buoyancy (exact guest formula):** jc_buoyancy_sphere_cap (depth>r -> 0; depth <= -r ->
+  full sphere; else h=r-|d|, C=pi*h^2*(3r-h)/3, V=C or full-C, A=r^2*acos(d/r)-d*sqrt(2rh-
+  h^2)); jc_buoyancy_lift = 1000*Boyancy*V*9.82 (+Y); jc_buoyancy_drag normal
+  -0.5*A*Drag*|vn|*vn + tangent vt*(-0.5*A*Drag*SideArea*|vt|), skip |v|^2<=1e-4;
+  jc_buoyancy_plane_gate strict w > min.y + 0.15; jc_buoyancy_model_from_bytes (pfxBoyancy
+  offsets 0x00/04/08/0C, vec4 centres @0x34, LE f32); jc_buoyancy_model_forces -> per-
+  sphere forces + sum-V accumulator.
+- **Damping tail:** jc_damping_tail_step (dampVal=1000*sumV*1.1+seed, factor=min(1,prev/
+  dampVal), next_inv_mass=1/dampVal, inv_inertia=orig*seed/dampVal, no X/Z swap, no
+  impulse); jc_damping_tail_force_scale=seed/prev.
+- **Integration:** jc_integrate_linear (v += inv_mass*dt*F; v += dt*gravity UNSCALED;
+  v *= max(0,1-rate*dt)); jc_integrate_angular.
+- **Boat:** jc_boat_prop_point; jc_boat_thrust (normalize(cross(right,axis))*throttle*
+  MaxAccel*force_scale, symmetric throttle, strict gate sumV>limit); jc_rudder_curve
+  (breakpoints 0,4,8,12,16,20,24,180 -> 0.16..0.8); jc_boat_rudder (gates |v|>0.5 +
+  up.y>0.85); jc_sea_vehicle_tail (-dt*FrontArea*Drag*|v|*v).
+- **Dispatch:** jc_water_step order Boyancy -> boat (thrust with same-step sumV, then
+  rudder) -> tail -> integrate; canonical FNV-1a hash.
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 636/636; hygiene 0/0 (189
+  files); clang-format clean.
+- Caveats: plane-gate sign implemented literally (w > min.y + 0.15; the outward-expansion
+  reading is documented, one-line fix if guest truth differs); degenerate cross -> zero
+  thrust (native guard); tail rewrites inv_mass from the NEXT step (caller feeds forward);
+  rudder has no displacement gate (decoded); rudder-curve domain |x|<=90.
+- Deferred: water-body ArrayMesh clipmap (levels 5..12, sea mask, recentre — rendering),
+  sea-chassis Jolt dynamic-body setup (RBMDL convex hull, decoded COM pivot, tensor diag
+  3.2e6, mGravityFactor 9.82/22), SEVE_008 float+drive verification (needs archive),
+  planar reflection/sky/foam/haze.
+- Next: step 14 (optimization + release hardening) — instrumentation/packaging; steps
+  8/10 blocked, step 12 headless-limited, step-4 terrain collision needs a fidelity
+  decision.
