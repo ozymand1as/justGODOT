@@ -679,3 +679,39 @@ Legend for provenance of decisions:
   extension_smoke passed; hygiene 0/0 (116 files); clang-format clean.
 - Next: texture-resolution increment (archive name -> DDS decode -> ImageTexture
   -> material), then world/chunk streaming, then physics members / skinning.
+
+### Rendering capstone — texture resolution increment (complete, verified)
+- Subagent added `src/extension/texture_bridge.*` (C++ GDExtension `JCTextureBridge`
+  + pure seam `jc_plan_material_texture`) + 13 Catch2 cases + smoke coverage;
+  extended `JCWorldAssembler` with optional `texture_assets`. Chose C++ over the
+  GDScript path (one decode path via jc_decode_image; no MB-scale RGBA8 copies
+  across the boundary; ImageTexture creation next to the other bridges).
+- **API:** `JCTextureBridge.decode_image_bytes(bytes, source)` -> {levels[face*
+  mip_count+mip] top-down tight RGBA8, width/height/mip_count/face_count/cube/
+  format_name, disposition, provenance, error}; `missing_texture_rgba8()` (256 B
+  8×8 magenta, §4.3 parity with texture_material.gd, pinned both sides);
+  `texture_from_rgba8_level`; `make_missing_texture()` (fresh, meta provenance=
+  fallback). `build_beach_frame_scene(..., texture_assets:={})` backward
+  compatible; result gains `textures` report {disposition absent|ok, entries,
+  decoded/missing/decode_failed/no_slot counts}.
+- **Slot resolution (§4.3):** first non-empty slot wins, no fall-through; case-
+  insensitive, `\`==`/`, full-name then basename match. Decoded -> level 0 (face 0,
+  mip 0) -> Image::create_from_data -> ImageTexture -> TEXTURE_ALBEDO, meta
+  albedo_provenance=decoded. Missing/decode_failed -> magenta checker + meta
+  fallback + albedo_missing_reason (reported verbatim, never presented as
+  original). NoSlot -> material stays untextured (no diffuse authority; magenta
+  would be wrong). Absent assets -> no assignment, existing 4-arg callers
+  unregressed. **Determinism:** scene_hash unchanged; texture entries deterministic
+  (smoke rebuild -> same hash + deep-equal entries).
+- **Deferred:** archive name->bytes lookup vs JC_GAME_ROOT (bytes caller-supplied);
+  cube full-face upload (face 0 only, `note` reports) + decoded mip-chain upload
+  (level 0 only, GDScript-parity approximation); later-slot consumption w/ name/
+  role evidence; ShaderMaterial translation (§5.4).
+- Fixed in-scope pre-existing smoke.gd format-string bug (1 specifier, 3 args ->
+  stderr noise). Noted pre-existing dangling-pointer pattern at terrain_bridge.cpp:
+  324 (safe there — std::string built in same expression; left alone). Found + fixed
+  one dev-time dangling-pointer bug (String::utf8().get_data() temporary).
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 361/361; hygiene
+  0/0 (119 files); clang-format clean.
+- Next: world/chunk streaming increment, then physics members (§7.2/§7.3) /
+  skinning (M5 step 2) / mission-VM Godot wiring toward playable A1M1.
