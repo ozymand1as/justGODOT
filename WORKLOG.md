@@ -495,3 +495,35 @@ Legend for provenance of decisions:
   synthetic + reader→VM byte-parse integration).
 - Next: M7 step 1 — audio bank reader (§9 CSW2 .sab / CTF2 .sob), the natural
   next decoded milestone piece; then HUD/minimap + physics (M8).
+
+### M7 step 1 — audio bank reader (CSW2 .sab / CTF2 .sob) (complete, verified)
+- Subagent added `src/assets/audio_bank_reader.*` (jc_assets, ONE module for the
+  .sab/.sob pair, shared LE/caps/error helpers) + 22 Catch2 cases + opt-in corpus
+  gate. No PCM decode (metadata + payload spans only; mixer is runtime).
+- `jc_parse_sab_bank`: CSW2 header, 28 B descriptors (is_file/channels/rate/
+  data_bytes/loop_start/loop_end/data_offset), `payload_offset()=file_size−
+  block_count×align`, zero-copy payload spans. `jc_parse_sob_file`: CTF2 header,
+  objects (raw type/flags/gain/item_count + verbatim 44 B base + optional 64 B 3D
+  block + 28 B sound items kinds 0/1/5 + 16 B sequence steps kinds 8/9) + names.
+  `jc_resolve_sob_sounds`: resolve by BANK SLOT only (model carries no filename),
+  status resolved/ambiguous/unresolved, deterministic candidates, never fails.
+- **Judgments:** 3D block offsets (min@0x1C/max@0x24/rolloff@0x28) resolved
+  empirically (invariants hold 661/661 shipped); docs' "vehicle doors 10/50/1"
+  is a loose summary (DOOR_GARAGE is 10/100/1) — layout from corpus evidence.
+  Bank slots not unique (54 shared; slot 266 = five language banks) -> resolver
+  reports candidates; language picking is runtime policy, not invented. Only
+  observed revisions accepted (CSW2 0x02000010/12, CTF2 0x02000101); types 32/65
+  rejected unsupported. data_offset is payload-relative (corpus-proved).
+- **Corpus (opt-in, orchestrator re-ran, reproducible, 18 s):** 416 `.sab`
+  (2,308,183,936 B) + 219 `.sob` (299,653 B); 8,658 descriptors (8,475 mono /
+  183 stereo), exact rate histogram {22050:8612, 11025:21, 16000:9, 32000:12,
+  44100:1, 8000:3}; all loops zero, is_file=1, align=32; 2,440 named objects
+  (2,424 playable / 16 sequences = 15 type-8 + 1 type-9, kinds 32/65 absent); 661
+  3D blocks; resolution 1,187 unique + 1,685 ambiguous + 0 unresolved; DLG_M25.sob
+  -> slot 266 candidates include Dialogue/English/DLG_ENG_M25.sab. Metadata only,
+  never the 2.3 GB PCM.
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 295/295; hygiene
+  0/0 (104 files); clang-format clean.
+- Next: entity prototypes (§2.6 .ee/.epe agent/vehicle fields) — decoded, needed
+  for the spawn/actor path; then physics/PFX (M8) and the deferred rendering
+  capstone.
