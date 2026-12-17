@@ -178,6 +178,28 @@ target_link_libraries(jc_terrain_collision_tests PRIVATE
 
 catch_discover_tests(jc_terrain_collision_tests)
 
+# Step 8 native route planner tests (docs/next-steps.md step 8;
+# docs/handoff.md decision D2): synthetic heightfield/OBB/road fixtures only
+# — no original assets for the core gates. Covers the direct/detour plans,
+# the goal-disc endpoint search, the retry tiers (zero-inflation half-cell,
+# nearest reachable closed cell), the road-graph preference/bias/fallback,
+# structured no-route and invalid-input contracts, and plan-hash
+# determinism. The A1M1 road-route gate in the same file is an opt-in
+# TEST_CASE that skips itself when JC_GAME_ROOT is unset (it reads
+# a1m1_mission.rds through the archive reader, so the target links
+# jc_archive alongside the planner).
+add_executable(jc_route_planner_tests
+    test_route_planner.cpp
+)
+jc_enable_warnings(jc_route_planner_tests)
+target_link_libraries(jc_route_planner_tests PRIVATE
+    jc_route_planner
+    jc_archive
+    Catch2::Catch2WithMain
+)
+
+catch_discover_tests(jc_route_planner_tests)
+
 # Buoyancy math tests (step 9, docs/next-steps.md; M10): synthetic
 # sphere/params/byte payloads only — no corpus, no Godot, no Jolt, no wall
 # clock. Covers the exact guest sphere-cap formula, lift, the drag

@@ -1564,3 +1564,45 @@ Legend for provenance of decisions:
 - Deferred: PFX hkBvShape child shapes, ragdolls, u16 DRAWN overlay (rendering, step 12),
   terrain-detail shader, MOPP flattening, per-quad material list, §7.6 filtering.
 - Next: step 8 vehicles (D2 = port the native planner), then step 12 render parity.
+
+### Next-steps step 8 (part 1) — native route planner (complete, verified)
+- Subagent added `src/physics/route_planner.*` (new static lib jc_route_planner; links
+  jc_core + jc_assets) + 20 Catch2 cases (294 assertions). Placed in src/physics/ — a
+  collision-space planner beside terrain_collision/capsule_controller; later step-8
+  pieces consume its routes.
+- **Ported from the original source (resolution D2):** jcause/remaster/src/viewer/
+  route_planner.{hpp,cpp} — same grid/A*/direction order/cost form/tie-breaks (lower
+  grid index)/smoothing/anchoring/FNV hash; original tests adapted. Retry-tier POLICY
+  decoded (§7.13), implementation native (original tier code not in the ported source).
+  Road-bias raster (<=35% discount within 24 m) + follow diagnostics ported. Labeled
+  NATIVE everywhere — never an original patrol graph.
+- **API:** jc_plan_vehicle_route(terrain, slot, start, goal, obstacles, roads?, config)
+  -> JCResult<JCRoutePlan>. Ported order: clear straight segment wins -> .rds road
+  preference when served (decoded envelope: blocked-direct connector <=260 m / total
+  <=2x+400; clear-direct <=40 m / <=1.15x+30; every road segment terrain/OBB-checked)
+  -> 10 m grid A* (400k cells, 6 km range, 36 m margin, climb/descent tan 1.35, slope
+  weight 2, footprint 1.15/2.0/0.55, cell growth x1.25 reported as cell-limit) -> greedy
+  smoothing rechecking every segment. Ground = jc_terrain_sample_bilinear.
+- **Retry tiers:** jc_plan_vehicle_route_with_retries — base (goal-disc nearest-free-
+  cell endpoint + exact-goal anchoring) -> tier 2 zero-inflation half-cell -> tier 3
+  nearest-reachable closed cell + exact goal. retry_tier on the plan; failures
+  structured (no-path/goal-blocked/start-blocked/cell-limit/degenerate), never fabricated.
+- **jc_plan_road_route:** .rds graph Dijkstra ((cost,id) open set, snap 180/60 m,
+  connector weight 1.5, junction penalty 2). jc_route_plan_hash FNV-1a. Recovery climb
+  ladder constants (0.9 / 0.6 after 4 stucks / fallback 1.35).
+- **Determinism:** no clock, no unordered containers; A*/Dijkstra open sets (cost,
+  index)-ordered; identical inputs -> bit-identical points + hash; perturbed goal ->
+  different hash.
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 724/724; hygiene 0/0
+  (209 files); clang-format clean. Opt-in corpus gate ran against the real install:
+  A1M1 road route ok (road_length >2500, turns >=10, points >=100, offroad_start 4.62 m
+  vs original expected 4.6). Self-skips in CI.
+- Caveats: terrain input is TerrainHeightfield + jc_terrain_sample_bilinear (slot
+  Planner), not the byte JCTerrainCollisionHeightfield (matches original height_at
+  semantics + capsule precedent). Tier-2 plans are zero-inflated end-to-end (gap
+  squeezing, flagged by retry_tier).
+- Deferred (LATER step-8 pieces): native RPM/clutch model from .pfx, Jolt
+  VehicleConstraint backend (steering negate, clutch max(derived,100) stand-in),
+  seats/mounts, stuck-reverse driving-loop recovery.
+- Next: step 8 part 2 (RPM/clutch model + VehicleConstraint backend + seats), then step
+  12 render parity.

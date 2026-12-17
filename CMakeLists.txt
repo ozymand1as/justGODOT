@@ -395,6 +395,26 @@ target_include_directories(jc_terrain_collision PUBLIC "${CMAKE_CURRENT_SOURCE_D
 target_link_libraries(jc_terrain_collision PUBLIC jc_core jc_assets)
 jc_enable_warnings(jc_terrain_collision)
 
+# Step 8 (docs/next-steps.md): the NATIVE route planner — the deterministic
+# 10 m A* vehicle route planner over the decoded heightfield and inflated
+# static OBBs, with the decoded `.rds` road-graph preference and the retry
+# tiers (docs/handoff.md decision D2: ported from the original project's
+# native planner, jcause/remaster/src/viewer/route_planner.{hpp,cpp};
+# docs/decoding-reference.md section 7.13). Pure C++ headless lib: no Godot,
+# no Jolt, no clock — identical inputs produce the bit-identical route and
+# canonical plan hash. NATIVE planner; never an original patrol graph. Lives
+# in src/physics next to terrain_collision/capsule_controller (a
+# collision-space planner over the same inputs); the later step-8 pieces
+# (RPM/clutch model, VehicleConstraint backend, seats) consume its routes.
+# Links jc_assets for the TerrainHeightfield + jc_terrain_sample_bilinear
+# ground sampling and the RdsFile road graph.
+add_library(jc_route_planner STATIC
+    src/physics/route_planner.cpp
+)
+target_include_directories(jc_route_planner PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(jc_route_planner PUBLIC jc_core jc_assets)
+jc_enable_warnings(jc_route_planner)
+
 # Step 9 (docs/next-steps.md): water, buoyancy, boats (M10) — the pure-C++
 # math core: the exact guest sphere-cap buoyancy, the drag normal/tangent
 # split, the damping tail, the boat engine/rudder and the decoded
