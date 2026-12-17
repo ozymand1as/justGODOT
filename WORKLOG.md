@@ -806,3 +806,41 @@ Legend for provenance of decisions:
   reproducible; hygiene 0/0 (126 files); clang-format clean.
 - Next: capsule controller (§7.10) for player/agents, then skinning / mission-VM Godot
   wiring toward playable A1M1; vehicles/buoyancy/ragdolls still deferred.
+
+### M8 physics — capsule controller stage 3 (complete, verified)
+- Subagent added `src/physics/capsule_controller.*` (new `jc_capsule_controller`
+  lib, links jc_core + jc_assets for terrain sampling; NO Jolt, NO Godot — pure
+  headless) + 15 Catch2 cases.
+- **API:** §7.10 constants (radius 0.35, height 1.8, dt 1/120, walk 6.5, run x1.75,
+  gravity -22, jump +7.5, step-up 0.6, snap-down 2.0, cylinder half-height
+  max(0.01,h/2-r)=0.55). `JCCapsuleCollisionWorld` (terrain heightfield ptr via
+  Physics slot + injected static box/OBB proxies, cap 256, walkable = top-normal.y
+  >=0.99, insertion order). `JCCapsuleController::create/set_state/step(input)`.
+- **Mechanics (fixed deterministic tick order):** intent horizontal velocity
+  (normalized xz x speed, run x1.75; jump while grounded v.y=+7.5; support cancels
+  gravity); horizontal sweep half-radius substeps <=4 (terrain rise <=0.6 steps,
+  steeper blocks; box hit walkable flat top <=0.6 steps else stop-and-slide push-out
+  + into-normal removal); capsule/OBB distance = 48-iteration ternary search in
+  box-local space (§7.10), deep penetration escape along smallest axis (tie-break
+  labelled native); ground = max terrain (5-point footprint via
+  jc_terrain_sample_bilinear) + walkable box tops (overhead excluded); snap-down
+  <=2.0 m else airborne ballistic.
+- **Jolt seam (documented, not implemented):** state() maps 1:1 onto a kinematic
+  capsule body (needs kinematic motion kind + MoveKinematic per-tick sync); boxes
+  -> static_ box bodies; terrain -> Jolt heightfield. Library stays pure so CTest
+  gates headless.
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 409/409; hygiene
+  0/0 (129 files); clang-format clean. Tests: walk 6.5 exact distance, run x1.75,
+  step-up (not blocked), tilted blocks/not-walkable, walkable-OBB support, snap-down
+  (exactly one, no fall-through), jump arc (discrete apex 1.30972 = v^2/2g + v*dt/2),
+  wall stop-and-slide, bit-identical trajectories (FNV-1a over raw state bytes, two
+  worlds, input-perturbation sensitivity), NaN/zero/inside-geometry/out-of-span edges.
+- Caveats (labelled native): intent-driven horizontal velocity (contact slides are
+  position-level push-out, ~0.18 m/s drift, no accumulated slide velocity — tilted
+  face crawls slowly); deep-penetration edge freeze (deterministic rest via escape
+  tie-break); discrete jump apex exceeds continuous by v*dt/2 (explicit Euler);
+  terrain single-valued (no interiors), capsule below terrain pops to surface.
+- Deferred: camera segment, RBMDL-AABB proxies, moving platforms, multi-level,
+  vehicle seats, AI nav, accel/air-control, coyote time.
+- Next: skinning/rig (M5 step 2, §3.3) or mission-VM Godot wiring toward playable
+  A1M1; vehicles/buoyancy/ragdolls/streaming/HUD/FMV/saves still ahead.
