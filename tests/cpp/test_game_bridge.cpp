@@ -231,3 +231,127 @@ TEST_CASE("game bridge: two sessions from the same packed frames give identical 
     }
     REQUIRE(last_perturbed.state_hash != last_first.state_hash);
 }
+
+// --- W0.4 native action-bit set (additive extension) --------------------------------
+
+TEST_CASE(
+    "game bridge: the native action bit set adds aim/enter-exit/use/reload/pause additively") {
+    // The original four bits keep their values (byte compatibility: replay
+    // files and frames written against the original set stay valid).
+    REQUIRE(kJCInputActionJump == (1u << 0));
+    REQUIRE(kJCInputActionRun == (1u << 1));
+    REQUIRE(kJCInputActionCrouch == (1u << 2));
+    REQUIRE(kJCInputActionAttack == (1u << 3));
+    // The W0.4 additions are distinct bits in the documented order.
+    REQUIRE(kJCInputActionAim == (1u << 4));
+    REQUIRE(kJCInputActionEnterExit == (1u << 5));
+    REQUIRE(kJCInputActionUse == (1u << 6));
+    REQUIRE(kJCInputActionReload == (1u << 7));
+    REQUIRE(kJCInputActionPause == (1u << 8));
+    // Every bit (old and new) is in the allowed-inputs universe, and the
+    // universe is exactly their union.
+    const std::uint32_t union_of_bits =
+        kJCInputActionJump | kJCInputActionRun | kJCInputActionCrouch | kJCInputActionAttack |
+        kJCInputActionAim | kJCInputActionEnterExit | kJCInputActionUse | kJCInputActionReload |
+        kJCInputActionPause;
+    REQUIRE(kJCGameAllInputActions == union_of_bits);
+    // The allowed-inputs table covers the new bits: Playing with no blocking
+    // sub-state allows every known bit; any blocking sub-state allows none.
+    REQUIRE(jc_game_allowed_actions(JCGameFlowState::Playing, kJCGameSubstateNone) ==
+            union_of_bits);
+    REQUIRE(jc_game_allowed_actions(JCGameFlowState::Playing, kJCGameSubstatePaused) == 0);
+    // An old-bits-only frame passes the filter unchanged (backward compat).
+    const JCInputFrame legacy =
+        make_frame(kJCInputActionJump | kJCInputActionAttack, 10, -10, 5, -5);
+    const JCInputFrame filtered =
+        jc_game_filter_frame(JCGameFlowState::Playing, kJCGameSubstateNone, legacy);
+    REQUIRE(frame_equal(filtered, legacy));
+}
+
+TEST_CASE("game session: the pause bit toggles the pause substate and gates subsequent frames") {
+    auto session = make_playing_session();
+    REQUIRE(session->substates() == kJCGameSubstateNone);
+
+    // Baseline: a move frame moves the player (the capsule controller runs on
+    // the session's empty collision world; +z is the simulation forward).
+    auto moved = session->step(make_frame(kJCInputActionRun, 0, 127, 0, 0));
+    REQUIRE(moved.has_value());
+    const float baseline_z = moved.value().player.position[2];
+    REQUIRE(baseline_z > 0.0f);
+
+    // Rising edge of the pause bit toggles kJCGameSubstatePaused on. Holding
+    // the bit for further frames does NOT toggle again (rising edge only).
+    auto paused = session->step(make_frame(kJCInputActionPause, 0, 0, 0, 0));
+    REQUIRE(paused.has_value());
+    REQUIRE((paused.value().substates & kJCGameSubstatePaused) != 0);
+    auto still_paused = session->step(make_frame(kJCInputActionPause, 0, 0, 0, 0));
+    REQUIRE(still_paused.has_value());
+    REQUIRE((still_paused.value().substates & kJCGameSubstatePaused) != 0);
+
+    // While paused, simulation input is gated: a move frame adds no
+    // horizontal motion (the filter zeroes actions and axes; gravity keeps
+    // integrating vertically, so the gate is asserted on the horizontal
+    // plane — x/z position and x/z velocity are untouched).
+    const JCPlayerState gated = still_paused.value().player;
+    auto gated_step = session->step(make_frame(kJCInputActionRun, 0, 127, 0, 0));
+    REQUIRE(gated_step.has_value());
+    REQUIRE(gated_step.value().player.position[0] == gated.position[0]);
+    REQUIRE(gated_step.value().player.position[2] == gated.position[2]);
+    REQUIRE(gated_step.value().player.velocity[0] == gated.velocity[0]);
+    REQUIRE(gated_step.value().player.velocity[2] == gated.velocity[2]);
+    REQUIRE(gated_step.value().player.grounded == gated.grounded);
+    // The pause bit itself still reaches the session while paused (it is a
+    // session control bit consumed before the filter — or it could never
+    // unpause): the next rising edge toggles the substate off.
+    auto released = session->step(make_frame(0, 0, 0, 0, 0));
+    REQUIRE(released.has_value());
+    auto unpaused = session->step(make_frame(kJCInputActionPause, 0, 0, 0, 0));
+    REQUIRE(unpaused.has_value());
+    REQUIRE((unpaused.value().substates & kJCGameSubstatePaused) == 0);
+
+    // Movement resumes after unpause (the gate was real, not a stop).
+    auto resumed = session->step(make_frame(kJCInputActionRun, 0, 127, 0, 0));
+    REQUIRE(resumed.has_value());
+    REQUIRE(resumed.value().player.position[2] > gated_step.value().player.position[2]);
+}
+
+TEST_CASE("game bridge: replay with the new action bits stays session-equal") {
+    // The replay-equality gate re-run with frames whose action bits live in
+    // the W0.4 addition range (aim/use/reload/enter-exit/pause-free: the
+    // pause bit would toggle substates identically on both sessions, but the
+    // simulation-action bits are the point here).
+    std::vector<JCInputFrame> frames;
+    for (std::uint64_t i = 0; i < 32; ++i) {
+        JCGameInputSample sample;
+        sample.move_x = (static_cast<float>(static_cast<int64_t>(i) % 8) - 3.5f) / 4.0f;
+        sample.move_z = 0.75f;
+        sample.action_bits =
+            static_cast<std::uint32_t>((kJCInputActionAim | kJCInputActionUse |
+                                        kJCInputActionReload | kJCInputActionEnterExit) &
+                                       ~(static_cast<std::uint32_t>(i) >> 2));
+        frames.push_back(jc_quantize_input_frame(sample));
+    }
+    const std::vector<std::uint8_t> replay = jc_pack_input_frames(frames);
+
+    auto first = make_playing_session();
+    auto second = make_playing_session();
+    const auto first_frames = jc_unpack_input_frames(replay);
+    const auto second_frames = jc_unpack_input_frames(replay);
+    REQUIRE(first_frames.has_value());
+    REQUIRE(second_frames.has_value());
+    JCGameSnapshot last_first;
+    JCGameSnapshot last_second;
+    for (const JCInputFrame &frame : first_frames.value()) {
+        auto stepped = first->step(frame);
+        REQUIRE(stepped.has_value());
+        last_first = stepped.value();
+    }
+    for (const JCInputFrame &frame : second_frames.value()) {
+        auto stepped = second->step(frame);
+        REQUIRE(stepped.has_value());
+        last_second = stepped.value();
+    }
+    REQUIRE(last_first.tick == 32);
+    REQUIRE(last_first == last_second);
+    REQUIRE(last_first.state_hash != 0);
+}

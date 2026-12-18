@@ -39,11 +39,21 @@ namespace just_godot {
 // consumer concern, never hidden state in the frame itself. Provenance: the
 // action SET is a native selection (the decoded input path preserves a
 // single bridge, plan section 13 item 9; individual game actions are not
-// yet decoded — labelled native).
+// yet decoded — labelled native). The W0.4 additions below extend the set
+// additively (bits 0-3 keep their values, so replay files and frames written
+// against the original set stay byte-compatible); the extended members are
+// part of the same native selection (aim/enter-exit/use/reload mirror the
+// original action vocabulary; pause is a session control bit, consumed by
+// JCGameSession before the allowed-inputs filter — see game_session.hpp).
 inline constexpr std::uint32_t kJCInputActionJump = 1u << 0;
 inline constexpr std::uint32_t kJCInputActionRun = 1u << 1;
 inline constexpr std::uint32_t kJCInputActionCrouch = 1u << 2;
 inline constexpr std::uint32_t kJCInputActionAttack = 1u << 3;
+inline constexpr std::uint32_t kJCInputActionAim = 1u << 4;
+inline constexpr std::uint32_t kJCInputActionEnterExit = 1u << 5; // F
+inline constexpr std::uint32_t kJCInputActionUse = 1u << 6;       // E; parachute deploy/use
+inline constexpr std::uint32_t kJCInputActionReload = 1u << 7;
+inline constexpr std::uint32_t kJCInputActionPause = 1u << 8;
 
 // Quantization contract (plan section 6.2: "mouse look is quantized before
 // simulation"; the analog axes are quantized the same way): every analog

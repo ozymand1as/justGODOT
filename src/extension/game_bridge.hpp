@@ -63,20 +63,25 @@
 // returns a structured "not_wired" error (code "unsupported") instead of
 // fabricating a slot listing. Owner of the wiring: W1.1 + save integration.
 //
-// Input quantization (W0.4 seam only; the full input bridge is the next
-// step): a frame Dictionary {move_x, move_z, look_pitch, look_yaw: float in
-// [-1, 1], action_bits: int} maps through jc_quantize_input_frame to one
-// JCInputFrame. Missing or wrongly typed keys read as 0; action_bits clamp
-// to [0, 2^32-1] (the frame field is unsigned). A non-finite axis quantizes
-// to 0 (labelled native policy: a frame can never carry a non-finite value;
-// a rejected axis decays to neutral instead of crashing).
+// Input quantization (W0.4, complete): a frame Dictionary {move_x, move_z,
+// look_pitch, look_yaw: float in [-1, 1], action bits: int} maps through
+// jc_quantize_input_frame to one JCInputFrame. The action-bit key reads
+// "actions" first, then "action_bits" (step_input's historical shape);
+// step_input_dict is the live-bridge alias of step_input. Missing or wrongly
+// typed keys read as 0; action bits clamp to [0, 2^32-1] (the frame field is
+// unsigned). A non-finite axis quantizes to 0 (labelled native policy: a
+// frame can never carry a non-finite value; a rejected axis decays to
+// neutral instead of crashing). The live Godot side is godot/scripts/
+// input_bridge.gd, which builds exactly this Dictionary per physics tick.
 //
 // Replay (W0.5): jc_pack_input_frames/jc_unpack_input_frames store frames as
 // 8 little-endian bytes each — actions u32, then move_x, move_z, look_pitch,
 // look_yaw as signed bytes — so live input (quantized) and replay share the
 // exact JCInputFrame stream (plan section 6.2). The static bridge methods
 // pack_input_frame/unpack_input_frame expose the same layout to GDScript for
-// the replay-file reader path (godot/scripts/game_root.gd).
+// the replay-file reader path (godot/scripts/game_root.gd), and
+// run_replay(frames) drives a whole packed replay through the session in one
+// call (W4.1: the replay source the deterministic route bot will use).
 //
 // Determinism (plan 6.1/9.3): no wall clock, no randomness, no hidden
 // globals; every output Dictionary is built in fixed field order. Identical
@@ -214,15 +219,37 @@ public:
     // payload). Same contract/returns as start_mission.
     Dictionary start_mission_bytes(const PackedByteArray &payload);
 
-    // Advances ONE fixed tick with one quantized input frame (W0.2/W0.5).
-    // frame: {move_x, move_z, look_pitch, look_yaw: float, action_bits: int}
-    // (missing/wrongly typed keys read as 0; see the header comment). The
-    // frame is quantized (W0.4 seam) and handed to session->step, which
-    // filters it through the W0.6 allowed-inputs table. Requires the Playing
-    // flow state (stepping without a mission is safe once Playing is reached:
-    // the tick advances, no mission state changes — the session's test-9
-    // semantics). Returns {disposition, flow, snapshot, error}.
+    // Advances ONE fixed tick with one quantized input frame (W0.2/W0.4/
+    // W0.5). frame: {move_x, move_z, look_pitch, look_yaw: float,
+    // action_bits: int} (missing/wrongly typed keys read as 0; see the header
+    // comment). The frame is quantized (W0.4 seam) and handed to
+    // session->step, which filters it through the W0.6 allowed-inputs table.
+    // Requires the Playing flow state (stepping without a mission is safe
+    // once Playing is reached: the tick advances, no mission state changes —
+    // the session's test-9 semantics). Returns {disposition, flow, snapshot,
+    // error}.
     Dictionary step_input(const Dictionary &frame);
+
+    // GDScript-facing alias of step_input for the W0.4 live input bridge:
+    // one Dictionary {move_x, move_z, look_pitch, look_yaw, actions} in,
+    // quantization + session step out — GDScript never hand-packs bytes.
+    // The action bitmask key reads "actions" FIRST, then "action_bits"
+    // (step_input's historical key); every other key and contract is
+    // identical. Bound to the same implementation (one method, two names).
+    Dictionary step_input_dict(const Dictionary &frame);
+
+    // Runs one packed replay (W4.1/W0.5) end to end: unpacks `frames` (the
+    // jc_pack_input_frames 8-byte layout) and steps the session once per
+    // frame with NO live input mixed in — the exact path the deterministic
+    // route bot will use. Requires a booted session in the Playing flow
+    // state (a structured error otherwise; nothing is stepped). A malformed
+    // buffer is a structured malformed error before the first step. A step
+    // rejection mid-run stops the run there (the session's state is the
+    // post-failure state; the error names the failing frame index). Returns
+    // {disposition, flow, frames_stepped, tick, state_hash, error}: tick and
+    // state_hash are the session's values after the run (0/0 before the
+    // first frame). Deterministic: identical bytes -> identical outputs.
+    Dictionary run_replay(const PackedByteArray &frames);
 
     // Advances ONE fixed tick with one packed replay frame (8 bytes, the
     // jc_pack_input_frames layout; W0.5). Same contract/returns as

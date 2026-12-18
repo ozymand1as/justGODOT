@@ -403,6 +403,23 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
     // Phase 1: consume one quantized JCInputFrame, filtered through the
     // W0.6 allowed-inputs table (menu/FMV/pause/modal states consume every
     // action and axis; Playing passes them through).
+    //
+    // Phase 1a (W0.4 pause policy, game_session.hpp): the pause action bit
+    // is a session control bit consumed BEFORE the filter — a paused
+    // simulation must still consume it, or it could never unpause. A rising
+    // edge (held this frame, not held on the previous raw frame) toggles
+    // kJCGameSubstatePaused while the flow state is Playing; in menu states
+    // the bit is irrelevant and ignored. The edge tracker is the raw frame,
+    // so the bit survives filtering either way.
+    if (flow_ == JCGameFlowState::Playing) {
+        const bool pause_held = (frame.actions & kJCInputActionPause) != 0;
+        const bool pause_was_held = (last_frame_actions_ & kJCInputActionPause) != 0;
+        if (pause_held && !pause_was_held) {
+            substates_ = static_cast<std::uint8_t>(substates_ ^ kJCGameSubstatePaused);
+        }
+    }
+    last_frame_actions_ = frame.actions;
+
     const JCInputFrame consumed = jc_game_filter_frame(flow_, substates_, frame);
 
     // Phase 2: mission VM boundary. Order (labelled native): (a) the VM

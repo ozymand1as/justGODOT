@@ -2,6 +2,7 @@ extends Node
 
 const JCAssetManifest = preload("res://scripts/asset_manifest.gd")
 const JCDebugLog = preload("res://scripts/debug_log.gd")
+const JCInputBridge = preload("res://scripts/input_bridge.gd")
 
 ## Composition root for the justGODOT runtime (implementation plan 3.3;
 ## playability plan W0.2/W0.3/W0.5).
@@ -23,14 +24,24 @@ const JCDebugLog = preload("res://scripts/debug_log.gd")
 ##
 ## W0.5 tick loop: step_once() advances the integer tick once and — while the
 ## game session runs in the "playing" flow state — drives exactly one bridge
-## step with one quantized input frame. The rendering side reads last_snapshot
-## (the phase-12 interpolation snapshot of the most recent step) and NEVER
-## mutates simulation state from a render path. No wall clock enters the
-## simulation: the tick is an integer, dt is diagnostics only.
+## step with one quantized input frame. The frame comes from the W0.4 live
+## input bridge (input_bridge.gd: the jc_* InputMap actions + mouse motion,
+## quantized by the bridge, never hand-packed here). Menu flow states send NO
+## simulation input (W0.6: menus consume their own events via the bridge
+## menu_action path). The rendering side reads last_snapshot (the phase-12
+## interpolation snapshot of the most recent step) and NEVER mutates
+## simulation state from a render path. No wall clock enters the simulation:
+## the tick is an integer, dt is diagnostics only.
 ##
-## Replay (W0.5): replay_frames() reads a packed JCInputFrame file (8 bytes per
-## frame, the JCGameBridge layout) into the step_input() Dictionary shape, so
-## live input and replay share the same quantized frame stream.
+## Mouse capture (W0.4 frontend): Input.mouse_mode is CAPTURED while the
+## session flow is "playing", VISIBLE otherwise; headless runs skip the write
+## (the guard keeps CI green — mouse_mode has no headless meaning).
+##
+## Replay (W0.5/W4.1): replay_frames() reads a packed JCInputFrame file (8
+## bytes per frame, the JCGameBridge layout) into the step_input() Dictionary
+## shape, and run_replay_file() drives the whole file through the bridge's
+## run_replay() in one call (no live input mixed in — the deterministic route
+## bot's path). Live input and replay share the same quantized frame stream.
 ##
 ## M0 holds only the manifest, the log and the fixed clock. Later milestones add
 ## WorldStreamer, MissionRuntime, PhysicsWorld, EntityRegistry and the rest as
@@ -50,6 +61,11 @@ var debug_log: JCDebugLog = null
 ## (the pure-GDScript skeleton keeps running; CI on an empty checkout never
 ## needs the binary).
 var game_bridge: RefCounted = null
+
+## The live input bridge (W0.4): a JCInputBridge child node that turns the
+## jc_* InputMap actions + mouse motion into one frame Dictionary per physics
+## tick. Created in initialize(); null only when the root is shut down.
+var input_bridge: Node = null
 
 ## Scene-node references resolved from main.tscn (playability plan W0.3).
 ## Null when the root is constructed without the scene (tests) — every
@@ -106,6 +122,7 @@ func initialize(root_path: String = "") -> void:
 	_check_physics_rate()
 
 	_create_game_bridge(resolved_root)
+	_create_input_bridge()
 	_resolve_scene_nodes()
 
 	tick = 0
@@ -117,24 +134,74 @@ func initialize(root_path: String = "") -> void:
 ## One fixed simulation step (exactly once per physics tick at 120 Hz, W0.5).
 ## Order per implementation plan 6.1 / playability plan W0.1, narrowed to the
 ## systems that exist:
-##   1. consume one input frame            (bridge step; zero frame until the
-##                                          W0.4 input bridge lands)
+##   1. consume one input frame            (the W0.4 live input bridge builds
+##                                          the frame Dictionary; the bridge
+##                                          quantizes it — never hand-packed)
 ##   2..11. session phases                  (inside JCGameSession::step)
 ##  12. visual interpolation state          (last_snapshot; render reads only)
 ##
 ## The tick is an integer and dt is not accumulated, so identical call counts
 ## produce identical state on every host. The bridge step runs only while the
-## session flow state is "playing" (flow gating, W0.6); before that the tick
-## still advances (the M0 clock) but no simulation call is made.
+## session flow state is "playing" (flow gating, W0.6); in menu flow states NO
+## simulation input is sent (menus consume their own events via the bridge
+## menu_action path, W0.6) — before Playing the tick still advances (the M0
+## clock) but no simulation call is made. Mouse capture follows the flow state
+## (CAPTURED while playing, VISIBLE otherwise; headless runs skip the write).
 func step_once(dt: float) -> void:
 	if not initialized:
 		initialize()
 	tick += 1
 	last_step_dt = dt
+	_update_mouse_capture()
 	if game_bridge != null and game_bridge.flow_state() == "playing":
-		var result: Dictionary = game_bridge.step_input({})
+		var frame: Dictionary = {}
+		if input_bridge != null:
+			frame = input_bridge.sample_frame()
+		var result: Dictionary = game_bridge.step_input_dict(frame)
 		if result.get("disposition", "") == "ok":
 			last_snapshot = result.get("snapshot", {})
+
+
+## Mouse capture policy (W0.4 frontend): CAPTURED while the session flow is
+## "playing", VISIBLE in every menu/flow state. Headless runs skip the write
+## entirely (guard: mouse_mode has no headless meaning and the frontend is
+## never under test there).
+func _update_mouse_capture() -> void:
+	if DisplayServer.get_name() == "headless":
+		return
+	if game_bridge == null:
+		return
+	var want: int = Input.MOUSE_MODE_VISIBLE
+	if game_bridge.flow_state() == "playing":
+		want = Input.MOUSE_MODE_CAPTURED
+	if Input.mouse_mode != want:
+		Input.mouse_mode = want
+
+
+## Runs one packed replay file (W4.1) end to end through the bridge: reads the
+## file bytes (8-byte JCInputFrame layout) and hands them to
+## JCGameBridge.run_replay() — the session is stepped once per frame with NO
+## live input mixed in (the deterministic route bot's exact path). Requires the
+## session to be in the "playing" flow state (the bridge returns a structured
+## error otherwise). A missing/unreadable file yields a structured error
+## Dictionary, never a crash.
+func run_replay_file(path: String) -> Dictionary:
+	var failure := {"disposition": "error", "error": {"reason": "replay unavailable"}}
+	if game_bridge == null:
+		if debug_log != null:
+			debug_log.warn("replay runner unavailable (extension not loaded): %s" % path)
+		return failure
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null:
+		if debug_log != null:
+			debug_log.warn("replay file unreadable: %s" % path)
+		return failure
+	var bytes: PackedByteArray = file.get_buffer(file.get_length())
+	file.close()
+	var result: Dictionary = game_bridge.run_replay(bytes)
+	if result.get("disposition", "") != "ok" and debug_log != null:
+		debug_log.warn("replay run rejected: %s" % str(result.get("error", {})))
+	return result
 
 
 ## Reads a packed replay file (W0.5): 8 bytes per JCInputFrame, the
@@ -182,6 +249,9 @@ func shutdown() -> void:
 	last_snapshot = {}
 	initialized = false
 	game_bridge = null
+	if input_bridge != null:
+		input_bridge.free()
+	input_bridge = null
 	world_3d = null
 	player_rig = null
 	camera = null
@@ -217,6 +287,17 @@ func _create_game_bridge(resolved_root: String) -> void:
 	game_bridge = bridge
 	if debug_log != null:
 		debug_log.info("game bridge booted (flow: %s)" % bridge.flow_state())
+
+
+## Creates the live input bridge child node (W0.4). Safe to call again (the
+## previous bridge is freed first). The bridge is a plain Node: it accumulates
+## mouse motion in _unhandled_input and builds the frame Dictionary on demand
+## (step_once). It needs no extension and no installation.
+func _create_input_bridge() -> void:
+	if input_bridge != null:
+		input_bridge.free()
+	input_bridge = JCInputBridge.new()
+	add_child(input_bridge)
 
 
 ## Resolves the main.tscn scene-node references (playability plan W0.3).

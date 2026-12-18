@@ -198,9 +198,13 @@ inline constexpr std::uint8_t kJCGameSubstateSaveLoadModal = 1u << 2;
 inline constexpr std::uint8_t kJCGameSubstateAll =
     kJCGameSubstateFmv | kJCGameSubstatePaused | kJCGameSubstateSaveLoadModal;
 
-// Every known JCInputFrame action bit (player_controller.hpp).
+// Every known JCInputFrame action bit (player_controller.hpp). Includes the
+// W0.4 native additions (aim/enter-exit/use/reload/pause); the bits are
+// additive over the original jump/run/crouch/attack set.
 inline constexpr std::uint32_t kJCGameAllInputActions =
-    kJCInputActionJump | kJCInputActionRun | kJCInputActionCrouch | kJCInputActionAttack;
+    kJCInputActionJump | kJCInputActionRun | kJCInputActionCrouch | kJCInputActionAttack |
+    kJCInputActionAim | kJCInputActionEnterExit | kJCInputActionUse | kJCInputActionReload |
+    kJCInputActionPause;
 
 // The allowed-inputs table (W0.6): which JCInputFrame actions are consumed
 // in which state. Labelled native policy:
@@ -209,8 +213,20 @@ inline constexpr std::uint32_t kJCGameAllInputActions =
 //  - Playing WITH any blocking sub-state (fmv / paused / save_load_modal):
 //    no action bit and no axis reaches the simulation.
 //  - Boot / FrontEnd / Loading / Complete / Failed: no action bit and no
-//    axis reaches the simulation (menu states consume everything).
+//    axis reaches the simulation (menu states consume their own events via
+//    the bridge menu_action path, never via JCInputFrame; the pause bit is
+//    irrelevant there and is ignored).
 // Unknown sub-state bits are ignored (they block nothing).
+//
+// Pause policy (W0.4): kJCInputActionPause is a SESSION CONTROL bit, not a
+// simulation action. JCGameSession::step consumes it BEFORE the table above:
+// while the flow state is Playing, a rising edge of the pause bit (held this
+// frame, not held on the previous raw frame) toggles kJCGameSubstatePaused.
+// The toggle runs before the filter so a paused session still consumes the
+// pause bit — otherwise it could never unpause. Rising-edge only: holding
+// the bit for N ticks toggles once (edge detection is a consumer concern,
+// player_controller.hpp). The previous raw frame's action bits are session
+// state (deterministic; replay-safe), not part of the canonical hash.
 [[nodiscard]] std::uint32_t jc_game_allowed_actions(JCGameFlowState state,
                                                     std::uint8_t substates) noexcept;
 
@@ -483,6 +499,10 @@ private:
     std::uint64_t tick_ = 0;
     JCGameFlowState flow_ = JCGameFlowState::Boot;
     std::uint8_t substates_ = kJCGameSubstateNone;
+    // Action bits of the PREVIOUS raw (unfiltered) frame, for the pause
+    // rising-edge toggle (W0.4 pause policy above). Deterministic
+    // session state; replay-safe; not part of the canonical hash.
+    std::uint32_t last_frame_actions_ = 0;
 
     JCCapsuleCollisionWorld collision_world_;   // owned
     std::optional<JCPlayerController> player_;  // borrows collision_world_

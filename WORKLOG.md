@@ -2001,3 +2001,30 @@ Legend for provenance of decisions:
 - .gitignore: *.uid / *.import ignored (Godot 4.4 regenerates per machine).
 - NEXT: W0.4 full input bridge (InputMap actions + new action bits),
   then W1.1 content service, W1.3 terrain, W4.2/W4.3 camera + movement.
+
+### P0 Step 4 — W0.4/W4.1 full input bridge + replay path
+- Action bits extended (additive, byte-compatible): Aim=1<<4, EnterExit=1<<5
+  (F), Use=1<<6 (E), Reload=1<<7, Pause=1<<8 (player_controller.hpp);
+  kJCGameAllInputActions updated; native label kept.
+- Pause policy wired: phase 1a rising-edge toggles kJCGameSubstatePaused
+  while Playing, consumed BEFORE the allowed-table filter (a paused session
+  must still consume pause to unpause); menu states ignore the bit. Pause
+  remains an input gate, not a clock stop (gravity keeps integrating).
+- Bridge: step_input_dict (one impl, two GDScript names), run_replay
+  (frames bytes -> stepped session; structured errors not-booted/
+  not-Playing/malformed/mid-run failure). run_replay lives on the bridge —
+  session-level would pull the extension unpacker into src/runtime.
+- Godot: 13 jc_* InputMap actions in project.godot (pause=Escape);
+  input_bridge.gd samples {move_x/move_z/look_pitch/look_yaw/actions} per
+  tick (jc_move_forward -> +move_z convention); mouse capture CAPTURED
+  playing / VISIBLE otherwise (headless guard); menu states send no sim
+  input; run_replay_file(path) reader.
+- Tests: +3 C++ (bit set compat/allowed table, pause toggle+gating, replay
+  equality with new bits), +6 GDScript (InputMap registration, sample
+  mapping, pause via real ticks, menu gating, run_replay end-to-end +
+  perturbation divergence, run_replay_file errors).
+- Verification: ctest 808/808 (805 + 3); hygiene 0/0 (252 files);
+  clang-format clean; Godot headless import + run_tests 45/45 + smoke +
+  shaders 17/17.
+- NEXT: W1.1 archive content service (JCGameContent), then W1.3 terrain,
+  W4.2 camera rig, W4.3 movement wiring.

@@ -177,8 +177,13 @@ double dict_number_field(const Dictionary &dict, const char *key) {
 
 // Reads one action-bits field, clamped to [0, 2^32-1] (the JCInputFrame
 // actions field is unsigned; negative/oversized values clamp, never wrap).
+// Key order (W0.4): "actions" first (the live input bridge's shape), then
+// "action_bits" (step_input's historical shape). Missing/NIL read as 0.
 std::uint32_t dict_action_bits_field(const Dictionary &dict) {
-    const double raw = dict_number_field(dict, "action_bits");
+    // Key existence decides precedence (an explicit "actions": 0 is not
+    // "missing"); only the winner is read.
+    const char *key = dict.has(StringName("actions")) ? "actions" : "action_bits";
+    double raw = dict_number_field(dict, key);
     if (raw <= 0.0) {
         return 0;
     }
@@ -421,6 +426,44 @@ Dictionary JCGameBridge::step_input_bytes(const PackedByteArray &frame) {
     return result;
 }
 
+Dictionary JCGameBridge::step_input_dict(const Dictionary &frame) {
+    // The W0.4 live-input shape ({..., actions}) and step_input's shape
+    // ({..., action_bits}) read through the same field reader, so the alias
+    // is a straight delegation (one implementation, two GDScript names).
+    return step_input(frame);
+}
+
+Dictionary JCGameBridge::run_replay(const PackedByteArray &frames) {
+    Dictionary result = flow_result(session_.get());
+    if (session_ == nullptr) {
+        return with_error(result, bridge_error("run_replay: boot() has not run"));
+    }
+    if (session_->flow_state() != JCGameFlowState::Playing) {
+        return with_error(
+            result, bridge_error("run_replay: the session must be in the playing flow state"));
+    }
+    const std::span<const std::uint8_t> input = byte_span(frames);
+    auto unpacked = just_godot::jc_unpack_input_frames(input);
+    if (!unpacked.has_value()) {
+        return with_error(result, unpacked.error());
+    }
+    std::int64_t stepped = 0;
+    for (const just_godot::JCInputFrame &frame : unpacked.value()) {
+        auto outcome = session_->step(frame);
+        if (!outcome.has_value()) {
+            Dictionary failed = flow_result(session_.get());
+            failed["frames_stepped"] = stepped;
+            return with_error(failed, outcome.error());
+        }
+        stepped += 1;
+    }
+    result["frames_stepped"] = stepped;
+    result["tick"] = static_cast<int64_t>(session_->tick());
+    result["state_hash"] = static_cast<int64_t>(session_->state_hash());
+    result["disposition"] = String("ok");
+    return result;
+}
+
 Dictionary JCGameBridge::snapshot() {
     return build_snapshot_dictionary();
 }
@@ -585,7 +628,9 @@ void JCGameBridge::_bind_methods() {
     ClassDB::bind_method(D_METHOD("start_mission_bytes", "payload"),
                          &JCGameBridge::start_mission_bytes);
     ClassDB::bind_method(D_METHOD("step_input", "frame"), &JCGameBridge::step_input);
+    ClassDB::bind_method(D_METHOD("step_input_dict", "frame"), &JCGameBridge::step_input);
     ClassDB::bind_method(D_METHOD("step_input_bytes", "frame"), &JCGameBridge::step_input_bytes);
+    ClassDB::bind_method(D_METHOD("run_replay", "frames"), &JCGameBridge::run_replay);
     ClassDB::bind_method(D_METHOD("snapshot"), &JCGameBridge::snapshot);
     ClassDB::bind_method(D_METHOD("state_hash"), &JCGameBridge::state_hash);
     ClassDB::bind_method(D_METHOD("flow_state"), &JCGameBridge::flow_state);
