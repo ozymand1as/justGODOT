@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/jc_error.hpp"
+#include "extension/streaming_bridge.hpp"
 #include "runtime/game_session.hpp"
 #include "runtime/player_controller.hpp"
 #include "runtime/spawn_sink.hpp"
@@ -596,6 +597,43 @@ public:
     // when nothing is new).
     Dictionary realize_pending_spawns(Node *parent = nullptr);
 
+    // --- W1.5 chunk streaming (docs/playability-plan.md W1.5) -------------------
+
+    // Starts the chunk-streaming stack for the current session (the W1.5
+    // adapter): creates the owned JCStreamingBridge (src/extension/
+    // streaming_bridge.hpp), configures it with the opened content service's
+    // archive reader + resolver and the production JcChunkStreamerConfig
+    // (jc_stream_production_config), and attaches its streamer to the session
+    // (phase 2 advances it every step). parent: the Node3D the chunk nodes
+    // are added under (game_root passes the mission world root; null keeps
+    // them unparented and owned by the bridge). IDEMPOTENT: an active stack
+    // is torn down (streamer detached, nodes freed) and re-armed.
+    //
+    // Requires boot(). Without an opened content service the call is a
+    // structured "skipped" (streaming needs the terrain chunk record; never
+    // fabricated). MAIN THREAD ONLY (creates scene nodes).
+    //
+    // Returns {disposition, bridge, config, stats, error}: "ok" with the
+    // bridge object (JCStreamingBridge — drain/stats surface) and the active
+    // config; "skipped" (no content service) with an empty bridge; "error"
+    // for call-level rejections (no session).
+    Dictionary start_streaming(Node *parent);
+
+    // Stops the chunk-streaming stack (detaches the streamer from the
+    // session, frees the chunk nodes, clears the pending queue). Idempotent:
+    // without an active stack it is an "ok" no-op. Call BEFORE freeing the
+    // parent node (the bridge frees its nodes against it). MAIN THREAD ONLY.
+    //
+    // Returns {disposition, was_active, error}.
+    Dictionary stop_streaming();
+
+    // The active streaming bridge (null when no stack is active). The script
+    // surface: drain_pending/set_player_cell/stats/push_observer_event live
+    // on JCStreamingBridge (game_root.gd drives them per rendered frame).
+    // Returned as a RefCounted pointer (the Variant keeps its own reference;
+    // the bridge member keeps the stack alive until stop_streaming()).
+    RefCounted *streaming_bridge() const { return streaming_.ptr(); }
+
     // --- save slots: NOT WIRED (see the header comment; owner: W1.1) ---------
 
     // Saves to one slot. Always a structured not_wired error today:
@@ -674,6 +712,16 @@ private:
     // boot() with a resolvable root opens it). Declared BEFORE session_ so
     // the session (which borrows the content's resolver) is destroyed first.
     std::unique_ptr<just_godot::JCGameContent> content_;
+
+    // The W1.5 chunk streaming adapter (created by start_streaming(); null
+    // while no stack is active): owns the production JcChunkStreamer +
+    // JcArchiveChunkLoader stack and the chunk nodes under the parent.
+    // Declared after content_ (the loader borrows the content's archive
+    // reader through a shared_ptr — the shared_ptr keeps it alive regardless
+    // of the content re-open) and BEFORE session_ (the session borrows the
+    // streamer pointer: destruction is the reverse of declaration order, so
+    // the session dies first and the streamer with it).
+    Ref<JCStreamingBridge> streaming_;
 
     // The heap session (heap-only per the session header: the unique_ptr is
     // the stable-address home). nullptr before boot().

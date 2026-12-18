@@ -364,6 +364,41 @@ target_link_libraries(jc_chunk_streamer_tests PRIVATE jc_runtime Catch2::Catch2W
 
 catch_discover_tests(jc_chunk_streamer_tests)
 
+# W1.5 chunk-streaming WIRING tests (docs/playability-plan.md W1.5): the
+# scene-side streaming layer over the pure orchestrator — the session's
+# mission focus cells (deterministic + deduplicated), the observer event log
+# (causal attach-before-detach order, cell-major attach order), the per-tick
+# budget caps with a draining backlog, the eviction rule (leaving the radius
+# evicts; pinned chunks never evict — the streamer's actual protection), the
+# run determinism gate (identical sequences -> identical observer logs +
+# state hashes), and the pure adapter seams (the metre -> cell mapping, the
+# cell -> terrain-chunk lookup, the DXT1 span decoder, the LOD band policy,
+# the instance-batch partition/grouping plan, the production config and the
+# archive loader's labelled error paths). Synthetic in-memory sessions,
+# synthetic chunk loaders and synthetic pc.tab/pc*.arc fixtures only — no
+# Godot runtime calls, no wall clock, no randomness, no original assets. The
+# A1M1 terrain-chunk corpus pin is an opt-in TEST_CASE that skips itself when
+# JC_GAME_ROOT is unset. The Godot-facing JCStreamingBridge (node building,
+# drain, stats) is covered by the extension smoke test and
+# godot/tests/test_streaming.gd. Compiles the streaming translation unit (the
+# mission-assembly test pattern) and links godot-cpp.
+add_executable(jc_streaming_wiring_tests
+    test_streaming_wiring.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/streaming_bridge.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/world_assembler.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/mesh_bridge.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/terrain_bridge.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/texture_bridge.cpp
+)
+jc_enable_warnings(jc_streaming_wiring_tests)
+target_link_libraries(jc_streaming_wiring_tests PRIVATE
+    jc_game
+    Catch2::Catch2WithMain
+    "$<IF:$<CONFIG:Debug>,godot-cpp.template_debug,godot-cpp.template_release>"
+)
+
+catch_discover_tests(jc_streaming_wiring_tests)
+
 # Spawn realization tests (docs/next-steps.md step 1): synthetic
 # MissionDefinitions + synthetic `.epe`/`.lod`/`.rbm` bytes via an in-memory
 # AssetResolver — no corpus, no Godot, no wall clock, no randomness, no
@@ -553,6 +588,10 @@ catch_discover_tests(jc_game_tests)
 add_executable(jc_game_bridge_tests
     test_game_bridge.cpp
     ${CMAKE_SOURCE_DIR}/src/extension/game_bridge.cpp
+    # The W1.5 streaming adapter: game_bridge.cpp owns the JCStreamingBridge
+    # member (start_streaming/stop_streaming), so the streaming translation
+    # unit (and the JcArchiveChunkLoader vtable it anchors) must link here.
+    ${CMAKE_SOURCE_DIR}/src/extension/streaming_bridge.cpp
 )
 jc_enable_warnings(jc_game_bridge_tests)
 target_link_libraries(jc_game_bridge_tests PRIVATE
@@ -612,6 +651,9 @@ add_executable(jc_mission_assembly_tests
     ${CMAKE_SOURCE_DIR}/src/extension/texture_bridge.cpp
     ${CMAKE_SOURCE_DIR}/src/extension/actor_bridge.cpp
     ${CMAKE_SOURCE_DIR}/src/extension/spawn_bridge.cpp
+    # The W1.5 streaming adapter (game_bridge.cpp owns the JCStreamingBridge
+    # member; the streaming TU anchors the JcArchiveChunkLoader vtable).
+    ${CMAKE_SOURCE_DIR}/src/extension/streaming_bridge.cpp
 )
 jc_enable_warnings(jc_mission_assembly_tests)
 target_link_libraries(jc_mission_assembly_tests PRIVATE

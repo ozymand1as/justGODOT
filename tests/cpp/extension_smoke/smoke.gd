@@ -3013,6 +3013,107 @@ func _test_game_content() -> bool:
 	return true
 
 
+func _test_streaming() -> bool:
+	# Chunk-streaming wiring (playability plan W1.5): the JCStreamingBridge
+	# adapter's script surface (stats/drain/observer-event queue), the
+	# JCGameBridge start/stop gates and the MultiMesh API the instance path
+	# batches through. Synthetic only — no JC_GAME_ROOT, no corpus, no wall
+	# clock; the success-path node building needs an installation (the corpus
+	# gates live in tests/cpp/test_streaming_wiring.cpp).
+	if not _check(ClassDB.class_exists("JCStreamingBridge"),
+			"streaming: class not registered"):
+		return false
+	for method: String in ["start_streaming", "stop_streaming", "streaming_bridge"]:
+		if not _check(ClassDB.class_has_method("JCGameBridge", method),
+				"streaming: JCGameBridge method %s" % method):
+			return false
+	var streaming := JCStreamingBridge.new()
+	if not _check(streaming != null, "streaming: instantiate"):
+		return false
+	# The unconfigured stack: inactive, empty, zeroed (never fabricated).
+	var stats: Dictionary = streaming.stats()
+	if not _check(not bool(stats.get("active", true))
+			and int(stats.get("pending", 1)) == 0
+			and int(stats.get("live", 1)) == 0
+			and int(stats.get("nodes_built", 1)) == 0,
+			"streaming: unconfigured stats: %s" % [stats]):
+		return false
+	var empty_drain: Dictionary = streaming.drain_pending()
+	if not _check(str(empty_drain.get("disposition", "")) == "ok"
+			and int(empty_drain.get("drained", 1)) == 0,
+			"streaming: empty drain: %s" % [empty_drain]):
+		return false
+	# The observer-event queue drains on the main thread: a terrain attach
+	# with no content is a labelled skip (never fabricated); a detach with
+	# nothing live is a no-op.
+	var terrain_push: Dictionary = streaming.push_observer_event(0, 0, true, true, 1)
+	if not _check(str(terrain_push.get("disposition", "")) == "ok"
+			and int(terrain_push.get("queued", 0)) == 1,
+			"streaming: observer event queued: %s" % [terrain_push]):
+		return false
+	var terrain_drain: Dictionary = streaming.drain_pending()
+	if not _check(str(terrain_drain.get("disposition", "")) == "ok"
+			and int(terrain_drain.get("drained", 0)) == 1
+			and int(terrain_drain.get("pending", 1)) == 0,
+			"streaming: terrain drain: %s" % [terrain_drain]):
+		return false
+	if not _check(int(streaming.stats().get("nodes_skipped", 0)) == 1
+			and int(streaming.stats().get("nodes_built", 0)) == 0,
+			"streaming: unresolvable terrain chunk is a labelled skip"):
+		return false
+	streaming.push_observer_event(0, 0, true, false, 2)
+	var detach_drain: Dictionary = streaming.drain_pending()
+	if not _check(str(detach_drain.get("disposition", "")) == "ok"
+			and int(detach_drain.get("drained", 0)) == 1
+			and int(streaming.stats().get("nodes_freed", 1)) == 0,
+			"streaming: detach of nothing live: %s" % [detach_drain]):
+		return false
+	streaming.set_player_cell(100.0, 200.0)
+	if not _check(bool(streaming.stats().get("has_player_cell", false)) == true,
+			"streaming: player cell recorded"):
+		return false
+	# JCStreamingBridge is RefCounted: it is released by reference count when
+	# it leaves scope (never .free()'d — the engine rejects that).
+	streaming = null
+	# The game-bridge gates: no boot -> error; boot without content -> skip.
+	var game_bridge := JCGameBridge.new()
+	var no_boot: Dictionary = game_bridge.start_streaming(null)
+	if not _check(str(no_boot.get("disposition", "")) == "error",
+			"streaming: start without boot: %s" % [no_boot]):
+		return false
+	var boot_result: Dictionary = game_bridge.boot("")
+	if not _check(str(boot_result.get("disposition", "")) == "ok",
+			"streaming: boot: %s" % [boot_result]):
+		return false
+	var skipped: Dictionary = game_bridge.start_streaming(null)
+	if not _check(str(skipped.get("disposition", "")) == "skipped"
+			and game_bridge.streaming_bridge() == null,
+			"streaming: start without content skips: %s" % [skipped]):
+		return false
+	var stopped: Dictionary = game_bridge.stop_streaming()
+	if not _check(str(stopped.get("disposition", "")) == "ok"
+			and not bool(stopped.get("was_active", true)),
+			"streaming: stop without a stack: %s" % [stopped]):
+		return false
+	# The MultiMesh API the instance path batches through (Godot 4.4:
+	# MultiMesh is directly instantiable; the instance batching sets the
+	# count, the shared mesh and one transform per instance).
+	var multimesh := MultiMesh.new()
+	if not _check(multimesh != null, "streaming: MultiMesh instantiate"):
+		return false
+	multimesh.instance_count = 4
+	var multimesh_instance := MultiMeshInstance3D.new()
+	if not _check(multimesh_instance != null, "streaming: MultiMeshInstance3D instantiate"):
+		return false
+	multimesh_instance.multimesh = multimesh
+	if not _check(multimesh_instance.multimesh == multimesh
+			and multimesh.instance_count == 4,
+			"streaming: MultiMesh batching API shape"):
+		return false
+	multimesh_instance.free()
+	return true
+
+
 func _initialize() -> void:
 	if not _test_probe():
 		return
@@ -3063,6 +3164,8 @@ func _initialize() -> void:
 	if not _test_game_bridge():
 		return
 	if not _test_game_content():
+		return
+	if not _test_streaming():
 		return
 	var probe := JCProbe.new()
 	var info: Dictionary = probe.get_build_info()

@@ -65,6 +65,13 @@ struct JcChunkCell {
     std::int32_t z = 0;
 };
 
+// True when both cells name the same grid coordinates (W1.5: the streaming
+// adapters compare focus/player/record cells; the same value-comparison rule
+// as JcChunkKey below).
+bool operator==(const JcChunkCell &a, const JcChunkCell &b) noexcept;
+// Negation of operator==.
+bool operator!=(const JcChunkCell &a, const JcChunkCell &b) noexcept;
+
 // What a chunk at a cell carries (step 7: terrain chunks from GlobalTerrainData
 // and .blo instance chunks are streamed together per cell).
 enum class JcChunkKind : std::uint8_t {

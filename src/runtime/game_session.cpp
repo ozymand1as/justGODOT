@@ -60,6 +60,58 @@ std::int32_t game_cell_coordinate(float metres) noexcept {
     return static_cast<std::int32_t>(clamped);
 }
 
+// The mission focus cells of the phase-2 streaming view (W1.5; labelled
+// native focus policy): the objective + spawn positions of the mission
+// definition, in definition order, deduplicated onto the 64 m cell grid (the
+// same game_cell_coordinate mapping as the player cell). Position per object:
+// the transform (values 9..11) when present, else the marker; only the
+// CObjective / CAgentSpawnPoint / CVehicleSpawnPoint classes contribute (the
+// classes the reader types with a position — docs sections 2.8/8.1). An
+// object without a position is not a focus cell (never fabricated).
+// Deterministic: definition order + linear dedup (mission object counts are
+// bounded), no container iteration. The streamer's focus policy (focus cells
+// always stream, outrank speculative neighbours — chunk_streamer.hpp) is the
+// streamer's; this is the session-side cell list that feeds it. Without a
+// mission the view stays player-only (the pre-W1.5 behavior, byte-identical).
+std::vector<JcChunkCell> mission_focus_cells(const MissionDefinition &definition) {
+    std::vector<JcChunkCell> cells;
+    std::vector<JcChunkCell> seen;
+    for (const MissionObject &object : definition.objects) {
+        if (!object.class_name.has_value()) {
+            continue;
+        }
+        const std::string &class_name = *object.class_name;
+        if (class_name != "CObjective" && class_name != "CAgentSpawnPoint" &&
+            class_name != "CVehicleSpawnPoint") {
+            continue;
+        }
+        std::optional<MissionVec3> position;
+        if (object.transform.has_value()) {
+            position = object.transform->position;
+        } else if (object.marker.has_value()) {
+            position = object.marker;
+        }
+        if (!position.has_value()) {
+            continue;
+        }
+        const JcChunkCell cell{game_cell_coordinate(position->x),
+                               game_cell_coordinate(position->z)};
+        bool duplicate = false;
+        for (const JcChunkCell &other : seen) {
+            if (other.x == cell.x && other.z == cell.z) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) {
+            continue;
+        }
+        seen.push_back(cell);
+        cells.push_back(cell);
+    }
+    return cells;
+}
+
 // The player event flags byte (the same encoding as the JCSimulationStep
 // phase-11 hash): grounded | stepped_up<<1 | snapped_down<<2 | blocked<<3.
 std::uint8_t player_flag_byte(const JCPlayerState &state) noexcept {
@@ -401,6 +453,16 @@ JCResult<std::uint32_t> JCGameSession::attach_terrain(const TerrainWorldPlan &pl
     return JCResult<std::uint32_t>::ok(body_handle);
 }
 
+std::vector<JcChunkCell> JCGameSession::focus_cells() const {
+    // The W1.5 diagnostic/test surface for the phase-2 streaming view: the
+    // same mission_focus_cells rule step() feeds the streamer with. Empty
+    // without a mission (the view stays player-only).
+    if (!mission_.has_value()) {
+        return {};
+    }
+    return mission_focus_cells(mission_->definition());
+}
+
 JCResult<std::uint32_t> JCGameSession::add_static_box(const JCStaticBoxDesc &desc) {
     // API-only seam (W4.3): forwards into the session-owned capsule collision
     // world (the player's collision surface). Nothing else is fed — the Jolt
@@ -601,14 +663,19 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
 
     // World streaming update (labelled native placement: phase 2 world
     // update, not one of the twelve original phases). The view is the
-    // player cell on the 64 m grid; no focus cells yet (mission-objective
-    // focus is a later wiring).
+    // player cell on the 64 m grid plus the mission focus cells (W1.5: the
+    // started mission's objective/spawn positions — mission_focus_cells
+    // above, labelled native focus policy). Without a mission the view stays
+    // player-only: the pre-W1.5 behavior is byte-identical.
     if (streamer_ != nullptr && player_.has_value()) {
         const JCPlayerState &player = player_->state();
         JcChunkStreamerView view;
         view.has_player = true;
         view.player.x = game_cell_coordinate(player.position[0]);
         view.player.z = game_cell_coordinate(player.position[2]);
+        if (mission_.has_value()) {
+            view.focus = mission_focus_cells(mission_->definition());
+        }
         streamer_->advance(view);
     }
 

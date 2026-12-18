@@ -608,6 +608,7 @@ add_library(just_godot SHARED
     src/extension/mission_bridge.cpp
     src/extension/physics_bridge.cpp
     src/extension/spawn_bridge.cpp
+    src/extension/streaming_bridge.cpp
     src/extension/terrain_bridge.cpp
     src/extension/texture_bridge.cpp
     src/extension/world_assembler.cpp

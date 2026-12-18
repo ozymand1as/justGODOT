@@ -2152,3 +2152,35 @@ Legend for provenance of decisions:
   Godot headless import + run_tests 65/65 + smoke + shaders 17/17.
 - NEXT: W1.5 streaming, W2.1 material system, then P1 (W3 characters,
   W4.4/4.5, W2.2-2.4, W1.5).
+
+### P0 Step 9 — W1.5 chunk streaming wired to the scene
+- New JCStreamingBridge (src/extension/streaming_bridge.{hpp,cpp},
+  434+942, ClassDB): cell mapping, terrain-chunk lookup (record
+  1335310099 read-once cache), DXT1 span decoder (decoded 4.1 rule via
+  jc_dxt_color_palette), LOD band policy (256/1024 m native constants),
+  instance-batch planning + MultiMesh batching for identical
+  (lod,rbm,level) groups, ref-counted 512m terrain chunk nodes, observer
+  queue + bounded main-thread drain, production config, stats.
+- Session: mission_focus_cells() (CObjective/CAgentSpawnPoint/
+  CVehicleSpawnPoint positions, definition order, dedup, 64m grid);
+  phase-2 view gains focus only when a mission is active (no-mission
+  byte-identical); focus_cells() diagnostic accessor.
+- Bridge: start_streaming(parent)/stop_streaming()/streaming_bridge();
+  game_root.gd builds -> streams, frees -> stops (dangling-pointer
+  contract), _process drains bounded per frame, streaming_stats().
+- Corpus A1M1: rect 24 chunks, first chunk index=183 size=45056 base
+  decoded (65536 RGBA bytes), landing cell chunk 314, two runs ->
+  identical observer logs + state hashes; instance loads labelled skips
+  (no per-cell .blo source yet — W2.2 owner).
+- Terrain quads flat y=0 with decoded DXT1 albedo (heights = W2.2; W1.3
+  drawn patch stays the visual terrain); native placeholder material
+  until W2.1.
+- Tests: +15 C++ (focus cells, observer causality/order, budget caps +
+  backlog drain, evict+pin rule, determinism+hash, metre->cell, chunk
+  grid coverage, DXT1 decoder, LOD bands, batch partition, config,
+  archive loader errors, corpus), +8 GDScript, +1 smoke (streaming).
+- Verification: ctest 860/860 (845 + 15); corpus green; hygiene 0/0
+  (269 files); clang-format clean; Godot headless import + run_tests
+  73/73 + smoke + shaders 17/17; exported symbols unchanged.
+- NEXT: W2.1 material system (P0 exit), then P1: W3 characters, W4.4/4.5,
+  W2.2-2.4 terrain/sky/water rendering.

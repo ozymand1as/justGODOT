@@ -11,6 +11,14 @@ namespace just_godot {
 // Provenance: native reimplementation (see chunk_streamer.hpp); loaded chunk
 // bytes are labelled decoded by the loader contract.
 
+bool operator==(const JcChunkCell &a, const JcChunkCell &b) noexcept {
+    return a.x == b.x && a.z == b.z;
+}
+
+bool operator!=(const JcChunkCell &a, const JcChunkCell &b) noexcept {
+    return !(a == b);
+}
+
 bool operator==(const JcChunkKey &a, const JcChunkKey &b) noexcept {
     return a.x == b.x && a.z == b.z && a.kind == b.kind;
 }

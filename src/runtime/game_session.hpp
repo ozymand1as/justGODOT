@@ -340,8 +340,19 @@ public:
     void attach_audio_director(JCAudioDirector *audio) noexcept { audio_ = audio; }
     // Attaches the chunk streamer advanced in phase 2 (a null pointer
     // detaches). The view is the player cell on the 64 m grid (labelled
-    // native mapping; no focus cells yet).
+    // native mapping) plus the mission focus cells (W1.5: the started
+    // mission's objective/spawn positions — see focus_cells()). Without a
+    // mission the view stays player-only (the pre-W1.5 behavior).
     void attach_chunk_streamer(JcChunkStreamer *streamer) noexcept { streamer_ = streamer; }
+
+    // The mission focus cells of the phase-2 streaming view (W1.5; labelled
+    // native focus policy): the started mission's objective + spawn positions
+    // on the 64 m cell grid (definition order, deduplicated; the transform
+    // position when present, else the marker; CObjective / CAgentSpawnPoint /
+    // CVehicleSpawnPoint classes only). Empty without a mission.
+    // Diagnostic/test surface — step() builds the view internally from the
+    // same rule.
+    [[nodiscard]] std::vector<JcChunkCell> focus_cells() const;
 
     // --- terrain (W1.3) ---------------------------------------------------------
 

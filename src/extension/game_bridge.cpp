@@ -779,7 +779,17 @@ Dictionary skip_entry(const char *what, const std::string &name, const std::stri
 } // namespace
 
 JCGameBridge::JCGameBridge() = default;
-JCGameBridge::~JCGameBridge() = default;
+
+JCGameBridge::~JCGameBridge() {
+    // Defensive detach: the session (still alive during the destructor body;
+    // member destruction follows in reverse declaration order — session_
+    // before streaming_) must not keep pointing at the streaming stack's
+    // streamer once this bridge starts dying. stop_streaming() is the normal
+    // path; this only covers a bridge destroyed while a stack is active.
+    if (session_ != nullptr && streaming_.is_valid()) {
+        session_->attach_chunk_streamer(nullptr);
+    }
+}
 
 Dictionary JCGameBridge::boot(const String &install_root) {
     if (session_ != nullptr) {
@@ -1658,6 +1668,74 @@ Dictionary JCGameBridge::realize_pending_spawns(Node *parent) {
     return result;
 }
 
+// --- W1.5 chunk streaming --------------------------------------------------------
+
+Dictionary JCGameBridge::start_streaming(Node *parent) {
+    // Fixed field order; MAIN THREAD ONLY (creates scene nodes). The stack is
+    // mission-scoped (game_root builds it with the mission world): without an
+    // opened content service the call is a structured skip — streaming needs
+    // the terrain chunk record (1335310099) and never fabricates.
+    Dictionary result = flow_result(session_.get());
+    result["bridge"] = Variant();
+    result["config"] = Dictionary();
+    result["stats"] = Dictionary();
+    result["error"] = Dictionary();
+
+    if (session_ == nullptr) {
+        return with_error(result, bridge_error("start_streaming: boot() has not run"));
+    }
+    if (content_ == nullptr) {
+        result["disposition"] = String("skipped");
+        result["reason"] = String("no content service (boot with an install root or call "
+                                  "content_open): the streaming stack needs the terrain chunk "
+                                  "record");
+        return result;
+    }
+    // Idempotent re-arm: an active stack is torn down first (the streamer is
+    // detached from the session and the chunk nodes freed).
+    if (streaming_.is_valid()) {
+        stop_streaming();
+    }
+    Ref<JCStreamingBridge> bridge;
+    bridge.instantiate();
+    bridge->configure(content_->archive_reader(), content_->archive_resolver(), parent,
+                      just_godot::jc_stream_production_config());
+    // The session borrows the streamer (phase 2 advances it every step). The
+    // attach happens here rather than at boot: the streaming stack is
+    // mission-scoped (no-mission runs never attach — their behavior is
+    // byte-identical), and attach_chunk_streamer is a raw setter (start_mission
+    // does not consume it, so a mission-scoped attach is safe).
+    session_->attach_chunk_streamer(bridge->streamer());
+    streaming_ = bridge;
+
+    const Dictionary stats = bridge->stats();
+    result["disposition"] = String("ok");
+    result["bridge"] = bridge;
+    result["config"] = stats.get(StringName("config"), Variant());
+    result["stats"] = stats;
+    return result;
+}
+
+Dictionary JCGameBridge::stop_streaming() {
+    // Fixed field order; MAIN THREAD ONLY. Detach the streamer from the
+    // session FIRST (the session must never advance a freed streamer), then
+    // free the chunk nodes and clear the queue. Idempotent: without an active
+    // stack this is an "ok" no-op. Call BEFORE freeing the parent node.
+    Dictionary result = flow_result(session_.get());
+    const bool was_active = streaming_.is_valid();
+    if (was_active) {
+        if (session_ != nullptr) {
+            session_->attach_chunk_streamer(nullptr);
+        }
+        streaming_->teardown();
+        streaming_ = Ref<JCStreamingBridge>();
+    }
+    result["disposition"] = String("ok");
+    result["was_active"] = was_active;
+    result["error"] = Dictionary();
+    return result;
+}
+
 Dictionary JCGameBridge::not_wired_result(const char *operation) const {
     Dictionary result;
     result["disposition"] = String("error");
@@ -1854,6 +1932,10 @@ void JCGameBridge::_bind_methods() {
                          &JCGameBridge::build_mission_world);
     ClassDB::bind_method(D_METHOD("realize_pending_spawns", "parent"),
                          &JCGameBridge::realize_pending_spawns, DEFVAL(nullptr));
+    ClassDB::bind_method(D_METHOD("start_streaming", "parent"), &JCGameBridge::start_streaming,
+                         DEFVAL(nullptr));
+    ClassDB::bind_method(D_METHOD("stop_streaming"), &JCGameBridge::stop_streaming);
+    ClassDB::bind_method(D_METHOD("streaming_bridge"), &JCGameBridge::streaming_bridge);
     ClassDB::bind_method(D_METHOD("save_slot", "slot"), &JCGameBridge::save_slot);
     ClassDB::bind_method(D_METHOD("load_slot", "slot"), &JCGameBridge::load_slot);
     ClassDB::bind_method(D_METHOD("list_slots"), &JCGameBridge::list_slots);

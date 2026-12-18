@@ -46,7 +46,11 @@ const JCCameraRig = preload("res://scripts/camera_rig.gd")
 ##
 ## M0 holds only the manifest, the log and the fixed clock. Later milestones add
 ## WorldStreamer, MissionRuntime, PhysicsWorld, EntityRegistry and the rest as
-## explicit members created in initialize().
+## explicit members created in initialize(). The W1.5 chunk streamer has landed
+## as the JCStreamingBridge adapter (streaming_bridge): build_mission_world()
+## attaches it under the mission world root and _process() drains its pending
+## queue once per rendered frame (bounded batch); no-mission runs never attach
+## it. MissionRuntime/PhysicsWorld/EntityRegistry wiring remains a later step.
 
 ## Fixed simulation rate from implementation plan 6.1.
 const FIXED_TICKS_PER_SECOND: int = 120
@@ -110,6 +114,16 @@ var mission_world_root: Node3D = null
 ## empty until a mission world built.
 var mission_world_report: Dictionary = {}
 
+## The W1.5 chunk-streaming adapter (JCStreamingBridge) attached under the
+## mission world root when a mission world built (guarded: null without the
+## extension / an installation / a World3D node). _process() drains its
+## pending queue once per rendered frame (bounded batch); the bridge owns the
+## chunk nodes. No-mission runs never attach it (their behavior is unchanged).
+var streaming_bridge: RefCounted = null
+## The start_streaming() Dictionary of the current streaming stack
+## (disposition/bridge/config/stats); empty until a mission world built.
+var streaming_report: Dictionary = {}
+
 ## Integer simulation tick. It only advances in step_once(), never in _process.
 var tick: int = 0
 ## Last delta handed to step_once(). Diagnostics only; it never scales the tick.
@@ -125,23 +139,45 @@ func _physics_process(delta: float) -> void:
 	step_once(delta)
 
 
-## Presentation frame (W4.2): drives the camera rig once per RENDERED frame
-## (not per simulation tick) from the last snapshot. The rig is presentation
-## only — it never mutates simulation state, and the render delta it receives
-## never enters JCInputFrame or the canonical hash. The aim FOV variant
-## mirrors the jc_aim input action (frontend wiring; headless reads it as
-## not held).
+## Presentation frame (W4.2 + W1.5): drives the camera rig once per RENDERED
+## frame (not per simulation tick) from the last snapshot, then drains the
+## chunk-streaming adapter's pending queue (one bounded batch per frame). The
+## rig and the drain are presentation/main-thread only — they never mutate
+## simulation state, and the render delta they receive never enters
+## JCInputFrame or the canonical hash. The aim FOV variant mirrors the jc_aim
+## input action (frontend wiring; headless reads it as not held).
 func _process(delta: float) -> void:
-	if camera_rig == null:
+	if camera_rig != null:
+		camera_rig.aiming = Input.is_action_pressed("jc_aim")
+		var flow: String = game_bridge.flow_state() if game_bridge != null else ""
+		camera_rig.update_frame(last_snapshot, flow, delta)
+	_streaming_frame()
+
+
+## W1.5 streaming frame: feeds the player cell (the LOD distance-band input)
+## from the last phase-12 snapshot and drains the adapter's pending queue (one
+## bounded batch per rendered frame; the streamer's per-tick budgets bound
+## event GENERATION, the adapter bounds the per-frame materialization). The
+## player position is read from the snapshot (render reads it only — the
+## simulation is never mutated here). Guarded: without a streaming bridge (no
+## mission world built / no extension / no installation) this is a no-op.
+func _streaming_frame() -> void:
+	if streaming_bridge == null:
 		return
-	camera_rig.aiming = Input.is_action_pressed("jc_aim")
-	var flow: String = game_bridge.flow_state() if game_bridge != null else ""
-	camera_rig.update_frame(last_snapshot, flow, delta)
+	var snapshot_player: Dictionary = last_snapshot.get("player", {})
+	var position: Variant = snapshot_player.get("position", null)
+	if position is Array and position.size() == 3:
+		streaming_bridge.set_player_cell(float(position[0]), float(position[2]))
+	streaming_bridge.drain_pending()
 
 
 ## Builds the M0 services plus the game bridge and the scene-node references.
 ## Safe to call again; it resets the tick to zero.
 func initialize(root_path: String = "") -> void:
+	# W1.5: stop any streaming stack from a previous initialize() (the old
+	# bridge detaches its streamer + frees its chunk nodes) before the new
+	# services are created.
+	_stop_streaming()
 	debug_log = JCDebugLog.new()
 	asset_manifest = JCAssetManifest.new()
 
@@ -454,6 +490,11 @@ func build_mission_world(mission_id: String) -> Dictionary:
 				str(spawn_points.get("total", 0)),
 			]
 		)
+	# W1.5: the streaming stack is mission-scoped — it is created/attached
+	# here (the chunk nodes ride under the mission world root), never on
+	# no-mission runs. Guarded: without the extension/content the bridge
+	# returns a structured Dictionary and the run keeps going.
+	_start_streaming(root)
 	return result
 
 
@@ -498,12 +539,69 @@ func begin_mission(mission_id: String) -> Dictionary:
 ## Frees the current mission world (if any). Node.free() detaches a parented
 ## root first, so this is safe whether the root rides under World3D (the
 ## scene tree) or stays unparented (no World3D node); after the call the
-## scene tree owns nothing of the old mission world.
+## scene tree owns nothing of the old mission world. The W1.5 streaming stack
+## is stopped FIRST (it frees its chunk nodes against the parent root — a
+## freed parent would leave dangling node pointers).
 func _free_mission_world() -> void:
+	_stop_streaming()
 	if mission_world_root != null:
 		mission_world_root.free()
 		mission_world_root = null
 	mission_world_report = {}
+
+
+## W1.5: starts the chunk-streaming stack under the given parent (the mission
+## world root). Guarded on every path: without the extension / the streaming
+## surface the run keeps going (the bridge returns a structured Dictionary and
+## this only records it). The stack is mission-scoped — no-mission runs never
+## attach it (their behavior is unchanged). Without an installation the bridge
+## reports a structured "skipped" (streaming needs the terrain chunk record;
+## never fabricated).
+func _start_streaming(parent: Node) -> void:
+	streaming_bridge = null
+	streaming_report = {}
+	if game_bridge == null:
+		return
+	if not game_bridge.has_method("start_streaming"):
+		if debug_log != null:
+			debug_log.info("streaming skipped: bridge lacks start_streaming")
+		return
+	var result: Dictionary = game_bridge.start_streaming(parent)
+	streaming_report = result
+	var disposition: String = result.get("disposition", "")
+	if disposition == "ok":
+		streaming_bridge = result.get("bridge")
+		if debug_log != null:
+			var stats: Dictionary = result.get("stats", {})
+			debug_log.info("chunk streaming started (live %s)" % str(stats.get("streamer_live", 0)))
+	elif disposition == "error" and debug_log != null:
+		debug_log.warn("chunk streaming rejected: %s" % str(result.get("error", {})))
+	# "skipped" (no content service) is a guarded no-op; the report keeps the
+	# reason for diagnostics.
+
+
+## W1.5: stops the chunk-streaming stack (detaches the streamer from the
+## session, frees the chunk nodes, clears the pending queue). Must run BEFORE
+## the parent node is freed (the bridge frees its nodes against it). Guarded:
+## without a stack this is a no-op.
+func _stop_streaming() -> void:
+	if (
+		streaming_bridge != null
+		and game_bridge != null
+		and game_bridge.has_method("stop_streaming")
+	):
+		game_bridge.stop_streaming()
+	streaming_bridge = null
+	streaming_report = {}
+
+
+## W1.5 diagnostics: the streaming stats Dictionary (live/attached/evicted
+## counts + the active config) of the current stack; empty without one. Tests
+## and diagnostics read this (the bridge's stats() surface).
+func streaming_stats() -> Dictionary:
+	if streaming_bridge == null:
+		return {}
+	return streaming_bridge.stats()
 
 
 ## Resolves the main.tscn scene-node references (playability plan W0.3).

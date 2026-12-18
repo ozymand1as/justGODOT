@@ -7,6 +7,7 @@
 #include "extension/mission_bridge.hpp"
 #include "extension/physics_bridge.hpp"
 #include "extension/spawn_bridge.hpp"
+#include "extension/streaming_bridge.hpp"
 #include "extension/terrain_bridge.hpp"
 #include "extension/texture_bridge.hpp"
 #include "extension/world_assembler.hpp"
@@ -33,6 +34,7 @@ void initialize_just_godot_module(ModuleInitializationLevel level) {
     ClassDB::register_class<JCMissionBridge>();
     ClassDB::register_class<JCPhysicsBridge>();
     ClassDB::register_class<JCSpawnBridge>();
+    ClassDB::register_class<JCStreamingBridge>();
     ClassDB::register_class<JCTerrainBridge>();
     ClassDB::register_class<JCTextureBridge>();
     ClassDB::register_class<JCWorldAssembler>();
@@ -51,8 +53,8 @@ extern "C" {
 // GDExtension entry point named by godot/just_godot.gdextension. Registers
 // JCProbe, JCActorBridge, JCCharacterBridge, JCGameBridge, JCGameContent,
 // JCMeshBridge, JCMissionBridge, JCPhysicsBridge, JCSpawnBridge,
-// JCTerrainBridge, JCTextureBridge and JCWorldAssembler with the
-// scene-level ClassDB and reports initialization success.
+// JCStreamingBridge, JCTerrainBridge, JCTextureBridge and JCWorldAssembler
+// with the scene-level ClassDB and reports initialization success.
 GDE_EXPORT GDExtensionBool just_godot_library_init(
     GDExtensionInterfaceGetProcAddress p_get_proc_address, GDExtensionClassLibraryPtr p_library,
     GDExtensionInitialization *r_initialization) {
