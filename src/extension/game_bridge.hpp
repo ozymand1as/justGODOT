@@ -690,6 +690,18 @@ public:
     // seam's contract).
     static Dictionary camera_constants();
 
+    // --- W2.1 material plan exposure (pure seam; deterministic) ---------------
+
+    // The W2.1 family -> shader mapping table as a Dictionary for tests/UI
+    // (JCMaterialBuilder::material_plan, docs/decoding-reference.md section
+    // 5.7 evidence): "families" maps each canonical family name to
+    // {shader, blend_policy, blend_provenance, cutoff, vertex_color_flags
+    // {color0, color1, color3, basis}, env_cube, normal_slot, provenance,
+    // note}; "fallback_families" lists the shader-less rows (StandardMaterial3D
+    // fallback); "family_count"/"mapped_count" size the table; "hash" is the
+    // canonical jc_material_plan_table_hash(). Pure and deterministic.
+    static Dictionary material_plan();
+
 private:
     // Builds the snapshot Dictionary from the session's live public state
     // (fixed field order; see the class comment). Returns a zeroed snapshot

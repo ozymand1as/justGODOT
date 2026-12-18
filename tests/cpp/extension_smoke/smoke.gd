@@ -126,6 +126,21 @@ func _put_material_prefix(bytes: PackedByteArray, material_name: String) -> void
 	_put_f32(bytes, 1.0)  # opacity
 
 
+# W2.1: the same prefix with explicit texture slots (the FacadeBump normal
+# fixture needs slot 3 filled; the shipped layout is slot0 diffuse, slot3
+# normal — docs/decoding-reference.md section 5.7).
+func _put_material_prefix_slots(bytes: PackedByteArray, material_name: String,
+		slots: Array) -> void:
+	_put_str(bytes, material_name)
+	for slot in slots:
+		_put_str(bytes, slot)
+	for i in range(12):
+		_put_f32(bytes, 1.0)
+	for i in range(4):
+		_put_f32(bytes, 0.0)
+	_put_f32(bytes, 1.0)  # opacity
+
+
 # GenericInterleaved24 cube: pos@0, encoded normal@12, uv@16, tail, indices.
 func _put_cube_block(bytes: PackedByteArray, reversed_winding: bool) -> void:
 	_put_u32(bytes, 3)  # primitive: triangle list
@@ -259,6 +274,17 @@ func _bump_bytes() -> PackedByteArray:
 	var bytes := PackedByteArray()
 	_put_header(bytes, 1)
 	_put_material_prefix(bytes, "FacadeBump")
+	_put_bump_cube_block(bytes)
+	return bytes
+
+
+# W2.1: FacadeBump with the normal slot filled (slot0 diffuse "a.dds",
+# slot3 normal "d.dds"): the world texture path resolves both and the
+# ShaderMaterial gets texture_diffuse + texture_normal.
+func _bump_bytes_with_normal() -> PackedByteArray:
+	var bytes := PackedByteArray()
+	_put_header(bytes, 1)
+	_put_material_prefix_slots(bytes, "FacadeBump", ["a.dds", "", "", "d.dds"])
 	_put_bump_cube_block(bytes)
 	return bytes
 
@@ -1561,6 +1587,13 @@ func _test_world_textures() -> bool:
 				and str(entry.get("reason")) == "",
 				"world textures: entry %s" % [entry]):
 			return false
+		# W2.1 additive keys: the fixture material ("Diffuse") maps to
+		# jc_diffuse, so the entry reports the shader kind and plan.
+		if not _check(str(entry.get("shader")) == "res://shaders/jc_diffuse.gdshader"
+				and str(entry.get("material_kind")) == "shader"
+				and str(entry.get("blend_policy")) == "opaque",
+				"world textures: W2.1 entry keys %s" % [entry]):
+			return false
 	var world: Variant = result.get("root")
 	if not _check(world != null and world is Node3D, "world textures: root"):
 		return false
@@ -1568,10 +1601,19 @@ func _test_world_textures() -> bool:
 	var instance: Variant = world.get_node("WorldInstance_%d" % 0x11110001)
 	if not _check(instance != null and instance is MeshInstance3D, "world textures: instance"):
 		return false
+	# W2.1: the texture path upgrades mapped families to a ShaderMaterial
+	# (docs/decoding-reference.md section 5.7): the decoded texture rides on
+	# texture_diffuse instead of a StandardMaterial3D albedo.
 	var material: Variant = instance.mesh.surface_get_material(0)
-	if not _check(material != null and material is StandardMaterial3D, "world textures: material"):
+	if not _check(material != null and material is ShaderMaterial, "world textures: material"):
 		return false
-	var albedo: Variant = material.albedo_texture
+	var shader_material: ShaderMaterial = material
+	if not _check(shader_material.get_shader() != null
+			and shader_material.get_shader().resource_path
+				== "res://shaders/jc_diffuse.gdshader",
+			"world textures: shader %s" % [shader_material.get_shader()]):
+		return false
+	var albedo: Variant = shader_material.get_shader_parameter("texture_diffuse")
 	if not _check(albedo != null and albedo is ImageTexture, "world textures: albedo texture"):
 		return false
 	if not _check(albedo.get_width() == 4 and albedo.get_height() == 4,
@@ -1606,7 +1648,14 @@ func _test_world_textures() -> bool:
 		return false
 	var missing_instance: Variant = missing_world.get_node("WorldInstance_%d" % 0x11110001)
 	var missing_material: Variant = missing_instance.mesh.surface_get_material(0)
-	var missing_albedo: Variant = missing_material.albedo_texture
+	# W2.1: the mapped family keeps its ShaderMaterial; the diagnostic checker
+	# stands in for texture_diffuse (provenance "fallback", docs section 4.3)
+	# — never presented as original art.
+	if not _check(missing_material != null and missing_material is ShaderMaterial,
+			"world textures: missing material kind"):
+		return false
+	var missing_albedo: Variant = (missing_material as ShaderMaterial) \
+			.get_shader_parameter("texture_diffuse")
 	if not _check(missing_albedo != null and missing_albedo is ImageTexture
 			and missing_albedo.get_width() == 8 and missing_albedo.get_height() == 8,
 			"world textures: missing albedo is the 8x8 checker"):
@@ -1647,6 +1696,11 @@ func _test_world_textures() -> bool:
 	var absent_world: Variant = absent_result.get("root")
 	var absent_instance: Variant = absent_world.get_node("WorldInstance_%d" % 0x11110001)
 	var absent_material: Variant = absent_instance.mesh.surface_get_material(0)
+	# W2.1: without texture_assets the assignment is skipped entirely — the
+	# mesh bridge's StandardMaterial3D placeholder stands (no upgrade, no
+	# fallback invented).
+	if not _check(absent_material is StandardMaterial3D, "world textures: absent kind"):
+		return false
 	if not _check(absent_material.albedo_texture == null, "world textures: absent albedo null"):
 		return false
 	absent_world.free()
@@ -1664,6 +1718,135 @@ func _test_world_textures() -> bool:
 		return false
 	var again_root: Variant = again.get("root")
 	again_root.free()
+	return true
+
+
+# --- W2.1 material plan tests --------------------------------------------------
+# The family -> shader plan (docs/decoding-reference.md section 5.7): the mesh
+# bridge report carries it, JCGameBridge.material_plan() exposes the table,
+# JCMaterialBuilder materializes ShaderMaterials for mapped families and keeps
+# the StandardMaterial3D fallback for unmapped ones, and the world texture
+# path upgrades mapped surfaces (diffuse + normal slots, env-cube note).
+
+func _test_material_plan() -> bool:
+	# 1. The mesh bridge report carries the material plan; the surface
+	#    material stays the basic StandardMaterial3D (the shader upgrade lives
+	#    on the world assembler's texture path).
+	var cube: Dictionary = JCMeshBridge.build_from_rbm_bytes(_cube_bytes(false))
+	if not _check(str(cube.get("disposition", "")) == "ok", "material plan: cube disposition"):
+		return false
+	var cube_materials: Array = cube.get("materials", [])
+	if not _check(cube_materials.size() == 1, "material plan: descriptor count"):
+		return false
+	var descriptor: Dictionary = cube_materials[0]
+	if not _check(str(descriptor.get("shader", "")) == "res://shaders/jc_diffuse.gdshader",
+			"material plan: Diffuse shader %s" % [descriptor.get("shader")]):
+		return false
+	if not _check(str(descriptor.get("material_family", "")) == "Diffuse"
+			and str(descriptor.get("blend_policy", "")) == "opaque"
+			and str(descriptor.get("plan_provenance", "")) == "decoded",
+			"material plan: Diffuse plan keys %s" % [descriptor]):
+		return false
+	if not _check(not bool(descriptor.get("env_cube", true)),
+			"material plan: Diffuse env cube"):
+		return false
+	var flags: Dictionary = descriptor.get("vertex_color_flags", {})
+	if not _check(not bool(flags.get("color0", true)) and not bool(flags.get("basis", true)),
+			"material plan: Diffuse vertex colour flags"):
+		return false
+	if not _check((cube.get("mesh") as ArrayMesh).surface_get_material(0) is StandardMaterial3D,
+			"material plan: mesh keeps the basic material"):
+		return false
+
+	# The FacadeBump fixture: env cube + normal slot 3 + basis flag (§5.7).
+	var bump: Dictionary = JCMeshBridge.build_from_rbm_bytes(_bump_bytes())
+	if not _check(str(bump.get("disposition", "")) == "ok", "material plan: bump disposition"):
+		return false
+	var bump_descriptor: Dictionary = (bump.get("materials", []) as Array)[0]
+	if not _check(str(bump_descriptor.get("shader", ""))
+			== "res://shaders/jc_facade_bump.gdshader"
+			and bool(bump_descriptor.get("env_cube", false))
+			and int(bump_descriptor.get("normal_slot", -1)) == 3,
+			"material plan: FacadeBump plan keys %s" % [bump_descriptor]):
+		return false
+
+	# 2. JCGameBridge.material_plan(): the mapping table shape + pins.
+	var plan: Dictionary = JCGameBridge.material_plan()
+	var families: Dictionary = plan.get("families", {})
+	var fallbacks: Array = plan.get("fallback_families", [])
+	if not _check(families.size() == int(plan.get("family_count", -1))
+			and int(plan.get("mapped_count", -1)) == families.size() - fallbacks.size(),
+			"material plan: table counts %s" % [plan.get("family_count")]):
+		return false
+	if not _check(str(families.get("Diffuse", {}).get("shader", ""))
+			== "res://shaders/jc_diffuse.gdshader"
+			and str(families.get("Road", {}).get("shader", "x")) == ""
+			and bool(families.get("Window", {}).get("env_cube", false)),
+			"material plan: table pins"):
+		return false
+	if not _check(int(plan.get("hash", -1))
+			== int(JCGameBridge.material_plan().get("hash", -2)),
+			"material plan: hash determinism"):
+		return false
+
+	# 3. JCMaterialBuilder: mapped -> ShaderMaterial, unmapped -> fallback.
+	var built: Dictionary = JCMaterialBuilder.build_shader_material(
+			"Diffuse", null, false, null, null)
+	if not _check(bool(built.get("built", false))
+			and built.get("material") is ShaderMaterial
+			and (built.get("material") as ShaderMaterial).get_shader().resource_path
+				== "res://shaders/jc_diffuse.gdshader",
+			"material plan: builder Diffuse %s" % [built.get("reason", "")]):
+		return false
+	var road: Dictionary = JCMaterialBuilder.build_shader_material(
+			"Road", null, false, null, null)
+	if not _check(not bool(road.get("built", true))
+			and str(road.get("kind", "")) == "standard",
+			"material plan: builder Road fallback"):
+		return false
+
+	# 4. The world texture path upgrades a mapped family: FacadeBump with
+	#    both slots filled -> jc_facade_bump ShaderMaterial with diffuse +
+	#    normal textures; the entry reports the normal slot resolution and
+	#    the env-cube gap (no cube supplied in the smoke run).
+	var dds := _dds_a8r8g8b8(4, 4)
+	var world: Dictionary = JCWorldAssembler.build_beach_frame_scene(
+			_world_blo_bytes(), _world_lod_assets(),
+			{"crate_a.rbm": _bump_bytes_with_normal(), "flip.rbm": _bump_bytes_with_normal()},
+			{}, {"a.dds": dds, "d.dds": dds})
+	if not _check(str(world.get("disposition", "")) == "ok", "material plan: world disposition"):
+		return false
+	var world_root: Variant = world.get("root")
+	if not _check(world_root != null, "material plan: world root"):
+		return false
+	var instance: Variant = world_root.get_node("WorldInstance_%d" % 0x11110001)
+	if not _check(instance != null and instance is MeshInstance3D, "material plan: instance"):
+		return false
+	var surface_material: Variant = instance.mesh.surface_get_material(0)
+	if not _check(surface_material != null and surface_material is ShaderMaterial,
+			"material plan: facade material kind"):
+		return false
+	var facade_material: ShaderMaterial = surface_material
+	if not _check(facade_material.get_shader().resource_path
+			== "res://shaders/jc_facade_bump.gdshader",
+			"material plan: facade shader %s" % [facade_material.get_shader()]):
+		return false
+	var normal: Variant = facade_material.get_shader_parameter("texture_normal")
+	if not _check(normal != null and normal is ImageTexture and normal.get_width() == 4,
+			"material plan: facade normal texture"):
+		return false
+	var entries: Array = (world.get("textures", {}) as Dictionary).get("entries", [])
+	if not _check(entries.size() == 2
+			and str(entries[0].get("material_kind")) == "shader"
+			and int(entries[0].get("normal_slot")) == 3
+			and str(entries[0].get("normal_disposition")) == "decoded"
+			and str(entries[0].get("shader")) == "res://shaders/jc_facade_bump.gdshader",
+			"material plan: facade entries %s" % [entries[0]]):
+		return false
+	if not _check(str(entries[0].get("note", "")).find("env cube") >= 0,
+			"material plan: env cube note %s" % [entries[0].get("note")]):
+		return false
+	world_root.free()
 	return true
 
 
@@ -3140,6 +3323,8 @@ func _initialize() -> void:
 	if not _test_texture_bridge():
 		return
 	if not _test_world_textures():
+		return
+	if not _test_material_plan():
 		return
 	if not _test_mission_bridge():
 		return

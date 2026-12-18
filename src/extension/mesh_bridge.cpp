@@ -64,6 +64,10 @@ RbmMeshPlan jc_rbm_plan_mesh(const RbmModel &model) {
         surface.source_index_count = material.index_count;
         surface.skinned = material.layout.skinned;
         surface.signed_volume = jc_rbm_signed_volume(material);
+        // W2.1: the family -> shader plan rides along with the surface plan
+        // (docs/decoding-reference.md section 5.7 evidence; the shader
+        // resources themselves are loaded on the Godot side only).
+        surface.material = jc_material_plan_for_name(material.name);
 
         if (surface.skinned) {
             // Skinned bind-pose materials pass through untouched: they need
@@ -126,6 +130,8 @@ namespace godot {
 // The bridge consumes the pure planning seam; keep the names unqualified in
 // this translation unit only.
 using just_godot::jc_error_code_name;
+using just_godot::jc_material_blend_policy_name;
+using just_godot::jc_material_plan_for_name;
 using just_godot::jc_parse_rbm;
 using just_godot::jc_provenance_name;
 using just_godot::jc_rbm_material_family_name;
@@ -329,6 +335,27 @@ Dictionary make_material_descriptor(const RbmMaterial &material, const RbmSurfac
     descriptor["winding"] = string_from_view(jc_rbm_surface_winding_name(plan.winding));
     descriptor["skip_reason"] = String(plan.skip_reason.c_str());
     descriptor["skinned"] = plan.skinned;
+    // W2.1 material plan (jc_material_plan_for_name): the semantic family,
+    // the shader path ("" = StandardMaterial3D fallback), the blend policy
+    // with its provenance, the vertex-colour flags, the env-cube want and
+    // the evidence note. Additive: the keys above keep their meaning.
+    descriptor["material_family"] = string_from_view(plan.material.family);
+    descriptor["shader"] = string_from_view(plan.material.shader);
+    descriptor["blend_policy"] =
+        string_from_view(jc_material_blend_policy_name(plan.material.blend));
+    descriptor["blend_provenance"] =
+        string_from_view(jc_provenance_name(plan.material.blend_provenance));
+    Dictionary vertex_color_flags;
+    vertex_color_flags["color0"] = plan.material.uses_color0;
+    vertex_color_flags["color1"] = plan.material.uses_color1;
+    vertex_color_flags["color3"] = plan.material.uses_color3;
+    vertex_color_flags["basis"] = plan.material.uses_basis;
+    descriptor["vertex_color_flags"] = vertex_color_flags;
+    descriptor["env_cube"] = plan.material.env_cube;
+    descriptor["normal_slot"] = static_cast<int64_t>(plan.material.normal_slot);
+    descriptor["plan_provenance"] =
+        string_from_view(jc_provenance_name(plan.material.mapping_provenance));
+    descriptor["plan_note"] = string_from_view(plan.material.note);
     if (surface_material.is_valid()) {
         descriptor["material"] = surface_material;
     } else {

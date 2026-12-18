@@ -4,6 +4,7 @@
 #include "assets/blo_reader.hpp"
 #include "assets/lod_reader.hpp"
 #include "extension/game_content.hpp"
+#include "extension/material_builder.hpp"
 #include "extension/spawn_bridge.hpp"
 #include "extension/terrain_bridge.hpp"
 #include "extension/world_assembler.hpp"
@@ -1903,6 +1904,12 @@ Dictionary JCGameBridge::camera_constants() {
     return constants;
 }
 
+Dictionary JCGameBridge::material_plan() {
+    // The W2.1 mapping table exposure (single source: the pure plan table via
+    // JCMaterialBuilder::material_plan; deterministic, no engine state).
+    return JCMaterialBuilder::material_plan();
+}
+
 void JCGameBridge::_bind_methods() {
     ClassDB::bind_method(D_METHOD("boot", "install_root"), &JCGameBridge::boot);
     ClassDB::bind_method(D_METHOD("register_mission", "mission_id", "payload"),
@@ -1953,6 +1960,8 @@ void JCGameBridge::_bind_methods() {
                                 &JCGameBridge::camera_desired_position);
     ClassDB::bind_static_method("JCGameBridge", D_METHOD("camera_constants"),
                                 &JCGameBridge::camera_constants);
+    ClassDB::bind_static_method("JCGameBridge", D_METHOD("material_plan"),
+                                &JCGameBridge::material_plan);
 }
 
 } // namespace godot

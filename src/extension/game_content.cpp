@@ -215,6 +215,22 @@ JCGameContent::resolve_bin(std::string_view name) const {
     return resolve(name);
 }
 
+JCResult<std::optional<std::vector<std::uint8_t>>>
+JCGameContent::resolve_record(std::uint32_t id) const {
+    // The narrow additive record-id lookup (W2.1): find_record is the binary
+    // search over the sorted pc.tab ids, read_payload the bounded
+    // record-size read. An absent record is a labelled miss, not an error.
+    const std::optional<PcTabRecord> record = reader_->find_record(id);
+    if (!record.has_value()) {
+        return JCResult<std::optional<std::vector<std::uint8_t>>>::ok(std::nullopt);
+    }
+    auto payload = reader_->read_payload(*record);
+    if (!payload.has_value()) {
+        return JCResult<std::optional<std::vector<std::uint8_t>>>::err(std::move(payload.error()));
+    }
+    return JCResult<std::optional<std::vector<std::uint8_t>>>::ok(std::move(payload.value()));
+}
+
 std::vector<std::string> JCGameContent::blo_inventory() const {
     std::vector<std::string> names;
     for (const PcTabRecord &record : reader_->table().records()) {
@@ -462,6 +478,41 @@ Dictionary JCGameContent::resolve_bin(const String &name) {
     return typed_lookup_result(name, content_->resolve_bin(string_to_view(name)));
 }
 
+Dictionary JCGameContent::resolve_record(int64_t id) {
+    // {disposition: "ok"|"miss"|"error", id, size, bytes, error}: unlike the
+    // typed name lookups, "ok" carries the payload bytes (records have no
+    // entry name, so resolve() cannot reach them — W2.1 env cube 4021725589).
+    Dictionary result;
+    result["disposition"] = String("error");
+    result["id"] = id;
+    result["size"] = static_cast<int64_t>(0);
+    result["bytes"] = PackedByteArray();
+    result["error"] = Dictionary();
+    if (id < 0) {
+        result["error"] = make_error_dictionary(
+            just_godot::JCError{just_godot::JCErrorCode::invalid_argument, "game_content", 0,
+                                "record id must be non-negative"});
+        return result;
+    }
+    if (content_ == nullptr) {
+        result["error"] = make_error_dictionary(not_open_error());
+        return result;
+    }
+    auto resolved = content_->resolve_record(static_cast<std::uint32_t>(id));
+    if (!resolved.has_value()) {
+        result["error"] = make_error_dictionary(resolved.error());
+        return result;
+    }
+    if (!resolved.value().has_value()) {
+        result["disposition"] = String("miss");
+        return result;
+    }
+    result["disposition"] = String("ok");
+    result["size"] = static_cast<int64_t>(resolved.value()->size());
+    result["bytes"] = packed_from_bytes(*resolved.value());
+    return result;
+}
+
 Dictionary JCGameContent::blo_inventory() {
     Dictionary result;
     result["disposition"] = String("error");
@@ -511,6 +562,7 @@ void JCGameContent::_bind_methods() {
     ClassDB::bind_method(D_METHOD("resolve_rbm", "name"), &JCGameContent::resolve_rbm);
     ClassDB::bind_method(D_METHOD("resolve_dds", "name"), &JCGameContent::resolve_dds);
     ClassDB::bind_method(D_METHOD("resolve_bin", "name"), &JCGameContent::resolve_bin);
+    ClassDB::bind_method(D_METHOD("resolve_record", "id"), &JCGameContent::resolve_record);
     ClassDB::bind_method(D_METHOD("blo_inventory"), &JCGameContent::blo_inventory);
     ClassDB::bind_method(D_METHOD("ready"), &JCGameContent::ready);
     ClassDB::bind_method(D_METHOD("cache_key"), &JCGameContent::cache_key);

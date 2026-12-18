@@ -1,6 +1,7 @@
 #pragma once
 
 #include "assets/rbm_model_reader.hpp"
+#include "extension/material_plan.hpp"
 
 #include <godot_cpp/classes/ref_counted.hpp>
 #include <godot_cpp/core/class_db.hpp>
@@ -44,8 +45,12 @@
 //   concern. There is never a global flip.
 // - Materials map to a basic StandardMaterial3D with "native" provenance;
 //   texture images are NOT loaded here — texture assignment lives in
-//   JCTextureBridge + JCWorldAssembler (the texture bridge seam) — and
-//   ShaderMaterial translation is plan section 5.4, later.
+//   JCTextureBridge + JCWorldAssembler (the texture bridge seam). W2.1 adds
+//   the family -> shader material plan (jc_material_plan_for_name, section
+//   5.7 evidence) to every surface plan and material descriptor; the
+//   ShaderMaterial itself is built by JCMaterialBuilder on the world
+//   assembler's texture path (unmapped families keep the StandardMaterial3D
+//   fallback).
 // ---------------------------------------------------------------------------
 
 namespace just_godot {
@@ -74,6 +79,10 @@ struct RbmSurfacePlan {
     bool skipped = false;                 // no surface will be built
     std::string skip_reason;              // empty unless skipped
     RbmSurfaceWinding winding = RbmSurfaceWinding::Preserved;
+    // W2.1 family -> shader material plan (jc_material_plan_for_name of the
+    // material name): shader path ("" = StandardMaterial3D fallback), blend
+    // policy, vertex-colour flags, env-cube want and the provenance labels.
+    just_godot::JcMaterialShaderPlan material;
 };
 
 // The full per-material plan of one model.
@@ -119,7 +128,11 @@ public:
     //                    (name, family, four preserved texture slots,
     //                    constants[16], opacity, primitive, provenance
     //                    "native", vertex/index counts, surface_index, built,
-    //                    winding, skip_reason, skinned, material);
+    //                    winding, skip_reason, skinned, material, plus the
+    //                    W2.1 material plan keys: material_family, shader,
+    //                    blend_policy, blend_provenance,
+    //                    vertex_color_flags, env_cube, normal_slot,
+    //                    plan_provenance, plan_note);
     //   "skinned":       true when at least one material decoded a bind pose;
     //   "surface_count": surfaces carried by the mesh;
     //   "disposition":   "ok" (all built), "partial" (some skipped),

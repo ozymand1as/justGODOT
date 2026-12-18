@@ -2184,3 +2184,35 @@ Legend for provenance of decisions:
   73/73 + smoke + shaders 17/17; exported symbols unchanged.
 - NEXT: W2.1 material system (P0 exit), then P1: W3 characters, W4.4/4.5,
   W2.2-2.4 terrain/sky/water rendering.
+
+### P0 Step 10 — W2.1 material system (P0 exit)
+- Pure plan layer src/extension/material_plan.{hpp,cpp} (133+745):
+  jc_material_family_shader family->res-path table (30 rows incl.
+  fallbacks), jc_material_plan_for_name name-keyed authority,
+  blend/alpha/cutoff policy table (decoded where 5.7 states, native
+  otherwise), vertex-colour flags, env-cube sharing note, canonical hash.
+- Builder src/extension/material_builder.{hpp,cpp} (76+284):
+  ShaderMaterial for mapped families (uniforms only as declared by each
+  gdshader; use_alpha_cutoff/use_vertex_color switches wired), env cube
+  resolved by record id via new JCGameContent.resolve_record
+  (find_record/read_payload narrow additive), StandardMaterial3D
+  labelled fallback for Road/VegetationTex1/FoliageBillboard/Halo/Movie
+  and layout families spanning several semantic families.
+- Wired: mesh_bridge surface plans carry the material plan; world_assembler
+  texture path feeds the builder; game_bridge material_plan() Dictionary.
+- Corpus: env cube 4021725589 = 128^2 6-face DXT1 decoded; real-RBM
+  material census mapped+unmapped sums; never fails on unmapped.
+- Known gaps (report only): jc_water lacks vertex-colour switch (W2.4);
+  non-opaque blend recorded, render_mode lands with W2.8; FacadeBump PCF
+  approximation native; DiffuseVertexColorsBump normal slot unestablished.
+- Tests: +8 C++ (mapping coverage, blend table vs 5.7, slot keys,
+  hash determinism, fallback labels, corpus), +5 GDScript (library 17/17
+  + mapped paths load, plan shape, pins, builder shapes, resolve_record),
+  +smoke (ShaderMaterial path + fallback).
+- Verification: ctest 868/868 (860 + 8); corpus green; hygiene 0/0
+  (275 files); clang-format clean; Godot headless import + run_tests
+  78/78 + smoke + shaders 17/17.
+- MILESTONE P0 COMPLETE (frontend check remains user-run: scene shows
+  terrain + props from the frame-4230 camera).
+- NEXT: P1 — W3.1-3.4 characters/skinning/animation, W4.4 freefall +
+  parachute, W4.5 water locomotion, W2.2-2.4 terrain/sky/water rendering.

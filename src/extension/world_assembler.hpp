@@ -71,8 +71,14 @@
 //   failure becomes the 8x8 magenta diagnostic checker ("fallback"
 //   provenance) with a reported reason — a fallback is never presented as
 //   original. Without texture_assets no albedo is assigned and no fallback is
-//   invented. Skinned bind poses are not placed (world instances are static;
-//   the skinned path is milestone M5).
+//   invented. W2.1 (docs section 5.7): when the material's family maps to a
+//   translated shader (jc_material_plan_for_name) and the slot carried a
+//   texture outcome, JCMaterialBuilder upgrades the surface to a
+//   ShaderMaterial (diffuse/normal samplers, vertex-colour switches, blend
+//   policy); unmapped families, NoSlot materials and shader load failures
+//   keep the StandardMaterial3D fallback, and the entry reports the kind.
+//   Skinned bind poses are not placed (world instances are static; the
+//   skinned path is milestone M5).
 // - Scene mutation is main-thread only (plan sections 4.3/13.2):
 //   build_beach_frame_scene creates nodes and MUST be called on the Godot
 //   main thread. The pure planning seam has no such restriction.
@@ -365,8 +371,12 @@ public:
     //                          "decoded"/"missing"/"decode_failed"/"no_slot",
     //                          reason, provenance "decoded"/"fallback"/"",
     //                          width, height, mip_count, face_count, cube,
-    //                          format_name), "decoded_count", "missing_count",
-    //                          "decode_failed_count", "no_slot_count"};
+    //                          format_name, plus the W2.1 keys shader,
+    //                          material_kind "shader"/"standard",
+    //                          blend_policy, plan_note, normal_slot,
+    //                          normal_disposition), "decoded_count",
+    //                          "missing_count", "decode_failed_count",
+    //                          "no_slot_count"};
     //                          empty when texture_assets is empty. The
     //                          scene_hash covers the placement plan only; the
     //                          texture entries are deterministic per material

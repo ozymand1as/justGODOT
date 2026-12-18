@@ -389,6 +389,11 @@ add_executable(jc_streaming_wiring_tests
     ${CMAKE_SOURCE_DIR}/src/extension/mesh_bridge.cpp
     ${CMAKE_SOURCE_DIR}/src/extension/terrain_bridge.cpp
     ${CMAKE_SOURCE_DIR}/src/extension/texture_bridge.cpp
+    # W2.1: world_assembler's texture path feeds JCMaterialBuilder, which
+    # reads the pure material plan table (the test targets link
+    # -undefined,dynamic_lookup, so a missing TU would segfault at run time).
+    ${CMAKE_SOURCE_DIR}/src/extension/material_builder.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/material_plan.cpp
 )
 jc_enable_warnings(jc_streaming_wiring_tests)
 target_link_libraries(jc_streaming_wiring_tests PRIVATE
@@ -592,6 +597,11 @@ add_executable(jc_game_bridge_tests
     # member (start_streaming/stop_streaming), so the streaming translation
     # unit (and the JcArchiveChunkLoader vtable it anchors) must link here.
     ${CMAKE_SOURCE_DIR}/src/extension/streaming_bridge.cpp
+    # W2.1: JCGameBridge::material_plan() delegates to JCMaterialBuilder
+    # (which anchors the texture bridge's missing-texture helper).
+    ${CMAKE_SOURCE_DIR}/src/extension/material_builder.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/material_plan.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/texture_bridge.cpp
 )
 jc_enable_warnings(jc_game_bridge_tests)
 target_link_libraries(jc_game_bridge_tests PRIVATE
@@ -651,6 +661,9 @@ add_executable(jc_mission_assembly_tests
     ${CMAKE_SOURCE_DIR}/src/extension/texture_bridge.cpp
     ${CMAKE_SOURCE_DIR}/src/extension/actor_bridge.cpp
     ${CMAKE_SOURCE_DIR}/src/extension/spawn_bridge.cpp
+    # W2.1 material plan + builder (see the streaming wiring target note).
+    ${CMAKE_SOURCE_DIR}/src/extension/material_builder.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/material_plan.cpp
     # The W1.5 streaming adapter (game_bridge.cpp owns the JCStreamingBridge
     # member; the streaming TU anchors the JcArchiveChunkLoader vtable).
     ${CMAKE_SOURCE_DIR}/src/extension/streaming_bridge.cpp
@@ -701,6 +714,8 @@ catch_discover_tests(jc_texture_corpus_tests)
 add_executable(jc_mesh_bridge_tests
     test_mesh_bridge.cpp
     ${CMAKE_SOURCE_DIR}/src/extension/mesh_bridge.cpp
+    # W2.1: the surface plan carries the pure material plan table.
+    ${CMAKE_SOURCE_DIR}/src/extension/material_plan.cpp
 )
 jc_enable_warnings(jc_mesh_bridge_tests)
 target_link_libraries(jc_mesh_bridge_tests PRIVATE
@@ -750,6 +765,28 @@ target_link_libraries(jc_texture_bridge_tests PRIVATE
 
 catch_discover_tests(jc_texture_bridge_tests)
 
+# Material plan seam tests (docs/playability-plan.md W2.1): the pure family ->
+# shader mapping table (docs/decoding-reference.md section 5.7 evidence), the
+# blend policy pins, the vertex-colour/env-cube flags (sections 2.1/5.7), the
+# slot-key extraction over synthetic RBMDL fixtures (section 4.3) and the
+# canonical table hash. material_plan.cpp is the pure planning half (no Godot
+# types), so this target links no engine; the Godot-side JCMaterialBuilder is
+# covered by the extension smoke test and godot/tests/test_material_plan.gd.
+# The corpus case (env cube record 4021725589 + one shipped .rbm material
+# census) is an opt-in TEST_CASE that skips itself when JC_GAME_ROOT is unset.
+add_executable(jc_material_plan_tests
+    test_material_plan.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/material_plan.cpp
+)
+jc_enable_warnings(jc_material_plan_tests)
+target_link_libraries(jc_material_plan_tests PRIVATE
+    jc_assets
+    jc_archive
+    Catch2::Catch2WithMain
+)
+
+catch_discover_tests(jc_material_plan_tests)
+
 # World assembler planning-seam tests. world_assembler.cpp also contains the
 # Godot-facing JCWorldAssembler class, so this target compiles it (plus the
 # mesh/terrain/texture bridge translation units its Godot half references) and
@@ -763,6 +800,9 @@ add_executable(jc_world_assembler_tests
     ${CMAKE_SOURCE_DIR}/src/extension/mesh_bridge.cpp
     ${CMAKE_SOURCE_DIR}/src/extension/terrain_bridge.cpp
     ${CMAKE_SOURCE_DIR}/src/extension/texture_bridge.cpp
+    # W2.1 material plan + builder (see the streaming wiring target note).
+    ${CMAKE_SOURCE_DIR}/src/extension/material_builder.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/material_plan.cpp
 )
 jc_enable_warnings(jc_world_assembler_tests)
 target_link_libraries(jc_world_assembler_tests PRIVATE
@@ -847,6 +887,8 @@ add_executable(jc_actor_bridge_tests
     test_actor_bridge.cpp
     ${CMAKE_SOURCE_DIR}/src/extension/actor_bridge.cpp
     ${CMAKE_SOURCE_DIR}/src/extension/mesh_bridge.cpp
+    # W2.1: the surface plan carries the pure material plan table.
+    ${CMAKE_SOURCE_DIR}/src/extension/material_plan.cpp
 )
 jc_enable_warnings(jc_actor_bridge_tests)
 target_link_libraries(jc_actor_bridge_tests PRIVATE
@@ -872,6 +914,8 @@ add_executable(jc_spawn_bridge_tests
     ${CMAKE_SOURCE_DIR}/src/extension/spawn_bridge.cpp
     ${CMAKE_SOURCE_DIR}/src/extension/actor_bridge.cpp
     ${CMAKE_SOURCE_DIR}/src/extension/mesh_bridge.cpp
+    # W2.1: the surface plan carries the pure material plan table.
+    ${CMAKE_SOURCE_DIR}/src/extension/material_plan.cpp
 )
 jc_enable_warnings(jc_spawn_bridge_tests)
 target_link_libraries(jc_spawn_bridge_tests PRIVATE
@@ -907,6 +951,7 @@ if(GODOT_EXECUTABLE)
             "-DSMOKE_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/extension_smoke"
             "-DSMOKE_BINARY_DIR=${CMAKE_CURRENT_BINARY_DIR}/extension_smoke_project"
             "-DEXTENSION_ARTIFACT=${JC_EXTENSION_ARTIFACT}"
+            "-DSHADERS_SOURCE_DIR=${CMAKE_SOURCE_DIR}/godot/shaders"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/run_extension_smoke.cmake"
     )
     set_tests_properties(extension_smoke PROPERTIES

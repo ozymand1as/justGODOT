@@ -604,6 +604,8 @@ add_library(just_godot SHARED
     src/extension/game_bridge.cpp
     src/extension/game_content.cpp
     src/extension/jc_extension.cpp
+    src/extension/material_builder.cpp
+    src/extension/material_plan.cpp
     src/extension/mesh_bridge.cpp
     src/extension/mission_bridge.cpp
     src/extension/physics_bridge.cpp

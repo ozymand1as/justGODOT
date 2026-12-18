@@ -1,6 +1,8 @@
 #include "extension/world_assembler.hpp"
 
 #include "core/provenance.hpp"
+#include "extension/material_builder.hpp"
+#include "extension/material_plan.hpp"
 #include "extension/mesh_bridge.hpp"
 #include "extension/terrain_bridge.hpp"
 #include "extension/texture_bridge.hpp"
@@ -9,10 +11,13 @@
 #include <godot_cpp/classes/camera3d.hpp>
 #include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/classes/image_texture.hpp>
+#include <godot_cpp/classes/material.hpp>
 #include <godot_cpp/classes/mesh.hpp>
 #include <godot_cpp/classes/mesh_instance3d.hpp>
 #include <godot_cpp/classes/node3d.hpp>
 #include <godot_cpp/classes/standard_material3d.hpp>
+#include <godot_cpp/classes/texture.hpp>
+#include <godot_cpp/classes/texture2d.hpp>
 #include <godot_cpp/core/math.hpp>
 #include <godot_cpp/core/memory.hpp>
 #include <godot_cpp/variant/string.hpp>
@@ -675,6 +680,15 @@ String apply_missing_albedo(const Ref<Mesh> &mesh, int64_t surface_index,
 // counts follow the seam disposition. Deterministic: same bytes and assets in
 // the same order -> same entries. The defensive paths (surface material
 // missing, engine refusal) append to the reason instead of crashing.
+//
+// W2.1: when the material's family maps to a shader (jc_material_plan_for_
+// name, docs section 5.7) and the slot carried a Decoded/Missing/DecodeFailed
+// outcome, the surface is upgraded to a ShaderMaterial built by
+// JCMaterialBuilder (diffuse sampler from the resolved texture, the plan's
+// normal slot for bump families, vertex-colour switches, env-cube want and
+// the blend policy). Unmapped families, NoSlot materials and shader load
+// failures keep the StandardMaterial3D path above as the documented native
+// fallback; the entry reports which kind ended on the surface.
 void assign_instance_textures(const Ref<Mesh> &mesh, const Array &descriptors,
                               std::uint32_t instance_id, JcWorldTextureContext &context) {
     for (int64_t i = 0; i < descriptors.size(); ++i) {
@@ -692,48 +706,141 @@ void assign_instance_textures(const Ref<Mesh> &mesh, const Array &descriptors,
         for (int64_t s = 0; s < slot_names.size() && s < 4; ++s) {
             slots[static_cast<std::size_t>(s)] = string_from_godot(String(slot_names[s]));
         }
+
+        // W2.1: the family -> shader plan (pure lookup; the CharString
+        // temporary lives to the end of the statement and the returned row is
+        // static storage).
+        const std::string material_name =
+            string_from_godot(String(descriptor.get("name", String())));
+        const just_godot::JcMaterialShaderPlan &plan =
+            just_godot::jc_material_plan_for_name(material_name);
+
         const JcMaterialTextureAssignment assignment =
             jc_plan_material_texture(slots, context.index, context.bytes);
+
+        // W2.1: resolve the plan's normal slot for bump families (docs 5.7:
+        // FacadeBump s3 normal, DiffuseBump/VegetationBump slot1 inferred).
+        // The first-non-empty-slot seam resolves a single-slot array
+        // identically, so the decode path stays jc_decode_image-only.
+        std::optional<JcMaterialTextureAssignment> normal_assignment;
+        Ref<ImageTexture> normal_texture;
+        if (!plan.shader.empty() && plan.normal_slot >= 0 && plan.normal_slot < 4) {
+            if (!slots[static_cast<std::size_t>(plan.normal_slot)].empty()) {
+                std::array<std::string, 4> normal_only{};
+                normal_only[static_cast<std::size_t>(plan.normal_slot)] =
+                    slots[static_cast<std::size_t>(plan.normal_slot)];
+                JcMaterialTextureAssignment resolved_normal =
+                    jc_plan_material_texture(normal_only, context.index, context.bytes);
+                if (resolved_normal.disposition == JcTextureDisposition::Decoded &&
+                    resolved_normal.decoded.has_value() &&
+                    !resolved_normal.decoded->levels.empty()) {
+                    const TextureLevel &level = resolved_normal.decoded->levels[0];
+                    normal_texture = JCTextureBridge::texture_from_rgba8_level(
+                        packed_from_rgba(level.rgba), static_cast<int64_t>(level.width),
+                        static_cast<int64_t>(level.height));
+                }
+                normal_assignment = std::move(resolved_normal);
+            }
+        }
+
+        // W2.1: upgrade mapped families with a texture outcome to a
+        // ShaderMaterial. NoSlot keeps the untextured StandardMaterial3D (no
+        // fallback invented); unmapped families and shader load failures keep
+        // the StandardMaterial3D path below.
+        bool upgraded = false;
+        Ref<Material> built_material;
+        Dictionary builder_report;
+        if (!plan.shader.empty() &&
+            (assignment.disposition == JcTextureDisposition::Decoded ||
+             assignment.disposition == JcTextureDisposition::Missing ||
+             assignment.disposition == JcTextureDisposition::DecodeFailed)) {
+            Ref<Texture2D> diffuse_texture;
+            if (assignment.disposition == JcTextureDisposition::Decoded &&
+                assignment.decoded.has_value() && !assignment.decoded->levels.empty()) {
+                const TextureLevel &level = assignment.decoded->levels[0];
+                diffuse_texture = JCTextureBridge::texture_from_rgba8_level(
+                    packed_from_rgba(level.rgba), static_cast<int64_t>(level.width),
+                    static_cast<int64_t>(level.height));
+            }
+            builder_report = JCMaterialBuilder::build_shader_material(
+                String(material_name.c_str()), diffuse_texture,
+                assignment.disposition != JcTextureDisposition::Decoded, normal_texture,
+                Ref<Texture>());
+            if (builder_report.get("built", false).booleanize()) {
+                built_material = builder_report.get("material", Variant());
+                if (built_material.is_valid()) {
+                    mesh->surface_set_material(static_cast<int32_t>(surface_index), built_material);
+                    upgraded = true;
+                }
+            }
+        }
 
         String applied_provenance;
         String applied_reason = String(assignment.reason.c_str());
         if (assignment.disposition == JcTextureDisposition::Decoded) {
             context.decoded_count += 1;
-            Ref<Material> surface_material =
-                mesh->surface_get_material(static_cast<int32_t>(surface_index));
-            Ref<StandardMaterial3D> material = surface_material; // safe downcast
-            Ref<ImageTexture> albedo;
-            if (assignment.decoded.has_value() && !assignment.decoded->levels.empty()) {
-                // Level 0 is face 0, mip 0 (levels[face * mip_count + mip],
-                // docs section 4.1). The decoded mip chain and the other cube
-                // faces stay deferred; the entry note reports that.
-                const TextureLevel &level = assignment.decoded->levels[0];
-                albedo = JCTextureBridge::texture_from_rgba8_level(
-                    packed_from_rgba(level.rgba), static_cast<int64_t>(level.width),
-                    static_cast<int64_t>(level.height));
-            }
-            if (material.is_valid() && albedo.is_valid()) {
-                material->set_texture(BaseMaterial3D::TEXTURE_ALBEDO, albedo);
-                material->set_meta(StringName("albedo_provenance"), String("decoded"));
-                material->set_meta(StringName("albedo_texture_slot"),
-                                   String(assignment.slot_name.c_str()));
+            if (upgraded) {
+                built_material->set_meta(StringName("albedo_provenance"), String("decoded"));
+                built_material->set_meta(StringName("albedo_texture_slot"),
+                                         String(assignment.slot_name.c_str()));
                 applied_provenance = String("decoded");
             } else {
-                // Defensive: the mesh bridge always sets a StandardMaterial3D
-                // on built surfaces and the decoder bounds every level, so this
-                // path is unreachable in practice; the entry records that no
-                // albedo was applied rather than crashing or pretending.
-                if (!applied_reason.is_empty()) {
-                    applied_reason += "; ";
+                Ref<Material> surface_material =
+                    mesh->surface_get_material(static_cast<int32_t>(surface_index));
+                Ref<StandardMaterial3D> material = surface_material; // safe downcast
+                Ref<ImageTexture> albedo;
+                if (assignment.decoded.has_value() && !assignment.decoded->levels.empty()) {
+                    // Level 0 is face 0, mip 0 (levels[face * mip_count + mip],
+                    // docs section 4.1). The decoded mip chain and the other cube
+                    // faces stay deferred; the entry note reports that.
+                    const TextureLevel &level = assignment.decoded->levels[0];
+                    albedo = JCTextureBridge::texture_from_rgba8_level(
+                        packed_from_rgba(level.rgba), static_cast<int64_t>(level.width),
+                        static_cast<int64_t>(level.height));
                 }
-                applied_reason += "albedo not applied (defensive)";
+                if (material.is_valid() && albedo.is_valid()) {
+                    material->set_texture(BaseMaterial3D::TEXTURE_ALBEDO, albedo);
+                    material->set_meta(StringName("albedo_provenance"), String("decoded"));
+                    material->set_meta(StringName("albedo_texture_slot"),
+                                       String(assignment.slot_name.c_str()));
+                    applied_provenance = String("decoded");
+                } else {
+                    // Defensive: the mesh bridge always sets a StandardMaterial3D
+                    // on built surfaces and the decoder bounds every level, so this
+                    // path is unreachable in practice; the entry records that no
+                    // albedo was applied rather than crashing or pretending.
+                    if (!applied_reason.is_empty()) {
+                        applied_reason += "; ";
+                    }
+                    applied_reason += "albedo not applied (defensive)";
+                }
             }
         } else if (assignment.disposition == JcTextureDisposition::Missing) {
             context.missing_count += 1;
-            applied_provenance = apply_missing_albedo(mesh, surface_index, assignment);
+            if (upgraded) {
+                // The builder already stands the diagnostic checker in for
+                // texture_diffuse (docs section 4.3, provenance "fallback").
+                built_material->set_meta(StringName("albedo_provenance"), String("fallback"));
+                built_material->set_meta(StringName("albedo_texture_slot"),
+                                         String(assignment.slot_name.c_str()));
+                built_material->set_meta(StringName("albedo_missing_reason"),
+                                         String(assignment.reason.c_str()));
+                applied_provenance = String("fallback");
+            } else {
+                applied_provenance = apply_missing_albedo(mesh, surface_index, assignment);
+            }
         } else if (assignment.disposition == JcTextureDisposition::DecodeFailed) {
             context.decode_failed_count += 1;
-            applied_provenance = apply_missing_albedo(mesh, surface_index, assignment);
+            if (upgraded) {
+                built_material->set_meta(StringName("albedo_provenance"), String("fallback"));
+                built_material->set_meta(StringName("albedo_texture_slot"),
+                                         String(assignment.slot_name.c_str()));
+                built_material->set_meta(StringName("albedo_missing_reason"),
+                                         String(assignment.reason.c_str()));
+                applied_provenance = String("fallback");
+            } else {
+                applied_provenance = apply_missing_albedo(mesh, surface_index, assignment);
+            }
         } else {
             context.no_slot_count += 1; // untextured material: no fallback invented
         }
@@ -748,6 +855,24 @@ void assign_instance_textures(const Ref<Mesh> &mesh, const Array &descriptors,
                     note += "; ";
                 }
                 note += "mip chain not uploaded (level 0 only)";
+            }
+        }
+        // W2.1: the builder's uniform gaps / env-cube status ride along.
+        const Array builder_notes = builder_report.get("notes", Array());
+        if (!builder_notes.is_empty()) {
+            for (int64_t n = 0; n < builder_notes.size(); ++n) {
+                if (!note.is_empty()) {
+                    note += "; ";
+                }
+                note += String(builder_notes[n]);
+            }
+        }
+        if (!plan.shader.empty() && !upgraded && !builder_report.is_empty()) {
+            // Mapped family but no ShaderMaterial: report why (shader load
+            // failure or defensive null) instead of pretending.
+            const String builder_reason = builder_report.get("reason", String());
+            if (!builder_reason.is_empty()) {
+                note = note.is_empty() ? builder_reason : (note + "; " + builder_reason);
             }
         }
 
@@ -769,6 +894,26 @@ void assign_instance_textures(const Ref<Mesh> &mesh, const Array &descriptors,
         entry["cube"] = assignment.cube;
         entry["format_name"] = String(assignment.format_name.c_str());
         entry["note"] = note;
+        // W2.1 additive keys: the plan row and the material kind that ended
+        // on the surface.
+        entry["shader"] = string_from_view(plan.shader);
+        entry["material_kind"] = upgraded ? String("shader") : String("standard");
+        entry["blend_policy"] =
+            string_from_view(just_godot::jc_material_blend_policy_name(plan.blend));
+        entry["plan_note"] = string_from_view(plan.note);
+        // The plan's normal slot and its resolution outcome ("no_slot" when
+        // the family wants one but the slot is empty or was never resolved).
+        if (plan.normal_slot >= 0) {
+            entry["normal_slot"] = static_cast<int64_t>(plan.normal_slot);
+            entry["normal_disposition"] =
+                normal_assignment.has_value()
+                    ? string_from_view(
+                          just_godot::jc_texture_disposition_name(normal_assignment->disposition))
+                    : String("no_slot");
+        } else {
+            entry["normal_slot"] = static_cast<int64_t>(-1);
+            entry["normal_disposition"] = String();
+        }
         context.entries.push_back(entry);
     }
 }

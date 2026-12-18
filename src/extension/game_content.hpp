@@ -172,6 +172,16 @@ public:
     [[nodiscard]] JCResult<std::optional<std::vector<std::uint8_t>>>
     resolve_bin(std::string_view name) const;
 
+    // The narrow additive record-id lookup (W2.1): pc.tab records are opaque
+    // ids with no entry name, so name resolution cannot reach records like
+    // the environment cube record 4021725589 (docs/decoding-reference.md
+    // section 5.7). ok(bytes) on a hit; ok(nullopt) — the record is absent;
+    // err — the lookup itself failed (io/malformed from ArchiveReader).
+    // Deterministic: find_record is the binary search over the sorted pc.tab
+    // ids and read_payload the bounded record-size read.
+    [[nodiscard]] JCResult<std::optional<std::vector<std::uint8_t>>>
+    resolve_record(std::uint32_t id) const;
+
     // The ordered `.blo` inventory (W1.4): the name of every `.blo` SARC
     // entry of the installation, in pc.tab record order then entry order
     // (deterministic; the same walk the reference's build_scene_index performs
@@ -310,6 +320,13 @@ public:
     Dictionary resolve_rbm(const String &name);
     Dictionary resolve_dds(const String &name);
     Dictionary resolve_bin(const String &name);
+
+    // The narrow additive record-id lookup (W2.1; the pure class's
+    // resolve_record): {disposition: "ok"|"miss"|"error", id, size, bytes,
+    // error} — "ok" carries the record's full payload bytes (records have no
+    // entry name, so there is no name-based resolve() for them); a negative
+    // id is a structured invalid_argument error.
+    Dictionary resolve_record(int64_t id);
 
     // True once open() has succeeded (and stays true across re-opens; a
     // failed re-open keeps the previous installation).
