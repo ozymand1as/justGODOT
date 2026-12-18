@@ -86,6 +86,12 @@ var dialogue_player: AudioStreamPlayer = null
 ## simulation state is never mutated from it (W0.5).
 var last_snapshot: Dictionary = {}
 
+## The W1.3 terrain mesh instance attached under World3D when the bridge
+## loaded the whole-island terrain (drawn u16 patch mesh from the opened
+## content service). Null without an installation or without World3D — every
+## consumer null-checks (the guarded path never fails a run).
+var terrain_mesh_instance: MeshInstance3D = null
+
 ## Integer simulation tick. It only advances in step_once(), never in _process.
 var tick: int = 0
 ## Last delta handed to step_once(). Diagnostics only; it never scales the tick.
@@ -124,6 +130,7 @@ func initialize(root_path: String = "") -> void:
 	_create_game_bridge(resolved_root)
 	_create_input_bridge()
 	_resolve_scene_nodes()
+	_load_terrain()
 
 	tick = 0
 	last_step_dt = 0.0
@@ -252,6 +259,9 @@ func shutdown() -> void:
 	if input_bridge != null:
 		input_bridge.free()
 	input_bridge = null
+	if terrain_mesh_instance != null:
+		terrain_mesh_instance.free()
+	terrain_mesh_instance = null
 	world_3d = null
 	player_rig = null
 	camera = null
@@ -298,6 +308,49 @@ func _create_input_bridge() -> void:
 		input_bridge.free()
 	input_bridge = JCInputBridge.new()
 	add_child(input_bridge)
+
+
+## Loads the W1.3 whole-island terrain through the bridge and attaches the
+## drawn mesh under World3D when present. Guarded on every path so a run
+## without the extension, without an installation or without a World3D node
+## keeps going (never an error): the bridge returns a structured Dictionary
+## and this only attaches the mesh on the "ok" disposition. The mission-rect
+## path (load_terrain_for_rect) is wired on the bridge but not driven here —
+## W1.4 mission scene assembly supplies the terrain rect from the mapping
+## report. No wall clock, no fabricated content.
+func _load_terrain() -> void:
+	terrain_mesh_instance = null
+	if game_bridge == null:
+		return
+	if not game_bridge.has_method("load_terrain_global"):
+		return
+	if not game_bridge.content_ready():
+		if debug_log != null:
+			debug_log.info("terrain skipped: no installation content")
+		return
+	var result: Dictionary = game_bridge.load_terrain_global()
+	if result.get("disposition", "") != "ok":
+		if debug_log != null:
+			debug_log.warn("terrain load rejected: %s" % str(result.get("error", {})))
+		return
+	var mesh: Mesh = result.get("mesh") as Mesh
+	if mesh == null:
+		if debug_log != null:
+			debug_log.info("terrain plan built; no drawn mesh (non-square or absent)")
+		return
+	if world_3d == null:
+		if debug_log != null:
+			debug_log.info("terrain mesh ready; no World3D node to attach")
+		return
+	terrain_mesh_instance = MeshInstance3D.new()
+	terrain_mesh_instance.name = "TerrainPatch"
+	terrain_mesh_instance.mesh = mesh
+	world_3d.add_child(terrain_mesh_instance)
+	if debug_log != null:
+		var plan: Dictionary = result.get("plan", {})
+		debug_log.info("terrain attached under World3D (hash %s, water %s)" % [
+			str(plan.get("canonical_hash", 0)), str(plan.get("water_level", 0.0))
+		])
 
 
 ## Resolves the main.tscn scene-node references (playability plan W0.3).

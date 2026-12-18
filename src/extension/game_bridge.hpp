@@ -56,6 +56,17 @@
 // once (fail fast, structured error) and keeps the original bytes, so the
 // same id can start again after a full mission round trip.
 //
+// Terrain (W1.3): load_terrain_global()/load_terrain_for_rect() turn the
+// opened content service's GlobalHeights record (672811098) into the
+// deterministic TerrainWorldPlan (src/runtime/world_terrain.hpp: byte
+// collision per decision D1 + drawn u16 patch request + rect->chunk
+// enumeration + water level 70), attach the plan to the session (the
+// collision body when a physics world is attached) and materialize the drawn
+// ArrayMesh through JCTerrainBridge. The mission->world mapping's terrain
+// rect (W1.2) reaches the bridge as explicit caller input — the bridge never
+// walks the .blo inventory itself (W1.4 owns mission scene assembly); the
+// GlobalTerrainData chunk DECODE is W2.2.
+//
 // Save slots (W0.2 save_slot/load_slot/list_slots): NOT WIRED yet. The
 // session exposes the checkpoint service (records/checkpoints), not file save
 // slots; the SaveSystem serialize/deserialize surface needs an install-root
@@ -95,6 +106,11 @@ namespace just_godot {
 // bridge owns one opened instance (or none) and attaches its resolver to the
 // session; the full definition is only needed by game_bridge.cpp.
 class JCGameContent;
+
+// The W1.2 terrain rect (src/mission/mission_world_map.hpp): the W1.3
+// load_terrain_for_rect path takes one by pointer; the full definition is
+// only needed by game_bridge.cpp.
+struct MissionTerrainRect;
 
 // --- W0.4 input quantization seam (pure) --------------------------------------
 
@@ -325,6 +341,47 @@ public:
     // the SARC entry count is skipped — ArchiveReader does not expose it).
     Dictionary content_info();
 
+    // --- W1.3 terrain world mesh + collision ------------------------------------
+
+    // Builds the WHOLE-ISLAND terrain (docs/playability-plan.md W1.3):
+    // resolves the GlobalHeights record (672811098) from the opened content
+    // service, builds the deterministic TerrainWorldPlan (src/runtime/
+    // world_terrain.hpp: byte-quantized collision heightfield per decision
+    // D1, drawn u16 patch request, water level 70), attaches the plan to the
+    // session (the collision body when a physics world is attached — the
+    // bridge owns none today, so the plan is stored and "terrain" reports
+    // attached=false; W4.3 attaches the world before this call for collision)
+    // and materializes the drawn ArrayMesh through JCTerrainBridge from the
+    // same heightfield bytes. Requires boot() + an opened content service.
+    // The GlobalTerrainData chunk DECODE (DXT1/DXT5 textures) is W2.2 — this
+    // call never reads record 1335310099. Returns {disposition, flow, plan,
+    // mesh, terrain, error}; "plan" is the fixed-order plan Dictionary
+    // (heightfield summary, collision layout + byte hash, drawn patch
+    // request, rect, chunk list, water_level, canonical_hash), empty when
+    // the plan build itself failed (a later mesh/attach failure still
+    // reports the plan); "mesh" is the ArrayMesh or null; "terrain" is
+    // {attached: bool, body: int} (body is kJCTerrainNoBody as -1 in the
+    // Dictionary when no physics world was attached). Errors (structured):
+    // out_of_range (the record is absent), malformed (the heights payload),
+    // invalid_argument (no content service; the session's own rejections).
+    // Never crashes; a mesh-build failure is reported, not fatal.
+    Dictionary load_terrain_global();
+
+    // Same as load_terrain_global but scoped to one explicit terrain-sample
+    // rect (MissionTerrainRect, W1.2: the caller supplies it from the
+    // MissionWorldMapReport's terrain rect; the bridge never walks the .blo
+    // inventory itself — W1.4 owns mission scene assembly). The rect scopes
+    // the drawn patch + the GlobalTerrainData chunk ENUMERATION (indices +
+    // world spans only; the chunk decode is W2.2); the collision heightfield
+    // stays whole-island (one Jolt body, the decoded grid is one record).
+    // Rect components: 0..511 inclusive with first <= last per axis
+    // (validated BEFORE the content check — an invalid rect is a structured
+    // invalid_argument even without an installation; inverted rects are
+    // rejected, not swapped: explicit caller input). Returns the same shape
+    // as load_terrain_global.
+    Dictionary load_terrain_for_rect(int64_t first_x, int64_t first_z, int64_t last_x,
+                                     int64_t last_z);
+
     // --- save slots: NOT WIRED (see the header comment; owner: W1.1) ---------
 
     // Saves to one slot. Always a structured not_wired error today:
@@ -368,6 +425,14 @@ private:
     // The structured not_wired error Dictionary shared by the three slot
     // methods (the reason names the missing surface and its owner).
     Dictionary not_wired_result(const char *operation) const;
+
+    // The shared W1.3 terrain load behind load_terrain_global() and
+    // load_terrain_for_rect(): `rect` is nullptr for the whole island, else
+    // an already-validated terrain rect (the callers validate the explicit
+    // rect before calling). Resolves the GlobalHeights record, builds the
+    // plan, attaches it to the session and materializes the drawn mesh.
+    // Main-thread only (creates Godot resources).
+    Dictionary load_terrain_impl(const just_godot::MissionTerrainRect *rect);
 
     // The W1.1 archive content service (nullptr until content_open() or
     // boot() with a resolvable root opens it). Declared BEFORE session_ so

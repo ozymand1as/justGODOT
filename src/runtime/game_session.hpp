@@ -16,6 +16,7 @@
 #include "runtime/spawn_realizer.hpp"
 #include "runtime/spawn_sink.hpp"
 #include "runtime/world_command_realizer.hpp"
+#include "runtime/world_terrain.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -294,7 +295,8 @@ struct JCGameSnapshot {
 // flags), mission-active flag, mission state hash, entity registry hash,
 // spawn realizer hash, world-command consumer hash, command realizer hash,
 // checkpoint service hash, chunk streamer hash, audio director hash,
-// diagnostics hash, physics-attached flag + body count. The Jolt world's
+// diagnostics hash, physics-attached flag + body count, terrain-attached
+// flag + terrain body handle + terrain plan canonical hash. The Jolt world's
 // INTERNAL state has no public hash API, so it contributes only the
 // attached flag + body count (labelled limit; Jolt determinism is gated by
 // the jc_physics_world tests). Identical input sequences produce identical
@@ -334,6 +336,49 @@ public:
     // detaches). The view is the player cell on the 64 m grid (labelled
     // native mapping; no focus cells yet).
     void attach_chunk_streamer(JcChunkStreamer *streamer) noexcept { streamer_ = streamer; }
+
+    // --- terrain (W1.3) ---------------------------------------------------------
+
+    // Attaches one deterministic terrain world plan (runtime/world_terrain.hpp,
+    // docs/playability-plan.md W1.3): stores the plan (diagnostics + the
+    // canonical hash feed below) and — when a JCPhysicsWorld is attached —
+    // adds the byte-quantized collision heightfield body (decision D1:
+    // terrain collision is BYTE heights; the drawn u16 path is the bridge's
+    // mesh concern) at the plan's section 1007 jolt offset on the terrain
+    // stable slot (jc_stable_class_base(JCPhysicsBodyClass::terrain)). The
+    // placement rules are the terrain_collision.hpp contract: the body
+    // position IS the section 1007 offset terrain.origin - scene_origin
+    // (scene_origin default {0,0,0} = absolute terrain-data coordinates), so
+    // heightfield node (i, j) lands at offset + (i * node_spacing, height,
+    // j * node_spacing).
+    // One-shot: a second attach is rejected (the heightfield body cannot be
+    // removed at this stage; Jolt exposes no body removal). Without an
+    // attached physics world the plan is stored and NO collision body is
+    // created (labelled: W4.3 attaches the world BEFORE this call when the
+    // collision surface is needed; a later attach_physics_world does not
+    // add a pending terrain).
+    // Errors (invalid_argument): terrain already attached. Forwarded:
+    // add_terrain_heightfield failures (nothing is stored on failure — the
+    // call is atomic). Outputs: the terrain body handle, or
+    // kJCTerrainNoBody when no physics world was attached.
+    [[nodiscard]] JCResult<std::uint32_t> attach_terrain(const TerrainWorldPlan &plan);
+
+    // True once attach_terrain() has stored a plan (the plan survives a
+    // missing physics world; the collision body may not).
+    [[nodiscard]] bool terrain_attached() const noexcept { return terrain_.has_value(); }
+
+    // The terrain collision body handle, or kJCTerrainNoBody when no physics
+    // world was attached at attach_terrain time (checkpoint/diagnostics +
+    // the canonical hash feed).
+    [[nodiscard]] std::uint32_t terrain_body() const noexcept {
+        return terrain_body_valid_ ? terrain_body_ : kJCTerrainNoBody;
+    }
+
+    // The stored terrain plan (nullptr before attach_terrain; the pointed-to
+    // plan lives as long as the session).
+    [[nodiscard]] const TerrainWorldPlan *terrain_plan() const noexcept {
+        return terrain_.has_value() ? &*terrain_ : nullptr;
+    }
 
     // --- flow (W0.6) ----------------------------------------------------------
 
@@ -519,6 +564,15 @@ private:
 
     JCPhysicsWorld *physics_ = nullptr;   // borrowed
     JcChunkStreamer *streamer_ = nullptr; // borrowed
+
+    // Terrain (W1.3): the stored plan (value, owned) + the collision body
+    // handle added to the attached physics world (kJCTerrainNoBody when no
+    // world was attached at attach_terrain time). Declared after the borrowed
+    // physics_ pointer: the body it names lives in the borrowed world, and
+    // the plan is inert data with no lifetime constraint.
+    std::optional<TerrainWorldPlan> terrain_;
+    std::uint32_t terrain_body_ = kJCTerrainNoBody;
+    bool terrain_body_valid_ = false;
 
     JCCheckpointService checkpoint_service_; // owned
     JCStateRecordSet checkpoint_capture_;    // owned (validated at set time)

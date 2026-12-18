@@ -2058,3 +2058,35 @@ Legend for provenance of decisions:
   (256 files); clang-format clean; Godot headless import + run_tests
   50/50 + smoke + shaders 17/17.
 - NEXT: W1.3 terrain mesh+collision, W4.2 camera, W4.3 movement wiring.
+
+### P0 Step 6 — W1.3 terrain world mesh + collision (world_terrain)
+- New pure plan layer src/runtime/world_terrain.{hpp,cpp} (188+269):
+  kJCTerrainWaterLevelMeters=70 (decoding-ref 5.5 sea c6.y),
+  TerrainWorldPlan (heightfield summary + hashes, D1 collision
+  heightfield, drawn patch request, rect + chunk list, canonical hash),
+  jc_terrain_rect_chunks (closed-interval enumeration),
+  jc_build_terrain_plan(_from_archive) (record 672811098 -> parse -> plan).
+- Session: attach_terrain(plan) -> JCPhysicsWorld::add_terrain_heightfield
+  body id; terrain_attached/terrain_body/terrain_plan; canonical hash now
+  includes terrain flag + body + plan hash. Placement rules labelled per
+  terrain_collision.hpp (section 1007 offset, stable slot). D1 byte
+  collision + M72 keep-authored-transforms rule honored; nothing re-ground.
+- Bridge: load_terrain_global() + load_terrain_for_rect(first_x, first_z,
+  last_x, last_z) -> plan/mesh/terrain Dictionaries (JCTerrainBridge
+  materializes the drawn u16 mesh from the same bytes; square-rect meshes,
+  non-square stays unmeshed labelled for W2.2). game_root.gd guarded
+  _load_terrain() after node resolve; mesh under World3D.
+- Corpus-verified: plan hash 0xb226857f528db308 stable across builds;
+  262144 samples, origin (-16384,-16384), cell 64; collision 1023^2 nodes
+  @32m; A1M1 rect x443..487/z20..44 -> 24 of 4096 chunks (cols 55..60 x
+  rows 2..5, derived in-test); capsule rests 63.880 m on byte surface
+  63.000 m (byte 9 x 7.0000005), delta -0.02 m inside documented window.
+- Tests: +8 C++ (determinism, hash tracks content, rect->chunk vs
+  independent derivation, capsule rest, malformed/missing errors, session
+  attach one-shot, corpus), +3 GDScript (API shape, no-content errors,
+  rect validation order).
+- Verification: ctest 822/822 (814 + 8); hygiene 0/0 (260 files);
+  clang-format clean; Godot headless import + run_tests 53/53 + smoke +
+  shaders 17/17.
+- NEXT: W4.2 camera rig, W4.3 player movement wiring (attach_physics_world
+  BEFORE attach_terrain), then W1.4 scene assembly + W1.6 spawn orchestration.

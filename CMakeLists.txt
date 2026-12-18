@@ -534,19 +534,26 @@ jc_enable_warnings(jc_player_controller)
 # per-phase work-counter feeds. Pure C++ headless lib — no Godot, no wall
 # clock. FIRST lib tying jc_runtime and jc_physics_world together (jc_runtime
 # does NOT link physics): the physics world is attached by pointer and is
-# optional (phase 7 is a labelled seam without it). Links jc_core
-# (JCResult/JCError), jc_mission (mission VM + command types), jc_runtime
-# (the runtime service spine), jc_player_controller (the input frame +
-# player controller + capsule collision world) and jc_physics_world. The
-# just_godot dylib below links jc_game through the game bridge (W0.2); Jolt
-# was already a direct dylib dependency via jc_physics_world (the physics
-# bridge), so linking jc_game adds no new external symbols, and the
-# exported-symbols list below stays confined to just_godot_library_init.
+# optional (phase 7 is a labelled seam without it). Also hosts the W1.3
+# terrain world loader (src/runtime/world_terrain.cpp): the pure plan builder
+# over the decoded GlobalHeights heightfield (byte collision D1 + drawn patch
+# request + rect->chunk enumeration + water level) and the session's
+# attach_terrain. Links jc_core (JCResult/JCError), jc_mission (mission VM +
+# command types + the W1.2 mission->world mapping report), jc_runtime (the
+# runtime service spine), jc_player_controller (the input frame + player
+# controller + capsule collision world), jc_physics_world and
+# jc_terrain_collision (the step-4 byte collision heightfield the terrain
+# plan builds). The just_godot dylib below links jc_game through the game
+# bridge (W0.2); Jolt was already a direct dylib dependency via
+# jc_physics_world (the physics bridge), so linking jc_game adds no new
+# external symbols, and the exported-symbols list below stays confined to
+# just_godot_library_init.
 add_library(jc_game STATIC
     src/runtime/game_session.cpp
+    src/runtime/world_terrain.cpp
 )
 target_include_directories(jc_game PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(jc_game PUBLIC jc_core jc_mission jc_runtime jc_player_controller jc_physics_world)
+target_link_libraries(jc_game PUBLIC jc_core jc_mission jc_runtime jc_player_controller jc_physics_world jc_terrain_collision)
 jc_enable_warnings(jc_game)
 
 # Thin GDExtension wrapper compiled against the pinned godot-cpp bindings.

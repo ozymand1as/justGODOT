@@ -1,8 +1,10 @@
 #include "runtime/game_session.hpp"
+#include "physics/stable_order.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <span>
 #include <utility>
 
 namespace just_godot {
@@ -342,6 +344,49 @@ JCResult<std::size_t> JCGameSession::set_checkpoint_capture(const JCStateRecordS
     return JCResult<std::size_t>::ok(records.size());
 }
 
+JCResult<std::uint32_t> JCGameSession::attach_terrain(const TerrainWorldPlan &plan) {
+    // One-shot: the Jolt heightfield body cannot be removed at this stage, so
+    // a second attach is rejected before anything mutates (nothing changes).
+    if (terrain_.has_value()) {
+        JCError error;
+        error.code = JCErrorCode::invalid_argument;
+        error.source = "game_session";
+        error.offset = 0;
+        error.reason = "terrain already attached (the heightfield body cannot be removed)";
+        return JCResult<std::uint32_t>::err(error);
+    }
+
+    // Without an attached physics world the plan is stored and NO collision
+    // body is created (labelled: W4.3 attaches the world before this call
+    // when the collision surface is needed). The plan is inert data then.
+    if (physics_ == nullptr) {
+        terrain_ = plan;
+        terrain_body_ = kJCTerrainNoBody;
+        terrain_body_valid_ = false;
+        return JCResult<std::uint32_t>::ok(kJCTerrainNoBody);
+    }
+
+    // With a physics world: add the byte-quantized collision heightfield body
+    // (decision D1) at the plan's section 1007 jolt offset on the terrain
+    // stable slot. The samples are consumed once at creation (the caller's
+    // buffer may be released), so the plan's collision samples feed straight
+    // into the desc. Atomic: nothing is stored unless the body is added.
+    JCPhysicsTerrainDesc desc;
+    desc.samples = std::span<const float>(plan.collision.samples);
+    desc.sample_count = plan.collision.sample_count;
+    desc.node_spacing = plan.collision.node_spacing;
+    desc.position = plan.collision.jolt_offset;
+    desc.stable_ordinal = jc_stable_class_base(JCPhysicsBodyClass::terrain);
+    auto body = physics_->add_terrain_heightfield(desc);
+    if (!body.has_value()) {
+        return JCResult<std::uint32_t>::err(body.error());
+    }
+    terrain_ = plan;
+    terrain_body_ = body.value();
+    terrain_body_valid_ = true;
+    return body;
+}
+
 void JCGameSession::drain_commands(const std::vector<WorldCommand> &commands) {
     // No consumer exists before start_mission; the drain is a no-op then
     // (no mission means no commands — defensive total path).
@@ -590,6 +635,12 @@ std::uint64_t JCGameSession::compute_state_hash() const noexcept {
     hash = fnv_feed_u64(hash, diagnostics_.state_hash());
     hash = fnv_feed_u8(hash, physics_ != nullptr ? 1u : 0u);
     hash = fnv_feed_u64(hash, physics_ != nullptr ? physics_->body_count() : 0ull);
+    // Terrain (W1.3): attached flag + body handle + the plan's canonical
+    // hash (fixed field order; the plan is immutable value data, so the hash
+    // is stable for identical inputs).
+    hash = fnv_feed_u8(hash, terrain_.has_value() ? 1u : 0u);
+    hash = fnv_feed_u64(hash, terrain_body());
+    hash = fnv_feed_u64(hash, terrain_.has_value() ? terrain_->canonical_hash : 0ull);
     return hash;
 }
 

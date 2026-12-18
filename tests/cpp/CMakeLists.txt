@@ -498,21 +498,28 @@ catch_discover_tests(jc_world_command_realizer_tests)
 
 # Game session tests (docs/playability-plan.md W0.1/W0.6/W0.7): the
 # deterministic composition root (JCGameSession), the flow state machine and
-# the diagnostics counter feeds (src/runtime/game_session.hpp). Synthetic
-# in-memory MissionDefinitions, synthetic `.epe`/`.lod`/`.rbm` bytes via an
-# in-memory AssetResolver, synthetic sound providers and synthetic chunk
-# loaders only — no corpus, no Godot, no wall clock, no randomness, no
-# original assets. Covers the determinism gate (identical input sequences ->
-# identical tick/state/hash; perturbed -> different), mission-start present
-# spawns + deferred spawns on their trigger token, mission VM timer/trigger
-# ordering through the session, the W0.6 transition table (every valid edge +
-# rejection of every invalid pair) and the allowed-inputs gating, checkpoint
-# servicing at the right tick (immediate + delayed policy knob), deterministic
-# monotone diagnostics counters, safe mission-less stepping with flow gating,
-# the attached-physics phase-7 step, the attached chunk streamer, the audio
-# completion -> mission input feed, and non-finite player-state rejection.
+# the diagnostics counter feeds (src/runtime/game_session.hpp), plus the W1.3
+# terrain world loader (src/runtime/world_terrain.hpp): synthetic in-memory
+# MissionDefinitions, synthetic `.epe`/`.lod`/`.rbm` bytes via an in-memory
+# AssetResolver, synthetic sound providers and synthetic chunk loaders only —
+# no Godot, no wall clock, no randomness, no original assets in the base run.
+# Covers the determinism gate (identical input sequences -> identical
+# tick/state/hash; perturbed -> different), mission-start present spawns +
+# deferred spawns on their trigger token, mission VM timer/trigger ordering
+# through the session, the W0.6 transition table (every valid edge + rejection
+# of every invalid pair) and the allowed-inputs gating, checkpoint servicing
+# at the right tick (immediate + delayed policy knob), deterministic monotone
+# diagnostics counters, safe mission-less stepping with flow gating, the
+# attached-physics phase-7 step, the attached chunk streamer, the audio
+# completion -> mission input feed, non-finite player-state rejection, and the
+# terrain plan (determinism, rect->chunk enumeration, water level, capsule
+# rest through the plan pipeline, session attach_terrain). The terrain corpus
+# case in test_world_terrain.cpp is an opt-in TEST_CASE that skips itself when
+# JC_GAME_ROOT is unset (it reads GlobalHeights.raw through the archive
+# reader, read-only).
 add_executable(jc_game_tests
     test_game_session.cpp
+    test_world_terrain.cpp
 )
 jc_enable_warnings(jc_game_tests)
 target_link_libraries(jc_game_tests PRIVATE

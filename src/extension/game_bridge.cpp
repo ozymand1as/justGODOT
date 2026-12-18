@@ -1,6 +1,9 @@
 #include "extension/game_bridge.hpp"
 
+#include "archive/archive_reader.hpp"
 #include "extension/game_content.hpp"
+#include "extension/terrain_bridge.hpp"
+#include "runtime/world_terrain.hpp"
 
 #include <godot_cpp/variant/array.hpp>
 #include <godot_cpp/variant/string.hpp>
@@ -9,6 +12,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <string>
 #include <utility>
 
 // ---------------------------------------------------------------------------
@@ -308,6 +312,112 @@ Dictionary content_field(const just_godot::JCGameContent *content, const char *d
     return result;
 }
 
+// Builds the W1.3 terrain plan Dictionary (fixed field order) from a pure
+// TerrainWorldPlan: heightfield summary, collision layout + byte hash, drawn
+// patch request, rect, chunk enumeration, water level and the canonical hash.
+// u64 hashes cross as int64 bit patterns (equality is what matters — the
+// same policy state_hash() uses). No Godot resources are created here.
+Dictionary terrain_plan_dictionary(const just_godot::TerrainWorldPlan &plan) {
+    Dictionary plan_dict;
+    plan_dict["record_id"] = static_cast<int64_t>(plan.record_id);
+    plan_dict["grid_width"] = static_cast<int64_t>(plan.grid_width);
+    plan_dict["grid_height"] = static_cast<int64_t>(plan.grid_height);
+    plan_dict["sample_count"] = static_cast<int64_t>(static_cast<std::uint64_t>(plan.grid_width) *
+                                                     static_cast<std::uint64_t>(plan.grid_height));
+    plan_dict["origin_x"] = plan.origin_x;
+    plan_dict["origin_z"] = plan.origin_z;
+    plan_dict["cell_size"] = plan.cell_size;
+    plan_dict["heights_hash"] = static_cast<int64_t>(plan.heights_hash);
+
+    // Collision (decision D1: the byte-quantized, 2x-resampled grid).
+    Dictionary collision;
+    collision["sample_count"] = static_cast<int64_t>(plan.collision.sample_count);
+    collision["node_spacing"] = plan.collision.node_spacing;
+    Array jolt_offset;
+    for (const float component : plan.collision.jolt_offset)
+        jolt_offset.append(component);
+    collision["jolt_offset"] = jolt_offset;
+    Array terrain_origin;
+    for (const float component : plan.collision.terrain_origin)
+        terrain_origin.append(component);
+    collision["terrain_origin"] = terrain_origin;
+    Array scene_origin;
+    for (const float component : plan.collision.scene_origin)
+        scene_origin.append(component);
+    collision["scene_origin"] = scene_origin;
+    collision["max_quantization_error"] = plan.collision.max_quantization_error;
+    collision["byte_hash"] = static_cast<int64_t>(plan.collision_byte_hash);
+    plan_dict["collision"] = collision;
+
+    // Drawn patch request (the u16 drawn path; JCTerrainBridge materializes
+    // it from the same heightfield bytes). vertex/triangle counts follow the
+    // patch contract: (w+1)*(h+1) vertices, w*h*2 triangles.
+    Dictionary drawn;
+    drawn["patch_origin_x"] = static_cast<int64_t>(plan.patch_origin_x);
+    drawn["patch_origin_z"] = static_cast<int64_t>(plan.patch_origin_z);
+    drawn["patch_width"] = static_cast<int64_t>(plan.patch_width);
+    drawn["patch_height"] = static_cast<int64_t>(plan.patch_height);
+    drawn["origin_world_x"] = plan.origin_x + plan.patch_origin_x * plan.cell_size;
+    drawn["origin_world_z"] = plan.origin_z + plan.patch_origin_z * plan.cell_size;
+    drawn["source_slot"] =
+        string_from_view(just_godot::jc_terrain_source_slot_name(plan.drawn_slot));
+    drawn["vertex_count"] =
+        static_cast<int64_t>((static_cast<std::uint64_t>(plan.patch_width) + 1) *
+                             (static_cast<std::uint64_t>(plan.patch_height) + 1));
+    drawn["triangle_count"] =
+        static_cast<int64_t>(static_cast<std::uint64_t>(plan.patch_width) *
+                             static_cast<std::uint64_t>(plan.patch_height) * 2);
+    drawn["diagonal"] = string_from_view(just_godot::kTerrainPatchDiagonal);
+    plan_dict["drawn"] = drawn;
+
+    // Rect + chunk enumeration (W2.2 consumes the chunk list).
+    Dictionary rect_dict;
+    rect_dict["valid"] = plan.rect_valid;
+    rect_dict["first_sample_x"] = static_cast<int64_t>(plan.rect.first_sample_x);
+    rect_dict["first_sample_z"] = static_cast<int64_t>(plan.rect.first_sample_z);
+    rect_dict["last_sample_x"] = static_cast<int64_t>(plan.rect.last_sample_x);
+    rect_dict["last_sample_z"] = static_cast<int64_t>(plan.rect.last_sample_z);
+    rect_dict["min_world_x"] = plan.rect.min_world_x;
+    rect_dict["min_world_z"] = plan.rect.min_world_z;
+    rect_dict["max_world_x"] = plan.rect.max_world_x;
+    rect_dict["max_world_z"] = plan.rect.max_world_z;
+    rect_dict["position_count"] = static_cast<int64_t>(plan.rect.position_count);
+    plan_dict["rect"] = rect_dict;
+
+    Array chunks;
+    for (const just_godot::TerrainWorldChunkRef &chunk : plan.chunks) {
+        Dictionary chunk_dict;
+        chunk_dict["index"] = static_cast<int64_t>(chunk.index);
+        chunk_dict["col"] = static_cast<int64_t>(chunk.col);
+        chunk_dict["row"] = static_cast<int64_t>(chunk.row);
+        chunk_dict["min_world_x"] = chunk.min_world_x;
+        chunk_dict["min_world_z"] = chunk.min_world_z;
+        chunk_dict["max_world_x"] = chunk.max_world_x;
+        chunk_dict["max_world_z"] = chunk.max_world_z;
+        chunks.append(chunk_dict);
+    }
+    plan_dict["chunks"] = chunks;
+    plan_dict["chunk_count"] = static_cast<int64_t>(plan.chunks.size());
+    plan_dict["water_level"] = plan.water_level;
+    plan_dict["canonical_hash"] = static_cast<int64_t>(plan.canonical_hash);
+    return plan_dict;
+}
+
+// The "terrain" field of a load_terrain result: {attached, body,
+// collision_body}. `body` is -1 when no collision body exists (no physics
+// world attached at attach_terrain time).
+Dictionary terrain_result_fields(just_godot::JCGameSession *session) {
+    Dictionary terrain;
+    const bool attached = session != nullptr && session->terrain_attached();
+    const std::uint32_t body =
+        session != nullptr ? session->terrain_body() : just_godot::kJCTerrainNoBody;
+    terrain["attached"] = attached;
+    terrain["body"] = body == just_godot::kJCTerrainNoBody ? static_cast<int64_t>(-1)
+                                                           : static_cast<int64_t>(body);
+    terrain["collision_body"] = attached && body != just_godot::kJCTerrainNoBody;
+    return terrain;
+}
+
 } // namespace
 
 JCGameBridge::JCGameBridge() = default;
@@ -596,6 +706,169 @@ Dictionary JCGameBridge::content_info() {
     return jc_game_content_info_dictionary(content_.get());
 }
 
+// --- W1.3 terrain world mesh + collision ----------------------------------------
+
+Dictionary JCGameBridge::load_terrain_global() {
+    return load_terrain_impl(nullptr);
+}
+
+Dictionary JCGameBridge::load_terrain_for_rect(int64_t first_x, int64_t first_z, int64_t last_x,
+                                               int64_t last_z) {
+    Dictionary result = flow_result(session_.get());
+    // Zeroed terrain fields on the early-error paths (fixed key presence),
+    // matching load_terrain_impl; the delegating call overwrites them.
+    result["plan"] = Dictionary();
+    result["mesh"] = Variant();
+    result["terrain"] = terrain_result_fields(session_.get());
+    if (session_ == nullptr) {
+        return with_error(result, bridge_error("load_terrain_for_rect: boot() has not run"));
+    }
+    // Validate the explicit rect BEFORE the content check (a pure input gate:
+    // an invalid rect is rejected even without an installation). Components
+    // are terrain-sample indices on the decoded 512x512 grid.
+    constexpr std::int64_t kMaxSample =
+        static_cast<std::int64_t>(just_godot::kTerrainGridWidth - 1);
+    for (const std::int64_t component : {first_x, first_z, last_x, last_z}) {
+        if (component < 0 || component > kMaxSample) {
+            return with_error(result,
+                              bridge_error("terrain rect components must be in 0..511 inclusive"));
+        }
+    }
+    if (first_x > last_x || first_z > last_z) {
+        return with_error(result,
+                          bridge_error("terrain rect must be non-inverted (first <= last)"));
+    }
+    just_godot::MissionTerrainRect rect;
+    rect.valid = true;
+    rect.first_sample_x = static_cast<int>(first_x);
+    rect.first_sample_z = static_cast<int>(first_z);
+    rect.last_sample_x = static_cast<int>(last_x);
+    rect.last_sample_z = static_cast<int>(last_z);
+    return load_terrain_impl(&rect);
+}
+
+Dictionary JCGameBridge::load_terrain_impl(const just_godot::MissionTerrainRect *rect) {
+    Dictionary result = flow_result(session_.get());
+    // Zeroed terrain fields on EVERY path (fixed key presence): plan {},
+    // mesh null, terrain {attached: false, body: -1, collision_body: false}.
+    // Later stages overwrite them; the early errors below return as-is.
+    result["plan"] = Dictionary();
+    result["mesh"] = Variant();
+    result["terrain"] = terrain_result_fields(session_.get());
+    if (session_ == nullptr) {
+        return with_error(result, bridge_error("load_terrain: boot() has not run"));
+    }
+    if (content_ == nullptr) {
+        return with_error(
+            result, bridge_error("load_terrain: the content service is not open (boot with an "
+                                 "install root or call content_open)"));
+    }
+
+    // Resolve + read the GlobalHeights record (the canonical selector, docs
+    // section 5.1). The payload is read once and released with the plan.
+    const std::shared_ptr<just_godot::ArchiveReader> &reader = content_->archive_reader();
+    const auto record = reader->find_record(just_godot::kTerrainGlobalHeightsRecordId);
+    if (!record.has_value()) {
+        return with_error(
+            result,
+            just_godot::JCError{just_godot::JCErrorCode::out_of_range, "pc.tab", 0,
+                                "terrain height record " +
+                                    std::to_string(just_godot::kTerrainGlobalHeightsRecordId) +
+                                    " not found in the archive"});
+    }
+    auto payload = reader->read_payload(*record);
+    if (!payload.has_value()) {
+        return with_error(result, payload.error());
+    }
+    auto field = just_godot::jc_parse_global_heights(payload.value(), "GlobalHeights.raw");
+    if (!field.has_value()) {
+        return with_error(result, field.error());
+    }
+    // The parser validates size, not identity; the canonical selector is the
+    // record id we resolved through.
+    field.value().record_id = just_godot::kTerrainGlobalHeightsRecordId;
+
+    // The plan description: the rect (when given) scopes the drawn patch +
+    // the chunk enumeration; its world extents come from the field frame
+    // (the explicit caller input carries sample indices only).
+    just_godot::JCTerrainPlanDesc desc;
+    if (rect != nullptr) {
+        desc.rect = *rect;
+        desc.rect.min_world_x = field.value().origin_x +
+                                static_cast<float>(rect->first_sample_x) * field.value().cell_size;
+        desc.rect.min_world_z = field.value().origin_z +
+                                static_cast<float>(rect->first_sample_z) * field.value().cell_size;
+        desc.rect.max_world_x = field.value().origin_x +
+                                static_cast<float>(rect->last_sample_x) * field.value().cell_size;
+        desc.rect.max_world_z = field.value().origin_z +
+                                static_cast<float>(rect->last_sample_z) * field.value().cell_size;
+        desc.rect.position_count = 0; // an explicit rect carries no query positions
+    }
+    auto plan = just_godot::jc_build_terrain_plan(field.value(), desc);
+    if (!plan.has_value()) {
+        return with_error(result, plan.error());
+    }
+
+    // Attach the plan to the session (the collision body when a physics world
+    // is attached — the bridge owns none today, so the plan is stored and
+    // "terrain" reports collision_body=false; W4.3 attaches the world before
+    // this call for collision). Atomic: a rejected attach changes nothing.
+    auto attached = session_->attach_terrain(plan.value());
+    if (!attached.has_value()) {
+        Dictionary failure = with_error(flow_result(session_.get()), attached.error());
+        failure["plan"] = terrain_plan_dictionary(plan.value());
+        failure["mesh"] = Variant();
+        failure["terrain"] = terrain_result_fields(session_.get());
+        return failure;
+    }
+
+    // Materialize the drawn mesh (the u16 drawn path) through JCTerrainBridge
+    // from the same heightfield bytes. The bridge patch is SQUARE (one size
+    // per side); a non-square rect keeps the plan's drawn request unmeshed —
+    // W2.2's chunk mesh supersedes the patch mesh for mission rects.
+    Dictionary mesh_result;
+    const bool square_patch =
+        plan.value().patch_width == plan.value().patch_height && plan.value().patch_width >= 1;
+    if (square_patch) {
+        const float origin_world_x =
+            field.value().origin_x +
+            static_cast<float>(plan.value().patch_origin_x) * field.value().cell_size;
+        const float origin_world_z =
+            field.value().origin_z +
+            static_cast<float>(plan.value().patch_origin_z) * field.value().cell_size;
+        mesh_result = JCTerrainBridge::build_patch_from_heightfield_bytes(
+            packed_from_bytes(payload.value()), origin_world_x, origin_world_z,
+            static_cast<int64_t>(plan.value().patch_width),
+            String(just_godot::jc_terrain_source_slot_name(plan.value().drawn_slot)));
+        const String disposition =
+            static_cast<String>(mesh_result.get(StringName("disposition"), Variant()));
+        if (disposition != String("ok")) {
+            // The mesh build failed after a successful plan + attach: report
+            // the structured mesh error, keep the plan and the attach state.
+            const String mesh_error = static_cast<String>(
+                static_cast<Dictionary>(mesh_result.get(StringName("error"), Variant()))
+                    .get(StringName("formatted"), String()));
+            Dictionary failure = with_error(
+                flow_result(session_.get()),
+                just_godot::JCError{just_godot::JCErrorCode::malformed, "terrain_bridge", 0,
+                                    "the drawn terrain patch mesh failed to build: " +
+                                        string_to_view(mesh_error)});
+            failure["plan"] = terrain_plan_dictionary(plan.value());
+            failure["mesh"] = Variant();
+            failure["terrain"] = terrain_result_fields(session_.get());
+            return failure;
+        }
+    }
+
+    Dictionary ok = flow_result(session_.get());
+    ok["disposition"] = String("ok");
+    ok["plan"] = terrain_plan_dictionary(plan.value());
+    ok["mesh"] = square_patch ? mesh_result.get(StringName("mesh"), Variant()) : Variant();
+    ok["terrain"] = terrain_result_fields(session_.get());
+    ok["error"] = Dictionary();
+    return ok;
+}
+
 Dictionary JCGameBridge::not_wired_result(const char *operation) const {
     Dictionary result;
     result["disposition"] = String("error");
@@ -755,6 +1028,10 @@ void JCGameBridge::_bind_methods() {
     ClassDB::bind_method(D_METHOD("content_has", "name"), &JCGameBridge::content_has);
     ClassDB::bind_method(D_METHOD("content_cache_key"), &JCGameBridge::content_cache_key);
     ClassDB::bind_method(D_METHOD("content_info"), &JCGameBridge::content_info);
+    ClassDB::bind_method(D_METHOD("load_terrain_global"), &JCGameBridge::load_terrain_global);
+    ClassDB::bind_method(
+        D_METHOD("load_terrain_for_rect", "first_x", "first_z", "last_x", "last_z"),
+        &JCGameBridge::load_terrain_for_rect);
     ClassDB::bind_method(D_METHOD("save_slot", "slot"), &JCGameBridge::save_slot);
     ClassDB::bind_method(D_METHOD("load_slot", "slot"), &JCGameBridge::load_slot);
     ClassDB::bind_method(D_METHOD("list_slots"), &JCGameBridge::list_slots);
