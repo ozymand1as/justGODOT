@@ -125,6 +125,11 @@ jc_enable_warnings(jc_fmv)
 # no hardcoded mission script (the mission path was already data-driven — the
 # catalog wraps jc_parse_mission output). Both live in jc_mission: their only
 # dependencies are mission_reader.hpp / mission_tokens.hpp (this library).
+# mission_world_map.cpp is the mission -> world mapping seam (playability plan
+# W1.2 + W1.4b): the derived cover-blo-instances rule over MissionDefinition
+# and .blo payloads, the mission-scoped attach table and the sibling-.cgd
+# fallback plan. It parses .blo payloads with jc_parse_blo, so jc_mission
+# links jc_assets (which links jc_core/jc_archive; no cycle).
 add_library(jc_mission STATIC
     src/mission/mission_reader.cpp
     src/mission/mission_csv.cpp
@@ -132,9 +137,10 @@ add_library(jc_mission STATIC
     src/mission/world_command_consumer.cpp
     src/mission/token_coverage.cpp
     src/mission/mission_catalog.cpp
+    src/mission/mission_world_map.cpp
 )
 target_include_directories(jc_mission PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(jc_mission PUBLIC jc_archive)
+target_link_libraries(jc_mission PUBLIC jc_archive jc_assets)
 jc_enable_warnings(jc_mission)
 
 # Skinning / rig seam (M5, docs/implementation-plan.md section 6.6;

@@ -1921,3 +1921,23 @@ Legend for provenance of decisions:
   seats/drive/mounted gun, no water render/swim, no HUD nodes/HUD data, no audio
   playback, no FMV playback/menus, no save/load UI, no terrain/sky/vegetation/
   shadows/particles rendering, no streaming in Godot.
+
+### P0 Step 1 — W1.2/W1.4b mission->world mapping ported (mission_world_map)
+- Ported jcause mission_catalog cover-blo-instances rule to pure C++:
+  src/mission/mission_world_map.{hpp,cpp} (jc_collect_mission_positions,
+  jc_mission_terrain_rect, jc_build_mission_scene_index, jc_nearest_scene,
+  jc_mission_attach_plan, jc_sibling_cgd_specs, jc_map_mission_world).
+- Scoring: covered-within-100m desc, nearest asc, basename asc; min_cover
+  2 (or 1); ws_/smt_province/test_ excluded; unresolved -> labelled
+  deterministic-fallback st_sea_puertoprimobeach.blo. Attach table (A1M2,
+  A3M15, A3M20, A2M16, A2M09) + sibling-.cgd fallback (A3M19 rule).
+- Terrain rect: floor/ceil of (min/max - -16384)/64 +/- 1, clamp 0..511.
+- Provenance: NATIVE derivation over decoded inputs; guest .blo loader
+  unexecuted (stated once in header). mission.level never read.
+- Tests: tests/cpp/test_mission_world_map.cpp, 11 cases (10 synthetic +
+  1 opt-in corpus). Corpus pin verified byte-identical to
+  jcause/out/step16/a31/run.log: A1M1 -> st_sea_puertoprimobeach.blo,
+  distance=1.276, matched_positions=31, fallback=0, rect x443..487 z20..44.
+- Verification: cmake debug build clean; ctest 786/786 (baseline 775 + 11);
+  hygiene 0/0 (243 files); clang-format clean.
+- NEXT: W0.1 JCGameSession (12-phase fixed step) consumes this report.

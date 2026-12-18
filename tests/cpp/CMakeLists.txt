@@ -54,11 +54,18 @@ catch_discover_tests(jc_archive_tests)
 # mission catalog (id -> decoded MissionDefinition, structured miss,
 # catalog->mission->VM smoke). Synthetic definitions only; the A1M1 corpus
 # case is an opt-in TEST_CASE that skips itself when JC_GAME_ROOT is unset.
+# test_mission_world_map.cpp covers the mission -> world mapping seam
+# (playability plan W1.2 + W1.4b): the derived cover-blo-instances rule,
+# terrain rect, mission-scoped attach table and sibling-.cgd fallback over
+# synthetic definitions and synthetic .blo bytes; the A1M1 mapping pin
+# (st_sea_puertoprimobeach.blo, matched_positions=31, distance=1.276) is an
+# opt-in corpus TEST_CASE that skips itself when JC_GAME_ROOT is unset.
 add_executable(jc_mission_tests
     test_mission_reader.cpp
     test_mission_csv.cpp
     test_mission_runtime.cpp
     test_mission_support.cpp
+    test_mission_world_map.cpp
 )
 jc_enable_warnings(jc_mission_tests)
 target_link_libraries(jc_mission_tests PRIVATE jc_mission Catch2::Catch2WithMain)
