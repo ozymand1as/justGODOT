@@ -420,3 +420,47 @@ TEST_CASE("player camera: helper uses the documented native constants") {
     const auto left = jc_third_person_camera_position({0.0f, 0.0f, 0.0f}, 0.0f, -1.0f);
     REQUIRE(left[0] == Approx(-0.9f));
 }
+
+TEST_CASE("player camera: the helper covers the yaw circle and the reference offset") {
+    // Yaw = pi faces -z: behind is +z, the right shoulder is -x.
+    const auto backward = jc_third_person_camera_position({0.0f, 0.0f, 0.0f}, 3.14159265358979f);
+    REQUIRE(backward[0] == Approx(-0.9f).epsilon(0.0001f));
+    REQUIRE(backward[2] == Approx(3.8f).epsilon(0.0001f));
+
+    // Side sign -1 at yaw = pi/2: behind is -x, the LEFT shoulder is +z.
+    const auto turned_left =
+        jc_third_person_camera_position({0.0f, 0.0f, 0.0f}, 1.57079632679f, -1.0f);
+    REQUIRE(turned_left[0] == Approx(-3.8f).epsilon(0.0001f));
+    REQUIRE(turned_left[2] == Approx(0.9f).epsilon(0.0001f));
+
+    // The offset from the reference is a rigid pose: its magnitude and its
+    // horizontal radius (back/side) are yaw-invariant, and the reference
+    // point translates the pose verbatim.
+    const float offset_length = std::sqrt(kJCCameraThirdPersonBack * kJCCameraThirdPersonBack +
+                                          kJCCameraThirdPersonSide * kJCCameraThirdPersonSide +
+                                          kJCCameraThirdPersonUp * kJCCameraThirdPersonUp);
+    const float horizontal_radius = std::sqrt(kJCCameraThirdPersonBack * kJCCameraThirdPersonBack +
+                                              kJCCameraThirdPersonSide * kJCCameraThirdPersonSide);
+    for (int step = 0; step < 16; ++step) {
+        const float yaw = static_cast<float>(step) * (6.283185307179586f / 16.0f);
+        const auto origin_pose = jc_third_person_camera_position({0.0f, 0.0f, 0.0f}, yaw);
+        const auto shifted_pose = jc_third_person_camera_position({7.0f, -3.0f, 2.0f}, yaw);
+        REQUIRE(std::sqrt(origin_pose[0] * origin_pose[0] + origin_pose[1] * origin_pose[1] +
+                          origin_pose[2] * origin_pose[2]) ==
+                Approx(offset_length).epsilon(0.0001f));
+        REQUIRE(std::sqrt(origin_pose[0] * origin_pose[0] + origin_pose[2] * origin_pose[2]) ==
+                Approx(horizontal_radius).epsilon(0.0001f));
+        REQUIRE(origin_pose[1] == Approx(kJCCameraThirdPersonUp));
+        REQUIRE(shifted_pose[0] == Approx(origin_pose[0] + 7.0f));
+        REQUIRE(shifted_pose[1] == Approx(origin_pose[1] - 3.0f));
+        REQUIRE(shifted_pose[2] == Approx(origin_pose[2] + 2.0f));
+    }
+
+    // Determinism: pure arithmetic — the same inputs give bit-identical
+    // outputs (the helper's total contract; pitch is NOT part of this
+    // helper: the pitch orbit lives in the W4.2 bridge seam,
+    // jc_camera_desired_position, tested in test_game_bridge.cpp).
+    const auto first = jc_third_person_camera_position({1.0f, 2.0f, 3.0f}, 0.7f, 1.0f);
+    const auto second = jc_third_person_camera_position({1.0f, 2.0f, 3.0f}, 0.7f, 1.0f);
+    REQUIRE(first == second);
+}

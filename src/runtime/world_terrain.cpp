@@ -197,6 +197,21 @@ JCResult<TerrainWorldPlan> jc_build_terrain_plan(const TerrainHeightfield &field
     TerrainWorldPlan plan;
     plan.collision = std::move(built.value());
 
+    // --- capsule ground support (W4.3; decision D1 byte path) ---
+    // A copy of the parsed field (the plan is a value type: the session
+    // copies it and owns the copy). The Physics slot's scale model is forced
+    // to kGuestByte so the player capsule controller's bilinear sampling
+    // runs on the guest byte grid ("bilinear samples the byte grid", section
+    // 5.1): D1 makes terrain collision for physics consumers BYTE heights,
+    // and the capsule is a physics consumer. The field's other slots keep
+    // the caller's configuration untouched (the drawn path stays its own
+    // slot, M72). Labelled native wiring over the decoded models — see the
+    // TerrainWorldPlan::capsule_field comment for the surface difference vs
+    // the Jolt body and the 512x512 sampling contract.
+    plan.capsule_field = field;
+    plan.capsule_field->sources.set_model(TerrainSourceSlot::Physics,
+                                          TerrainHeightModel::kGuestByte);
+
     // --- heightfield summary ---
     // The collision build above validated a perfect-square grid; the side is
     // the exact integer square root (sqrt is exact for the decoded 512x512

@@ -517,9 +517,19 @@ catch_discover_tests(jc_world_command_realizer_tests)
 # case in test_world_terrain.cpp is an opt-in TEST_CASE that skips itself when
 # JC_GAME_ROOT is unset (it reads GlobalHeights.raw through the archive
 # reader, read-only).
+# test_player_movement.cpp covers the W4.3 player movement + collision wiring
+# over the session-owned capsule collision world: attach_terrain feeds the
+# capsule world the D1 byte field (the plan's capsule_field, Physics slot on
+# the guest byte model), walk/run/jump on the decoded 512x512 synthetic grid,
+# the static-box API seam (step-up / snap-down / block event flags), insertion-
+# order collision resolution (deterministic and order-visible), the teleport
+# application seam (apply_teleport spawn semantics + the phase-8 injection
+# path until the W5 producer lands) and the movement/teleport hash
+# determinism gate.
 add_executable(jc_game_tests
     test_game_session.cpp
     test_world_terrain.cpp
+    test_player_movement.cpp
 )
 jc_enable_warnings(jc_game_tests)
 target_link_libraries(jc_game_tests PRIVATE
@@ -529,15 +539,17 @@ target_link_libraries(jc_game_tests PRIVATE
 
 catch_discover_tests(jc_game_tests)
 
-# Game bridge pure-seam tests (docs/playability-plan.md W0.2/W0.4/W0.5): the
-# input quantization contract, the W0.6 menu-action name mapping and the W0.5
-# replay packer/unpacker + replay-equality gate (two sessions from the same
-# packed frames -> identical tick/snapshot/hash), over src/extension/
-# game_bridge.cpp's pure namespace (compiled directly, the spawn/mission
-# bridge test pattern). Synthetic frames and in-memory sessions only — no
-# Godot runtime calls, no corpus, no wall clock. The Godot-facing
-# JCGameBridge (Variant mapping) is covered by the extension smoke test and
-# godot/tests/test_game_bridge.gd.
+# Game bridge pure-seam tests (docs/playability-plan.md W0.2/W0.4/W0.5 +
+# W4.2): the input quantization contract, the W0.6 menu-action name mapping,
+# the W0.5 replay packer/unpacker + replay-equality gate (two sessions from
+# the same packed frames -> identical tick/snapshot/hash) and the W4.2 camera
+# seam (jc_camera_desired_position: pitch = 0 identity with the decoded
+# helper, fixed-radius pitch orbit, pitch clamp, first-person eye variant,
+# total/deterministic contract), over src/extension/game_bridge.cpp's pure
+# namespace (compiled directly, the spawn/mission bridge test pattern).
+# Synthetic frames and in-memory sessions only — no Godot runtime calls, no
+# corpus, no wall clock. The Godot-facing JCGameBridge (Variant mapping) is
+# covered by the extension smoke test and godot/tests/test_game_bridge.gd.
 add_executable(jc_game_bridge_tests
     test_game_bridge.cpp
     ${CMAKE_SOURCE_DIR}/src/extension/game_bridge.cpp

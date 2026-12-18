@@ -1,25 +1,32 @@
-// Game bridge pure-seam tests (docs/playability-plan.md W0.2/W0.4/W0.5): the
-// input quantization contract (jc_quantize_input_axis / jc_quantize_input_
-// frame), the W0.6 menu-action name mapping (jc_game_menu_event_from_name)
-// and the W0.5 replay packer/unpacker (jc_pack_input_frames /
-// jc_unpack_input_frames) plus the replay-equality gate: two sessions stepped
-// from the SAME packed frames produce identical tick, snapshot and state
-// hash. Synthetic JCInputFrames and in-memory sessions only — no engine, no
-// Godot runtime, no corpus, no wall clock, no randomness, no original assets.
+// Game bridge pure-seam tests (docs/playability-plan.md W0.2/W0.4/W0.5 +
+// W4.2): the input quantization contract (jc_quantize_input_axis /
+// jc_quantize_input_frame), the W0.6 menu-action name mapping
+// (jc_game_menu_event_from_name), the W0.5 replay packer/unpacker
+// (jc_pack_input_frames / jc_unpack_input_frames) plus the replay-equality
+// gate: two sessions stepped from the SAME packed frames produce identical
+// tick, snapshot and state hash, and the W4.2 camera seam
+// (jc_camera_desired_position: the pitch = 0 identity with the decoded
+// helper, the fixed-radius pitch orbit, the pitch clamp, the first-person
+// eye variant and the total/deterministic contract). Synthetic JCInputFrames
+// and in-memory sessions only — no engine, no Godot runtime, no corpus, no
+// wall clock, no randomness, no original assets.
 // The Godot-facing JCGameBridge (Variant mapping over JCGameSession) is
 // covered by the extension smoke test and godot/tests/test_game_bridge.gd;
 // these tests only call the pure seam and never touch the engine interface
 // (that would crash without a running Godot).
 #include "extension/game_bridge.hpp"
 
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <array>
 #include <cmath>
 #include <limits>
 #include <optional>
 #include <vector>
 
 using namespace just_godot;
+using Catch::Approx;
 
 namespace {
 
@@ -354,4 +361,115 @@ TEST_CASE("game bridge: replay with the new action bits stays session-equal") {
     REQUIRE(last_first.tick == 32);
     REQUIRE(last_first == last_second);
     REQUIRE(last_first.state_hash != 0);
+}
+
+// --- W4.2 camera seam (jc_camera_desired_position) -------------------------------
+
+TEST_CASE("camera seam: third-person pitch 0 reproduces the decoded helper exactly") {
+    // The pitch = 0 identity is exact (the seam short-circuits to
+    // jc_third_person_camera_position — no atan2/sin round-trip).
+    const std::array<float, 3> reference{1.5f, 2.5f, -3.5f};
+    const float yaws[] = {0.0f, 1.0471975512f, 1.5707963268f, 3.1415926536f, -2.0f, 2.5f};
+    for (float yaw : yaws) {
+        for (float side : {1.0f, -1.0f}) {
+            const auto seam =
+                jc_camera_desired_position(reference, yaw, 0.0f, JCCameraMode::third_person, side);
+            const auto helper = jc_third_person_camera_position(reference, yaw, side);
+            REQUIRE(seam == helper);
+        }
+    }
+}
+
+TEST_CASE("camera seam: pitch orbits the camera around the reference on the fixed radius") {
+    const std::array<float, 3> reference{0.0f, 1.0f, 0.0f};
+    const float yaw = 0.7f;
+    const auto base = jc_camera_desired_position(reference, yaw, 0.0f);
+    const float orbit = std::sqrt(kJCCameraThirdPersonBack * kJCCameraThirdPersonBack +
+                                  kJCCameraThirdPersonSide * kJCCameraThirdPersonSide +
+                                  kJCCameraThirdPersonUp * kJCCameraThirdPersonUp);
+    const float base_horizontal = std::sqrt((base[0] - reference[0]) * (base[0] - reference[0]) +
+                                            (base[2] - reference[2]) * (base[2] - reference[2]));
+
+    // Positive pitch orbits the camera UP: the orbit radius is preserved,
+    // the height grows and the horizontal distance shrinks.
+    const auto up = jc_camera_desired_position(reference, yaw, 0.5f);
+    const float up_radius = std::sqrt((up[0] - reference[0]) * (up[0] - reference[0]) +
+                                      (up[1] - reference[1]) * (up[1] - reference[1]) +
+                                      (up[2] - reference[2]) * (up[2] - reference[2]));
+    REQUIRE(up_radius == Approx(orbit).epsilon(0.0001f));
+    REQUIRE(up[1] > base[1]);
+    const float up_horizontal = std::sqrt((up[0] - reference[0]) * (up[0] - reference[0]) +
+                                          (up[2] - reference[2]) * (up[2] - reference[2]));
+    REQUIRE(up_horizontal < base_horizontal);
+
+    // Negative pitch orbits the camera DOWN (toward the reference height).
+    const auto down = jc_camera_desired_position(reference, yaw, -0.5f);
+    const float down_radius = std::sqrt((down[0] - reference[0]) * (down[0] - reference[0]) +
+                                        (down[1] - reference[1]) * (down[1] - reference[1]) +
+                                        (down[2] - reference[2]) * (down[2] - reference[2]));
+    REQUIRE(down_radius == Approx(orbit).epsilon(0.0001f));
+    REQUIRE(down[1] < base[1]);
+
+    // The shoulder/back ratio is preserved: the horizontal offset direction
+    // is unchanged by pitch (the orbit keeps the shoulder alignment).
+    REQUIRE(up[0] - reference[0] ==
+            Approx((base[0] - reference[0]) * (up_horizontal / base_horizontal)).epsilon(0.001f));
+}
+
+TEST_CASE("camera seam: pitch clamps at the documented limit") {
+    const std::array<float, 3> reference{0.0f, 0.0f, 0.0f};
+    // kJCCameraMaxPitch is the seam's own clamp (labelled native policy).
+    REQUIRE(kJCCameraMaxPitch == Approx(1.35f));
+    REQUIRE(jc_camera_desired_position(reference, 0.3f, 10.0f) ==
+            jc_camera_desired_position(reference, 0.3f, kJCCameraMaxPitch));
+    REQUIRE(jc_camera_desired_position(reference, 0.3f, -10.0f) ==
+            jc_camera_desired_position(reference, 0.3f, -kJCCameraMaxPitch));
+}
+
+TEST_CASE("camera seam: the first-person variant sits at the eye constants") {
+    const std::array<float, 3> reference{0.0f, 0.0f, 0.0f};
+    // Yaw 0, pitch 0: the eye is kJCCameraFirstPersonUp above and
+    // kJCCameraFirstPersonBack behind the reference (-z).
+    const auto level =
+        jc_camera_desired_position(reference, 0.0f, 0.0f, JCCameraMode::first_person);
+    REQUIRE(level[0] == Approx(0.0f));
+    REQUIRE(level[1] == Approx(kJCCameraFirstPersonUp));
+    REQUIRE(level[2] == Approx(-kJCCameraFirstPersonBack));
+
+    // Yaw pi/2: the eye pulls back along +x's behind (-x). The z lane is
+    // cos(pi/2) * back — 2e-8 in float, not exact zero (margin compare).
+    const auto turned =
+        jc_camera_desired_position(reference, 1.5707963268f, 0.0f, JCCameraMode::first_person);
+    REQUIRE(turned[0] == Approx(-kJCCameraFirstPersonBack).epsilon(0.0001f));
+    REQUIRE(turned[1] == Approx(kJCCameraFirstPersonUp));
+    REQUIRE(turned[2] == Approx(0.0f).margin(0.0001f));
+
+    // Pitched look: the eye pulls back along the pitched look direction
+    // (yaw 0: look = (0, sin pitch, cos pitch)).
+    const float pitch = 0.6f;
+    const auto pitched =
+        jc_camera_desired_position(reference, 0.0f, pitch, JCCameraMode::first_person);
+    REQUIRE(pitched[0] == Approx(0.0f));
+    REQUIRE(pitched[1] ==
+            Approx(kJCCameraFirstPersonUp - kJCCameraFirstPersonBack * std::sin(pitch)));
+    REQUIRE(pitched[2] == Approx(-kJCCameraFirstPersonBack * std::cos(pitch)));
+}
+
+TEST_CASE("camera seam: non-finite inputs propagate and identical inputs are deterministic") {
+    const std::array<float, 3> reference{0.0f, 1.0f, 0.0f};
+    // Total contract (same as the decoded helper): non-finite inputs
+    // propagate non-finite outputs — the rig guards its own inputs.
+    const auto nan_yaw =
+        jc_camera_desired_position(reference, std::numeric_limits<float>::quiet_NaN(), 0.0f);
+    REQUIRE(std::isnan(nan_yaw[0]));
+    const auto nan_pitch = jc_camera_desired_position(
+        reference, 0.0f, std::numeric_limits<float>::quiet_NaN(), JCCameraMode::first_person);
+    REQUIRE(std::isnan(nan_pitch[1]));
+
+    // Determinism: pure arithmetic — identical inputs, bit-identical outputs.
+    for (JCCameraMode mode : {JCCameraMode::third_person, JCCameraMode::first_person}) {
+        const auto first = jc_camera_desired_position(reference, 1.1f, -0.4f, mode);
+        const auto second = jc_camera_desired_position(reference, 1.1f, -0.4f, mode);
+        REQUIRE(first == second);
+    }
 }

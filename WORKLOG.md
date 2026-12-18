@@ -2090,3 +2090,32 @@ Legend for provenance of decisions:
   shaders 17/17.
 - NEXT: W4.2 camera rig, W4.3 player movement wiring (attach_physics_world
   BEFORE attach_terrain), then W1.4 scene assembly + W1.6 spawn orchestration.
+
+### P0 Step 7 — W4.2 camera rig + W4.3 player movement/teleport
+- W4.3: attach_terrain now feeds the player capsule world via
+  TerrainWorldPlan::capsule_field (parsed TerrainHeightfield, Physics slot
+  forced kGuestByte = D1 byte path for the capsule consumer; derived data,
+  excluded from canonical_hash — documented). Session gains add_static_box
+  (API seam), apply_teleport (feet-position spawn semantics, velocity
+  zeroed, grounded), register_teleport_point (finiteness validated at
+  registration), inject_world_command (external-producer drain; teleport VM
+  producer owner = W5), phase-8 apply_recorded_teleports with cursor.
+- W4.2: pure jc_camera_desired_position bridge seam over the single-sourced
+  kJCCamera* constants (JCCameraMode, kJCCameraMaxPitch clamp 1.35 rad
+  native); camera_rig.gd presentation-only rig (per rendered frame: rig
+  position from snapshot, third-person offset, look accumulation, segment
+  raycast pull-in, FOV variants aim/freefall/seat priority, menu idle
+  offset); game_root.gd drives it; aim FOV wired from jc_aim.
+- Tests: +14 C++ (byte-field feed + rest 7.0000005 m, walk/run, jump arc,
+  box step-up/snap-down/block, insertion-order resolution, teleport spawn
+  semantics + rejection, phase-8 injected-teleport end-to-end, hash
+  determinism, camera helper yaw-circle, bridge camera identity/orbit/
+  clamp/first-person/non-finite), +7 GDScript (finite camera, offsets, FOV
+  variants, menu idle, pitch clamp, rig-never-mutates-sim over real
+  session, constants single-source).
+- Verification: ctest 836/836 (822 + 14); hygiene 0/0 (263 files);
+  clang-format clean; Godot headless import + run_tests 60/60 + smoke +
+  shaders 17/17.
+- NEXT: W1.4 mission world scene assembly + W1.6 spawn orchestration
+  (static boxes from assembly; spawn points -> apply_teleport), then W1.5
+  streaming, W2.1 materials.

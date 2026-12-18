@@ -9,6 +9,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace just_godot {
@@ -18,9 +19,11 @@ namespace just_godot {
 // layer that turns the decoded GlobalHeights heightfield into the one
 // deterministic terrain plan the session, the physics world and the Godot
 // scene all consume: the byte-quantized collision heightfield (decision D1,
-// src/physics/terrain_collision.hpp), the drawn-patch request (the u16 drawn
-// path, materialized by JCTerrainBridge on the Godot side), the
-// GlobalTerrainData chunk enumeration for a terrain rect and the water level.
+// src/physics/terrain_collision.hpp), the parsed heightfield copy the player
+// capsule controller samples for ground support (W4.3, D1 byte path), the
+// drawn-patch request (the u16 drawn path, materialized by JCTerrainBridge
+// on the Godot side), the GlobalTerrainData chunk enumeration for a terrain
+// rect and the water level.
 //
 // Layering: pure C++ — no Godot, no Jolt, no wall clock, no hidden state.
 // The collision pipeline is the labelled step-4 layer (terrain_collision.hpp:
@@ -133,6 +136,32 @@ struct TerrainWorldPlan {
     JCTerrainCollisionHeightfield collision;
     // FNV-1a over collision.bytes (the byte collision grid, row-major).
     std::uint64_t collision_byte_hash = 0;
+
+    // --- capsule ground support (W4.3; decision D1 byte path) ---
+    // A copy of the parsed heightfield the player capsule controller
+    // (JCCapsuleCollisionWorld::set_terrain, W4.3 session wiring) samples
+    // for player ground contact. The Physics slot's scale model is forced to
+    // kGuestByte at build time: D1 makes terrain collision for physics
+    // consumers BYTE heights (docs/handoff.md decision D1: "byte collision
+    // heightfield + u16 drawn overlay"; player ground contact is part of
+    // what D1 unblocks), and jc_terrain_sample_bilinear's kGuestByte path
+    // is the decoded guest byte rule ("bilinear samples the byte grid",
+    // docs/decoding-reference.md section 5.1). The Jolt body keeps the
+    // 2x-resampled byte pipeline above; the two byte surfaces can differ by
+    // up to one byte step per node (64 m-node bilinear sampling vs the 32 m
+    // resample + floor quantization) — both are byte-quantized and the
+    // documented D1 error bound covers the difference (labelled native
+    // wiring over the decoded models). NOT part of canonical_hash: the
+    // field is derived from the same decoded samples heights_hash covers
+    // and the slot selection is configuration, not content. Lifetime: the
+    // session copies the plan and owns this field for as long as it lives;
+    // a collision world borrowing it (set_terrain) must not outlive that
+    // session. Sampling contract: jc_terrain_sample_bilinear samples only
+    // the decoded 512x512 grid (262144 samples); plans built on smaller
+    // synthetic grids carry the field but capsule ground sampling fails
+    // there (the capsule has no terrain support; static boxes still
+    // support it).
+    std::optional<TerrainHeightfield> capsule_field;
 
     // --- drawn patch request (the u16 drawn path) ---
     // The patch JCTerrainBridge::build_patch_from_heightfield_bytes

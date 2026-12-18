@@ -3,6 +3,7 @@ extends Node
 const JCAssetManifest = preload("res://scripts/asset_manifest.gd")
 const JCDebugLog = preload("res://scripts/debug_log.gd")
 const JCInputBridge = preload("res://scripts/input_bridge.gd")
+const JCCameraRig = preload("res://scripts/camera_rig.gd")
 
 ## Composition root for the justGODOT runtime (implementation plan 3.3;
 ## playability plan W0.2/W0.3/W0.5).
@@ -67,6 +68,12 @@ var game_bridge: RefCounted = null
 ## tick. Created in initialize(); null only when the root is shut down.
 var input_bridge: Node = null
 
+## The camera rig (W4.2): a JCCameraRig child node driving PlayerRig +
+## Camera3D from the phase-12 snapshot once per RENDERED frame. Created in
+## initialize(); null only when the root is shut down. Presentation only —
+## it never mutates simulation state.
+var camera_rig: Node = null
+
 ## Scene-node references resolved from main.tscn (playability plan W0.3).
 ## Null when the root is constructed without the scene (tests) — every
 ## consumer null-checks.
@@ -107,6 +114,20 @@ func _physics_process(delta: float) -> void:
 	step_once(delta)
 
 
+## Presentation frame (W4.2): drives the camera rig once per RENDERED frame
+## (not per simulation tick) from the last snapshot. The rig is presentation
+## only — it never mutates simulation state, and the render delta it receives
+## never enters JCInputFrame or the canonical hash. The aim FOV variant
+## mirrors the jc_aim input action (frontend wiring; headless reads it as
+## not held).
+func _process(delta: float) -> void:
+	if camera_rig == null:
+		return
+	camera_rig.aiming = Input.is_action_pressed("jc_aim")
+	var flow: String = game_bridge.flow_state() if game_bridge != null else ""
+	camera_rig.update_frame(last_snapshot, flow, delta)
+
+
 ## Builds the M0 services plus the game bridge and the scene-node references.
 ## Safe to call again; it resets the tick to zero.
 func initialize(root_path: String = "") -> void:
@@ -130,6 +151,7 @@ func initialize(root_path: String = "") -> void:
 	_create_game_bridge(resolved_root)
 	_create_input_bridge()
 	_resolve_scene_nodes()
+	_create_camera_rig()
 	_load_terrain()
 
 	tick = 0
@@ -259,6 +281,9 @@ func shutdown() -> void:
 	if input_bridge != null:
 		input_bridge.free()
 	input_bridge = null
+	if camera_rig != null:
+		camera_rig.free()
+	camera_rig = null
 	if terrain_mesh_instance != null:
 		terrain_mesh_instance.free()
 	terrain_mesh_instance = null
@@ -308,6 +333,20 @@ func _create_input_bridge() -> void:
 		input_bridge.free()
 	input_bridge = JCInputBridge.new()
 	add_child(input_bridge)
+
+
+## Creates the camera rig child node (W4.2). Safe to call again (the previous
+## rig is freed first). The rig binds the scene-node references (null when
+## the root was constructed without the scene — every rig path stays
+## guarded) and the optional game bridge (null without the extension: the
+## rig falls back to its mirrored constants). It needs no extension and no
+## installation.
+func _create_camera_rig() -> void:
+	if camera_rig != null:
+		camera_rig.free()
+	camera_rig = JCCameraRig.new()
+	add_child(camera_rig)
+	camera_rig.bind(player_rig, camera, world_3d, game_bridge)
 
 
 ## Loads the W1.3 whole-island terrain through the bridge and attaches the

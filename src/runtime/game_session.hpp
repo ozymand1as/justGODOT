@@ -119,9 +119,15 @@ namespace just_godot {
 //       effects recorded by the consumer are bridged into
 //       JCCheckpointService::submit (session-assigned id, immediate kind —
 //       labelled native: the VM does not distinguish immediate/delayed yet).
-//       Teleport application is a NO-OP seam (owner: W0.2/W5 — the command
-//       realizer records the destination; the session does not move the
-//       player yet). Deaths/health/tokens: NO-OP seam (owner: W6).
+//       Teleport application is WIRED (W4.3): the teleport requests the
+//       command realizer recorded since the last call are applied to the
+//       player with spawn semantics (apply_teleport: feet at the recorded
+//       position, velocity zeroed, grounded); unresolved requests (no
+//       registered point) stay recorded, never dropped. The teleport
+//       POSITION producer is still deferred (owner: W5 mission tokens —
+//       mission_tokens.hpp: the VM emits no teleport yet; the injection
+//       seam inject_world_command exercises the application until it
+//       lands). Deaths/health/tokens: NO-OP seam (owner: W6).
 //   9.  Animation cursors ......... NO-OP seam (owner: W3).
 //  10. Checkpoint service ......... WIRED: JCCheckpointService::service_due
 //       at the post-step tick against the session capture record set
@@ -351,16 +357,28 @@ public:
     // (scene_origin default {0,0,0} = absolute terrain-data coordinates), so
     // heightfield node (i, j) lands at offset + (i * node_spacing, height,
     // j * node_spacing).
+    // W4.3 (player capsule ground support): once the plan is stored, the
+    // session-owned capsule collision world gets the plan's capsule field
+    // (decision D1 byte path — the field's Physics slot is the guest byte
+    // model the plan builder forces): collision_world().set_terrain(field,
+    // TerrainSourceSlot::Physics). The borrowed pointer targets the
+    // session's own plan copy (the session owns the parsed field for as
+    // long as it lives); the collision world only reads it during step().
+    // Plans built on grids smaller than the decoded 512x512 carry an
+    // unsampleable field (jc_terrain_sample_bilinear's contract): the
+    // capsule simply has no terrain ground there (boxes still support).
+    //
     // One-shot: a second attach is rejected (the heightfield body cannot be
     // removed at this stage; Jolt exposes no body removal). Without an
-    // attached physics world the plan is stored and NO collision body is
-    // created (labelled: W4.3 attaches the world BEFORE this call when the
-    // collision surface is needed; a later attach_physics_world does not
-    // add a pending terrain).
+    // attached physics world the plan is stored, the capsule field is fed
+    // and NO collision body is created (labelled: attach the world BEFORE
+    // this call when the Jolt collision surface is needed; a later
+    // attach_physics_world does not add a pending terrain).
     // Errors (invalid_argument): terrain already attached. Forwarded:
     // add_terrain_heightfield failures (nothing is stored on failure — the
-    // call is atomic). Outputs: the terrain body handle, or
-    // kJCTerrainNoBody when no physics world was attached.
+    // call is atomic; the capsule field is not fed either). Outputs: the
+    // terrain body handle, or kJCTerrainNoBody when no physics world was
+    // attached.
     [[nodiscard]] JCResult<std::uint32_t> attach_terrain(const TerrainWorldPlan &plan);
 
     // True once attach_terrain() has stored a plan (the plan survives a
@@ -379,6 +397,58 @@ public:
     [[nodiscard]] const TerrainWorldPlan *terrain_plan() const noexcept {
         return terrain_.has_value() ? &*terrain_ : nullptr;
     }
+
+    // --- player collision + teleport (W4.3) ---------------------------------------
+
+    // Feeds one static box proxy into the session-owned capsule collision
+    // world (the player's collision surface). API-only seam (W4.3): nothing
+    // else is wired yet — W1.4 scene assembly feeds prop boxes here later.
+    // Forwards JCCapsuleCollisionWorld::add_static_box: mutate BEFORE
+    // stepping (the player controller borrows the world). Errors
+    // (invalid_argument): forwarded (non-finite floats, non-positive half
+    // extents, zero-length rotation quaternion, or a full box pool).
+    // Outputs: the box handle; collision resolution visits boxes in
+    // insertion order (deterministic — the handle IS the list index).
+    [[nodiscard]] JCResult<std::uint32_t> add_static_box(const JCStaticBoxDesc &desc);
+
+    // Applies one teleport with spawn semantics (W4.3; labelled native
+    // wiring over decoded records): `point` is the FEET position (the same
+    // convention as create()'s spawn — the capsule centre lands at
+    // point.y + the capsule feet offset), the velocity is zeroed and the
+    // player is grounded (event flags false: the applied state describes a
+    // fresh spawn, not a step outcome). The teleport position payload is
+    // undefined until the W5 mission-token producer lands
+    // (mission_tokens.hpp), so the application seam takes the decoded
+    // record's position verbatim and never fabricates one. Phase 8 of
+    // step() applies every recorded teleport request with a resolved
+    // position through this method (see apply_recorded_teleports).
+    // Errors (invalid_argument): a non-finite point component (nothing
+    // changes). Outputs: the applied player state.
+    [[nodiscard]] JCResult<JCPlayerState> apply_teleport(const JCWorldCommandTeleportPoint &point);
+
+    // Registers one injected teleport position on the command realizer (the
+    // subject -> world-position table the phase-8 teleport application
+    // resolves recorded requests through — the configuration seam the W5
+    // producer's teleport subjects will match). Requires an attached audio
+    // director and a started mission (the realizer is built in
+    // start_mission). Errors (invalid_argument): no command realizer, a
+    // non-finite coordinate (rejected HERE so the phase-8 application can
+    // never fail on a registered point), or the realizer's own validation
+    // (empty or duplicate subject). Outputs: the stored index.
+    [[nodiscard]] JCResult<std::size_t>
+    register_teleport_point(const JCWorldCommandTeleportPoint &point);
+
+    // Feeds one externally produced WorldCommand through the consumer (the
+    // same drain the phase-2 VM path uses; the command is classified and
+    // every wired sink fires). Injection seam (W4.3, labelled native
+    // wiring): the teleport kind has no MissionRuntime producer yet
+    // (mission_tokens.hpp — owner: W5 mission tokens), so this is how the
+    // phase-8 teleport application is exercised end to end until the
+    // producer lands; the command's tick/sequence fields come from the
+    // producer verbatim (the seam never invents them). Errors
+    // (invalid_argument): no consumer (before start_mission). Outputs: 1
+    // (the command drained exactly once).
+    [[nodiscard]] JCResult<std::size_t> inject_world_command(const WorldCommand &command);
 
     // --- flow (W0.6) ----------------------------------------------------------
 
@@ -526,6 +596,15 @@ private:
     // submit failure (a fresh id cannot collide within one run).
     bool bridge_checkpoint_effects(std::uint64_t post_tick);
 
+    // Applies the teleport requests the command realizer recorded since the
+    // last call (phase 8, W4.3): every entry with a resolved position goes
+    // through apply_teleport in recorded order (last wins); unresolved
+    // entries (no registered point for the subject) stay recorded, never
+    // dropped. Cannot fail: register_teleport_point validated every
+    // coordinate's finiteness, and apply_teleport's only rejection is a
+    // non-finite component. No-op without a command realizer.
+    void apply_recorded_teleports();
+
     // The canonical session hash (fixed field order; see the class comment).
     [[nodiscard]] std::uint64_t compute_state_hash() const noexcept;
 
@@ -584,6 +663,12 @@ private:
     std::size_t last_checkpoint_effects_ = 0;
     std::size_t last_spawn_entries_ = 0;
     std::size_t last_audio_entries_ = 0;
+
+    // Phase-8 teleport application cursor (W4.3): the command realizer's
+    // teleport report entries already applied (or recorded unresolved —
+    // both advance the cursor; an unresolved request is never re-applied
+    // later). Session state like the counters above; replay-safe.
+    std::size_t last_teleport_entries_ = 0;
 
     JCDiagnostics diagnostics_;    // owned
     std::uint64_t state_hash_ = 0; // the most recent step's hash (0 before)

@@ -8,7 +8,9 @@
 #include <godot_cpp/variant/array.hpp>
 #include <godot_cpp/variant/string.hpp>
 #include <godot_cpp/variant/variant.hpp>
+#include <godot_cpp/variant/vector3.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -125,6 +127,74 @@ JCResult<std::vector<JCInputFrame>> jc_unpack_input_frames(std::span<const std::
         frames.push_back(frame);
     }
     return JCResult<std::vector<JCInputFrame>>::ok(std::move(frames));
+}
+
+std::array<float, 3> jc_camera_desired_position(const std::array<float, 3> &player_reference,
+                                                float yaw_radians, float pitch_radians,
+                                                JCCameraMode mode, float side_sign) noexcept {
+    // W4.2 camera seam (labelled native approximation over the decoded
+    // player_controller.hpp constants — see the header contract). Pure
+    // arithmetic: no collision, no wall clock, deterministic; non-finite
+    // inputs propagate non-finite outputs (total contract, same as
+    // jc_third_person_camera_position).
+    const float pitch = std::clamp(pitch_radians, -kJCCameraMaxPitch, kJCCameraMaxPitch);
+
+    if (mode == JCCameraMode::first_person) {
+        // Eye variant: the eye sits kJCCameraFirstPersonUp above the
+        // reference and pulls back along the look direction by
+        // kJCCameraFirstPersonBack. Look direction: yaw = 0 faces +z,
+        // positive pitch looks up.
+        const float sin_yaw = std::sin(yaw_radians);
+        const float cos_yaw = std::cos(yaw_radians);
+        const float sin_pitch = std::sin(pitch);
+        const float cos_pitch = std::cos(pitch);
+        const std::array<float, 3> look{sin_yaw * cos_pitch, sin_pitch, cos_yaw * cos_pitch};
+        return {
+            player_reference[0] - look[0] * kJCCameraFirstPersonBack,
+            player_reference[1] + kJCCameraFirstPersonUp - look[1] * kJCCameraFirstPersonBack,
+            player_reference[2] - look[2] * kJCCameraFirstPersonBack,
+        };
+    }
+
+    // Third person: the base pose is the decoded helper verbatim; pitch then
+    // rotates the camera around the reference on the fixed orbit radius,
+    // preserving the back/side shoulder ratio.
+    const std::array<float, 3> base =
+        jc_third_person_camera_position(player_reference, yaw_radians, side_sign);
+    if (pitch == 0.0f) {
+        // Exact at the base pose (no atan2/sin round-trip rounding): the
+        // documented pitch = 0 identity holds bit for bit.
+        return base;
+    }
+    const float offset_x = base[0] - player_reference[0];
+    const float offset_y = base[1] - player_reference[1];
+    const float offset_z = base[2] - player_reference[2];
+
+    // The horizontal (back/side) radius and the orbit radius. Both are > 0
+    // for every decoded constant set (back = 3.8 m); the guards keep the
+    // composition total if the constants ever degenerate.
+    const float horizontal = std::sqrt(offset_x * offset_x + offset_z * offset_z);
+    const float orbit = std::sqrt(horizontal * horizontal + offset_y * offset_y);
+    if (horizontal <= 0.0f || orbit <= 0.0f) {
+        return base;
+    }
+
+    // Base elevation -> pitched elevation; the horizontal offset scales by
+    // cos(e)/cos(e0) and the vertical is orbit * sin(e) (at pitch = 0 the
+    // scale is exactly 1 and orbit * sin(e0) = offset_y: the base pose is
+    // exact). Past zenith (elevation > pi/2) the horizontal scale turns
+    // negative — the camera orbits over the top to the other side (the
+    // clamped pitch reaches ≈ 12 degrees past zenith at the decoded
+    // constants; the orbit stays continuous and deterministic).
+    const float base_elevation = std::atan2(offset_y, horizontal);
+    const float elevation = base_elevation + pitch;
+    const float horizontal_scale = std::cos(elevation) / std::cos(base_elevation);
+    const float vertical = orbit * std::sin(elevation);
+    return {
+        player_reference[0] + offset_x * horizontal_scale,
+        player_reference[1] + vertical,
+        player_reference[2] + offset_z * horizontal_scale,
+    };
 }
 
 } // namespace just_godot
@@ -1007,6 +1077,35 @@ Dictionary JCGameBridge::unpack_input_frame(const PackedByteArray &bytes) {
     return result;
 }
 
+Vector3 JCGameBridge::camera_desired_position(Vector3 player_reference, float yaw_radians,
+                                              float pitch_radians, bool first_person) {
+    // W4.2 camera seam exposure (pure; constants single-sourced in
+    // player_controller.hpp via jc_camera_desired_position). Presentation
+    // only: nothing here enters the simulation.
+    const std::array<float, 3> position = just_godot::jc_camera_desired_position(
+        {player_reference.x, player_reference.y, player_reference.z}, yaw_radians, pitch_radians,
+        first_person ? just_godot::JCCameraMode::first_person
+                     : just_godot::JCCameraMode::third_person);
+    return Vector3(position[0], position[1], position[2]);
+}
+
+Dictionary JCGameBridge::camera_constants() {
+    // The decoded/native camera constants in one fixed-order Dictionary (the
+    // single-source exposure for the rig's segment composition).
+    Dictionary constants;
+    constants["up"] = just_godot::kJCCameraThirdPersonUp;
+    constants["back"] = just_godot::kJCCameraThirdPersonBack;
+    constants["side"] = just_godot::kJCCameraThirdPersonSide;
+    constants["first_person_up"] = just_godot::kJCCameraFirstPersonUp;
+    constants["first_person_back"] = just_godot::kJCCameraFirstPersonBack;
+    constants["segment_margin"] = just_godot::kJCCameraSegmentMargin;
+    constants["min_distance"] = just_godot::kJCCameraSegmentMinDistance;
+    constants["eye_pull"] = just_godot::kJCCameraEyePull;
+    constants["bounded_push"] = just_godot::kJCCameraBoundedPush;
+    constants["max_pitch"] = just_godot::kJCCameraMaxPitch;
+    return constants;
+}
+
 void JCGameBridge::_bind_methods() {
     ClassDB::bind_method(D_METHOD("boot", "install_root"), &JCGameBridge::boot);
     ClassDB::bind_method(D_METHOD("register_mission", "mission_id", "payload"),
@@ -1043,6 +1142,12 @@ void JCGameBridge::_bind_methods() {
         &JCGameBridge::pack_input_frame);
     ClassDB::bind_static_method("JCGameBridge", D_METHOD("unpack_input_frame", "bytes"),
                                 &JCGameBridge::unpack_input_frame);
+    ClassDB::bind_static_method("JCGameBridge",
+                                D_METHOD("camera_desired_position", "player_reference",
+                                         "yaw_radians", "pitch_radians", "first_person"),
+                                &JCGameBridge::camera_desired_position);
+    ClassDB::bind_static_method("JCGameBridge", D_METHOD("camera_constants"),
+                                &JCGameBridge::camera_constants);
 }
 
 } // namespace godot

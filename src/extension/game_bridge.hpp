@@ -9,6 +9,7 @@
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -163,6 +164,63 @@ inline constexpr std::size_t kJCReplayFrameSize = 8;
 // verbatim (unknown bits are ignored by consumers, player_controller.hpp).
 [[nodiscard]] JCResult<std::vector<JCInputFrame>>
 jc_unpack_input_frames(std::span<const std::uint8_t> bytes);
+
+// --- W4.2 camera seam (pure) ---------------------------------------------------
+//
+// The camera pose the Godot rig (godot/scripts/camera_rig.gd) drives per
+// RENDERED frame. Provenance: the CONSTANTS are decoded/native-documented
+// values from the original camera (player_controller.hpp, reference section
+// 7.14, single-sourced there — this seam never redefines them); the
+// composition below is a native approximation (labelled native), matching
+// the player_controller.hpp camera-helper contract. The segment raycast,
+// the vegetation filter (W2.6 camera-only AABBs) and the collision response
+// live on the Godot rig side (presentation only — nothing here ever enters
+// JCInputFrame or the canonical hash).
+
+// The camera pose modes the W4.2 rig selects between. third_person is the
+// decoded default (the jc_third_person_camera_position offset composition);
+// first_person is the eye-position variant (the kJCCameraFirstPerson*
+// constants). Seat/freefall are FOV variants of the SAME pose (the rig's
+// concern, camera_rig.gd), not separate modes.
+enum class JCCameraMode : std::uint8_t {
+    third_person,
+    first_person,
+};
+
+// The pitch clamp in radians (positive pitch orbits the camera UP / looks
+// up): keeps the composition away from the exact zenith/nadir degeneracies.
+// Labelled native policy (the original camera's pitch limits were not
+// decoded; the clamp is this seam's own choice). ≈ ±77.3 degrees.
+inline constexpr float kJCCameraMaxPitch = 1.35f;
+
+// The desired camera position for a player reference point, yaw and pitch
+// (W4.2). Pure arithmetic on the player_controller.hpp decoded constants —
+// no collision, no wall clock, deterministic; non-finite inputs propagate
+// non-finite outputs (the same total contract as
+// jc_third_person_camera_position — the rig guards its own inputs).
+//
+// third_person composition (labelled native approximation):
+//  1. the base pose is jc_third_person_camera_position(player_reference,
+//     yaw, side_sign) verbatim (the decoded offset: 1.8 up, 3.8 back, 0.9
+//     side; yaw = 0 faces world +z);
+//  2. pitch then rotates the camera around the reference point on the fixed
+//     orbit radius D = |base offset|, preserving the back/side shoulder
+//     ratio: the base elevation e0 = atan2(up, horizontal radius) shifts by
+//     the clamped pitch (positive orbits up), the horizontal offset scales
+//     by cos(e)/cos(e0) and the vertical by sin(e).
+//  At pitch = 0 the result is EXACTLY the base helper output.
+// first_person composition (labelled native approximation): the eye sits at
+// the reference + kJCCameraFirstPersonUp and pulls back along the look
+// direction (sin yaw * cos pitch, sin pitch, cos yaw * cos pitch) by
+// kJCCameraFirstPersonBack; at pitch = 0, yaw = 0 the eye is
+// reference + (0, 0.62, -0.48).
+// Yaw convention throughout: yaw = 0 faces world +z; forward =
+// (sin yaw, 0, cos yaw); right = (cos yaw, 0, -sin yaw). `side_sign`
+// selects the shoulder side (+1 right, -1 left), third_person only.
+[[nodiscard]] std::array<float, 3>
+jc_camera_desired_position(const std::array<float, 3> &player_reference, float yaw_radians,
+                           float pitch_radians, JCCameraMode mode = JCCameraMode::third_person,
+                           float side_sign = 1.0f) noexcept;
 
 } // namespace just_godot
 
@@ -415,6 +473,28 @@ public:
     // (axes decoded to [-1, 1] floats, action_bits int). Errors (malformed):
     // a length that is not exactly kJCReplayFrameSize. Pure.
     static Dictionary unpack_input_frame(const PackedByteArray &bytes);
+
+    // --- W4.2 camera seam exposure (pure; constants stay single-sourced) ------
+
+    // The desired camera position (jc_camera_desired_position through the
+    // bridge — the player_controller.hpp kJCCamera* constants are never
+    // redefined on the GDScript side). player_reference: the player point
+    // the camera poses around (the snapshot player position, the capsule
+    // centre); yaw/pitch in radians (pitch positive orbits the camera up,
+    // clamped to ±kJCCameraMaxPitch); first_person selects the eye variant
+    // (kJCCameraFirstPerson*). Presentation only: the result never enters
+    // the simulation. Non-finite inputs return a non-finite Vector3 (the
+    // pure seam's total contract; the rig guards its own inputs).
+    static Vector3 camera_desired_position(Vector3 player_reference, float yaw_radians,
+                                           float pitch_radians, bool first_person);
+
+    // The decoded/native camera constants in one Dictionary (fixed field
+    // order — the single-source exposure for the rig's segment composition
+    // and FOV-free fallbacks): up, back, side, first_person_up,
+    // first_person_back, segment_margin, min_distance, eye_pull,
+    // bounded_push, max_pitch. Labelled native composition (see the pure
+    // seam's contract).
+    static Dictionary camera_constants();
 
 private:
     // Builds the snapshot Dictionary from the session's live public state

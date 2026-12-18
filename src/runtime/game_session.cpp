@@ -356,35 +356,137 @@ JCResult<std::uint32_t> JCGameSession::attach_terrain(const TerrainWorldPlan &pl
         return JCResult<std::uint32_t>::err(error);
     }
 
-    // Without an attached physics world the plan is stored and NO collision
-    // body is created (labelled: W4.3 attaches the world before this call
-    // when the collision surface is needed). The plan is inert data then.
-    if (physics_ == nullptr) {
-        terrain_ = plan;
-        terrain_body_ = kJCTerrainNoBody;
-        terrain_body_valid_ = false;
-        return JCResult<std::uint32_t>::ok(kJCTerrainNoBody);
-    }
-
     // With a physics world: add the byte-quantized collision heightfield body
     // (decision D1) at the plan's section 1007 jolt offset on the terrain
     // stable slot. The samples are consumed once at creation (the caller's
     // buffer may be released), so the plan's collision samples feed straight
-    // into the desc. Atomic: nothing is stored unless the body is added.
-    JCPhysicsTerrainDesc desc;
-    desc.samples = std::span<const float>(plan.collision.samples);
-    desc.sample_count = plan.collision.sample_count;
-    desc.node_spacing = plan.collision.node_spacing;
-    desc.position = plan.collision.jolt_offset;
-    desc.stable_ordinal = jc_stable_class_base(JCPhysicsBodyClass::terrain);
-    auto body = physics_->add_terrain_heightfield(desc);
-    if (!body.has_value()) {
-        return JCResult<std::uint32_t>::err(body.error());
+    // into the desc. Atomic: nothing is stored (and the capsule field is not
+    // fed) unless the body is added. Without an attached physics world NO
+    // collision body is created (labelled: attach the world BEFORE this call
+    // when the Jolt collision surface is needed); the plan is still stored
+    // and the capsule field is still fed below.
+    std::uint32_t body_handle = kJCTerrainNoBody;
+    bool body_valid = false;
+    if (physics_ != nullptr) {
+        JCPhysicsTerrainDesc desc;
+        desc.samples = std::span<const float>(plan.collision.samples);
+        desc.sample_count = plan.collision.sample_count;
+        desc.node_spacing = plan.collision.node_spacing;
+        desc.position = plan.collision.jolt_offset;
+        desc.stable_ordinal = jc_stable_class_base(JCPhysicsBodyClass::terrain);
+        auto body = physics_->add_terrain_heightfield(desc);
+        if (!body.has_value()) {
+            return JCResult<std::uint32_t>::err(body.error());
+        }
+        body_handle = body.value();
+        body_valid = true;
     }
+
+    // Store the plan and feed the player capsule world (W4.3): the capsule
+    // ground support comes from the plan's capsule field (decision D1 byte
+    // path — the plan builder forces the field's Physics slot to the guest
+    // byte model). The borrowed pointer targets the session's own plan copy
+    // (terrain_ above): the session owns the parsed field for as long as it
+    // lives, and the collision world only reads it during step() — both are
+    // session members with no cross-dereference at destruction. Plans on
+    // grids smaller than the decoded 512x512 carry an unsampleable field
+    // (jc_terrain_sample_bilinear's contract): the capsule simply has no
+    // terrain ground there.
     terrain_ = plan;
-    terrain_body_ = body.value();
-    terrain_body_valid_ = true;
-    return body;
+    terrain_body_ = body_handle;
+    terrain_body_valid_ = body_valid;
+    if (terrain_->capsule_field.has_value()) {
+        collision_world_.set_terrain(&*terrain_->capsule_field, TerrainSourceSlot::Physics);
+    }
+    return JCResult<std::uint32_t>::ok(body_handle);
+}
+
+JCResult<std::uint32_t> JCGameSession::add_static_box(const JCStaticBoxDesc &desc) {
+    // API-only seam (W4.3): forwards into the session-owned capsule collision
+    // world (the player's collision surface). Nothing else is fed — the Jolt
+    // world and the scene graph are W1.4's concern. Errors forwarded from
+    // JCCapsuleCollisionWorld::add_static_box (nothing is stored on failure).
+    return collision_world_.add_static_box(desc);
+}
+
+JCResult<JCPlayerState> JCGameSession::apply_teleport(const JCWorldCommandTeleportPoint &point) {
+    // Spawn semantics (W4.3; labelled native wiring over decoded records):
+    // the point is the FEET position (create()'s spawn convention — the
+    // capsule centre lands at point.y + the feet offset), the velocity is
+    // zeroed and the player is grounded. The event flags stay false (a fresh
+    // spawn, not a step outcome). The position payload is undefined until the
+    // W5 mission-token producer lands (mission_tokens.hpp), so the seam
+    // applies the record verbatim and never fabricates one.
+    if (!std::isfinite(point.x) || !std::isfinite(point.y) || !std::isfinite(point.z)) {
+        return JCResult<JCPlayerState>::err(session_error(
+            JCErrorCode::invalid_argument, "teleport position component is non-finite"));
+    }
+    if (!player_.has_value()) {
+        return JCResult<JCPlayerState>::err(
+            session_error(JCErrorCode::invalid_argument, "no player controller"));
+    }
+    JCPlayerState state;
+    state.position = {point.x, point.y + player_->feet_offset(), point.z};
+    state.velocity = {0.0f, 0.0f, 0.0f};
+    state.grounded = true;
+    player_->set_state(state);
+    return JCResult<JCPlayerState>::ok(player_->state());
+}
+
+JCResult<std::size_t>
+JCGameSession::register_teleport_point(const JCWorldCommandTeleportPoint &point) {
+    // Forwards to the command realizer's teleport table (the phase-8
+    // application resolves recorded subjects through it). The coordinate
+    // finiteness is validated HERE (the realizer validates the subject only)
+    // so the phase-8 application can never fail on a registered point.
+    if (!command_realizer_.has_value()) {
+        return JCResult<std::size_t>::err(session_error(
+            JCErrorCode::invalid_argument,
+            "no world-command realizer: attach an audio director and start a mission first"));
+    }
+    if (!std::isfinite(point.x) || !std::isfinite(point.y) || !std::isfinite(point.z)) {
+        return JCResult<std::size_t>::err(session_error(JCErrorCode::invalid_argument,
+                                                        "teleport point coordinate is non-finite"));
+    }
+    return command_realizer_->register_teleport_point(point);
+}
+
+JCResult<std::size_t> JCGameSession::inject_world_command(const WorldCommand &command) {
+    // Injection seam (W4.3, labelled native wiring): the same drain the
+    // phase-2 VM path uses, for producers outside the mission VM. The
+    // teleport kind has no MissionRuntime producer yet (mission_tokens.hpp —
+    // owner: W5 mission tokens); until it lands this is how the phase-8
+    // teleport application is exercised end to end. The command's fields
+    // pass through verbatim (the seam never invents tick/sequence).
+    if (!consumer_.has_value()) {
+        return JCResult<std::size_t>::err(session_error(
+            JCErrorCode::invalid_argument, "no world-command consumer: start a mission first"));
+    }
+    const std::vector<WorldCommand> commands{command};
+    drain_commands(commands);
+    return JCResult<std::size_t>::ok(1);
+}
+
+void JCGameSession::apply_recorded_teleports() {
+    // Phase 8 (W4.3): apply the teleport requests the command realizer
+    // recorded since the last call. Resolved entries apply through
+    // apply_teleport in recorded order (last wins); unresolved entries (no
+    // registered point for the subject) stay recorded, never dropped. The
+    // application cannot fail: register_teleport_point validated every
+    // coordinate's finiteness, and apply_teleport's only rejection is a
+    // non-finite component. The player already stepped this tick (phase 3
+    // ran first); the teleport supersedes that step's motion — deterministic
+    // and documented (the next tick steps from the teleported state).
+    if (!command_realizer_.has_value()) {
+        return;
+    }
+    const std::vector<JCWorldCommandTeleportEntry> &entries = command_realizer_->report().teleport;
+    for (std::size_t i = last_teleport_entries_; i < entries.size(); ++i) {
+        if (entries[i].point.has_value()) {
+            (void)apply_teleport(*entries[i].point);
+        }
+    }
+    last_teleport_entries_ = entries.size();
 }
 
 void JCGameSession::drain_commands(const std::vector<WorldCommand> &commands) {
@@ -540,14 +642,16 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
     }
 
     // Phase 8: apply outcomes (bounded) — bridge the consumer's
-    // checkpoint-request effects into the checkpoint service. Teleport
-    // application and deaths/health/tokens: NO-OP seams (owners W0.2/W5 and
-    // W6; the command realizer records the teleport destination, the session
-    // does not move the player yet).
+    // checkpoint-request effects into the checkpoint service, then apply the
+    // teleport requests the command realizer recorded since the last call
+    // (W4.3: resolved positions move the player with spawn semantics; the
+    // position producer is still deferred — owner W5 mission tokens).
+    // Deaths/health/tokens: NO-OP seam (owner W6).
     if (!bridge_checkpoint_effects(post_tick)) {
         return JCResult<JCGameSnapshot>::err(
             session_error(JCErrorCode::invalid_argument, "checkpoint request submission failed"));
     }
+    apply_recorded_teleports();
 
     // Phase 9: animation cursors and presentation state — NO-OP seam
     // (owner: W3).
