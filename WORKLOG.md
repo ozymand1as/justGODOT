@@ -1903,3 +1903,21 @@ Legend for provenance of decisions:
   from game-scene C++ orchestration with a live JCSpawnRealizer.
 - NEXT: none — the forward plan AND the deferred seam are exhausted. Remaining acceptance is
   frontend/GPU (frame-4230 gate, shader pixels, running-scene spawn placement).
+
+### Full-playability plan (investigation + docs/playability-plan.md)
+- Audited the current tree against "full playable, including visuals": the headless
+  core is complete (775 ctest, 27 GDScript, 17 shaders parsing) but the running game
+  does not exist yet — godot/scenes/main.tscn is a bare Node with game_root.gd
+  (manifest/log/tick). The extension classes are data bridges, not a game.
+- Wrote docs/playability-plan.md: definition of done (A1M1 end-to-end + breadth),
+  audit tables (what exists headless / what is Godot-wired / deferred items in code),
+  gap list G1-G25, workstreams W0-W13 with detailed tasks + acceptance, milestone
+  ordering P0-P7, verification gates, open questions (handoff candidates) and
+  cross-cutting constraints.
+- Key gaps recorded: no game session/orchestration, no mission->world content
+  mapping (research item), no Godot input/camera, no skinned character + animation
+  playback, no mission gameplay wiring (45 unhandled A1M1 tokens; trigger volumes;
+  sequencer/teleport/movie/checkpoint), no combat/weapons/damage/AI, no vehicle
+  seats/drive/mounted gun, no water render/swim, no HUD nodes/HUD data, no audio
+  playback, no FMV playback/menus, no save/load UI, no terrain/sky/vegetation/
+  shadows/particles rendering, no streaming in Godot.
