@@ -490,4 +490,32 @@ JCResult<std::vector<std::uint8_t>> ArchiveReader::read_entry(const PcTabRecord 
     return JCResult<std::vector<std::uint8_t>>::ok(std::move(out));
 }
 
+JCResult<std::vector<std::uint8_t>> ArchiveReader::read_entry_bounded(const PcTabRecord &record,
+                                                                      std::string_view name) const {
+    auto mapped = map_record(record);
+    if (!mapped) {
+        return JCResult<std::vector<std::uint8_t>>::err(std::move(mapped.error()));
+    }
+    const ArchiveSourceRange &range = mapped.value();
+    // Entry table only (header + table): the record payload is never read.
+    auto sarc = read_sarc_table(record);
+    if (!sarc) {
+        return JCResult<std::vector<std::uint8_t>>::err(std::move(sarc.error()));
+    }
+    const std::vector<std::size_t> found = sarc.value().find(name);
+    if (found.empty()) {
+        return JCResult<std::vector<std::uint8_t>>::err(
+            make_error(JCErrorCode::out_of_range, range.describe(), 0,
+                       "no SARC entry matches \"" + std::string(name) + "\""));
+    }
+    const SarcEntry &entry = sarc.value().entries()[found.front()];
+    std::vector<std::uint8_t> out(entry.size);
+    auto read = impl_->read_range(range.archive_index, range.file_offset + entry.offset, out.size(),
+                                  out.data());
+    if (!read) {
+        return JCResult<std::vector<std::uint8_t>>::err(std::move(read.error()));
+    }
+    return JCResult<std::vector<std::uint8_t>>::ok(std::move(out));
+}
+
 } // namespace just_godot

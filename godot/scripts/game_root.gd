@@ -99,6 +99,17 @@ var last_snapshot: Dictionary = {}
 ## consumer null-checks (the guarded path never fails a run).
 var terrain_mesh_instance: MeshInstance3D = null
 
+## The W1.4 mission world root ("MissionWorld" Node3D + its terrain patch)
+## attached under World3D by build_mission_world() when a mission started.
+## Null until a mission world built (or without the extension / an
+## installation / a World3D node — every consumer null-checks). The previous
+## mission world is freed before a new one is attached.
+var mission_world_root: Node3D = null
+## The full build_mission_world() Dictionary of the current mission world
+## (mapping report, plan, scene_hash, spawn_points, terrain, skips, seams);
+## empty until a mission world built.
+var mission_world_report: Dictionary = {}
+
 ## Integer simulation tick. It only advances in step_once(), never in _process.
 var tick: int = 0
 ## Last delta handed to step_once(). Diagnostics only; it never scales the tick.
@@ -277,6 +288,7 @@ func shutdown() -> void:
 	last_step_dt = 0.0
 	last_snapshot = {}
 	initialized = false
+	_free_mission_world()
 	game_bridge = null
 	if input_bridge != null:
 		input_bridge.free()
@@ -390,6 +402,108 @@ func _load_terrain() -> void:
 		debug_log.info("terrain attached under World3D (hash %s, water %s)" % [
 			str(plan.get("canonical_hash", 0)), str(plan.get("water_level", 0.0))
 		])
+
+
+## Builds the W1.4 mission world for one registered mission and attaches the
+## root under World3D. Guarded on every path: without the extension, without
+## an installation or without a World3D node the bridge returns a structured
+## Dictionary and this only attaches the root on the "ok" disposition (a
+## failure never crashes the shell — it is reported and the run continues).
+## The previous mission world (if any) is freed first. The mission must be
+## registered + started on the bridge (begin_mission does both); this method
+## only assembles the world. No wall clock, no fabricated content.
+func build_mission_world(mission_id: String) -> Dictionary:
+	var failure := {"disposition": "error", "error": {"reason": "mission world unavailable"}}
+	if game_bridge == null:
+		if debug_log != null:
+			debug_log.warn("mission world skipped: bridge unavailable (mission %s)" % mission_id)
+		return failure
+	if not game_bridge.has_method("build_mission_world"):
+		if debug_log != null:
+			debug_log.warn("mission world skipped: bridge lacks build_mission_world")
+		return failure
+	var result: Dictionary = game_bridge.build_mission_world(mission_id)
+	if result.get("disposition", "") == "error" and debug_log != null:
+		debug_log.warn("mission world rejected: %s" % str(result.get("error", {})))
+	_free_mission_world()
+	if result.get("disposition", "") != "ok":
+		# "skipped" (no scene) and "error" both keep the shell running; the
+		# report is kept for diagnostics either way.
+		mission_world_report = result
+		return result
+	var root: Node3D = result.get("root") as Node3D
+	if root == null:
+		if debug_log != null:
+			debug_log.warn("mission world ok but no root to attach")
+		mission_world_report = result
+		return result
+	mission_world_root = root
+	mission_world_report = result
+	if world_3d != null:
+		world_3d.add_child(root)
+	else:
+		# No World3D node (tests): the root stays unparented and this object
+		# owns it (shutdown frees it).
+		add_child(root)
+	if debug_log != null:
+		var spawn_points: Dictionary = result.get("spawn_points", {})
+		debug_log.info(
+			"mission world attached (scene %s, hash %s, spawns %s)" % [
+				str((result.get("mapping_report", {}) as Dictionary).get("scene", "")),
+				str(result.get("scene_hash", 0)),
+				str(spawn_points.get("total", 0)),
+			]
+		)
+	return result
+
+
+## Starts one mission end to end (W1.4/W1.6 shell driver): starts the
+## registered mission on the bridge, moves the flow Loading -> Playing,
+## builds the mission world under World3D and realizes the pending spawns
+## (the session's spawn sink report tail) under the mission world root.
+## Every step is guarded: a rejection stops the sequence with the bridge's
+## structured Dictionary (never a crash, never a partial silent state).
+func begin_mission(mission_id: String) -> Dictionary:
+	var failure := {"disposition": "error", "error": {"reason": "mission start unavailable"}}
+	if game_bridge == null:
+		if debug_log != null:
+			debug_log.warn("mission start skipped: bridge unavailable (mission %s)" % mission_id)
+		return failure
+	var started: Dictionary = game_bridge.start_mission(mission_id)
+	if started.get("disposition", "") != "ok":
+		if debug_log != null:
+			debug_log.warn("mission start rejected: %s" % str(started.get("error", {})))
+		return started
+	var entered: Dictionary = game_bridge.menu_action("loading_complete")
+	if entered.get("disposition", "") != "ok":
+		if debug_log != null:
+			debug_log.warn("mission flow entering playing rejected: %s" % str(entered.get("error", {})))
+		return entered
+	var world: Dictionary = build_mission_world(mission_id)
+	# W1.6: realize the session's pending spawn outcomes (present spawns from
+	# start_mission; deferred spawns grow the report and the same call
+	# realizes only the new tail). Actors ride under the mission world root
+	# when it exists, else under World3D.
+	var realize_parent: Node = mission_world_root if mission_world_root != null else world_3d
+	var spawns: Dictionary = {}
+	if game_bridge.has_method("realize_pending_spawns"):
+		spawns = game_bridge.realize_pending_spawns(realize_parent)
+		if spawns.get("disposition", "") not in ["ok", "skipped"] and debug_log != null:
+			debug_log.warn("spawn realization rejected: %s" % str(spawns.get("error", {})))
+	elif debug_log != null:
+		debug_log.warn("spawn realization skipped: bridge lacks realize_pending_spawns")
+	return {"disposition": "ok", "start": started, "world": world, "spawns": spawns}
+
+
+## Frees the current mission world (if any). Node.free() detaches a parented
+## root first, so this is safe whether the root rides under World3D (the
+## scene tree) or stays unparented (no World3D node); after the call the
+## scene tree owns nothing of the old mission world.
+func _free_mission_world() -> void:
+	if mission_world_root != null:
+		mission_world_root.free()
+		mission_world_root = null
+	mission_world_report = {}
 
 
 ## Resolves the main.tscn scene-node references (playability plan W0.3).

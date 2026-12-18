@@ -3,6 +3,7 @@
 #include "core/jc_error.hpp"
 #include "runtime/game_session.hpp"
 #include "runtime/player_controller.hpp"
+#include "runtime/spawn_sink.hpp"
 
 #include <godot_cpp/classes/ref_counted.hpp>
 #include <godot_cpp/core/class_db.hpp>
@@ -113,6 +114,11 @@ class JCGameContent;
 // only needed by game_bridge.cpp.
 struct MissionTerrainRect;
 
+// The combined archive layer (src/archive/archive_reader.hpp): the W1.4
+// world asset index walks its entry tables; the full definition is only
+// needed by game_bridge.cpp.
+class ArchiveReader;
+
 // --- W0.4 input quantization seam (pure) --------------------------------------
 
 // Quantizes one analog axis per the player_controller.hpp contract:
@@ -222,9 +228,69 @@ jc_camera_desired_position(const std::array<float, 3> &player_reference, float y
                            float pitch_radians, JCCameraMode mode = JCCameraMode::third_person,
                            float side_sign = 1.0f) noexcept;
 
+// --- W1.6 spawn-report tail conversion (pure) ----------------------------------
+//
+// Converts the not-yet-realized tail of a JCSpawnSinkReport (entries
+// [from, entries.size()), consumption order) into the JCSpawnReport batch
+// shape JCSpawnBridge::realize_report consumes. One outcome per entry, in
+// consumption order: a spawned entry carries its JCSpawnResult verbatim; a
+// skipped/error entry carries the labelled skip reason and the structured
+// error (never a result, never a fabricated actor). `from` beyond the entry
+// count yields an empty report (the idempotent no-op the deferred-spawn
+// growth path relies on: the sink report never clears, so each call realizes
+// only the entries appended since the previous one). Pure: no Godot, no
+// scene tree, deterministic.
+[[nodiscard]] JCSpawnReport jc_spawn_sink_report_tail(const JCSpawnSinkReport &report,
+                                                      std::size_t from) noexcept;
+
+// --- W1.4 world archive index (pure) --------------------------------------------
+//
+// One bounded SARC entry reference of an opened archive: the record's index
+// in ArchiveReader::table().records() plus the entry's stored name/range.
+struct JCWorldAssetRef {
+    std::size_t record_index = 0;
+    std::string name; // the entry name as stored (full build path)
+    std::uint32_t offset = 0;
+    std::uint32_t size = 0;
+};
+
+// The deterministic world asset index of an opened archive (W1.4): ONE walk
+// of every pc.tab record's SARC entry table (header + entry table only —
+// record payloads are never read whole), in pc.tab record order then entry
+// order, collecting
+//   - every `.blo` entry's complete bytes via the bounded entry read
+//     (ArchiveReader::read_entry_bounded): the mapping inventory payload set
+//     (reference parity: the scene index walks every container once); and
+//   - the FIRST `.lod`/`.rbm`/`.cgd` entry per lowercased basename
+//     (std::map, insertion-ordered first-wins): the asset-resolution index
+//     the world assembler's basename lookups use. The first-wins rule
+//     mirrors the JCArchiveAssetResolver's documented match order for
+//     basename lookups (record order, then entry order); the full resolver
+//     (path + case rules) remains the spawn realizer's path.
+// Non-SARC/unreadable records are skipped and counted (the find_entries
+// precedent); a bounded read failure skips that entry and is counted. Never
+// fatal, never fabricates. Pure: no wall clock; deterministic in pc.tab
+// order. Duplicate names within one record read the FIRST matching entry
+// (the read_entry_bounded rule).
+struct JCWorldArchiveIndex {
+    // The `.blo` payloads, in (record, entry) order: entry name + bytes.
+    std::vector<std::pair<std::string, std::vector<std::uint8_t>>> blobs;
+    // Lowercased basename -> first matching .lod/.rbm/.cgd entry.
+    std::map<std::string, JCWorldAssetRef> assets;
+    std::size_t records_walked = 0;
+    std::size_t records_skipped = 0;
+    std::size_t blob_read_failures = 0;
+};
+
+[[nodiscard]] JCResult<JCWorldArchiveIndex>
+jc_build_world_archive_index(const ArchiveReader &reader);
+
 } // namespace just_godot
 
 namespace godot {
+
+class Node;
+class JCSpawnBridge;
 
 // Godot-facing game bridge: one instance owns one heap JCGameSession plus the
 // registered mission payloads. Stateful across calls (boot binds the session,
@@ -440,6 +506,96 @@ public:
     Dictionary load_terrain_for_rect(int64_t first_x, int64_t first_z, int64_t last_x,
                                      int64_t last_z);
 
+    // --- W1.4 mission world assembly --------------------------------------------
+
+    // Builds one mission's world (docs/playability-plan.md W1.4 + W1.4b):
+    // resolves the registered mission definition, maps it to its world scene
+    // over the FULL archive `.blo` inventory (jc_map_mission_world, reference
+    // parity), resolves the primary `.blo` + the mission-scoped extras and
+    // the sibling `.cgd` descriptors (the A3M19 fallback rule / attach-table
+    // rule from the mapping report), resolves every referenced `.lod`/`.rbm`
+    // by basename through ONE bounded archive walk, builds the scene graph
+    // through JCWorldAssembler::build_mission_world_scene, loads the terrain
+    // through the W1.3 path with the mapping report's terrain rect (one call
+    // yields scene + terrain) and collects the mission's spawn points (root
+    // order — the same object order the mapping scored).
+    //
+    // Requires boot() + an opened content service + the mission registered
+    // (register_mission). MAIN THREAD ONLY (creates scene nodes).
+    //
+    // Returns {disposition, provenance, flow, mapping_report, root, plan,
+    // scene_hash, spawn_points, terrain, skips, seams, error} (fixed field
+    // order):
+    //   "disposition":  "ok" when the scene root was built (per-record and
+    //                   per-container skips are reported, not failures),
+    //                   "skipped" when the call is valid but no scene could
+    //                   be built (the primary payload is missing — the
+    //                   reference treats a missing primary as fatal, this
+    //                   seam reports it and keeps the call total), "error"
+    //                   for call-level rejections;
+    //   "provenance":   "decoded" when the scene was built, else "";
+    //   "root":         the Node3D "MissionWorld" or null;
+    //   "mapping_report": the jc_mission_world_map_report fields (scene,
+    //                   fallback, note, match, terrain rect, attach plan,
+    //                   cgd fallback decision, report_text, canonical_hash);
+    //   "plan"/"scene_hash": the assembler's combined plan + hash;
+    //   "spawn_points": {total, agents, vehicles, objects, deferred, points}
+    //                   — one entry per spawn point in root order (object
+    //                   index, kind, template reference, deferred flag,
+    //                   transform position/yaw, trigger tokens);
+    //   "terrain":      {disposition "ok"/"error"/"absent", error, plan,
+    //                   node, attached, body, collision_body} (+ "reason"
+    //                   when the rect is invalid) — the W1.3 plan + session
+    //                   attach + the drawn patch node under the root when
+    //                   it built;
+    //   "skips":        one {what, name, reason} Dictionary per bridge-level
+    //                   skip (missing primary/extras payload, missing .cgd,
+    //                   terrain failure);
+    //   "seams":        the labelled unwired seams with their owners
+    //                   (static boxes, mission-start teleport, despawn);
+    //   "error":        empty on success.
+    //
+    // SEAMS (documented, never fabricated): static collision boxes for
+    // placed instances are NOT added (owner: the collision/physics increment
+    // — capsule_controller.hpp names RBMDL-AABB proxies as a later increment
+    // and the box pool has no removal API, so a rebuild would duplicate);
+    // the mission-start teleport is NOT applied (the reader decodes no start
+    // position — owner: W5 mission tokens; the W4.3 apply_teleport seam and
+    // the session's create()-time spawn stand); session-side despawn is NOT
+    // wired (owner: W5/W6 — no decoded despawn producer; the bridge's
+    // JCSpawnBridge::despawn_actor(handle) passthrough stands).
+    Dictionary build_mission_world(const String &mission_id);
+
+    // --- W1.6 spawn orchestration -------------------------------------------------
+
+    // Realizes the session's not-yet-realized spawn outcomes into actor
+    // nodes (docs/playability-plan.md W1.6): pulls the session's
+    // JCSpawnSinkReport (the spawn sink's collected report — present spawns
+    // from start_mission plus every deferred spawn fired through
+    // process_token since), converts the tail appended after the previous
+    // call into a JCSpawnReport batch and hands it to the owned
+    // JCSpawnBridge::realize_report (actor nodes under `parent`).
+    //
+    // IDEMPOTENT: the sink report never clears, so the bridge tracks the
+    // realized entry count and realizes only the new tail — calling this
+    // after every trigger-token drain realizes each outcome exactly once;
+    // a call with nothing new is an "ok" no-op. A report that SHRANK (a new
+    // mission replaced the sink) resets the count. Without a spawn path
+    // (no resolver attached at mission start: no report exists) the result
+    // is a structured "skipped", never an error and never a crash.
+    //
+    // Requires boot(). parent: optional Node the actor nodes are added to
+    // (default none — the owned actor bridge keeps them until despawned or
+    // parented). MAIN THREAD ONLY (creates scene nodes).
+    //
+    // Returns {disposition, flow, tick, report_total, realized_before,
+    // realized_new, spawned_count, skipped_count, node_count, error_count,
+    // outcomes, reason, error}: the realized_* fields count sink entries
+    // (the disposition is "skipped" with an empty outcome list and a
+    // "reason" when no spawn report exists, and "ok" with realized_new 0
+    // when nothing is new).
+    Dictionary realize_pending_spawns(Node *parent = nullptr);
+
     // --- save slots: NOT WIRED (see the header comment; owner: W1.1) ---------
 
     // Saves to one slot. Always a structured not_wired error today:
@@ -526,6 +682,21 @@ private:
     // Registered mission payloads: id -> original `.bl`-format bytes.
     // std::map: fixed ordered lookup, no hash-container iteration.
     std::map<std::string, std::vector<std::uint8_t>> missions_;
+
+    // The W1.6 spawn realization bridge (lazily created on the first
+    // realize_pending_spawns call): owns the actor bridge handle -> node map,
+    // so despawn_actor works on handles returned by earlier calls. Declared
+    // after session_ (it borrows nothing from it; the declaration order only
+    // keeps destruction clean: the bridge deletes its still-unparented nodes
+    // before the session dies).
+    std::unique_ptr<JCSpawnBridge> spawn_bridge_;
+
+    // The W1.6 idempotency counter: how many entries of the session's spawn
+    // sink report have been realized so far (the sink report never clears,
+    // so each call realizes only the appended tail). Reset on a successful
+    // start_mission/start_mission_bytes (a new mission builds a new sink)
+    // and when the report shrinks underneath (defensive).
+    std::size_t realized_spawn_entries_ = 0;
 
     // The install root recorded by boot() (reported back verbatim; unused
     // until the W1.1 content service lands).

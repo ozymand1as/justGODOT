@@ -172,6 +172,18 @@ public:
     [[nodiscard]] JCResult<std::optional<std::vector<std::uint8_t>>>
     resolve_bin(std::string_view name) const;
 
+    // The ordered `.blo` inventory (W1.4): the name of every `.blo` SARC
+    // entry of the installation, in pc.tab record order then entry order
+    // (deterministic; the same walk the reference's build_scene_index performs
+    // over its container set). Suffix match is case-insensitive; the entry
+    // name is kept verbatim (full build path as stored). Reads only SARC
+    // header + entry tables (never payloads), so the cost is bounded by the
+    // index size, and non-SARC/unreadable records are skipped exactly like
+    // find_entries skips them (total: never fails). Duplicate names appear
+    // once per entry hit (the mapping's first-payload-per-basename rule
+    // handles duplicates downstream).
+    std::vector<std::string> blo_inventory() const;
+
     // --- diagnostics -------------------------------------------------------------
 
     // pc.tab record count and arc count (stream order), from ArchiveReader.
@@ -283,6 +295,13 @@ public:
     // True when at least one archive entry matches `name` (false while not
     // open).
     bool has(const String &name) const;
+
+    // The ordered `.blo` inventory (W1.4): {disposition: "ok"|"error",
+    // names: PackedStringArray of the entry names in pc.tab record then
+    // entry order, count, error} — "error" (unsupported) while not open;
+    // never fails once open (skipped records stay skipped, see the pure
+    // method).
+    Dictionary blo_inventory();
 
     // The typed conveniences (see the class comment and the pure class for
     // what each validates). All miss gracefully while not open.

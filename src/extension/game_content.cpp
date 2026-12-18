@@ -53,6 +53,28 @@ JCResult<std::vector<std::uint8_t>> read_pc_tab_image(const std::filesystem::pat
     return Res::ok(std::move(bytes));
 }
 
+// Case-insensitive ASCII suffix check (the .blo inventory filter rule).
+bool ends_with_ignore_case(std::string_view text, std::string_view suffix) {
+    if (suffix.size() > text.size()) {
+        return false;
+    }
+    const std::string_view tail = text.substr(text.size() - suffix.size());
+    for (std::size_t index = 0; index < suffix.size(); ++index) {
+        char left = tail[index];
+        char right = suffix[index];
+        if (left >= 'A' && left <= 'Z') {
+            left = static_cast<char>(left + 32);
+        }
+        if (right >= 'A' && right <= 'Z') {
+            right = static_cast<char>(right + 32);
+        }
+        if (left != right) {
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 JCResult<std::filesystem::path> jc_resolve_archive_directory(const std::filesystem::path &root) {
@@ -191,6 +213,28 @@ JCGameContent::resolve_bin(std::string_view name) const {
     // parse_root_list is the intended parser, docs/decoding-reference.md
     // section 1.3), so there is nothing to validate against.
     return resolve(name);
+}
+
+std::vector<std::string> JCGameContent::blo_inventory() const {
+    std::vector<std::string> names;
+    for (const PcTabRecord &record : reader_->table().records()) {
+        // Entry table only (header + entry table, never the payload): the
+        // walk is bounded by the index size. Non-SARC/unreadable records are
+        // skipped exactly like find_entries skips them (the total contract).
+        const auto entries = reader_->list_sarc(record);
+        if (!entries.has_value()) {
+            continue;
+        }
+        for (const SarcEntry &entry : entries.value()) {
+            // The entry name is kept verbatim (full build path as stored);
+            // duplicates appear once per entry hit and the mapping's
+            // first-payload-per-basename rule handles them downstream.
+            if (ends_with_ignore_case(entry.name, ".blo")) {
+                names.push_back(entry.name);
+            }
+        }
+    }
+    return names;
 }
 
 // --- diagnostics -----------------------------------------------------------------
@@ -418,6 +462,26 @@ Dictionary JCGameContent::resolve_bin(const String &name) {
     return typed_lookup_result(name, content_->resolve_bin(string_to_view(name)));
 }
 
+Dictionary JCGameContent::blo_inventory() {
+    Dictionary result;
+    result["disposition"] = String("error");
+    Array names;
+    result["names"] = names;
+    result["count"] = static_cast<int64_t>(0);
+    result["error"] = Dictionary();
+    if (content_ == nullptr) {
+        result["error"] = make_error_dictionary(not_open_error());
+        return result;
+    }
+    const std::vector<std::string> inventory = content_->blo_inventory();
+    for (const std::string &name : inventory) {
+        names.push_back(String(name.c_str()));
+    }
+    result["disposition"] = String("ok");
+    result["count"] = static_cast<int64_t>(inventory.size());
+    return result;
+}
+
 bool JCGameContent::ready() const {
     return content_ != nullptr;
 }
@@ -447,6 +511,7 @@ void JCGameContent::_bind_methods() {
     ClassDB::bind_method(D_METHOD("resolve_rbm", "name"), &JCGameContent::resolve_rbm);
     ClassDB::bind_method(D_METHOD("resolve_dds", "name"), &JCGameContent::resolve_dds);
     ClassDB::bind_method(D_METHOD("resolve_bin", "name"), &JCGameContent::resolve_bin);
+    ClassDB::bind_method(D_METHOD("blo_inventory"), &JCGameContent::blo_inventory);
     ClassDB::bind_method(D_METHOD("ready"), &JCGameContent::ready);
     ClassDB::bind_method(D_METHOD("cache_key"), &JCGameContent::cache_key);
     ClassDB::bind_method(D_METHOD("archive_info"), &JCGameContent::archive_info);

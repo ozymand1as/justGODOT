@@ -1,10 +1,18 @@
 #include "extension/game_bridge.hpp"
 
 #include "archive/archive_reader.hpp"
+#include "assets/blo_reader.hpp"
+#include "assets/lod_reader.hpp"
 #include "extension/game_content.hpp"
+#include "extension/spawn_bridge.hpp"
 #include "extension/terrain_bridge.hpp"
+#include "extension/world_assembler.hpp"
+#include "mission/mission_world_map.hpp"
 #include "runtime/world_terrain.hpp"
 
+#include <godot_cpp/classes/mesh_instance3d.hpp>
+#include <godot_cpp/classes/node3d.hpp>
+#include <godot_cpp/classes/object.hpp>
 #include <godot_cpp/variant/array.hpp>
 #include <godot_cpp/variant/string.hpp>
 #include <godot_cpp/variant/variant.hpp>
@@ -195,6 +203,133 @@ std::array<float, 3> jc_camera_desired_position(const std::array<float, 3> &play
         player_reference[1] + vertical,
         player_reference[2] + offset_z * horizontal_scale,
     };
+}
+
+// --- W1.6 spawn-report tail conversion (pure) ------------------------------------
+
+JCSpawnReport jc_spawn_sink_report_tail(const JCSpawnSinkReport &report,
+                                        std::size_t from) noexcept {
+    JCSpawnReport batch;
+    if (from >= report.entries.size()) {
+        return batch; // the idempotent no-op tail
+    }
+    batch.outcomes.reserve(report.entries.size() - from);
+    for (std::size_t index = from; index < report.entries.size(); ++index) {
+        const JCSpawnSinkEntry &entry = report.entries[index];
+        JCSpawnOutcome outcome;
+        // The producing MissionObject root index (the effect carries it
+        // verbatim; the spawn sink never renumbers).
+        outcome.object_index = static_cast<std::size_t>(entry.effect.source_object);
+        if (entry.status == JCSpawnSinkStatus::spawned && entry.result.has_value()) {
+            outcome.spawn_index = entry.result->spawn_index;
+            outcome.kind = entry.result->kind;
+            outcome.result = entry.result;
+            ++batch.spawned;
+        } else {
+            // Skipped and error entries carry no result (never fabricated).
+            // An "error" entry (no matching spawn point / registry failure)
+            // has no skip label of its own: the outcome reports skip_reason
+            // none plus the structured error, and JCSpawnBridge::realize_report
+            // surfaces it as a skipped entry carrying the error Dictionary.
+            outcome.spawn_index =
+                entry.result.has_value() ? entry.result->spawn_index : kInvalidSpawnIndex;
+            // The effect's spawn kind and ActorKind share the
+            // agent/vehicle/object values (the documented 1:1 mapping), so
+            // the cast is faithful for result-less entries.
+            outcome.kind =
+                entry.result.has_value()
+                    ? entry.result->kind
+                    : static_cast<ActorKind>(static_cast<std::uint8_t>(entry.effect.spawn_kind));
+            outcome.skip_reason = entry.skip_reason;
+            outcome.error = entry.error;
+            ++batch.skipped;
+        }
+        batch.outcomes.push_back(std::move(outcome));
+    }
+    return batch;
+}
+
+// --- W1.4 world archive index (pure) ----------------------------------------------
+
+namespace {
+
+std::string ascii_lower(std::string_view text) {
+    std::string out(text);
+    for (char &character : out) {
+        if (character >= 'A' && character <= 'Z') {
+            character = static_cast<char>(character + 32);
+        }
+    }
+    return out;
+}
+
+// The basename after the last '\' or '/' (the archive's separator rules).
+std::string_view path_basename(std::string_view path) {
+    const std::size_t slash = path.find_last_of("\\/");
+    return slash == std::string_view::npos ? path : path.substr(slash + 1);
+}
+
+// Case-insensitive ASCII suffix check (the .blo/.lod/.rbm/.cgd filters).
+bool ends_with_ignore_case(std::string_view text, std::string_view suffix) {
+    if (suffix.size() > text.size()) {
+        return false;
+    }
+    const std::string_view tail = text.substr(text.size() - suffix.size());
+    for (std::size_t index = 0; index < suffix.size(); ++index) {
+        char left = tail[index];
+        char right = suffix[index];
+        if (left >= 'A' && left <= 'Z') {
+            left = static_cast<char>(left + 32);
+        }
+        if (right >= 'A' && right <= 'Z') {
+            right = static_cast<char>(right + 32);
+        }
+        if (left != right) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+JCResult<JCWorldArchiveIndex> jc_build_world_archive_index(const ArchiveReader &reader) {
+    JCWorldArchiveIndex index;
+    const std::span<const PcTabRecord> records = reader.table().records();
+    for (std::size_t record_index = 0; record_index < records.size(); ++record_index) {
+        const PcTabRecord &record = records[record_index];
+        // Entry table only (header + entry table): the walk never reads a
+        // record payload whole. Non-SARC/unreadable records are skipped and
+        // counted (the find_entries precedent — never fatal).
+        const auto entries = reader.list_sarc(record);
+        if (!entries.has_value()) {
+            ++index.records_skipped;
+            continue;
+        }
+        ++index.records_walked;
+        for (const SarcEntry &entry : entries.value()) {
+            if (ends_with_ignore_case(entry.name, ".blo")) {
+                // The bounded entry read: exactly the entry's byte range at
+                // its stream position. A read failure skips the entry and is
+                // counted (never fatal, never fabricated).
+                auto bytes = reader.read_entry_bounded(record, entry.name);
+                if (!bytes.has_value()) {
+                    ++index.blob_read_failures;
+                    continue;
+                }
+                index.blobs.emplace_back(entry.name, std::move(bytes.value()));
+            } else if (ends_with_ignore_case(entry.name, ".lod") ||
+                       ends_with_ignore_case(entry.name, ".rbm") ||
+                       ends_with_ignore_case(entry.name, ".cgd")) {
+                // First wins (record order, then entry order): the
+                // resolver's documented match order for basename lookups.
+                const std::string key = ascii_lower(path_basename(entry.name));
+                index.assets.emplace(
+                    key, JCWorldAssetRef{record_index, entry.name, entry.offset, entry.size});
+            }
+        }
+    }
+    return JCResult<JCWorldArchiveIndex>::ok(std::move(index));
 }
 
 } // namespace just_godot
@@ -488,6 +623,159 @@ Dictionary terrain_result_fields(just_godot::JCGameSession *session) {
     return terrain;
 }
 
+// --- W1.4 mission world helpers -------------------------------------------------
+
+using BlobEntry = std::pair<std::string, std::vector<std::uint8_t>>;
+
+// Finds one `.blo` payload in the archive index by case-insensitive basename
+// (the mapping report's scene/extra names are basenames). nullptr when absent.
+const BlobEntry *find_blob(const just_godot::JCWorldArchiveIndex &index,
+                           std::string_view basename) {
+    const std::string key = just_godot::ascii_lower(basename);
+    for (const BlobEntry &entry : index.blobs) {
+        if (just_godot::ascii_lower(just_godot::path_basename(entry.first)) == key) {
+            return &entry;
+        }
+    }
+    return nullptr;
+}
+
+// Bounded read of one indexed asset (.lod/.rbm/.cgd) by basename through the
+// archive index + ArchiveReader::read_entry_bounded. Errors (out_of_range)
+// when the basename has no entry — a labelled miss, never fabricated.
+just_godot::JCResult<std::vector<std::uint8_t>>
+read_asset_bytes(const std::shared_ptr<just_godot::ArchiveReader> &reader,
+                 const just_godot::JCWorldArchiveIndex &index, std::string_view basename) {
+    using Res = just_godot::JCResult<std::vector<std::uint8_t>>;
+    const auto it = index.assets.find(just_godot::ascii_lower(basename));
+    if (it == index.assets.end()) {
+        return Res::err(
+            just_godot::JCError{just_godot::JCErrorCode::out_of_range, "game_bridge", 0,
+                                "no archive entry matches '" + std::string(basename) + "'"});
+    }
+    const std::span<const just_godot::PcTabRecord> records = reader->table().records();
+    if (it->second.record_index >= records.size()) {
+        // Defensive: the index was built from this reader's table.
+        return Res::err(just_godot::JCError{just_godot::JCErrorCode::malformed, "game_bridge", 0,
+                                            "the world archive index references a record past the "
+                                            "table end"});
+    }
+    return reader->read_entry_bounded(records[it->second.record_index], it->second.name);
+}
+
+// The W1.4 mapping report Dictionary (fixed field order): the
+// jc_map_mission_world report fields + the reference report text + the
+// canonical hash.
+Dictionary mapping_report_dictionary(const just_godot::MissionWorldMapReport &report) {
+    Dictionary result;
+    result["mission_id"] = string_from_view(report.mission_id);
+    result["scene"] = string_from_view(report.scene);
+    result["fallback"] = report.fallback;
+    result["note"] = string_from_view(report.note);
+    Dictionary match;
+    match["resolved"] = report.match.resolved;
+    match["entry"] = string_from_view(report.match.entry);
+    match["distance"] = report.match.distance;
+    match["matched_positions"] = static_cast<int64_t>(report.match.matched_positions);
+    match["source"] = string_from_view(report.match.source);
+    match["instance_count"] = static_cast<int64_t>(report.match.instance_count);
+    result["match"] = match;
+    Dictionary terrain;
+    terrain["valid"] = report.terrain.valid;
+    terrain["first_sample_x"] = static_cast<int64_t>(report.terrain.first_sample_x);
+    terrain["first_sample_z"] = static_cast<int64_t>(report.terrain.first_sample_z);
+    terrain["last_sample_x"] = static_cast<int64_t>(report.terrain.last_sample_x);
+    terrain["last_sample_z"] = static_cast<int64_t>(report.terrain.last_sample_z);
+    terrain["min_world_x"] = report.terrain.min_world_x;
+    terrain["min_world_z"] = report.terrain.min_world_z;
+    terrain["max_world_x"] = report.terrain.max_world_x;
+    terrain["max_world_z"] = report.terrain.max_world_z;
+    terrain["position_count"] = static_cast<int64_t>(report.terrain.position_count);
+    result["terrain"] = terrain;
+    result["query_positions"] = static_cast<int64_t>(report.query_positions);
+    result["indexed_points"] = static_cast<int64_t>(report.indexed_points);
+    result["indexed_containers"] = static_cast<int64_t>(report.indexed_containers);
+    result["attach_scoped"] = report.attach_scoped;
+    Array extras;
+    for (const std::string &extra : report.extra_world_specs) {
+        extras.push_back(string_from_view(extra));
+    }
+    result["extra_world_specs"] = extras;
+    result["include_cgd_placements"] = report.include_cgd_placements;
+    result["cgd_fallback"] = report.cgd_fallback;
+    Array cgd_specs;
+    for (const std::string &spec : report.cgd_specs) {
+        cgd_specs.push_back(string_from_view(spec));
+    }
+    result["cgd_specs"] = cgd_specs;
+    result["report_text"] = string_from_view(just_godot::jc_mission_world_map_report(report));
+    result["canonical_hash"] = static_cast<int64_t>(report.canonical_hash);
+    return result;
+}
+
+// The W1.4 spawn points Dictionary (fixed field order): one entry per spawn
+// point in root order (the mission definition's object order — the same
+// order the mapping scored), with the per-kind and deferred counts.
+Dictionary spawn_points_dictionary(const std::vector<just_godot::JCSpawnPointRef> &points) {
+    Dictionary result;
+    std::size_t agents = 0;
+    std::size_t vehicles = 0;
+    std::size_t objects = 0;
+    std::size_t deferred = 0;
+    Array entries;
+    for (const just_godot::JCSpawnPointRef &point : points) {
+        Dictionary entry;
+        entry["object_index"] = static_cast<int64_t>(point.object_index);
+        entry["spawn_index"] = static_cast<int64_t>(point.spawn_index);
+        entry["kind"] = string_from_view(just_godot::jc_actor_kind_name(point.kind));
+        entry["template_reference"] = string_from_view(point.template_reference);
+        entry["deferred"] = point.deferred;
+        entry["has_transform"] = point.has_transform;
+        Array position;
+        position.push_back(point.transform.position.x);
+        position.push_back(point.transform.position.y);
+        position.push_back(point.transform.position.z);
+        entry["position"] = position;
+        entry["yaw"] = point.transform.yaw;
+        Array tokens;
+        for (const std::string &token : point.trigger_tokens) {
+            tokens.push_back(string_from_view(token));
+        }
+        entry["trigger_tokens"] = tokens;
+        entries.push_back(entry);
+        switch (point.kind) {
+        case just_godot::ActorKind::agent:
+            ++agents;
+            break;
+        case just_godot::ActorKind::vehicle:
+            ++vehicles;
+            break;
+        case just_godot::ActorKind::object:
+            ++objects;
+            break;
+        }
+        if (point.deferred) {
+            ++deferred;
+        }
+    }
+    result["total"] = static_cast<int64_t>(points.size());
+    result["agents"] = static_cast<int64_t>(agents);
+    result["vehicles"] = static_cast<int64_t>(vehicles);
+    result["objects"] = static_cast<int64_t>(objects);
+    result["deferred"] = static_cast<int64_t>(deferred);
+    result["points"] = entries;
+    return result;
+}
+
+// One structured bridge-level skip entry: {what, name, reason}.
+Dictionary skip_entry(const char *what, const std::string &name, const std::string &reason) {
+    Dictionary entry;
+    entry["what"] = String(what);
+    entry["name"] = String(name.c_str());
+    entry["reason"] = String(reason.c_str());
+    return entry;
+}
+
 } // namespace
 
 JCGameBridge::JCGameBridge() = default;
@@ -584,6 +872,9 @@ Dictionary JCGameBridge::start_mission(const String &mission_id) {
     if (!started.has_value()) {
         return with_error(result, started.error());
     }
+    // W1.6: the new mission built a new spawn sink — the realized-entry
+    // count restarts (realize_pending_spawns realizes the fresh report).
+    realized_spawn_entries_ = 0;
     result["flow"] = string_from_view(just_godot::jc_game_flow_state_name(started.value()));
     result["disposition"] = String("ok");
     return result;
@@ -602,6 +893,8 @@ Dictionary JCGameBridge::start_mission_bytes(const PackedByteArray &payload) {
     if (!started.has_value()) {
         return with_error(result, started.error());
     }
+    // W1.6: the new mission built a new spawn sink — see start_mission.
+    realized_spawn_entries_ = 0;
     result["flow"] = string_from_view(just_godot::jc_game_flow_state_name(started.value()));
     result["disposition"] = String("ok");
     return result;
@@ -939,6 +1232,432 @@ Dictionary JCGameBridge::load_terrain_impl(const just_godot::MissionTerrainRect 
     return ok;
 }
 
+Dictionary JCGameBridge::build_mission_world(const String &mission_id) {
+    // Fixed field order; every field is zeroed on the early-error paths
+    // (the structured error carries the reason). Main-thread only: the call
+    // creates scene nodes (the assembler + the terrain patch).
+    Dictionary result = flow_result(session_.get());
+    result["disposition"] = String();
+    result["provenance"] = String();
+    result["mapping_report"] = Dictionary();
+    result["root"] = Variant();
+    result["plan"] = Dictionary();
+    result["scene_hash"] = static_cast<int64_t>(0);
+    result["spawn_points"] = Dictionary();
+    result["terrain"] = Dictionary();
+    Array skips;
+    result["skips"] = skips;
+    Array seams;
+    result["seams"] = seams;
+    result["error"] = Dictionary();
+
+    if (session_ == nullptr) {
+        return with_error(result, bridge_error("build_mission_world: boot() has not run"));
+    }
+    const std::string id = string_to_view(mission_id);
+    if (id.empty()) {
+        return with_error(result, bridge_error("build_mission_world: the mission id is empty"));
+    }
+    const auto entry = missions_.find(id);
+    if (entry == missions_.end()) {
+        // A miss is a structured error naming the id — never fabricated.
+        just_godot::JCError error{just_godot::JCErrorCode::out_of_range, "game_bridge", 0,
+                                  "unknown mission id '" + id + "' (register_mission first)"};
+        return with_error(result, error);
+    }
+    if (content_ == nullptr) {
+        return with_error(
+            result,
+            bridge_error("build_mission_world: the content service is not open (boot with an "
+                         "install root or call content_open)"));
+    }
+
+    // Re-parse the mission definition from the bridge-owned bytes. The
+    // session owns its own moved copy (MissionDefinition is move-only); this
+    // parse feeds the mapping + the spawn-point census and is deterministic
+    // over the same bytes.
+    auto parsed = just_godot::jc_parse_mission(
+        std::span<const std::uint8_t>(entry->second.data(), entry->second.size()), "mission");
+    if (!parsed.has_value()) {
+        return with_error(result, parsed.error());
+    }
+    const just_godot::MissionDefinition &mission = parsed.value();
+
+    // One bounded archive walk: the full .blo inventory payloads (the
+    // mapping's reference-parity input) + the .lod/.rbm/.cgd asset index.
+    const std::shared_ptr<just_godot::ArchiveReader> &reader = content_->archive_reader();
+    auto indexed = just_godot::jc_build_world_archive_index(*reader);
+    if (!indexed.has_value()) {
+        return with_error(result, indexed.error());
+    }
+    const just_godot::JCWorldArchiveIndex &index = indexed.value();
+
+    // The mapping over the full inventory (jc_map_mission_world: cover rule,
+    // labelled fallback, terrain rect, attach plan, sibling-.cgd fallback).
+    std::vector<just_godot::MissionBloPayload> payloads;
+    payloads.reserve(index.blobs.size());
+    for (const BlobEntry &blob : index.blobs) {
+        payloads.push_back(
+            just_godot::MissionBloPayload{blob.first, std::span<const std::uint8_t>(blob.second)});
+    }
+    auto mapped = just_godot::jc_map_mission_world(id, mission, payloads);
+    if (!mapped.has_value()) {
+        return with_error(result, mapped.error());
+    }
+    const just_godot::MissionWorldMapReport &report = mapped.value();
+    result["mapping_report"] = mapping_report_dictionary(report);
+
+    // The primary `.blo` + the mission-scoped extras (attach order). A
+    // missing payload is a structured skip, never fatal (the reference
+    // treats a missing primary as fatal; this seam reports and keeps the
+    // call total — the terrain + spawn census still ride along).
+    Array blo_containers;
+    std::vector<std::string> loaded_names; // as the mapping named them (for sibling .cgd)
+    const BlobEntry *primary = find_blob(index, report.scene);
+    if (primary == nullptr) {
+        skips.push_back(
+            skip_entry("primary_blo", report.scene,
+                       "the mapped scene payload is missing from the archive inventory"));
+    } else {
+        Dictionary container;
+        container["name"] = string_from_view(primary->first);
+        container["bytes"] = packed_from_bytes(primary->second);
+        blo_containers.push_back(container);
+        loaded_names.push_back(report.scene);
+    }
+    for (const std::string &extra : report.extra_world_specs) {
+        const BlobEntry *found = find_blob(index, extra);
+        if (found == nullptr) {
+            // Unresolvable extras never join the scene (the reference drops
+            // them with a warning); the sibling-.cgd rule already excluded
+            // them from the mapping's cgd decision.
+            skips.push_back(skip_entry("extra_blo", extra,
+                                       "the extra container payload is missing from the archive "
+                                       "inventory"));
+            continue;
+        }
+        Dictionary container;
+        container["name"] = string_from_view(found->first);
+        container["bytes"] = packed_from_bytes(found->second);
+        blo_containers.push_back(container);
+        loaded_names.push_back(extra);
+    }
+
+    // The `.cgd` set: the attach table's explicit request, else the A3M19
+    // sibling fallback the mapping decided (report.cgd_specs).
+    std::vector<std::string> cgd_specs;
+    if (report.include_cgd_placements) {
+        cgd_specs = just_godot::jc_sibling_cgd_specs(loaded_names);
+    } else if (report.cgd_fallback) {
+        cgd_specs = report.cgd_specs;
+    }
+    Array cgd_assets;
+    for (const std::string &spec : cgd_specs) {
+        const auto bytes = read_asset_bytes(reader, index, just_godot::path_basename(spec));
+        if (!bytes.has_value()) {
+            skips.push_back(skip_entry("cgd", spec, bytes.error().reason));
+            continue;
+        }
+        Dictionary entry_dict;
+        entry_dict["name"] = string_from_view(spec);
+        entry_dict["bytes"] = packed_from_bytes(bytes.value());
+        cgd_assets.push_back(entry_dict);
+    }
+
+    // Asset resolution: collect the `.lod` references of the parsed
+    // containers + the `.cgd` lod strings, resolve every referenced `.lod`
+    // by basename through the index, then the `.lod` levels' `.rbm`
+    // references. Unresolved references stay absent from the dictionaries —
+    // the assembler's planning seam reports them as per-record skips (never
+    // fabricated). std::map iteration keeps the asset dictionaries in a
+    // deterministic (sorted basename) order.
+    std::map<std::string, std::vector<std::uint8_t>> lod_bytes;
+    std::map<std::string, std::vector<std::uint8_t>> rbm_bytes;
+    {
+        std::vector<std::string> lod_order; // first-reference order (deduped)
+        std::map<std::string, bool> lod_seen;
+        auto collect_lod = [&](std::string_view reference) {
+            const std::string basename(just_godot::jc_lod_basename(reference));
+            if (lod_seen.count(basename) != 0) {
+                return;
+            }
+            lod_seen[basename] = true;
+            lod_order.push_back(basename);
+        };
+        for (int64_t i = 0; i < blo_containers.size(); ++i) {
+            const Dictionary container = blo_containers[i];
+            const PackedByteArray bytes = container.get(StringName("bytes"), PackedByteArray());
+            const std::span<const std::uint8_t> input = byte_span(bytes);
+            const auto parsed_blo = just_godot::jc_parse_blo(input, "mission_blo");
+            if (!parsed_blo.has_value()) {
+                continue; // the assembler reports the container parse failure
+            }
+            for (const just_godot::BloRecord &record : parsed_blo.value().records) {
+                for (const std::string &reference : record.lod_references) {
+                    collect_lod(reference);
+                }
+            }
+        }
+        for (int64_t i = 0; i < cgd_assets.size(); ++i) {
+            const Dictionary entry_dict = cgd_assets[i];
+            const PackedByteArray bytes = entry_dict.get(StringName("bytes"), PackedByteArray());
+            const auto parsed_cgd = just_godot::jc_parse_cgd(byte_span(bytes), "mission_cgd");
+            if (!parsed_cgd.has_value()) {
+                continue; // the assembler reports the cgd parse failure
+            }
+            for (const std::string &reference : parsed_cgd.value().lod_strings) {
+                collect_lod(reference);
+            }
+        }
+        for (const std::string &basename : lod_order) {
+            auto bytes = read_asset_bytes(reader, index, basename);
+            if (!bytes.has_value()) {
+                continue; // unresolved: the assembler reports the per-record skip
+            }
+            lod_bytes.emplace(basename, std::move(bytes.value()));
+        }
+        // The `.lod` levels' `.rbm` references (only for the resolved lods).
+        std::vector<std::string> rbm_order;
+        std::map<std::string, bool> rbm_seen;
+        for (const auto &[basename, bytes] : lod_bytes) {
+            const auto parsed_lod =
+                just_godot::jc_parse_lod(std::span<const std::uint8_t>(bytes), basename);
+            if (!parsed_lod.has_value()) {
+                continue; // the assembler reports the unparseable lod
+            }
+            for (const just_godot::LodLevel &level : parsed_lod.value().levels) {
+                if (level.placeholder) {
+                    continue;
+                }
+                const std::string rbm_basename(just_godot::jc_lod_basename(level.reference));
+                if (rbm_seen.count(rbm_basename) != 0) {
+                    continue;
+                }
+                rbm_seen[rbm_basename] = true;
+                rbm_order.push_back(rbm_basename);
+            }
+        }
+        for (const std::string &basename : rbm_order) {
+            auto bytes = read_asset_bytes(reader, index, basename);
+            if (!bytes.has_value()) {
+                continue; // unresolved: the assembler reports the per-record skip
+            }
+            rbm_bytes.emplace(basename, std::move(bytes.value()));
+        }
+    }
+    Dictionary lod_assets;
+    for (const auto &[basename, bytes] : lod_bytes) {
+        lod_assets[String(basename.c_str())] = packed_from_bytes(bytes);
+    }
+    Dictionary rbm_assets;
+    for (const auto &[basename, bytes] : rbm_bytes) {
+        rbm_assets[String(basename.c_str())] = packed_from_bytes(bytes);
+    }
+
+    // The scene graph (JCWorldAssembler::build_mission_world_scene: the
+    // primary + extras containers and the .cgd placements through the same
+    // planning seam as the beach frame).
+    if (!blo_containers.is_empty()) {
+        const Dictionary scene = JCWorldAssembler::build_mission_world_scene(
+            blo_containers, cgd_assets, lod_assets, rbm_assets, Dictionary());
+        const String scene_disposition =
+            static_cast<String>(scene.get(StringName("disposition"), Variant()));
+        if (scene_disposition == String("ok")) {
+            result["root"] = scene.get(StringName("root"), Variant());
+            result["provenance"] = scene.get(StringName("provenance"), Variant());
+            result["plan"] = scene.get(StringName("plan"), Dictionary());
+            result["scene_hash"] = scene.get(StringName("scene_hash"), Variant());
+        } else {
+            // No container parsed: a structured skip, not a crash (the
+            // per-container errors live in the assembler's plan report).
+            skips.push_back(skip_entry("scene", id,
+                                       "no .blo container parsed (see the assembler error below)"));
+            result["error"] = scene.get(StringName("error"), Dictionary());
+        }
+    }
+
+    // The terrain (W1.3 path): the mapping report's terrain rect scopes the
+    // plan + the session attach + the drawn patch; a terrain failure is
+    // reported, it never fails the scene.
+    Dictionary terrain;
+    terrain["disposition"] = String("absent");
+    terrain["error"] = Dictionary();
+    terrain["plan"] = Dictionary();
+    terrain["node"] = Variant();
+    terrain["attached"] = false;
+    terrain["body"] = static_cast<int64_t>(-1);
+    terrain["collision_body"] = false;
+    if (report.terrain.valid) {
+        // The rect components are clamped 0..511 by the mapping itself; the
+        // guard keeps the W1.3 validation contract total.
+        constexpr int kMaxSample = just_godot::kTerrainGridWidth - 1;
+        const just_godot::MissionTerrainRect &rect = report.terrain;
+        const bool in_range = rect.first_sample_x >= 0 && rect.first_sample_x <= kMaxSample &&
+                              rect.first_sample_z >= 0 && rect.first_sample_z <= kMaxSample &&
+                              rect.last_sample_x >= 0 && rect.last_sample_x <= kMaxSample &&
+                              rect.last_sample_z >= 0 && rect.last_sample_z <= kMaxSample;
+        if (!in_range || rect.first_sample_x > rect.last_sample_x ||
+            rect.first_sample_z > rect.last_sample_z) {
+            terrain["disposition"] = String("error");
+            terrain["error"] = make_error_dictionary(
+                bridge_error("the mapping terrain rect is out of the 0..511 sample range"));
+            skips.push_back(
+                skip_entry("terrain", report.scene, "the mapping terrain rect failed validation"));
+        } else {
+            const Dictionary terrain_result = load_terrain_impl(&rect);
+            const String terrain_disposition =
+                static_cast<String>(terrain_result.get(StringName("disposition"), Variant()));
+            terrain["disposition"] = terrain_disposition;
+            terrain["plan"] = terrain_result.get(StringName("plan"), Dictionary());
+            terrain["error"] = terrain_result.get(StringName("error"), Dictionary());
+            const Dictionary attached_fields =
+                static_cast<Dictionary>(terrain_result.get(StringName("terrain"), Variant()));
+            terrain["attached"] = attached_fields.get(StringName("attached"), false);
+            terrain["body"] = attached_fields.get(StringName("body"), static_cast<int64_t>(-1));
+            terrain["collision_body"] = attached_fields.get(StringName("collision_body"), false);
+            if (terrain_disposition == String("ok")) {
+                const Variant mesh = terrain_result.get(StringName("mesh"), Variant());
+                const Variant root_value = result.get(StringName("root"), Variant());
+                Node3D *root = root_value.get_type() == Variant::OBJECT
+                                   ? Object::cast_to<Node3D>(static_cast<Object *>(root_value))
+                                   : nullptr;
+                if (mesh.get_type() != Variant::NIL && root != nullptr) {
+                    MeshInstance3D *terrain_node = memnew(MeshInstance3D);
+                    terrain_node->set_name(String("TerrainPatch"));
+                    const Ref<Mesh> mesh_ref = mesh; // the same Variant conversion the bridges use
+                    terrain_node->set_mesh(mesh_ref);
+                    terrain_node->set_meta(StringName("material_provenance"), String("native"));
+                    root->add_child(terrain_node);
+                    terrain["node"] = terrain_node;
+                } else if (mesh.get_type() != Variant::NIL) {
+                    // The terrain mesh built but no scene root exists to carry
+                    // it: reported, never leaked unparented.
+                    skips.push_back(
+                        skip_entry("terrain_mesh", report.scene,
+                                   "the terrain mesh built but no scene root exists to attach it"));
+                }
+            } else {
+                skips.push_back(
+                    skip_entry("terrain", report.scene,
+                               "the terrain load failed (the error field carries the reason)"));
+            }
+        }
+    } else {
+        terrain["reason"] = "the mapping report terrain rect is invalid (no usable positions)";
+    }
+    result["terrain"] = terrain;
+
+    // The spawn points (root order — the mission definition's object order,
+    // the same order the mapping scored; the session's realizer tracks the
+    // same points from its own definition copy).
+    const std::vector<just_godot::JCSpawnPointRef> points =
+        just_godot::jc_collect_spawn_points(mission);
+    result["spawn_points"] = spawn_points_dictionary(points);
+
+    // The labelled unwired seams (never fabricated; owners named).
+    {
+        Dictionary static_boxes;
+        static_boxes["name"] = String("static_boxes");
+        static_boxes["owner"] = String("the collision/physics increment (capsule_controller.hpp "
+                                       "names RBMDL-AABB proxies as a later increment; the box "
+                                       "pool has no removal API, so a rebuild would duplicate)");
+        static_boxes["note"] = String("placed instances carry no collision boxes yet; the "
+                                      "assembler plan + the resolved .rbm references are the "
+                                      "input when it lands");
+        seams.push_back(static_boxes);
+    }
+    {
+        Dictionary teleport;
+        teleport["name"] = String("teleport");
+        teleport["owner"] = String("W5 mission tokens (the reader decodes no start position; "
+                                   "the W4.3 apply_teleport seam + the session create()-time "
+                                   "spawn stand)");
+        teleport["note"] = String("the mission start position is not applied at mission start");
+        seams.push_back(teleport);
+    }
+    {
+        Dictionary despawn;
+        despawn["name"] = String("despawn");
+        despawn["owner"] =
+            String("W5/W6 (no decoded despawn producer; JCSpawnBridge::despawn_actor(handle) "
+                   "stands)");
+        despawn["note"] = String("no session-side despawn trigger is wired");
+        seams.push_back(despawn);
+    }
+
+    // The disposition: "ok" when the scene root was built, "skipped" when
+    // the call is valid but no scene could be built (the skips explain).
+    const Variant root_value = result.get(StringName("root"), Variant());
+    result["disposition"] =
+        root_value.get_type() == Variant::NIL ? String("skipped") : String("ok");
+    return result;
+}
+
+Dictionary JCGameBridge::realize_pending_spawns(Node *parent) {
+    // Fixed field order; the idempotency contract is documented on the
+    // method (the sink report never clears — only the appended tail is
+    // realized). Main-thread only (creates scene nodes).
+    Dictionary result = flow_result(session_.get());
+    result["disposition"] = String();
+    result["tick"] = static_cast<int64_t>(0);
+    result["report_total"] = static_cast<int64_t>(0);
+    result["realized_before"] = static_cast<int64_t>(0);
+    result["realized_new"] = static_cast<int64_t>(0);
+    result["spawned_count"] = static_cast<int64_t>(0);
+    result["skipped_count"] = static_cast<int64_t>(0);
+    result["node_count"] = static_cast<int64_t>(0);
+    result["error_count"] = static_cast<int64_t>(0);
+    Array outcomes;
+    result["outcomes"] = outcomes;
+    result["reason"] = String();
+    result["error"] = Dictionary();
+
+    if (session_ == nullptr) {
+        return with_error(result, bridge_error("realize_pending_spawns: boot() has not run"));
+    }
+    result["tick"] = static_cast<int64_t>(session_->tick());
+    const just_godot::JCSpawnSinkReport *report = session_->spawn_report();
+    if (report == nullptr) {
+        // No spawn path (no resolver attached at mission start): a labelled
+        // skip, never an error and never a crash.
+        result["disposition"] = String("skipped");
+        result["reason"] =
+            String("no spawn path: the content service was not attached at mission start "
+                   "(the session collected no spawn report)");
+        return result;
+    }
+    if (report->entries.size() < realized_spawn_entries_) {
+        // A new mission replaced the sink (defensive reset; start_mission
+        // also resets on success).
+        realized_spawn_entries_ = 0;
+    }
+    const std::size_t from = realized_spawn_entries_;
+    const std::size_t total = report->entries.size();
+    result["report_total"] = static_cast<int64_t>(total);
+    result["realized_before"] = static_cast<int64_t>(from);
+    result["realized_new"] = static_cast<int64_t>(total - from);
+    if (total == from) {
+        // Nothing new: the idempotent no-op (repeated calls never
+        // re-realize an outcome).
+        result["disposition"] = String("ok");
+        return result;
+    }
+
+    // The new tail -> the batch report -> the owned spawn bridge.
+    const just_godot::JCSpawnReport batch = just_godot::jc_spawn_sink_report_tail(*report, from);
+    if (spawn_bridge_ == nullptr) {
+        spawn_bridge_ = std::make_unique<JCSpawnBridge>();
+    }
+    const Dictionary realized = spawn_bridge_->realize_report(batch, parent, false);
+    realized_spawn_entries_ = total;
+    for (const char *key :
+         {"spawned_count", "skipped_count", "node_count", "error_count", "outcomes"}) {
+        result[key] = realized.get(StringName(key), Variant());
+    }
+    result["disposition"] = String("ok");
+    return result;
+}
+
 Dictionary JCGameBridge::not_wired_result(const char *operation) const {
     Dictionary result;
     result["disposition"] = String("error");
@@ -1131,6 +1850,10 @@ void JCGameBridge::_bind_methods() {
     ClassDB::bind_method(
         D_METHOD("load_terrain_for_rect", "first_x", "first_z", "last_x", "last_z"),
         &JCGameBridge::load_terrain_for_rect);
+    ClassDB::bind_method(D_METHOD("build_mission_world", "mission_id"),
+                         &JCGameBridge::build_mission_world);
+    ClassDB::bind_method(D_METHOD("realize_pending_spawns", "parent"),
+                         &JCGameBridge::realize_pending_spawns, DEFVAL(nullptr));
     ClassDB::bind_method(D_METHOD("save_slot", "slot"), &JCGameBridge::save_slot);
     ClassDB::bind_method(D_METHOD("load_slot", "slot"), &JCGameBridge::load_slot);
     ClassDB::bind_method(D_METHOD("list_slots"), &JCGameBridge::list_slots);

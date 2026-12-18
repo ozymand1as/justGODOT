@@ -588,6 +588,40 @@ target_link_libraries(jc_game_content_tests PRIVATE
 
 catch_discover_tests(jc_game_content_tests)
 
+# Mission world assembly tests (docs/playability-plan.md W1.4 + W1.6): the
+# pure planning halves of the mission assembly (the `.cgd` placement seam,
+# the combined scene hash, the cgd fallback rule at the mapping level), the
+# W1.6 spawn-sink tail conversion (realize-counting idempotency), the W1.4
+# world archive index + the JCGameContent `.blo` inventory over synthetic
+# pc.tab + pc*.arc fixtures, and the A1M1 full-path corpus pin (mapping +
+# primary .blo plan hash stability + spawn census + terrain chunks; opt-in
+# via JC_GAME_ROOT, self-skipping otherwise). Compiles the Godot-facing
+# translation units the pure seams live in (the game bridge test pattern:
+# game_bridge/game_content/world_assembler + the mesh/terrain/texture/
+# actor/spawn bridges) and links godot-cpp; the tests only call pure
+# functions and never touch the engine interface (that would crash without
+# a running Godot). The Godot-facing Dictionary surface is covered by the
+# extension smoke test and godot/tests/test_mission_world.gd.
+add_executable(jc_mission_assembly_tests
+    test_mission_world_assembly.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/game_bridge.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/game_content.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/world_assembler.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/mesh_bridge.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/terrain_bridge.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/texture_bridge.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/actor_bridge.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/spawn_bridge.cpp
+)
+jc_enable_warnings(jc_mission_assembly_tests)
+target_link_libraries(jc_mission_assembly_tests PRIVATE
+    jc_game
+    Catch2::Catch2WithMain
+    "$<IF:$<CONFIG:Debug>,godot-cpp.template_debug,godot-cpp.template_release>"
+)
+
+catch_discover_tests(jc_mission_assembly_tests)
+
 # Skinning / rig seam tests (M5, docs/implementation-plan.md section 6.6;
 # docs/decoding-reference.md sections 3.3/2.2/3.1/3.2): synthetic SKL/ANIM/
 # RBMDL byte fixtures and hand-built rigs only — no corpus, no Godot, no

@@ -173,6 +173,84 @@ struct JcWorldAssetLookup {
 // Outputs: the plan. No Godot types, no I/O, deterministic.
 JcWorldScenePlan jc_plan_world_scene(const BloFile &file, const JcWorldAssetLookup &lookup);
 
+// --- `.cgd` placement planning (W1.4: the sibling-.cgd fallback / attach
+// --- rule placements; docs/decoding-reference.md section 2.5) ----------------
+
+// Converts one `.cgd` transform (a 4x4 row-vector matrix) into the Godot
+// column-major convention, mirroring jc_blo_transform_to_godot: under the
+// row-vector convention (v_world = v_local * M) column j of M is the image
+// of local axis j, so the Godot basis columns are the stored matrix's
+// columns 0..2; the translation is floats 12..14. The determinant is that
+// of the stored upper-left 3x3; a negative determinant is preserved, never
+// corrected (the same policy as `.blo` transforms). Pure: no allocation,
+// no Godot, deterministic.
+JcWorldTransform jc_cgd_transform_to_godot(const CgdTransform &transform) noexcept;
+
+// One `.cgd` placement decision (pure, deterministic). One entry per
+// transform of a parsed CgdFile whose lod index is in range, in transform
+// order. The transform places its lod string's first placeable `.rbm` level
+// exactly like a top-level `.blo` record does (the same resolution rule and
+// reason-trail cap); the composition itself has no native original path in
+// this assembler — the Godot-side builder labels it "native".
+struct JcCgdPlacement {
+    std::size_t transform_index = 0; // index into CgdFile::transforms
+    std::size_t lod_index = 0;       // CgdFile::lod_indices[transform_index]
+    std::string lod_reference;       // CgdFile::lod_strings[lod_index], as stored
+    // The placement transform (cgd 4x4 row-vector -> Godot columns).
+    JcWorldTransform transform{};
+    // Outcome. "placed": a mesh will be built; "skipped": no mesh (reason
+    // explains; never fabricated).
+    bool placed = false;
+    std::string disposition;
+    std::string reason; // empty when placed
+    // The resolved references of a placed placement: the `.lod` reference
+    // used, the `.rbm` path of the chosen level and its level index.
+    std::string rbm_reference;
+    std::size_t lod_level_index = 0;
+    std::uint32_t surface_count = 0;
+};
+
+// The full placement plan of one `.cgd` descriptor (pure, deterministic).
+struct JcCgdPlacementPlan {
+    // Mixed into cgd_hash so a layout change is visible in the hash.
+    static constexpr std::string_view kHashVersion = "jccgdpl1";
+    // The `.cgd` entry name the caller labels this plan with (source label).
+    std::string source;
+    std::uint32_t variant = 0;         // CgdFile::variant, preserved
+    std::uint32_t transform_count = 0; // CgdFile::transform_count
+    std::uint32_t lod_count = 0;       // CgdFile::lod_count
+    // One entry per in-range-lod-index transform, in transform order.
+    // Transforms whose lod index is out of range are counted, not placed
+    // (never fabricated references).
+    std::vector<JcCgdPlacement> placements;
+    std::size_t placed_count = 0;
+    std::size_t skipped_count = 0;
+    std::size_t invalid_lod_index_count = 0;
+    // FNV-1a over the canonical plan bytes (same hasher family as the `.blo`
+    // scene hash): identical inputs yield identical hashes.
+    std::uint64_t cgd_hash = 0;
+};
+
+// Plans one parsed `.cgd`: every transform with an in-range lod index places
+// its lod string's first placeable `.lod` level (the same rule and reason
+// trail as jc_plan_world_scene's top-level records); out-of-range lod
+// indices are counted as invalid, never placed. Pure: no Godot, no I/O,
+// deterministic.
+JcCgdPlacementPlan jc_plan_cgd_placements(const CgdFile &file, const JcWorldAssetLookup &lookup,
+                                          std::string_view source);
+
+// The combined scene hash of a mission world scene (W1.4): FNV-1a over the
+// label "jcmissionworld1", the primary `.blo` plan's scene_hash, the number
+// of additional `.blo` containers and, per additional container in order,
+// the length-prefixed name + the container's plan hash, then the number of
+// `.cgd` plans and, per plan in order, the length-prefixed name + the
+// plan's cgd_hash. Pure; identical inputs yield identical hashes (the
+// determinism gate of the whole mission assembly, `.blo` and `.cgd` alike).
+std::uint64_t jc_combine_scene_hashes(
+    std::uint64_t primary_scene_hash,
+    std::span<const std::pair<std::string, std::uint64_t>> additional_containers,
+    std::span<const std::pair<std::string, std::uint64_t>> cgd_plans);
+
 // The effective camera of frame 4230 (docs/decoding-reference.md section
 // 5.11, visible pass 0x20995740): eye/target in world metres, FOV in
 // degrees, forward as the unit view direction (normalize(target - eye)),
@@ -303,6 +381,81 @@ public:
                                               const Dictionary &rbm_assets,
                                               const Dictionary &terrain_request,
                                               const Dictionary &texture_assets);
+
+    // Builds the mission world scene (W1.4): the primary `.blo` container
+    // plus any extra `.blo` containers (the W1.4b mission-scoped attach, in
+    // attach order) and the sibling `.cgd` placement descriptors, all through
+    // the same planning seam as the beach frame (per-record placed/skipped
+    // decisions with reason trails, deterministic per-container hashes and
+    // one combined scene hash). Terrain is NOT part of this method: the
+    // mission terrain rides the W1.3 session path (JCGameBridge::
+    // build_mission_world -> load_terrain_for_rect), so one bridge call
+    // yields scene + terrain while this stays the pure scene-graph builder.
+    //
+    // Inputs:
+    //   blo_containers: Array of {name: String, bytes: PackedByteArray},
+    //     primary first, then extras in attach order. An entry with empty
+    //     bytes is a reported skip; a container that fails jc_parse_blo is
+    //     reported per container, never fatal (the mission keeps the other
+    //     containers);
+    //   cgd_assets:     Array of {name: String, bytes: PackedByteArray}
+    //     (`.cgd` descriptors). Parse failures are reported per entry,
+    //     never fatal;
+    //   lod_assets / rbm_assets / texture_assets: as build_beach_frame_scene
+    //     (asset BASENAME keys, exact match).
+    // Returns a Dictionary (fixed field order):
+    //   "root":                Node3D "MissionWorld" (children in
+    //                          deterministic order: one "WorldInstance_<id>"
+    //                          MeshInstance3D per placed `.blo` record in
+    //                          container order — Godot appends its usual
+    //                          uniqueness suffix on cross-container id
+    //                          collisions — then one "CgdPlacement_<ci>_<ti>"
+    //                          MeshInstance3D per placed `.cgd` placement),
+    //                          or null when no container parsed (the error
+    //                          Dictionary explains);
+    //   "disposition":         "ok" when the scene was built (per-container
+    //                          and per-record skips are reported, not
+    //                          failures), "error" when NO `.blo` container
+    //                          parsed;
+    //   "provenance":          "decoded" when at least one container parsed,
+    //                          else "";
+    //   "plan":                {"containers": one Dictionary per blo
+    //                          container in order (name, disposition
+    //                          "ok"/"error", error, plan: the
+    //                          make_plan_dictionary shape of that container),
+    //                          "cgd": one Dictionary per cgd entry in order
+    //                          (name, disposition "ok"/"error", error,
+    //                          variant, transform_count, lod_count,
+    //                          placed_count, skipped_count,
+    //                          invalid_lod_index_count, cgd_hash,
+    //                          placements: one Dictionary per placement:
+    //                          transform_index, lod_index, lod_reference,
+    //                          placed, disposition, reason, rbm_reference,
+    //                          lod_level_index, surface_count,
+    //                          basis_columns[9], translation[3],
+    //                          determinant), "scene_hash": the combined
+    //                          hash}, empty on a hard error;
+    //   "scene_hash":          the combined mission scene hash (int64 bit
+    //                          pattern; equality is what matters), 0 on a
+    //                          hard error;
+    //   "material_provenance": "native" when at least one instance mesh was
+    //                          placed, else "";
+    //   "textures":            the texture report shape of
+    //                          build_beach_frame_scene (same texture_assets
+    //                          contract);
+    //   "error":               empty Dictionary on success, otherwise
+    //                          {code, source, offset, reason, formatted}.
+    // The `.cgd` placement nodes carry "composition_provenance" = "native"
+    // (the assembler had no cgd path; the transform composition is a native
+    // mirror of the `.blo` rule). On any hard failure the root is null and
+    // the error Dictionary explains; the call never crashes and never
+    // fabricates content. MAIN THREAD ONLY (same contract as
+    // build_beach_frame_scene).
+    static Dictionary build_mission_world_scene(const Array &blo_containers,
+                                                const Array &cgd_assets,
+                                                const Dictionary &lod_assets,
+                                                const Dictionary &rbm_assets,
+                                                const Dictionary &texture_assets);
 };
 
 } // namespace godot

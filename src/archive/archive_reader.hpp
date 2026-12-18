@@ -112,6 +112,18 @@ public:
     JCResult<std::vector<std::uint8_t>> read_entry(const PcTabRecord &record,
                                                    std::string_view name) const;
 
+    // Bounded read of one named SARC entry WITHOUT reading the record's full
+    // payload: resolves the record's entry table (SARC header + entry table
+    // only — the same bounded path find_entries uses) and reads exactly the
+    // first matching entry's byte range at its position in the ARC stream.
+    // Same match rules as find_entries/read_entry ('\'' equals '/', bare
+    // basenames match full build paths, case-insensitive, first match wins).
+    // Errors: io/malformed from the table read, out_of_range when no entry
+    // matches, io when the range read fails. Additive (W1.4): the world
+    // loader needs single-entry reads over large SARC records.
+    JCResult<std::vector<std::uint8_t>> read_entry_bounded(const PcTabRecord &record,
+                                                           std::string_view name) const;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

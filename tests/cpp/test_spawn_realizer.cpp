@@ -852,8 +852,14 @@ TEST_CASE("corpus: archive-backed resolver reads real entries when JC_GAME_ROOT 
              "the archive-backed resolver check");
         return;
     }
-    const JCResult<ArchiveReader> reader =
-        ArchiveReader::open_directory(std::filesystem::path(root));
+    // The corpus root convention (the other corpus cases): the variable names
+    // either the directory holding Archives/ or the Archives directory
+    // itself — whichever carries pc.tab wins.
+    std::filesystem::path dir(root);
+    if (std::filesystem::exists(dir / "Archives" / "pc.tab")) {
+        dir /= "Archives";
+    }
+    const JCResult<ArchiveReader> reader = ArchiveReader::open_directory(dir);
     REQUIRE(reader.has_value());
 
     JCArchiveAssetResolver resolver(reader.value());

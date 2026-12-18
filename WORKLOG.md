@@ -2119,3 +2119,36 @@ Legend for provenance of decisions:
 - NEXT: W1.4 mission world scene assembly + W1.6 spawn orchestration
   (static boxes from assembly; spawn points -> apply_teleport), then W1.5
   streaming, W2.1 materials.
+
+### P0 Step 8 — W1.4 mission world assembly + W1.6 spawn orchestration
+- Archive: additive read_entry_bounded(record, name) (entry-table-only
+  bounded read); JCGameContent::blo_inventory() (ordered .blo names,
+  record->entry order).
+- World assembler: pure .cgd planning seam (jc_cgd_transform_to_godot,
+  jc_plan_cgd_placements, jc_combine_scene_hashes) +
+  build_mission_world_scene(primary+extras containers, cgd assets, lod/rbm
+  dicts, textures) through the same planning seam as the beach path;
+  per-container/per-cgd error reports; combined deterministic hash.
+  Beach frame path untouched.
+- Bridge: jc_spawn_sink_report_tail (idempotent tail conversion),
+  jc_build_world_archive_index (one bounded walk: .blo payloads +
+  first-wins basename asset index), build_mission_world(mission_id)
+  (mapping over full inventory -> primary/extras/.cgd resolve -> scene ->
+  W1.3 terrain with report rect -> spawn census -> labelled seams) and
+  realize_pending_spawns(parent) (owned JCSpawnBridge, realized-entry
+  idempotency, reset on new mission). game_root.gd guarded
+  build_mission_world/begin_mission + world ownership.
+- Corpus A1M1 full path: scene st_sea_puertoprimobeach.blo, 31 matched,
+  plan hash 0x9eacb670afed23b9 stable across builds, placed 41 / skipped
+  35 / nested 6, lods 14/14, rbms 35/53, spawn census 31 agents + 27
+  vehicles + 1 object (57 deferred), terrain 24 chunks, water 70.
+- Fixed pre-existing corpus bug: test_spawn_realizer corpus case missed
+  the Archives/ nested-root convention.
+- Tests: +9 C++ (cgd planning, combined hash, fallback rule, sink tail
+  idempotency, archive index, blo_inventory, A1M1 corpus), +5 GDScript,
+  +1 smoke check.
+- Verification: ctest 845/845 (836 + 9); corpus suite 26/26 with
+  JC_GAME_ROOT (566 s); hygiene 0/0 (265 files); clang-format clean;
+  Godot headless import + run_tests 65/65 + smoke + shaders 17/17.
+- NEXT: W1.5 streaming, W2.1 material system, then P1 (W3 characters,
+  W4.4/4.5, W2.2-2.4, W1.5).

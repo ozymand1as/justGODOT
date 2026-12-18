@@ -1223,6 +1223,180 @@ func _test_world_assembler() -> bool:
 	return true
 
 
+# --- mission world assembly (W1.4/W1.6, synthetic) -----------------------------
+
+# One synthetic .cgd: two transforms, one lod string ("models\crate_a.lod",
+# resolvable to the cube), lod indices {0, 5} — the second index is out of
+# range (counted, never placed). Layout per docs section 2.5.
+func _mission_world_cgd_bytes() -> PackedByteArray:
+	var bytes := PackedByteArray()
+	_put_u32(bytes, 0x83030314)  # magic
+	_put_u32(bytes, 1)           # variant
+	_put_u32(bytes, 2)           # transform_count
+	_put_u32(bytes, 1)           # lod_count
+	for i in range(0x44 - 0x10):
+		_put_u8(bytes, i)        # opaque header filler
+	for t in range(2):
+		for f in range(16):
+			var value := 0.0
+			if f in [0, 5, 10]:
+				value = 1.0      # identity basis (row-vector)
+			if f == 12:
+				value = 100.0 * t  # translation x
+			_put_f32_any(bytes, value)
+	_put_u16(bytes, 0)           # transform 0 -> lod string 0
+	_put_u16(bytes, 5)            # transform 1 -> out of range
+	bytes.append_array("models\\crate_a.lod".to_utf8_buffer())
+	bytes.append(0)               # NUL terminator
+	return bytes
+
+
+func _test_mission_world_assembler() -> bool:
+	# JCWorldAssembler.build_mission_world_scene (W1.4): the primary .blo
+	# container + a sibling .cgd + the lod/rbm assets through the mission
+	# assembly; plus the bridge's no-content error path and the
+	# realize_pending_spawns skip path (the bridge allows no in-memory
+	# resolver, so the node-building realize path is asserted structurally).
+	# Synthetic fixtures only — no JC_GAME_ROOT, no corpus, no wall clock.
+	if not _check(ClassDB.class_exists("JCWorldAssembler"),
+			"mission world: assembler class not registered"):
+		return false
+	var containers: Array = [{"name": "st_sea_test.blo", "bytes": _world_blo_bytes()}]
+	var cgd_assets: Array = [{"name": "st_sea_test.cgd", "bytes": _mission_world_cgd_bytes()}]
+	var result: Dictionary = JCWorldAssembler.build_mission_world_scene(
+		containers, cgd_assets, _world_lod_assets(), _world_rbm_assets(), {})
+	if not _check(str(result.get("disposition", "")) == "ok",
+			"mission world: disposition %s" % [result.get("disposition")]):
+		return false
+	var root: Variant = result.get("root")
+	if not _check(root != null and root is Node3D, "mission world: root Node3D"):
+		return false
+	if not _check(int(root.get_meta("scene_hash")) == int(result.get("scene_hash", -1)),
+			"mission world: root scene_hash meta"):
+		return false
+
+	# The .blo container plan: the beach fixture places 2 records (crate_a +
+	# flip), skips 2, reports 1 nested.
+	var plan: Dictionary = result.get("plan", {})
+	var container_reports: Array = plan.get("containers", [])
+	if not _check(container_reports.size() == 1, "mission world: container count"):
+		return false
+	var container: Dictionary = container_reports[0]
+	if not _check(str(container.get("disposition", "")) == "ok",
+			"mission world: container disposition"):
+		return false
+	var container_plan: Dictionary = container.get("plan", {})
+	if not _check(int(container_plan.get("placed_count", -1)) == 2
+			and int(container_plan.get("skipped_count", -1)) == 2
+			and int(container_plan.get("nested_reported_count", -1)) == 1,
+			"mission world: container plan counts %s" % [container_plan.get("placed_count")]):
+		return false
+
+	# The .cgd plan: transform 0 places through its lod string; transform 1's
+	# lod index is out of range (counted, never placed).
+	var cgd_reports: Array = plan.get("cgd", [])
+	if not _check(cgd_reports.size() == 1, "mission world: cgd count"):
+		return false
+	var cgd_plan: Dictionary = cgd_reports[0]
+	if not _check(str(cgd_plan.get("disposition", "")) == "ok", "mission world: cgd disposition"):
+		return false
+	if not _check(int(cgd_plan.get("placed_count", -1)) == 1
+			and int(cgd_plan.get("skipped_count", -1)) == 1
+			and int(cgd_plan.get("invalid_lod_index_count", -1)) == 1,
+			"mission world: cgd plan counts %s" % [cgd_plan.get("placed_count")]):
+		return false
+	var cgd_placement: Dictionary = (cgd_plan.get("placements", []) as Array)[0]
+	if not _check(bool(cgd_placement.get("placed", false))
+			and str(cgd_placement.get("lod_reference", "")) == "models\\crate_a.lod"
+			and str(cgd_placement.get("rbm_reference", "")) == "models\\crate_a.rbm"
+			and int(cgd_placement.get("transform_index", -1)) == 0,
+			"mission world: cgd placement %s" % [cgd_placement]):
+		return false
+	# The cgd transform: translation x = 0 for transform 0, identity basis.
+	if not _check((cgd_placement.get("translation", []) as Array)[0] == 0.0,
+			"mission world: cgd translation"):
+		return false
+
+	# Scene graph: 2 world instances + 1 cgd placement (no terrain request).
+	if not _check(root.get_child_count() == 3,
+			"mission world: child count %d" % [root.get_child_count()]):
+		return false
+	var cgd_node: Variant = root.get_child(2)
+	if not _check(cgd_node != null and cgd_node is MeshInstance3D
+			and str(cgd_node.get_name()).begins_with("CgdPlacement_")
+			and str(cgd_node.get_meta("composition_provenance", "")) == "native",
+			"mission world: cgd node %s" % [cgd_node]):
+		return false
+	var instance: Variant = root.get_child(0)
+	if not _check(instance != null and instance is MeshInstance3D,
+			"mission world: instance node"):
+		return false
+	if not _check(int(instance.get_meta("container_index", -1)) == 0,
+			"mission world: instance container_index"):
+		return false
+
+	# Determinism: the same inputs rebuild the same combined scene hash.
+	var again: Dictionary = JCWorldAssembler.build_mission_world_scene(
+		containers, cgd_assets, _world_lod_assets(), _world_rbm_assets(), {})
+	if not _check(str(again.get("disposition", "")) == "ok", "mission world: rebuild disposition"):
+		return false
+	if not _check(int(again.get("scene_hash", -1)) == int(result.get("scene_hash", -2)),
+			"mission world: scene_hash determinism"):
+		return false
+
+	# No parseable container: a structured error, never a crash.
+	var broken: Dictionary = JCWorldAssembler.build_mission_world_scene(
+		[{"name": "broken.blo", "bytes": PackedByteArray([0xFF, 0x00])}], [], {}, {}, {})
+	if not _check(broken.get("root") == null
+			and str(broken.get("disposition", "")) == "error"
+			and not (broken.get("error", {}) as Dictionary).is_empty(),
+			"mission world: no-container error %s" % [broken.get("error", {})]):
+		return false
+	# An empty container entry (not a Dictionary) is a per-container skip,
+	# never a crash (with the one broken container above nothing parses).
+	var skipped_entry: Dictionary = JCWorldAssembler.build_mission_world_scene(
+		["not a dictionary"], [], {}, {}, {})
+	if not _check(str(skipped_entry.get("disposition", "")) == "error",
+			"mission world: bad entry skip %s" % [skipped_entry.get("disposition")]):
+		return false
+
+	# The bridge surface: build_mission_world without an installation is a
+	# structured error (the content service is not open), never a crash.
+	if not _check(ClassDB.class_exists("JCGameBridge"),
+			"mission world: bridge class not registered"):
+		return false
+	var bridge := JCGameBridge.new()
+	bridge.boot("")
+	bridge.register_mission("smoke_world", _mission_bytes())
+	bridge.menu_action("boot_complete")
+	var started: Dictionary = bridge.start_mission("smoke_world")
+	if not _check(str(started.get("disposition", "")) == "ok", "mission world: mission start"):
+		return false
+	var world: Dictionary = bridge.build_mission_world("smoke_world")
+	if not _check(str(world.get("disposition", "")) == "error"
+			and str((world.get("error", {}) as Dictionary).get("code", "")) == "invalid_argument",
+			"mission world: no-content error path %s" % [world.get("error", {})]):
+		return false
+	# realize_pending_spawns without a spawn path (no resolver attached at
+	# mission start): a labelled skip, never an error; idempotent shape.
+	var spawns: Dictionary = bridge.realize_pending_spawns()
+	if not _check(str(spawns.get("disposition", "")) == "skipped"
+			and not str(spawns.get("reason", "")).is_empty()
+			and int(spawns.get("report_total", -1)) == 0,
+			"mission world: realize skip path %s" % [spawns]):
+		return false
+	var spawns_again: Dictionary = bridge.realize_pending_spawns()
+	if not _check(str(spawns_again.get("disposition", "")) == "skipped",
+			"mission world: realize skip is idempotent"):
+		return false
+
+	# Neither scene was parented (the mission world test never adds them to
+	# the tree): free both explicitly.
+	root.free()
+	again.get("root").free()
+	return true
+
+
 # --- texture bridge fixtures (synthetic) --------------------------------------
 
 # Synthetic uncompressed DDS: A8R8G8B8 (DDPF_RGB | DDPF_ALPHAPIXELS, 32 bpp,
@@ -2859,6 +3033,8 @@ func _initialize() -> void:
 	if not _test_terrain_invalid():
 		return
 	if not _test_world_assembler():
+		return
+	if not _test_mission_world_assembler():
 		return
 	if not _test_texture_bridge():
 		return
