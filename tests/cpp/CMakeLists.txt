@@ -544,6 +544,31 @@ target_link_libraries(jc_game_bridge_tests PRIVATE
 
 catch_discover_tests(jc_game_bridge_tests)
 
+# Archive content service tests (docs/playability-plan.md W1.1): the pure
+# just_godot::JCGameContent seam (src/extension/game_content.cpp compiled
+# directly, the game bridge test pattern) over synthetic pc.tab + pc*.arc
+# fixtures written to temporary directories (the test_archive_reader.cpp
+# fixture-builder pattern). Covers open failure modes + the corpus root
+# convention, resolve hits/misses/first-match order, the typed lookups
+# (including the resolve_lod parse gate), cache key determinism and the
+# read-only guarantee; the corpus case self-skips unless JC_GAME_ROOT is set.
+# Synthetic fixtures and temporary directories only — no engine, no wall
+# clock, no original assets in the base run. The Godot-facing JCGameContent
+# (Variant mapping) is covered by the extension smoke test and
+# godot/tests/test_game_content.gd.
+add_executable(jc_game_content_tests
+    test_game_content.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/game_content.cpp
+)
+jc_enable_warnings(jc_game_content_tests)
+target_link_libraries(jc_game_content_tests PRIVATE
+    jc_game
+    Catch2::Catch2WithMain
+    "$<IF:$<CONFIG:Debug>,godot-cpp.template_debug,godot-cpp.template_release>"
+)
+
+catch_discover_tests(jc_game_content_tests)
+
 # Skinning / rig seam tests (M5, docs/implementation-plan.md section 6.6;
 # docs/decoding-reference.md sections 3.3/2.2/3.1/3.2): synthetic SKL/ANIM/
 # RBMDL byte fixtures and hand-built rigs only — no corpus, no Godot, no

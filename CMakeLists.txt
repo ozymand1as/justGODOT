@@ -577,7 +577,13 @@ jc_enable_warnings(jc_game)
 # (src/extension/game_bridge.cpp) wraps the deterministic JCGameSession
 # (jc_game, docs/playability-plan.md W0.2/W0.4/W0.5) as the stateful
 # JCGameBridge: boot/start_mission/step_input/snapshot/state_hash/menu_action
-# plus the pure input-quantization and replay-frame seams. The target links
+# plus the pure input-quantization and replay-frame seams, and the content
+# service (src/extension/game_content.cpp) owns the W1.1 read-only archive
+# content service: JCGameContent opens pc.tab + pc*.arc through ArchiveReader,
+# serves name -> bytes lookups over the JCArchiveAssetResolver and pins the
+# deterministic package cache key (jc_game links jc_archive/jc_assets through
+# jc_runtime, so no new target dependency); the game bridge opens it at boot
+# and attaches the resolver to the session. The target links
 # jc_runtime (the runtime service spine: jc_core/jc_mission/jc_assets/
 # jc_archive/jc_ragdoll) and jc_game (jc_core/jc_mission/jc_runtime/
 # jc_player_controller/jc_physics_world — every one of those is already a
@@ -589,6 +595,7 @@ add_library(just_godot SHARED
     src/extension/actor_bridge.cpp
     src/extension/character_bridge.cpp
     src/extension/game_bridge.cpp
+    src/extension/game_content.cpp
     src/extension/jc_extension.cpp
     src/extension/mesh_bridge.cpp
     src/extension/mission_bridge.cpp

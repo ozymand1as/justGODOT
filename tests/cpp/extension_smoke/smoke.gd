@@ -2787,6 +2787,58 @@ func _test_game_bridge_missions() -> bool:
 	return true
 
 
+func _test_game_content() -> bool:
+	# Game content service (playability plan W1.1): registration, the no-root
+	# error path, closed-state grace and the bridge content surface. Synthetic
+	# only — no JC_GAME_ROOT, no corpus, no wall clock (a bogus explicit root
+	# is rejected without ever falling back to the environment variable).
+	if not _check(ClassDB.class_exists("JCGameContent"),
+			"game content: class not registered"):
+		return false
+	var content := JCGameContent.new()
+	if not _check(content != null, "game content: instantiate"):
+		return false
+	# Closed state: graceful, never fabricates content.
+	if not _check(not content.ready(), "game content: closed is not ready"):
+		return false
+	if not _check(content.resolve("x").size() == 0, "game content: closed resolve is empty"):
+		return false
+	if not _check(not content.has("x"), "game content: closed has is false"):
+		return false
+	if not _check(content.cache_key() == "", "game content: closed cache_key is empty"):
+		return false
+	var bogus: Dictionary = content.open("/definitely/not/an/install/root")
+	if not _check(str(bogus.get("disposition", "")) == "error"
+			and str((bogus.get("error", {}) as Dictionary).get("code", "")) == "invalid_argument",
+			"game content: bogus root rejected: %s" % [bogus]):
+		return false
+	var typed: Dictionary = content.resolve_lod("x.lod")
+	if not _check(str(typed.get("disposition", "")) == "error",
+			"game content: closed typed lookup is an error: %s" % [typed]):
+		return false
+	# The bridge surface: content_open before boot is rejected; boot("")
+	# skips content (the boot-without-installation contract).
+	if not _check(str(JCGameBridge.new()
+			.content_open("/definitely/not/an/install/root").get("disposition", "")) == "error",
+			"game content: content_open before boot rejected"):
+		return false
+	var bridge := JCGameBridge.new()
+	var boot_result: Dictionary = bridge.boot("")
+	if not _check(str(boot_result.get("disposition", "")) == "ok"
+			and str((boot_result.get("content", {}) as Dictionary).get("disposition", ""))
+			== "skipped",
+			"game content: boot without a root skips content: %s" % [boot_result]):
+		return false
+	if not _check(not bridge.content_ready(),
+			"game content: boot without a root leaves no content"):
+		return false
+	var info: Dictionary = bridge.content_info()
+	if not _check(not bool(info.get("ready", true)) and int(info.get("record_count", -1)) == 0,
+			"game content: content_info not ready: %s" % [info]):
+		return false
+	return true
+
+
 func _initialize() -> void:
 	if not _test_probe():
 		return
@@ -2833,6 +2885,8 @@ func _initialize() -> void:
 	if not _test_spawn_bridge():
 		return
 	if not _test_game_bridge():
+		return
+	if not _test_game_content():
 		return
 	var probe := JCProbe.new()
 	var info: Dictionary = probe.get_build_info()

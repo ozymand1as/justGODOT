@@ -91,6 +91,11 @@
 
 namespace just_godot {
 
+// The W1.1 archive content service (src/extension/game_content.hpp): the
+// bridge owns one opened instance (or none) and attaches its resolver to the
+// session; the full definition is only needed by game_bridge.cpp.
+class JCGameContent;
+
 // --- W0.4 input quantization seam (pure) --------------------------------------
 
 // Quantizes one analog axis per the player_controller.hpp contract:
@@ -186,13 +191,21 @@ public:
     ~JCGameBridge() override;
 
     // Boots the session (W0.2). install_root is the installation root the
-    // content services will read from (plan W1.1); NOTHING consumes it yet —
-    // the session needs no assets — so it is recorded and reported back
-    // verbatim, never validated. Creates the session at the default spawn
-    // (0, 0) and leaves the flow state at "boot" (menu_action("boot_complete")
-    // drives Boot -> FrontEnd, W0.6). Returns {disposition, flow,
-    // install_root, error}. Errors (invalid_argument): already booted, or the
-    // session creation failed (non-finite defaults are impossible; forwarded
+    // content services read from (plan W1.1): when it is non-empty the
+    // archive content service is opened from it (jc_game_content_effective_root
+    // is NOT consulted here — game_root.gd resolves JC_GAME_ROOT before
+    // booting) and the session's spawn-realizer resolver is attached before
+    // any start_mission; an empty root keeps the boot-without-installation
+    // contract (the session needs no assets). A failed content open never
+    // fails boot — it is reported in the "content" field and the session
+    // stays usable. Creates the session at the default spawn (0, 0) and
+    // leaves the flow state at "boot" (menu_action("boot_complete") drives
+    // Boot -> FrontEnd, W0.6). Returns {disposition, flow, install_root,
+    // content, error}, where "content" is
+    // {disposition: "ok"|"error"|"skipped", root, archive_directory,
+    // record_count, arc_count, cache_key, error} ("skipped" for an empty
+    // root). Errors (invalid_argument): already booted, or the session
+    // creation failed (non-finite defaults are impossible; forwarded
     // verbatim). Never crashes.
     Dictionary boot(const String &install_root);
 
@@ -274,6 +287,44 @@ public:
     // True once boot() has created the session.
     bool booted();
 
+    // --- W1.1 archive content services -----------------------------------------
+
+    // Opens (or re-opens) the archive content service (W1.1). root: an
+    // explicit install root, or "" to fall back to JC_GAME_ROOT; when
+    // neither resolves, a structured invalid_argument error (nothing is
+    // opened). Requires a booted session in the Boot or FrontEnd flow state:
+    // the session binds the spawn realizer to the resolver at start_mission
+    // (the attach contract: before start_mission), so re-opening mid-mission
+    // is rejected and the live realizer's resolver can never dangle. A
+    // successful open replaces the previous content and re-attaches the
+    // resolver; a failed open keeps the previous content (state untouched).
+    // Returns {disposition, flow, root, archive_directory, record_count,
+    // arc_count, cache_key, error} (fixed field order; zeroed on error).
+    Dictionary content_open(const String &root);
+
+    // True once content_open() (or boot() with a resolvable root) has opened
+    // the content service.
+    bool content_ready();
+
+    // Name -> bytes through the opened content service (W1.1 lookups: record
+    // order then entry order, first match wins). An empty PackedByteArray
+    // means miss, not-open or a lookup error — never a crash; use
+    // content_has()/content_info() for the structured picture.
+    PackedByteArray content_resolve(const String &name);
+
+    // True when at least one archive entry matches `name` (false while not
+    // open).
+    bool content_has(const String &name);
+
+    // The deterministic package cache key in canonical "0x" + 16 hex form
+    // ("" while not open).
+    String content_cache_key();
+
+    // The content diagnostics census: {ready, root, archive_directory,
+    // record_count, arc_count, cache_key} (the shared archive_info shape;
+    // the SARC entry count is skipped — ArchiveReader does not expose it).
+    Dictionary content_info();
+
     // --- save slots: NOT WIRED (see the header comment; owner: W1.1) ---------
 
     // Saves to one slot. Always a structured not_wired error today:
@@ -317,6 +368,11 @@ private:
     // The structured not_wired error Dictionary shared by the three slot
     // methods (the reason names the missing surface and its owner).
     Dictionary not_wired_result(const char *operation) const;
+
+    // The W1.1 archive content service (nullptr until content_open() or
+    // boot() with a resolvable root opens it). Declared BEFORE session_ so
+    // the session (which borrows the content's resolver) is destroyed first.
+    std::unique_ptr<just_godot::JCGameContent> content_;
 
     // The heap session (heap-only per the session header: the unique_ptr is
     // the stable-address home). nullptr before boot().

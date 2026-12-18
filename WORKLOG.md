@@ -2028,3 +2028,33 @@ Legend for provenance of decisions:
   shaders 17/17.
 - NEXT: W1.1 archive content service (JCGameContent), then W1.3 terrain,
   W4.2 camera rig, W4.3 movement wiring.
+
+### P0 Step 5 — W1.1 archive content service (JCGameContent)
+- New pure service just_godot::JCGameContent (src/extension/game_content.
+  {hpp,cpp}, 314+455 lines) + godot::JCGameContent RefCounted wrapper
+  (ClassDB "JCGameContent"): open(root) with explicit-arg > JC_GAME_ROOT
+  fallback; corpus convention root/Archives when root/Archives/pc.tab
+  exists; read-only throughout.
+- Lookups: resolve = JCArchiveAssetResolver semantics (record order ->
+  entry order, first match, backslash=slash, basename, case-insensitive);
+  has() table-only; typed resolve_lod (validates via jc_parse_lod) +
+  resolve_blo/rbm/dds/bin (plain delegation, no new decoders).
+- Cache key: jc_compute_package_cache_key over pc.tab bytes + ordered arc
+  names/sizes + pinned labels (importer_schema_v1, engine version); arc
+  content_hash=0 labelled (multi-GB hashing = W13). cache_key() hex +
+  validity API ready; cache files out of scope (W13).
+- Handles: archive_resolver()/archive_reader() shared_ptr accessors;
+  JCGameBridge attaches the resolver at boot/content_open — missions
+  started afterwards resolve .ee/.lod/.rbm from the real archive through
+  the session's spawn realizer. content_open gated to Boot/FrontEnd;
+  failed re-open keeps old content; boot never fails on content open.
+- Corpus verified against the real install: root .../jcause/game/Archives,
+  cache key 0xa45f387338bb6a17, 7000 records / 5 arcs, a1m1_mission.bl =
+  191,940 B, forest_bushleaf_03.dds + st_sea_puertoprimobeach.blo hits.
+- Tests: +6 C++ (194 assertions: open failures, resolve order, typed
+  gates, cache-key determinism, read-only census, corpus self-skip),
+  +5 GDScript, +1 smoke check.
+- Verification: ctest 814/814 (808 + 6); corpus run green; hygiene 0/0
+  (256 files); clang-format clean; Godot headless import + run_tests
+  50/50 + smoke + shaders 17/17.
+- NEXT: W1.3 terrain mesh+collision, W4.2 camera, W4.3 movement wiring.

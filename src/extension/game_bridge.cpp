@@ -1,11 +1,14 @@
 #include "extension/game_bridge.hpp"
 
+#include "extension/game_content.hpp"
+
 #include <godot_cpp/variant/array.hpp>
 #include <godot_cpp/variant/string.hpp>
 #include <godot_cpp/variant/variant.hpp>
 
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <utility>
 
 // ---------------------------------------------------------------------------
@@ -283,6 +286,28 @@ Dictionary with_error(Dictionary result, const just_godot::JCError &error) {
     return result;
 }
 
+// Builds the W1.1 "content" field for boot() and the content methods:
+// {disposition, root, archive_directory, record_count, arc_count, cache_key,
+// error} in fixed field order. `content` is null for the "skipped" and
+// "error" dispositions (the zeroed shape); `error` attaches the structured
+// error for the "error" disposition.
+Dictionary content_field(const just_godot::JCGameContent *content, const char *disposition,
+                         const just_godot::JCError *error = nullptr) {
+    Dictionary result;
+    result["disposition"] = String(disposition);
+    result["root"] = content != nullptr ? string_from_view(content->root().string()) : String();
+    result["archive_directory"] =
+        content != nullptr ? string_from_view(content->archive_directory().string()) : String();
+    result["record_count"] = content != nullptr ? static_cast<int64_t>(content->record_count())
+                                                : static_cast<int64_t>(0);
+    result["arc_count"] =
+        content != nullptr ? static_cast<int64_t>(content->arc_count()) : static_cast<int64_t>(0);
+    result["cache_key"] =
+        content != nullptr ? string_from_view(content->cache_key_text()) : String();
+    result["error"] = error != nullptr ? make_error_dictionary(*error) : Dictionary();
+    return result;
+}
+
 } // namespace
 
 JCGameBridge::JCGameBridge() = default;
@@ -305,6 +330,26 @@ Dictionary JCGameBridge::boot(const String &install_root) {
     session_ = std::move(created.value());
     Dictionary result = flow_result(session_.get());
     result["install_root"] = install_root;
+    // W1.1: when the root resolves, open the archive content service and
+    // attach the spawn realizer's resolver so missions started from this
+    // session resolve `.ee`/`.lod`/`.rbm` from the real archive (the
+    // session's attach contract: before start_mission). An empty root keeps
+    // the boot-without-installation contract (the session needs no assets);
+    // a failed open is reported in the "content" field and never fails boot.
+    Dictionary content_result;
+    if (install_root_.empty()) {
+        content_result = content_field(nullptr, "skipped");
+    } else {
+        auto opened = just_godot::JCGameContent::open(std::filesystem::path(install_root_));
+        if (opened.has_value()) {
+            content_ = std::make_unique<just_godot::JCGameContent>(std::move(opened.value()));
+            session_->attach_asset_resolver(*content_->archive_resolver());
+            content_result = content_field(content_.get(), "ok");
+        } else {
+            content_result = content_field(nullptr, "error", &opened.error());
+        }
+    }
+    result["content"] = content_result;
     result["disposition"] = String("ok");
     return result;
 }
@@ -482,6 +527,75 @@ bool JCGameBridge::booted() {
     return session_ != nullptr;
 }
 
+// --- W1.1 archive content services ---------------------------------------------
+
+Dictionary JCGameBridge::content_open(const String &root) {
+    Dictionary result = flow_result(session_.get());
+    if (session_ == nullptr) {
+        return with_error(result, bridge_error("content_open: boot() has not run"));
+    }
+    // The session binds the spawn realizer to the resolver at start_mission
+    // (the attach contract: before start_mission). Re-opening past FrontEnd
+    // is rejected so the live realizer's resolver can never dangle.
+    const JCGameFlowState flow = session_->flow_state();
+    if (flow != JCGameFlowState::Boot && flow != JCGameFlowState::FrontEnd) {
+        return with_error(result, bridge_error("content_open: the resolver must be attached "
+                                               "before start_mission (the flow is past FrontEnd)"));
+    }
+    const String effective = jc_game_content_effective_root(root);
+    const std::string root_text = string_to_view(effective);
+    if (root_text.empty()) {
+        return with_error(
+            result, bridge_error("content_open: no install root: pass one or set JC_GAME_ROOT"));
+    }
+    auto opened = just_godot::JCGameContent::open(std::filesystem::path(root_text));
+    if (!opened.has_value()) {
+        // The previous content (if any) stays attached: a failed re-open
+        // never leaves the session pointing at a freed resolver.
+        return with_error(result, opened.error());
+    }
+    content_ = std::make_unique<just_godot::JCGameContent>(std::move(opened.value()));
+    session_->attach_asset_resolver(*content_->archive_resolver());
+    Dictionary ok = flow_result(session_.get());
+    ok["disposition"] = String("ok");
+    ok["root"] = effective;
+    ok["archive_directory"] = string_from_view(content_->archive_directory().string());
+    ok["record_count"] = static_cast<int64_t>(content_->record_count());
+    ok["arc_count"] = static_cast<int64_t>(content_->arc_count());
+    ok["cache_key"] = string_from_view(content_->cache_key_text());
+    ok["error"] = Dictionary();
+    return ok;
+}
+
+bool JCGameBridge::content_ready() {
+    return content_ != nullptr;
+}
+
+PackedByteArray JCGameBridge::content_resolve(const String &name) {
+    if (content_ == nullptr) {
+        return PackedByteArray();
+    }
+    const auto resolved = content_->resolve(string_to_view(name));
+    // Empty covers miss, not-open and a lookup error (documented); use
+    // content_has()/content_info() for the structured picture.
+    if (!resolved.has_value() || !resolved.value().has_value()) {
+        return PackedByteArray();
+    }
+    return packed_from_bytes(resolved.value().value());
+}
+
+bool JCGameBridge::content_has(const String &name) {
+    return content_ != nullptr && content_->has(string_to_view(name));
+}
+
+String JCGameBridge::content_cache_key() {
+    return content_ != nullptr ? string_from_view(content_->cache_key_text()) : String();
+}
+
+Dictionary JCGameBridge::content_info() {
+    return jc_game_content_info_dictionary(content_.get());
+}
+
 Dictionary JCGameBridge::not_wired_result(const char *operation) const {
     Dictionary result;
     result["disposition"] = String("error");
@@ -635,6 +749,12 @@ void JCGameBridge::_bind_methods() {
     ClassDB::bind_method(D_METHOD("state_hash"), &JCGameBridge::state_hash);
     ClassDB::bind_method(D_METHOD("flow_state"), &JCGameBridge::flow_state);
     ClassDB::bind_method(D_METHOD("booted"), &JCGameBridge::booted);
+    ClassDB::bind_method(D_METHOD("content_open", "root"), &JCGameBridge::content_open);
+    ClassDB::bind_method(D_METHOD("content_ready"), &JCGameBridge::content_ready);
+    ClassDB::bind_method(D_METHOD("content_resolve", "name"), &JCGameBridge::content_resolve);
+    ClassDB::bind_method(D_METHOD("content_has", "name"), &JCGameBridge::content_has);
+    ClassDB::bind_method(D_METHOD("content_cache_key"), &JCGameBridge::content_cache_key);
+    ClassDB::bind_method(D_METHOD("content_info"), &JCGameBridge::content_info);
     ClassDB::bind_method(D_METHOD("save_slot", "slot"), &JCGameBridge::save_slot);
     ClassDB::bind_method(D_METHOD("load_slot", "slot"), &JCGameBridge::load_slot);
     ClassDB::bind_method(D_METHOD("list_slots"), &JCGameBridge::list_slots);
