@@ -1770,3 +1770,37 @@ Legend for provenance of decisions:
   generic path only), VegetationTex1 PS95 (pending COLOR0 capture), billboard (CPU expand).
 - Next: step 12 parts 2/3 (frame-4230 gates + minimap tile bake) are frontend/runtime-
   verified (user runs them); the plan is otherwise exhausted.
+
+### Next-steps step 12 (part 3) — minimap runtime tile bake: investigation verdict (NOT decodable, equivalent kept)
+- Subagent investigated the guest 8×8 512² render-target tile path. VERDICT: NOT DECODABLE.
+  Kept the existing labelled ramp+raster+roads equivalent UNCHANGED; added a comment-only
+  decision record (23 lines) to src/runtime/hud_layout.cpp (orchestrator verified the diff
+  is comment-only — zero non-comment added lines).
+- **Evidence:**
+  - jcause-rework/docs/m79-minimap-draw-path.md (N9.35f): base = 64 runtime RT tiles (8×8
+    of 512², one per 4096 m cell of the 32768 m island); "not a shipped texture and not a
+    shader ramp." Only composition scaffolding decoded (CreateChildren 0x755ee0 grows
+    this+0x170 to 64 CGuiImageObjects; DrawMap 0x751c30 span 4096.0; per-tile rotated quads
+    0x7528a0; island-bounds cull [0xd9ab58]/[0xd9ab5c]; tile texture from renderer manager
+    [0xd4d3d8]). Tile-bake INTERNALS (top-down terrain pass vs CPU splat, resolution,
+    refresh) sit behind [0xd4d3d8] (0x520060/0x520180/0x520110) and "was not traced in
+    M79"; NO m80 doc exists. Roads have no draw call (tile content, untraced).
+  - m76-minimap-compositing.md: full SARC census (all 3,309 containers) — only 6 "map"-named
+    DDS ship; "no other candidate texture"; hud_minimap_raster.dds (8×64) = "dark gradient
+    strip, not a base raster"; map_ocean.dds = single colour (107,130,99).
+  - Guest exe (read-only strings): only GUI\HUD\hud_minimap_mask.dds + GUI\PDA\map_ocean.dds
+    — no tile asset names anywhere.
+  - justGODOT docs/decoding-reference.md §6.2/§11/§12.13: tile-bake internals "remain
+    unknown"; ramp+raster+roads is a "labelled native equivalent."
+- **Why not decodable (per the task's definition):** tile CONTENT cannot be reproduced
+  deterministically from decoded data — the bake that fills each 512² RT is unknown. A CPU
+  tile compositor fed by decoded heights/roads would be a FABRICATED bake (explicitly
+  forbidden). What IS decoded (grid scaffolding + zoom curve) already ships as pure logic in
+  hud_layout (step 5). GPU render-target work is deferred by the task itself.
+- **Verification (orchestrator re-ran):** diff comment-only; build ok; `ctest --preset debug`
+  769/769 UNCHANGED; hygiene 0/0 (234 files); clang-format clean.
+- What could flip the verdict: an M80-style trace of the renderer bake behind [0xd4d3d8] +
+  island-bounds writers. Until then the ramp+raster+roads equivalent (decoding-reference
+  §6.4) stands as the labelled base.
+- Next: step 12 part 2 (frame-4230 PSNR/SSIM gates + HUD ROI baselines) is frontend/GPU-
+  verified (user runs it); the plan is otherwise exhausted.

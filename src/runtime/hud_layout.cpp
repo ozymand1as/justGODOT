@@ -4,6 +4,29 @@
 #include <cstring>
 #include <utility>
 
+// STEP 12 part 3 (2026-12-18) — MINIMAP RUNTIME TILE BAKE: investigated,
+// verdict NOT DECODABLE; the labelled ramp+raster+roads equivalent
+// (decoding-reference 6.4) is kept unchanged.  Evidence:
+//  - `decoded` (composition scaffolding only): the guest base is 64
+//    runtime render-target tiles, 8x8 of 512^2, one per 4096 m cell,
+//    drawn by DrawMap 0x751c30 as heading-rotated quads with an
+//    island-bounds ocean/mask fallback (jcause-rework m79;
+//    decoding-reference 6.2).  The decoded zoom curve is shipped here
+//    (JcMinimapZoom); the grid/quad scaffolding stays a render-layer
+//    deferral (header contract above).
+//  - `unknown` (tile content): the bake behind the renderer manager
+//    [0xd4d3d8] (0x520060/0x520180/0x520110) — top-down terrain pass vs
+//    CPU splat, resolution, refresh — was never traced (m79 "Remaining
+//    gaps"; the recommended M80 does not exist; decoding-reference 6.2
+//    "remain unknown" and 12.13).
+//  - Not stored: the full 3,309-container SARC census (m76) finds no
+//    tile candidate — hud_minimap_raster.dds (8x64) is a gradient strip
+//    and map_ocean.dds a single colour; the guest exe carries only the
+//    mask + ocean DDS names.
+// A tile path filled from decoded data would be a fabricated bake, not
+// the guest mechanism, and GPU render-target work is deferred (step 12).
+// No tile path is implemented here; do not fabricate one.
+
 namespace just_godot {
 namespace {
 
