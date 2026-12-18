@@ -1728,3 +1728,45 @@ Legend for provenance of decisions:
   beyond the slot, per-body material assignment, joint-lambda write-back on restore,
   contact-manifold/sleep-sphere capture (pinned Jolt public API doesn't expose them).
 - Next: step 12 render parity (frontend-verified) — the last remaining step.
+
+### Next-steps step 12 (part 1) — material/render parity: shader translation (complete, verified)
+- Subagent added `godot/shaders/` (17 `.gdshader` + README.md) + `godot/scripts/shader_library.gd`
+  (headless loader/parse-check). No existing script/scene/test/.gdextension touched.
+- **Families translated (all `shader_type spatial`, cull_back/unshaded/fog_disabled —
+  decoded programs carry their own light, no fog term; NO universal PBR):** terrain ps_1.1
+  composition (jc_terrain_ps11, VS 0x20995740/PS 0x209952e0, dp3/sub_x2_sat/mul_x2/mul_sat/
+  lrp + decoded sun); Diffuse/DiffuseAlpha/DiffuseVertexColors/VegetationDetailVertexColors
+  (jc_diffuse); DiffuseBump/DiffuseVertexColorsBump (jc_diffuse_bump, switch uniform);
+  Facade/FacadeBump (jc_facade/jc_facade_bump, env cube); Window (jc_window, fresnel
+  g=(1+d)^2, f=1-(g^2+(1-g^2)*0.05), ndh^20); Chrome (jc_chrome, sphere-UV cube tap);
+  CarPaint (jc_carpaint, w=min(g^3+(1-g^2)*0.1,0.7), +0.08*spec); Specular (jc_specular,
+  ndh^16); Vegetation (jc_vegetation_bump/jc_vegetation_tex1a); Decal (jc_decal, Poster/
+  Alpha/Overlay/Faction); Skinned (jc_skinned, 13 *Skinned* names VS39..54 — CPU->GPU
+  skinning = labelled native policy change); Emissive (jc_emissive, unlit texel*const);
+  Water (jc_water, frame-4230 verdict 2*v0, planar reflection optional uniform default
+  off); Shadow mask (jc_shadow_mask, coverage write only); Terrain-detail overlay
+  (jc_terrain_detail_overlay, TerrainDetailHighEnd ps 0x20983850, 0.6+0.4*mask sign fix
+  N10.34, 2x3 tiles/128x192 m/17x17 verts/mip2 as uniforms).
+- **Decoded values encoded + evidence:** sun travel (-0.293697,-0.813998,-0.501149),
+  to-sun (0.293697,0.813998,0.501149), diffuse (0.386907,0.360614,0.350512), ambient
+  (0.276105,0.295636,0.272198) — §5.2 + jcause remaster/assets/terrain.hpp kTerrainSunLight4230;
+  terrain c3/c4/c6/c7, water c8/c9, overlay c20, env-cube record 4021725589 (128² DXT1
+  six-face), t1/t3/stage0 records. NO fabricated values — undecoded items labelled
+  native/fallback (water out.a nz source unknown; CarPaint c4 native white approx §5.7;
+  LightColor default white, capture was (0,0,0)).
+- **Verification (orchestrator re-ran):** Godot 4.4 headless `--import` exit 0; shader
+  parse-check 17/17 PASS (dummy-renderer shader_set_code type-checks GLSL — round 1 caught
+  a real vec3×vec4 error in jc_diffuse_bump + invalid default_white/black hints, both
+  fixed; final clean); existing Godot suite 27/27 pass; main.tscn/scripts/.gdextension
+  intact; C++ hygiene 0/0 (234 files). Import-generated .uid artifacts removed.
+- Caveats / frontend-verify: pixels vs frame-4230 baseline (16.3561/0.604380/19.6193);
+  COLOR for meshes without color streams assumes 0; water SCREEN_UV Y orientation vs oT1;
+  bind decoded env-cube record + mask white-clear at wiring; TBN normal-map path needs mesh
+  tangents (geometric-normal fallback otherwise); pass routing (transparent pipeline,
+  cutoff-vs-blend/additive) is a wiring-time material choice (README documents mapping).
+- Deferred: frame-4230 ROI + PSNR/SSIM metric gates (GPU/frontend), minimap runtime tile
+  bake (runtime), material .tscn/scene wiring beyond the library reference, planar-
+  reflection pass, receiver-side mask tap + light matrix (runtime), Road family (§5.7
+  generic path only), VegetationTex1 PS95 (pending COLOR0 capture), billboard (CPU expand).
+- Next: step 12 parts 2/3 (frame-4230 gates + minimap tile bake) are frontend/runtime-
+  verified (user runs them); the plan is otherwise exhausted.
