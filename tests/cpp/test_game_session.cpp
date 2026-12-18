@@ -1,0 +1,993 @@
+// Game session tests (docs/playability-plan.md W0.1/W0.6/W0.7): the
+// deterministic composition root (JCGameSession), the flow state machine and
+// the diagnostics counter feeds. Synthetic in-memory MissionDefinitions,
+// synthetic `.epe`/`.lod`/`.rbm` byte fixtures via JCInMemoryAssetResolver,
+// synthetic sound providers and synthetic chunk loaders only — no corpus, no
+// Godot, no wall clock, no randomness, no original assets (fixture layouts
+// follow docs/decoding-reference.md sections 1.3/2.1/2.3/2.6/2.8; test files
+// stay self-contained by convention, so the fixture builders are duplicated
+// here).
+//
+// Provenance note: these tests pin the NATIVE orchestration's documented
+// semantics (see game_session.hpp), not original-engine parity.
+#include "runtime/game_session.hpp"
+
+#include <catch2/catch_approx.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+using namespace just_godot;
+using Catch::Approx;
+
+namespace {
+
+using Bytes = std::vector<std::uint8_t>;
+
+// --- little-endian writers (synthetic fixtures only) ---------------------------
+void append_u16(Bytes &out, std::uint16_t value) {
+    out.push_back(static_cast<std::uint8_t>(value & 0xffu));
+    out.push_back(static_cast<std::uint8_t>((value >> 8) & 0xffu));
+}
+void append_u32(Bytes &out, std::uint32_t value) {
+    for (int shift = 0; shift < 32; shift += 8) {
+        out.push_back(static_cast<std::uint8_t>((value >> shift) & 0xffu));
+    }
+}
+void append_i32(Bytes &out, std::int32_t value) {
+    append_u32(out, static_cast<std::uint32_t>(value));
+}
+void append_f32(Bytes &out, float value) {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    append_u32(out, bits);
+}
+void append_text(Bytes &out, std::string_view text) {
+    out.insert(out.end(), text.begin(), text.end());
+}
+
+// --- Raw Property writers for the `.epe` fixture (docs sections 1.3/2.6) -------
+Bytes var_i32(std::int32_t value) {
+    Bytes out{1};
+    append_i32(out, value);
+    return out;
+}
+Bytes var_str(std::string_view text) {
+    Bytes out{3};
+    append_u16(out, static_cast<std::uint16_t>(text.size()));
+    append_text(out, text);
+    return out;
+}
+struct HashedVariant {
+    std::uint32_t id = 0;
+    Bytes variant;
+};
+Bytes section_hashed_variants(std::vector<HashedVariant> entries) {
+    Bytes out;
+    append_u16(out, 5);
+    append_u16(out, static_cast<std::uint16_t>(entries.size()));
+    for (const HashedVariant &entry : entries) {
+        append_u32(out, entry.id);
+        out.insert(out.end(), entry.variant.begin(), entry.variant.end());
+    }
+    return out;
+}
+Bytes section_hashed_children(std::vector<std::pair<std::uint32_t, Bytes>> entries) {
+    Bytes out;
+    append_u16(out, 4);
+    append_u16(out, static_cast<std::uint16_t>(entries.size()));
+    for (const auto &[id, child] : entries) {
+        append_u32(out, id);
+        out.insert(out.end(), child.begin(), child.end());
+    }
+    return out;
+}
+Bytes node(std::vector<Bytes> sections) {
+    Bytes out;
+    out.push_back(static_cast<std::uint8_t>(sections.size()));
+    for (const Bytes &section : sections) {
+        out.insert(out.end(), section.begin(), section.end());
+    }
+    return out;
+}
+Bytes inst_root() {
+    Bytes tag;
+    append_u16(tag, 3);
+    append_u16(tag, 4);
+    append_text(tag, "inst");
+    return node({tag});
+}
+// Hashed-export prototype file shape: object root (type-4 section -> hashed
+// child -> type-5 section of fields), then the "inst" tag root.
+Bytes hashed_prototype_file(std::vector<HashedVariant> fields,
+                            std::uint32_t child_id = 0xcec968b8u) {
+    Bytes child = node({section_hashed_variants(std::move(fields))});
+    Bytes out = node({section_hashed_children({{child_id, std::move(child)}})});
+    const Bytes inst = inst_root();
+    out.insert(out.end(), inst.begin(), inst.end());
+    return out;
+}
+
+// --- prototype / `.lod` / `.rbm` fixtures (docs sections 2.6/2.3/2.1) -----------
+// Agent prototype: class CAgentType, body `.lod` only, skeleton, animation
+// sets, health/weapon/faction and the death-token string (the same synthetic
+// layout as test_spawn_sink.cpp).
+Bytes make_agent_epe() {
+    return hashed_prototype_file({
+        {0xef911d14u, var_str("CAgentType")},
+        {0xdfe26313u, var_str("AGENT_BODY.LOD")}, // body lod (paperdoll)
+        {0xdbb70e08u, var_str("HERO.SKL")},       // skeleton
+        {0x4ee10b6du, var_str("HERO_UPPER")},     // upper animation set
+        {0x97fbdb91u, var_str("HERO_FULL")},      // full animation set
+        {0x721305f0u, var_i32(100)},              // max health
+        {0xca3d2419u, var_i32(5)},                // weapon id
+        {0xe2704360u, var_i32(2)},                // faction
+        {0xa0cc3516u, var_str("hero_killed obj_done")},
+    });
+}
+Bytes lod_text(std::string_view content) {
+    Bytes out;
+    append_text(out, content);
+    return out;
+}
+// Minimal valid RBMDL: 49-byte header + one "Diffuse" material (quad,
+// interleaved 24-byte records, encoded-up normal, texture "a.dds").
+Bytes make_rbm_diffuse() {
+    static constexpr std::array<std::array<float, 3>, 4> kQuad = {{
+        {0.0f, 0.0f, 0.0f},
+        {1.0f, 0.0f, 0.0f},
+        {1.0f, 1.0f, 0.0f},
+        {0.0f, 1.0f, 0.0f},
+    }};
+    static constexpr std::array<std::uint8_t, 4> kEncodedNormalUp = {255, 128, 0, 0};
+    static constexpr std::array<std::uint16_t, 6> kIndices = {0, 1, 2, 0, 2, 3};
+    Bytes out;
+    append_u32(out, 5); // format version
+    append_text(out, "RBMDL");
+    append_u32(out, 1); // lod
+    append_u32(out, 3); // flags
+    append_u32(out, 1); // unknown_11
+    for (float value : {-1.0f, -1.0f, -1.0f}) {
+        append_f32(out, value);
+    }
+    for (float value : {1.0f, 1.0f, 1.0f}) {
+        append_f32(out, value);
+    }
+    append_u32(out, 1);                             // material count
+    append_u32(out, static_cast<std::uint32_t>(7)); // "Diffuse" name length
+    append_text(out, "Diffuse");
+    append_u32(out, static_cast<std::uint32_t>(5)); // texture slot 0: "a.dds"
+    append_text(out, "a.dds");
+    for (int slot = 1; slot < 4; ++slot) {
+        append_u32(out, 0); // empty texture slots
+    }
+    for (int i = 0; i < 12; ++i) {
+        append_f32(out, 1.0f);
+    }
+    for (int i = 0; i < 4; ++i) {
+        append_f32(out, 0.0f);
+    }
+    append_f32(out, 1.0f); // opacity
+    append_u32(out, 3);    // primitive: triangle list
+    append_u32(out, 4);    // vertex count
+    for (std::size_t i = 0; i < kQuad.size(); ++i) {
+        append_f32(out, kQuad[i][0]);
+        append_f32(out, kQuad[i][1]);
+        append_f32(out, kQuad[i][2]);
+        out.insert(out.end(), kEncodedNormalUp.begin(), kEncodedNormalUp.end());
+        append_f32(out, 0.25f + static_cast<float>(i) * 0.25f);
+        append_f32(out, 0.5f);
+    }
+    append_u32(out, 0xdeadbeefu); // family tail word
+    append_u32(out, static_cast<std::uint32_t>(kIndices.size()));
+    for (std::uint16_t index : kIndices) {
+        append_u16(out, index);
+    }
+    append_u32(out, 0x89abcdefu); // sentinel
+    return out;
+}
+
+// The full synthetic hero chain: `.ee` -> `.epe` -> body `.lod` -> `.rbm`.
+JCInMemoryAssetResolver make_resolver() {
+    JCInMemoryAssetResolver resolver;
+    resolver.add("hero.epe", make_agent_epe());
+    resolver.add("agent_body.lod", lod_text("HERO_BODY.RBM\n"));
+    resolver.add("hero_body.rbm", make_rbm_diffuse());
+    return resolver;
+}
+
+// --- synthetic mission builders (in-memory; no Raw Property bytes) -------------
+MissionDefinition make_definition(std::vector<MissionObject> objects) {
+    MissionDefinition definition;
+    definition.objects = std::move(objects);
+    definition.source = "synthetic.bl";
+    return definition;
+}
+
+MissionObject make_object(std::size_t root_index, std::string_view class_name) {
+    MissionObject object;
+    object.root_index = root_index;
+    object.class_name = std::string(class_name);
+    return object;
+}
+
+MissionObject make_objective(std::size_t index, std::string_view key,
+                             std::vector<std::string> add_tokens,
+                             std::vector<std::string> complete_tokens) {
+    MissionObject object = make_object(index, "CObjective");
+    MissionObjectiveFields fields;
+    fields.objective_key = std::string(key);
+    fields.add_tokens = std::move(add_tokens);
+    fields.complete_tokens = std::move(complete_tokens);
+    object.objective = std::move(fields);
+    return object;
+}
+
+// Axis-aligned box volume: rows of length 10 => half-extent 5 on every axis,
+// centred on `centre` (the same rule as test_mission_runtime.cpp).
+MissionTransform make_box_volume(MissionVec3 centre) {
+    MissionTransform transform;
+    transform.values[0] = 10.0f;
+    transform.values[4] = 10.0f;
+    transform.values[8] = 10.0f;
+    transform.values[9] = centre.x;
+    transform.values[10] = centre.y;
+    transform.values[11] = centre.z;
+    transform.position = centre;
+    return transform;
+}
+
+MissionObject make_trigger(std::size_t index, bool starts_enabled,
+                           std::vector<std::string> event_tokens,
+                           std::optional<MissionTransform> transform) {
+    MissionObject object = make_object(index, "CTrigger");
+    MissionTriggerFields fields;
+    fields.starts_enabled = starts_enabled;
+    fields.event_tokens = std::move(event_tokens);
+    object.trigger = std::move(fields);
+    object.transform = transform;
+    return object;
+}
+
+MissionObject make_timer_object(std::size_t index, std::vector<std::string> listen_tokens,
+                                std::vector<std::string> fire_tokens, float delay_seconds) {
+    MissionObject object = make_object(index, "CTimerObject");
+    MissionTimerFields fields;
+    fields.listen_tokens = std::move(listen_tokens);
+    fields.fire_tokens = std::move(fire_tokens);
+    fields.delay_seconds = delay_seconds;
+    object.timer = std::move(fields);
+    return object;
+}
+
+MissionObject make_relay_object(std::size_t index, std::vector<std::string> in_tokens,
+                                std::vector<std::string> out_tokens) {
+    MissionObject object = make_object(index, "CRelay");
+    MissionRelayFields fields;
+    fields.in_tokens = std::move(in_tokens);
+    fields.out_tokens = std::move(out_tokens);
+    object.relay = std::move(fields);
+    return object;
+}
+
+MissionObject make_dialog_object(std::size_t index, std::string sound,
+                                 std::vector<std::string> start_tokens,
+                                 std::vector<std::string> finish_tokens) {
+    MissionObject object = make_object(index, "CDialog");
+    MissionDialogFields fields;
+    fields.sound = std::move(sound);
+    fields.start_tokens = std::move(start_tokens);
+    fields.finish_tokens = std::move(finish_tokens);
+    object.dialog = std::move(fields);
+    return object;
+}
+
+MissionObject make_spawn_object(std::size_t index, std::string_view template_reference,
+                                std::vector<std::string> trigger_tokens) {
+    MissionObject object = make_object(index, "CAgentSpawnPoint");
+    MissionSpawnFields fields;
+    fields.template_reference = std::string(template_reference);
+    fields.spawn_trigger_tokens = std::move(trigger_tokens);
+    fields.deferred = !fields.spawn_trigger_tokens.empty();
+    object.spawn = std::move(fields);
+    return object;
+}
+
+// One present agent spawn (root 0) + one deferred agent spawn (root 1,
+// trigger token "go").
+MissionDefinition make_spawn_definition() {
+    return make_definition({
+        make_spawn_object(0, "HERO.EE", {}),
+        make_spawn_object(1, "HERO.EE", {"go"}),
+    });
+}
+
+// Objective "obj_a" (add "obj_add", complete "fin") + a 0.5 s timer
+// (listen "start", fire "fin"): the timer fires 60 mission ticks after its
+// listen token and completes the objective through the fire token.
+MissionDefinition make_timer_definition() {
+    return make_definition({
+        make_objective(0, "obj_a", {"obj_add"}, {"fin"}),
+        make_timer_object(1, {"start"}, {"fin"}, 0.5f),
+    });
+}
+
+// Objective "obj_a" (add "obj_add", complete "fin") + relay touch -> fin +
+// an always-enabled trigger volume centred on the origin (event "touch").
+MissionDefinition make_trigger_definition() {
+    return make_definition({
+        make_objective(0, "obj_a", {"obj_add"}, {"fin"}),
+        make_relay_object(1, {"touch"}, {"fin"}),
+        make_trigger(2, true, {"touch"}, make_box_volume({0.0f, 0.0f, 0.0f})),
+    });
+}
+
+// One dialog: sound "voice1", start token "intro", finish token "voice1"
+// (the audio completion token carries the sound name verbatim).
+MissionDefinition make_dialog_definition() {
+    return make_definition({
+        make_dialog_object(0, "voice1", {"intro"}, {"voice1"}),
+    });
+}
+
+MissionToken make_token(std::string text) {
+    MissionToken token;
+    token.text = std::move(text);
+    return token;
+}
+
+// --- synthetic audio provider (same shape as test_world_command_realizer.cpp) ---
+class SyntheticProvider final : public JCSoundProvider {
+public:
+    // Adds a sound at a bank slot with an exact duration in fixed-clock
+    // ticks: at the synthetic 12,000 Hz rate, frames = ticks * 100 makes
+    // jc_audio_duration_ticks(frames, rate) == ticks exactly.
+    void add_slot(std::uint32_t bank_slot, std::uint32_t sample_index, std::string name,
+                  std::uint64_t duration_ticks) {
+        JCSoundDescriptor sound;
+        sound.name = std::move(name);
+        sound.channels = 1;
+        sound.rate = 12000;
+        sound.frames = duration_ticks * 100;
+        sound.provenance = JCProvenance::native;
+        slots_.emplace(std::make_pair(bank_slot, sample_index), std::move(sound));
+    }
+
+    [[nodiscard]] JCResult<JCSoundDescriptor> resolve(std::uint32_t bank_slot,
+                                                      std::uint32_t sample_index) override {
+        const auto it = slots_.find(std::make_pair(bank_slot, sample_index));
+        if (it == slots_.end()) {
+            JCError error;
+            error.code = JCErrorCode::out_of_range;
+            error.source = "synthetic";
+            error.reason = "no synthetic sound at slot " + std::to_string(bank_slot) + " sample " +
+                           std::to_string(sample_index);
+            return JCResult<JCSoundDescriptor>::err(std::move(error));
+        }
+        return JCResult<JCSoundDescriptor>::ok(it->second);
+    }
+
+    [[nodiscard]] JCResult<JCSoundDescriptor> resolve(std::string_view name) override {
+        // Name resolution is not exercised here (resolution is by bank
+        // slot); every name misses.
+        JCError error;
+        error.code = JCErrorCode::out_of_range;
+        error.source = "synthetic";
+        error.reason = "no synthetic sound named '" + std::string(name) + "'";
+        return JCResult<JCSoundDescriptor>::err(std::move(error));
+    }
+
+private:
+    std::map<std::pair<std::uint32_t, std::uint32_t>, JCSoundDescriptor> slots_;
+};
+
+// --- synthetic chunk loader ------------------------------------------------------
+class SyntheticChunkLoader final : public JcChunkLoader {
+public:
+    [[nodiscard]] JCResult<std::vector<std::uint8_t>> load(const JcChunkKey &key) override {
+        // Deterministic synthetic payload derived from the key (no bytes
+        // content requirement: the streamer only hashes them).
+        Bytes bytes;
+        bytes.push_back(0x43); // "C"
+        bytes.push_back(static_cast<std::uint8_t>(key.x & 0xffu));
+        bytes.push_back(static_cast<std::uint8_t>((key.x >> 8) & 0xffu));
+        bytes.push_back(static_cast<std::uint8_t>(key.z & 0xffu));
+        bytes.push_back(static_cast<std::uint8_t>((key.z >> 8) & 0xffu));
+        bytes.push_back(static_cast<std::uint8_t>(key.kind));
+        for (int i = 0; i < 10; ++i) {
+            bytes.push_back(0x5au);
+        }
+        return JCResult<std::vector<std::uint8_t>>::ok(std::move(bytes));
+    }
+};
+
+// --- session helpers ----------------------------------------------------------------
+std::unique_ptr<JCGameSession> create_session() {
+    auto made = JCGameSession::create();
+    REQUIRE(made.has_value());
+    return std::move(made.value());
+}
+
+// A session moved all the way to Playing with one mission started (the
+// definition is moved in — MissionDefinition is move-only).
+std::unique_ptr<JCGameSession> create_playing_session(MissionDefinition definition,
+                                                      const JCAssetResolver *resolver = nullptr) {
+    auto session = create_session();
+    REQUIRE(session->transition(JCGameEvent::boot_complete).has_value());
+    if (resolver != nullptr) {
+        session->attach_asset_resolver(*resolver);
+    }
+    REQUIRE(session->start_mission(std::move(definition)).has_value());
+    REQUIRE(session->transition(JCGameEvent::loading_complete).has_value());
+    return session;
+}
+
+// A session in Playing WITHOUT a mission (the flow transitions alone).
+std::unique_ptr<JCGameSession> create_playing_session_no_mission() {
+    auto session = create_session();
+    REQUIRE(session->transition(JCGameEvent::boot_complete).has_value());
+    REQUIRE(session->transition(JCGameEvent::start_loading).has_value());
+    REQUIRE(session->transition(JCGameEvent::loading_complete).has_value());
+    return session;
+}
+
+// A walkable ground box under the spawn (top at y = 0, 20 x 20 m).
+void add_ground_box(JCGameSession &session) {
+    JCStaticBoxDesc box;
+    box.center = {0.0f, -0.5f, 0.0f};
+    box.half_extents = {10.0f, 0.5f, 10.0f};
+    REQUIRE(session.collision_world().add_static_box(box).has_value());
+}
+
+// The deterministic input pattern (no wall clock, no randomness): a fixed
+// formula over the tick index.
+JCInputFrame pattern_frame(std::uint64_t i) {
+    JCInputFrame frame;
+    frame.move_x = static_cast<std::int8_t>((i % 3 == 0) ? 100 : ((i % 3 == 1) ? -60 : 0));
+    frame.move_z = static_cast<std::int8_t>((i % 2 == 0) ? 40 : -25);
+    frame.look_yaw = static_cast<std::int8_t>(static_cast<int>((i % 7) * 3) - 9);
+    if ((i % 10) < 5) {
+        frame.actions |= kJCInputActionRun;
+    }
+    if (i % 50 == 0) {
+        frame.actions |= kJCInputActionJump;
+    }
+    return frame;
+}
+
+// A valid checkpoint capture record set (mission cursor, unique identity).
+JCStateRecordSet make_capture() {
+    JCStateRecordSet records;
+    JCStateRecord cursor;
+    cursor.kind = JCRecordKind::mission_cursor;
+    cursor.stable_id = 7;
+    cursor.payload = JCMissionCursorRecord{1, 3};
+    records.push_back(cursor);
+    return records;
+}
+
+} // namespace
+
+// --- W0.1 determinism gate ----------------------------------------------------------
+
+TEST_CASE("game session: identical input sequences produce identical tick, state and hash") {
+    JCInMemoryAssetResolver resolver = make_resolver();
+    auto first = create_playing_session(make_spawn_definition(), &resolver);
+    add_ground_box(*first);
+    auto second = create_playing_session(make_spawn_definition(), &resolver);
+    add_ground_box(*second);
+
+    for (std::uint64_t i = 0; i < 240; ++i) {
+        auto r1 = first->step(pattern_frame(i));
+        auto r2 = second->step(pattern_frame(i));
+        REQUIRE(r1.has_value());
+        REQUIRE(r2.has_value());
+        REQUIRE(r1.value() == r2.value()); // full snapshot equality (incl. hash)
+    }
+    REQUIRE(first->tick() == 240);
+    REQUIRE(second->tick() == 240);
+    REQUIRE(first->state_hash() == second->state_hash());
+    REQUIRE(first->state_hash() != 0);
+    REQUIRE(jc_player_state_equal(first->player_state(), second->player_state()));
+    REQUIRE(first->diagnostics().snapshot() == second->diagnostics().snapshot());
+    REQUIRE(first->mission()->state_hash() == second->mission()->state_hash());
+
+    // Perturbed input -> a different canonical hash (the gate is sensitive).
+    auto perturbed = create_playing_session(make_spawn_definition(), &resolver);
+    add_ground_box(*perturbed);
+    for (std::uint64_t i = 0; i < 240; ++i) {
+        JCInputFrame frame = pattern_frame(i);
+        if (i == 120) {
+            frame.move_x = 127;
+        }
+        REQUIRE(perturbed->step(frame).has_value());
+    }
+    REQUIRE(perturbed->state_hash() != first->state_hash());
+}
+
+// --- W0.1 mission start + deferred spawns ---------------------------------------------
+
+TEST_CASE(
+    "game session: mission start spawns present actors; deferred spawns wait for their trigger") {
+    JCInMemoryAssetResolver resolver = make_resolver();
+    auto session = create_playing_session(make_spawn_definition(), &resolver);
+
+    // The present spawn (root 0) realized at mission start; the deferred
+    // spawn (root 1, trigger token "go") did NOT.
+    REQUIRE(session->entity_registry().size() == 1);
+    REQUIRE(session->spawn_report() != nullptr);
+    REQUIRE(session->spawn_report()->entries.size() == 1);
+    REQUIRE(session->spawn_report()->entries[0].status == JCSpawnSinkStatus::spawned);
+    REQUIRE(session->spawn_report()->spawned == 1);
+    REQUIRE(session->world_commands() != nullptr);
+    REQUIRE(session->world_commands()->counts().spawns == 1);
+
+    // Firing the deferred spawn's trigger token through the session feeds the
+    // VM, which emits the spawn command; the sink realizes it.
+    REQUIRE(session->process_token(make_token("go")).has_value());
+    REQUIRE(session->entity_registry().size() == 2);
+    REQUIRE(session->spawn_report()->entries.size() == 2);
+    REQUIRE(session->spawn_report()->entries[1].status == JCSpawnSinkStatus::spawned);
+    REQUIRE(session->world_commands()->counts().spawns == 2);
+}
+
+// --- W0.1 mission VM ordering ------------------------------------------------------------
+
+TEST_CASE("game session: mission VM advance fires timers in order") {
+    auto session = create_playing_session(make_timer_definition());
+
+    // The objective is added by its add token (rows are created on first add).
+    REQUIRE(session->process_token(make_token("obj_add")).has_value());
+    REQUIRE(session->mission()->objectives().size() == 1);
+    REQUIRE(session->mission()->objectives()[0].status == MissionObjectiveStatus::active);
+
+    // The listen token starts the timer: deadline = tick 0 + llround(0.5*120) = 60.
+    REQUIRE(session->process_token(make_token("start")).has_value());
+    REQUIRE(session->mission()->timers()[0].started);
+    REQUIRE_FALSE(session->mission()->timers()[0].fired);
+
+    // 59 steps: mission tick 59 < 60 — the objective is still active.
+    for (std::uint64_t i = 0; i < 59; ++i) {
+        REQUIRE(session->step(pattern_frame(i)).has_value());
+    }
+    REQUIRE(session->mission()->objectives()[0].status == MissionObjectiveStatus::active);
+    REQUIRE_FALSE(session->mission()->timers()[0].fired);
+
+    // Step 60: the timer fires "fin" inside advance(); the objective completes.
+    REQUIRE(session->step(pattern_frame(59)).has_value());
+    REQUIRE(session->mission()->timers()[0].fired);
+    REQUIRE(session->mission()->objectives()[0].status == MissionObjectiveStatus::completed);
+}
+
+TEST_CASE("game session: trigger volume fires on entry and drives the relay chain") {
+    auto session = create_playing_session(make_trigger_definition());
+    REQUIRE(session->process_token(make_token("obj_add")).has_value());
+
+    // The player spawns inside the volume centred on the origin (half-extent
+    // 5 m). Phase 2 samples triggers at the player position: the first
+    // outside->inside transition fires the trigger -> relay -> objective.
+    REQUIRE(session->step(pattern_frame(0)).has_value());
+    REQUIRE(session->mission()->triggers()[0].inside);
+    REQUIRE(session->mission()->triggers()[0].enabled);
+    REQUIRE(session->mission()->relays()[0].fired);
+    REQUIRE(session->mission()->objectives()[0].status == MissionObjectiveStatus::completed);
+}
+
+// --- W0.6 state machine --------------------------------------------------------------------
+
+TEST_CASE(
+    "game session: flow state machine accepts the documented transitions and rejects the rest") {
+    struct Edge {
+        JCGameFlowState from;
+        JCGameEvent event;
+        JCGameFlowState to;
+    };
+    const Edge edges[] = {
+        {JCGameFlowState::Boot, JCGameEvent::boot_complete, JCGameFlowState::FrontEnd},
+        {JCGameFlowState::FrontEnd, JCGameEvent::start_loading, JCGameFlowState::Loading},
+        {JCGameFlowState::Loading, JCGameEvent::loading_complete, JCGameFlowState::Playing},
+        {JCGameFlowState::Playing, JCGameEvent::mission_complete, JCGameFlowState::Complete},
+        {JCGameFlowState::Playing, JCGameEvent::mission_failed, JCGameFlowState::Failed},
+        {JCGameFlowState::Complete, JCGameEvent::to_front_end, JCGameFlowState::FrontEnd},
+        {JCGameFlowState::Failed, JCGameEvent::to_front_end, JCGameFlowState::FrontEnd},
+    };
+
+    // Exhaustive: every state x event pair is either a documented edge (the
+    // pure function returns the target state) or rejected (invalid_argument).
+    for (int s = 0; s <= 5; ++s) {
+        for (int e = 0; e <= 5; ++e) {
+            const auto state = static_cast<JCGameFlowState>(s);
+            const auto event = static_cast<JCGameEvent>(e);
+            const auto result = jc_game_flow_transition(state, event);
+            const Edge *edge = nullptr;
+            for (const Edge &candidate : edges) {
+                if (candidate.from == state && candidate.event == event) {
+                    edge = &candidate;
+                }
+            }
+            if (edge != nullptr) {
+                REQUIRE(result.has_value());
+                REQUIRE(result.value() == edge->to);
+            } else {
+                REQUIRE_FALSE(result.has_value());
+                REQUIRE(result.error().code == JCErrorCode::invalid_argument);
+            }
+        }
+    }
+
+    // Canonical names for every enumerator + the out-of-range fallback.
+    REQUIRE(std::string(jc_game_flow_state_name(JCGameFlowState::Boot)) == "boot");
+    REQUIRE(std::string(jc_game_flow_state_name(JCGameFlowState::FrontEnd)) == "front_end");
+    REQUIRE(std::string(jc_game_flow_state_name(JCGameFlowState::Loading)) == "loading");
+    REQUIRE(std::string(jc_game_flow_state_name(JCGameFlowState::Playing)) == "playing");
+    REQUIRE(std::string(jc_game_flow_state_name(JCGameFlowState::Complete)) == "complete");
+    REQUIRE(std::string(jc_game_flow_state_name(JCGameFlowState::Failed)) == "failed");
+    REQUIRE(std::string(jc_game_flow_state_name(static_cast<JCGameFlowState>(99))) == "unknown");
+    REQUIRE(std::string(jc_game_event_name(JCGameEvent::boot_complete)) == "boot_complete");
+    REQUIRE(std::string(jc_game_event_name(JCGameEvent::start_loading)) == "start_loading");
+    REQUIRE(std::string(jc_game_event_name(JCGameEvent::loading_complete)) == "loading_complete");
+    REQUIRE(std::string(jc_game_event_name(JCGameEvent::mission_complete)) == "mission_complete");
+    REQUIRE(std::string(jc_game_event_name(JCGameEvent::mission_failed)) == "mission_failed");
+    REQUIRE(std::string(jc_game_event_name(JCGameEvent::to_front_end)) == "to_front_end");
+    REQUIRE(std::string(jc_game_event_name(static_cast<JCGameEvent>(99))) == "unknown");
+
+    // The session applies the same machine and refuses invalid events
+    // without changing state.
+    auto session = create_session();
+    REQUIRE(session->flow_state() == JCGameFlowState::Boot);
+    REQUIRE_FALSE(session->transition(JCGameEvent::mission_complete).has_value());
+    REQUIRE(session->flow_state() == JCGameFlowState::Boot);
+    REQUIRE(session->transition(JCGameEvent::boot_complete).value() == JCGameFlowState::FrontEnd);
+    REQUIRE(session->flow_state() == JCGameFlowState::FrontEnd);
+}
+
+TEST_CASE("game session: allowed-inputs table gates simulation input") {
+    // Playing with no blocking sub-state: every known action is allowed.
+    REQUIRE(jc_game_allowed_actions(JCGameFlowState::Playing, kJCGameSubstateNone) ==
+            kJCGameAllInputActions);
+    // Every blocking sub-state (and their combination) consumes everything.
+    REQUIRE(jc_game_allowed_actions(JCGameFlowState::Playing, kJCGameSubstateFmv) == 0);
+    REQUIRE(jc_game_allowed_actions(JCGameFlowState::Playing, kJCGameSubstatePaused) == 0);
+    REQUIRE(jc_game_allowed_actions(JCGameFlowState::Playing, kJCGameSubstateSaveLoadModal) == 0);
+    REQUIRE(jc_game_allowed_actions(JCGameFlowState::Playing, kJCGameSubstateAll) == 0);
+    // Every other state consumes everything, sub-states or not.
+    const JCGameFlowState other[] = {JCGameFlowState::Boot, JCGameFlowState::FrontEnd,
+                                     JCGameFlowState::Loading, JCGameFlowState::Complete,
+                                     JCGameFlowState::Failed};
+    for (JCGameFlowState state : other) {
+        REQUIRE(jc_game_allowed_actions(state, kJCGameSubstateNone) == 0);
+        REQUIRE(jc_game_allowed_actions(state, kJCGameSubstateAll) == 0);
+    }
+    // Unknown sub-state bits block nothing (documented).
+    REQUIRE(jc_game_allowed_actions(JCGameFlowState::Playing, 0x80) == kJCGameAllInputActions);
+
+    // Frame filtering: Playing passes actions + axes; blocking states zero both.
+    JCInputFrame frame;
+    frame.actions =
+        kJCInputActionJump | kJCInputActionRun | kJCInputActionCrouch | kJCInputActionAttack;
+    frame.move_x = 100;
+    frame.move_z = -50;
+    frame.look_pitch = 10;
+    frame.look_yaw = -10;
+    const JCInputFrame playing = jc_game_filter_frame(JCGameFlowState::Playing, 0, frame);
+    REQUIRE(playing.actions == frame.actions);
+    REQUIRE(playing.move_x == frame.move_x);
+    REQUIRE(playing.move_z == frame.move_z);
+    REQUIRE(playing.look_pitch == frame.look_pitch);
+    REQUIRE(playing.look_yaw == frame.look_yaw);
+    const JCInputFrame paused =
+        jc_game_filter_frame(JCGameFlowState::Playing, kJCGameSubstatePaused, frame);
+    REQUIRE(paused.actions == 0);
+    REQUIRE(paused.move_x == 0);
+    REQUIRE(paused.move_z == 0);
+    REQUIRE(paused.look_pitch == 0);
+    REQUIRE(paused.look_yaw == 0);
+    const JCInputFrame menu = jc_game_filter_frame(JCGameFlowState::FrontEnd, 0, frame);
+    REQUIRE(menu.actions == 0);
+    REQUIRE(menu.move_x == 0);
+
+    // Session integration: paused consumes the move input; unpaused runs.
+    auto session = create_playing_session_no_mission();
+    add_ground_box(*session);
+    session->set_substates(kJCGameSubstatePaused);
+    const auto before = session->player_state().position;
+    JCInputFrame move;
+    move.move_x = 127;
+    move.move_z = 127;
+    for (int i = 0; i < 24; ++i) {
+        REQUIRE(session->step(move).has_value());
+    }
+    REQUIRE(session->player_state().position == before); // no motion while paused
+    session->set_substates(kJCGameSubstateNone);
+    for (int i = 0; i < 24; ++i) {
+        REQUIRE(session->step(move).has_value());
+    }
+    REQUIRE(session->player_state().position != before); // moves once unpaused
+}
+
+// --- W0.1/W0.6 checkpoint servicing --------------------------------------------------------
+
+TEST_CASE("game session: checkpoint requests service at the right tick") {
+    JCCheckpointServicePolicy policy;
+    policy.delayed_delay_ticks = 2;
+    auto made = JCGameSession::create(0.0f, 0.0f, 0.0f, policy);
+    REQUIRE(made.has_value());
+    auto session = std::move(made.value());
+    REQUIRE(session->transition(JCGameEvent::boot_complete).has_value());
+    REQUIRE(session->transition(JCGameEvent::start_loading).has_value());
+    REQUIRE(session->transition(JCGameEvent::loading_complete).has_value());
+
+    // The capture set is validated eagerly: a duplicate identity is rejected
+    // and the previous set is kept; the valid set is stored.
+    JCStateRecordSet invalid = make_capture();
+    JCStateRecord duplicate = invalid[0];
+    invalid.push_back(duplicate);
+    REQUIRE_FALSE(session->set_checkpoint_capture(invalid).has_value());
+    const JCStateRecordSet capture = make_capture();
+    REQUIRE(session->set_checkpoint_capture(capture).has_value());
+    auto serialized = jc_serialize_state_records(capture);
+    REQUIRE(serialized.has_value());
+
+    // Step to tick 5.
+    for (std::uint64_t i = 0; i < 5; ++i) {
+        REQUIRE(session->step(pattern_frame(i)).has_value());
+    }
+    REQUIRE(session->tick() == 5);
+
+    // An immediate request at tick 5 services on the step ending at tick 6.
+    JCCheckpointRequest immediate;
+    immediate.checkpoint_id = 1;
+    immediate.tick = 5;
+    immediate.kind = JCCheckpointRequestKind::immediate;
+    REQUIRE(session->submit_checkpoint_request(immediate).has_value());
+    REQUIRE(session->step(pattern_frame(5)).has_value());
+    const JCServicedCheckpoint *served = session->checkpoint_service().find_checkpoint(1);
+    REQUIRE(served != nullptr);
+    REQUIRE(served->request_tick == 5);
+    REQUIRE(served->served_tick == 6);
+    REQUIRE(served->kind == JCCheckpointRequestKind::immediate);
+    REQUIRE(served->blob == serialized.value());
+    REQUIRE(session->diagnostics().snapshot().checkpoint_bytes > 0);
+
+    // A delayed request at tick 6 (policy delay 2) services at tick 8, not 7.
+    JCCheckpointRequest delayed;
+    delayed.checkpoint_id = 2;
+    delayed.tick = 6;
+    delayed.kind = JCCheckpointRequestKind::delayed;
+    REQUIRE(session->submit_checkpoint_request(delayed).has_value());
+    REQUIRE(session->step(pattern_frame(6)).has_value()); // tick 7
+    REQUIRE(session->checkpoint_service().find_checkpoint(2) == nullptr);
+    REQUIRE(session->checkpoint_service().pending_count() == 1);
+    REQUIRE(session->step(pattern_frame(7)).has_value()); // tick 8
+    served = session->checkpoint_service().find_checkpoint(2);
+    REQUIRE(served != nullptr);
+    REQUIRE(served->request_tick == 6);
+    REQUIRE(served->served_tick == 8);
+    REQUIRE(served->kind == JCCheckpointRequestKind::delayed);
+    REQUIRE(session->checkpoint_service().pending_count() == 0);
+}
+
+// --- W0.7 diagnostics -------------------------------------------------------------------------
+
+TEST_CASE("game session: diagnostics counters are deterministic and monotone") {
+    JCInMemoryAssetResolver resolver = make_resolver();
+    JCPhysicsWorld physics;
+    auto session = create_playing_session(make_spawn_definition(), &resolver);
+    add_ground_box(*session);
+    session->attach_physics_world(&physics);
+
+    // Counters start empty (the mission-start spawn feeds at the first step).
+    REQUIRE(session->diagnostics().snapshot().mission_ticks == 0);
+    REQUIRE(session->diagnostics().snapshot().physics_steps == 0);
+    REQUIRE(session->diagnostics().snapshot().meshes == 0);
+
+    JCDiagnosticsSnapshot at5;
+    for (std::uint64_t i = 0; i < 5; ++i) {
+        REQUIRE(session->step(pattern_frame(i)).has_value());
+    }
+    at5 = session->diagnostics().snapshot();
+    REQUIRE(at5.mission_ticks == 5);
+    REQUIRE(at5.physics_steps == 5);
+    REQUIRE(at5.meshes == 1); // the present spawn realized at mission start
+    REQUIRE(at5.mesh_instances == 1);
+    REQUIRE(at5.mission_state_hash == session->mission()->state_hash());
+
+    for (std::uint64_t i = 5; i < 10; ++i) {
+        REQUIRE(session->step(pattern_frame(i)).has_value());
+    }
+    const JCDiagnosticsSnapshot at10 = session->diagnostics().snapshot();
+    // Monotone accumulation (counters never decrease).
+    REQUIRE(at10.mission_ticks >= at5.mission_ticks);
+    REQUIRE(at10.physics_steps >= at5.physics_steps);
+    REQUIRE(at10.meshes >= at5.meshes);
+    REQUIRE(at10.mesh_instances >= at5.mesh_instances);
+    REQUIRE(at10.mission_ticks == 10);
+    REQUIRE(at10.physics_steps == 10);
+
+    // Determinism: an identical session (its own physics world) produces
+    // identical counters and the identical canonical hash.
+    JCPhysicsWorld physics_second;
+    auto second = create_playing_session(make_spawn_definition(), &resolver);
+    add_ground_box(*second);
+    second->attach_physics_world(&physics_second);
+    for (std::uint64_t i = 0; i < 10; ++i) {
+        REQUIRE(second->step(pattern_frame(i)).has_value());
+    }
+    REQUIRE(second->diagnostics().snapshot() == at10);
+    REQUIRE(second->state_hash() == session->state_hash());
+}
+
+// --- W0.1 mission-less safety + flow gating ---------------------------------------------------
+
+TEST_CASE("game session: stepping without a mission is safe and flow gates step/start") {
+    auto session = create_session();
+    const JCInputFrame frame = pattern_frame(0);
+
+    // Boot rejects stepping and mission start; nothing changes.
+    auto rejected_step = session->step(frame);
+    REQUIRE_FALSE(rejected_step.has_value());
+    REQUIRE(rejected_step.error().code == JCErrorCode::invalid_argument);
+    REQUIRE_FALSE(session->start_mission(MissionDefinition{}).has_value());
+    REQUIRE(session->flow_state() == JCGameFlowState::Boot);
+
+    // The flow reaches Playing without any mission.
+    REQUIRE(session->transition(JCGameEvent::boot_complete).has_value());
+    REQUIRE(session->transition(JCGameEvent::start_loading).has_value());
+    // Loading rejects stepping.
+    REQUIRE_FALSE(session->step(frame).has_value());
+    REQUIRE(session->transition(JCGameEvent::loading_complete).has_value());
+    REQUIRE(session->flow_state() == JCGameFlowState::Playing);
+
+    // Stepping without a mission is safe: no crash, the tick advances.
+    JCGameSnapshot last;
+    for (std::uint64_t i = 0; i < 10; ++i) {
+        auto result = session->step(pattern_frame(i));
+        REQUIRE(result.has_value());
+        last = result.value();
+    }
+    REQUIRE(session->tick() == 10);
+    REQUIRE_FALSE(last.mission_active);
+    REQUIRE(last.actors == 0);
+    REQUIRE(last.state_hash != 0);
+    REQUIRE(session->mission() == nullptr);
+    REQUIRE(session->world_commands() == nullptr);
+    REQUIRE(session->spawn_report() == nullptr);
+    REQUIRE(session->diagnostics().snapshot().mission_ticks == 0);
+
+    // Mission-only methods refuse without a mission; mission start refuses
+    // outside FrontEnd.
+    REQUIRE_FALSE(session->process_token(make_token("x")).has_value());
+    REQUIRE_FALSE(session->start_mission(MissionDefinition{}).has_value());
+
+    // The full round trip: Playing -> Complete -> FrontEnd.
+    REQUIRE(session->transition(JCGameEvent::mission_complete).value() ==
+            JCGameFlowState::Complete);
+    REQUIRE(session->transition(JCGameEvent::to_front_end).value() == JCGameFlowState::FrontEnd);
+}
+
+// --- W0.1 phase 7: attached physics
+// ----------------------------------------------------------------
+
+TEST_CASE("game session: attached physics world steps in phase 7") {
+    JCPhysicsWorld world;
+    JCPhysicsBodyDesc desc;
+    desc.shape = JCPhysicsShapeKind::box;
+    desc.motion = JCPhysicsMotionKind::dynamic;
+    desc.box_half_extents = {0.5f, 0.5f, 0.5f};
+    desc.position = {0.0f, 5.0f, 0.0f};
+    desc.mass = 1.0f;
+    auto handle = world.add_body(desc);
+    REQUIRE(handle.has_value());
+
+    auto session = create_playing_session_no_mission();
+    session->attach_physics_world(&world);
+    for (std::uint64_t i = 0; i < 10; ++i) {
+        REQUIRE(session->step(pattern_frame(i)).has_value());
+    }
+
+    REQUIRE(world.body_count() == 1);
+    REQUIRE(session->diagnostics().snapshot().physics_steps == 10);
+    auto transform = world.get_transform(handle.value());
+    REQUIRE(transform.has_value());
+    // Free fall under the world's -22 m/s^2 gravity over 10 fixed ticks:
+    // 5 - 0.5 * 22 * (10/120)^2 ~= 4.92 (integration-order tolerance).
+    REQUIRE(transform.value().position[1] < 5.0f);
+    REQUIRE(transform.value().position[1] == Approx(4.92f).margin(0.05f));
+}
+
+// --- W0.1 attached chunk streamer
+// -------------------------------------------------------------------
+
+TEST_CASE("game session: attached chunk streamer advances with the player cell") {
+    SyntheticChunkLoader loader;
+    JcChunkStreamer streamer(loader, JcChunkStreamerConfig{});
+    auto session = create_playing_session_no_mission();
+    session->attach_chunk_streamer(&streamer);
+
+    for (std::uint64_t i = 0; i < 30; ++i) {
+        REQUIRE(session->step(pattern_frame(i)).has_value());
+    }
+    REQUIRE(streamer.tick() == 30);
+    REQUIRE(streamer.live_count() >= 1);
+
+    auto snapshot = session->step(pattern_frame(30));
+    REQUIRE(snapshot.has_value());
+    REQUIRE(snapshot.value().chunk_live == streamer.live_count());
+}
+
+// --- W0.1 phase 2: audio completion feeds the mission
+// -------------------------------------------------
+
+TEST_CASE("game session: audio completion feeds the mission as input") {
+    SyntheticProvider provider;
+    provider.add_slot(3, 0, "voice1", 120); // exactly 120 fixed ticks
+    JCAudioDirector director(provider);
+
+    // The audio director must be attached BEFORE start_mission (the command
+    // realizer is built there).
+    auto session = create_session();
+    REQUIRE(session->transition(JCGameEvent::boot_complete).has_value());
+    session->attach_audio_director(&director);
+    REQUIRE(session->start_mission(make_dialog_definition()).has_value());
+    REQUIRE(session->transition(JCGameEvent::loading_complete).has_value());
+
+    JCWorldCommandAudioMapping mapping;
+    mapping.sound = "voice1";
+    mapping.bank_slot = 3;
+    mapping.sample_index = 0;
+    mapping.bus = JCAudioBus::dialogue; // dialogue completion is mission input
+    REQUIRE(session->register_audio_mapping(mapping).has_value());
+
+    // The dialog start token emits play_audio; the command realizer maps it
+    // to a bank-slot voice of exactly 120 ticks.
+    REQUIRE(session->process_token(make_token("intro")).has_value());
+    REQUIRE(director.voice_count() == 1);
+    REQUIRE(session->world_commands()->counts().audio == 1);
+
+    // 119 steps: the voice is still playing (end tick 120).
+    for (std::uint64_t i = 0; i < 119; ++i) {
+        REQUIRE(session->step(pattern_frame(i)).has_value());
+    }
+    REQUIRE(session->mission()->dialogs()[0].status == MissionDialogStatus::active);
+
+    // Step 120: the director reaps the voice at tick 120; the completion
+    // token ("voice1") feeds MissionRuntime::process; the dialog finishes.
+    REQUIRE(session->step(pattern_frame(119)).has_value());
+    REQUIRE(session->mission()->dialogs()[0].status == MissionDialogStatus::finished);
+    REQUIRE(session->diagnostics().snapshot().audio_voices == 1);
+}
+
+// --- W0.1 atomicity: non-finite player state
+// ----------------------------------------------------------------
+
+TEST_CASE("game session: non-finite player state rejects the step without mutating") {
+    auto session = create_playing_session_no_mission();
+    add_ground_box(*session);
+    REQUIRE(session->step(pattern_frame(0)).has_value());
+    REQUIRE(session->tick() == 1);
+
+    JCPlayerState broken = session->player_state();
+    broken.position[0] = std::numeric_limits<float>::quiet_NaN();
+    session->set_player_state(broken);
+    auto rejected = session->step(pattern_frame(1));
+    REQUIRE_FALSE(rejected.has_value());
+    REQUIRE(rejected.error().code == JCErrorCode::invalid_argument);
+    REQUIRE(session->tick() == 1); // the tick does not advance
+
+    // Restoring a finite state makes stepping work again.
+    JCPlayerState fixed = session->player_state();
+    fixed.position[0] = 0.0f;
+    session->set_player_state(fixed);
+    REQUIRE(session->step(pattern_frame(1)).has_value());
+    REQUIRE(session->tick() == 2);
+}

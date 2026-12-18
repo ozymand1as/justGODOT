@@ -67,11 +67,16 @@ void jc_chunk_cell_keys(const JcChunkCell &cell, std::vector<JcChunkKey> &out) {
 }
 
 // --- canonical hash helpers (FNV-1a, plan 9.3; same rules as entity_registry)
+// Internal linkage: entity_registry.cpp defines the same three helper names
+// for its own hashing; without `static` a binary linking both objects (the
+// game session does) hits duplicate symbols at link time. The helpers are
+// TU-local by construction (no header declares them), so this is a
+// linkage-only fix — identical behaviour.
 
 constexpr std::uint64_t kFnvOffsetBasis = 0xcbf29ce484222325ull;
 constexpr std::uint64_t kFnvPrime = 0x100000003b3ull;
 
-void mix_byte(std::uint64_t &hash, std::uint8_t byte) noexcept {
+static void mix_byte(std::uint64_t &hash, std::uint8_t byte) noexcept {
     hash ^= byte;
     hash *= kFnvPrime;
 }
@@ -87,13 +92,13 @@ void mix_i32(std::uint64_t &hash, std::int32_t value) noexcept {
     mix_u8(hash, static_cast<std::uint8_t>(static_cast<std::uint32_t>(value) >> 24));
 }
 
-void mix_u32(std::uint64_t &hash, std::uint32_t value) noexcept {
+static void mix_u32(std::uint64_t &hash, std::uint32_t value) noexcept {
     for (int shift = 0; shift < 32; shift += 8) {
         mix_u8(hash, static_cast<std::uint8_t>(value >> shift));
     }
 }
 
-void mix_u64(std::uint64_t &hash, std::uint64_t value) noexcept {
+static void mix_u64(std::uint64_t &hash, std::uint64_t value) noexcept {
     for (int shift = 0; shift < 64; shift += 8) {
         mix_u8(hash, static_cast<std::uint8_t>(value >> shift));
     }

@@ -1,0 +1,612 @@
+#include "runtime/game_session.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <utility>
+
+namespace just_godot {
+
+namespace {
+
+// Structured error factory for this library (same shape as the player
+// controller's; source names the failing seam).
+JCError session_error(JCErrorCode code, std::string reason) {
+    JCError error;
+    error.code = code;
+    error.source = "game_session";
+    error.offset = 0;
+    error.reason = std::move(reason);
+    return error;
+}
+
+// FNV-1a 64 offset basis / prime — the canonical hash encoding every seam
+// in this repository uses (player_controller.hpp phase 11 and the composed
+// services all feed the same basis/prime over fixed-order bytes).
+constexpr std::uint64_t kFnvOffsetBasis = 0xcbf29ce484222325ull;
+constexpr std::uint64_t kFnvPrime = 0x100000001b3ull;
+
+std::uint64_t fnv_feed(std::uint64_t hash, const void *data, std::size_t size) noexcept {
+    const auto *bytes = static_cast<const std::uint8_t *>(data);
+    for (std::size_t i = 0; i < size; ++i) {
+        hash ^= bytes[i];
+        hash *= kFnvPrime;
+    }
+    return hash;
+}
+
+std::uint64_t fnv_feed_u64(std::uint64_t hash, std::uint64_t value) noexcept {
+    return fnv_feed(hash, &value, sizeof(value));
+}
+
+std::uint64_t fnv_feed_u8(std::uint64_t hash, std::uint8_t value) noexcept {
+    return fnv_feed(hash, &value, sizeof(value));
+}
+
+std::uint64_t fnv_feed_floats(std::uint64_t hash, const std::array<float, 3> &values) noexcept {
+    return fnv_feed(hash, values.data(), values.size() * sizeof(float));
+}
+
+// The phase-2 chunk-streaming cell mapping: the 64 m terrain grid (the cell
+// size the chunk-streamer header documents for the production adapter) with
+// floor division, clamped into the int32 cell range (defensive; the
+// simulation never approaches it). Labelled native: the metre -> cell
+// mapping is the session's own choice, not a decoded value.
+std::int32_t game_cell_coordinate(float metres) noexcept {
+    const double cell = std::floor(static_cast<double>(metres) / 64.0);
+    const double clamped = std::clamp(cell, -2147483648.0, 2147483647.0);
+    return static_cast<std::int32_t>(clamped);
+}
+
+// The player event flags byte (the same encoding as the JCSimulationStep
+// phase-11 hash): grounded | stepped_up<<1 | snapped_down<<2 | blocked<<3.
+std::uint8_t player_flag_byte(const JCPlayerState &state) noexcept {
+    return static_cast<std::uint8_t>((state.grounded ? 1u : 0u) | (state.stepped_up ? 2u : 0u) |
+                                     (state.snapped_down ? 4u : 0u) | (state.blocked ? 8u : 0u));
+}
+
+// True when every component of the player state is finite (the step()
+// pre-validation: a non-finite state rejects BEFORE any phase mutates).
+bool player_state_finite(const JCPlayerState &state) noexcept {
+    for (float value : state.position) {
+        if (!std::isfinite(value)) {
+            return false;
+        }
+    }
+    for (float value : state.velocity) {
+        if (!std::isfinite(value)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+// --- W0.6 state machine ---------------------------------------------------------
+
+const char *jc_game_flow_state_name(JCGameFlowState state) noexcept {
+    switch (state) {
+    case JCGameFlowState::Boot:
+        return "boot";
+    case JCGameFlowState::FrontEnd:
+        return "front_end";
+    case JCGameFlowState::Loading:
+        return "loading";
+    case JCGameFlowState::Playing:
+        return "playing";
+    case JCGameFlowState::Complete:
+        return "complete";
+    case JCGameFlowState::Failed:
+        return "failed";
+    }
+    return "unknown";
+}
+
+const char *jc_game_event_name(JCGameEvent event) noexcept {
+    switch (event) {
+    case JCGameEvent::boot_complete:
+        return "boot_complete";
+    case JCGameEvent::start_loading:
+        return "start_loading";
+    case JCGameEvent::loading_complete:
+        return "loading_complete";
+    case JCGameEvent::mission_complete:
+        return "mission_complete";
+    case JCGameEvent::mission_failed:
+        return "mission_failed";
+    case JCGameEvent::to_front_end:
+        return "to_front_end";
+    }
+    return "unknown";
+}
+
+JCResult<JCGameFlowState> jc_game_flow_transition(JCGameFlowState state,
+                                                  JCGameEvent event) noexcept {
+    // The documented transition table (plan W0.6) is exhaustive: every
+    // state accepts exactly the events below; every other pair is rejected.
+    // Total: an out-of-range enumerator matches no case and is rejected.
+    switch (state) {
+    case JCGameFlowState::Boot:
+        if (event == JCGameEvent::boot_complete) {
+            return JCResult<JCGameFlowState>::ok(JCGameFlowState::FrontEnd);
+        }
+        break;
+    case JCGameFlowState::FrontEnd:
+        if (event == JCGameEvent::start_loading) {
+            return JCResult<JCGameFlowState>::ok(JCGameFlowState::Loading);
+        }
+        break;
+    case JCGameFlowState::Loading:
+        if (event == JCGameEvent::loading_complete) {
+            return JCResult<JCGameFlowState>::ok(JCGameFlowState::Playing);
+        }
+        break;
+    case JCGameFlowState::Playing:
+        if (event == JCGameEvent::mission_complete) {
+            return JCResult<JCGameFlowState>::ok(JCGameFlowState::Complete);
+        }
+        if (event == JCGameEvent::mission_failed) {
+            return JCResult<JCGameFlowState>::ok(JCGameFlowState::Failed);
+        }
+        break;
+    case JCGameFlowState::Complete:
+    case JCGameFlowState::Failed:
+        if (event == JCGameEvent::to_front_end) {
+            return JCResult<JCGameFlowState>::ok(JCGameFlowState::FrontEnd);
+        }
+        break;
+    }
+    return JCResult<JCGameFlowState>::err(
+        session_error(JCErrorCode::invalid_argument,
+                      std::string("transition rejected: ") + jc_game_flow_state_name(state) +
+                          " does not accept " + jc_game_event_name(event)));
+}
+
+std::uint32_t jc_game_allowed_actions(JCGameFlowState state, std::uint8_t substates) noexcept {
+    // The allowed-inputs table (W0.6): only Playing with no blocking
+    // sub-state lets input reach the simulation; every other state (and any
+    // Playing state under fmv/pause/save-load) consumes everything.
+    if (state != JCGameFlowState::Playing) {
+        return 0;
+    }
+    if ((substates & kJCGameSubstateAll) != 0) {
+        return 0;
+    }
+    return kJCGameAllInputActions;
+}
+
+JCInputFrame jc_game_filter_frame(JCGameFlowState state, std::uint8_t substates,
+                                  const JCInputFrame &frame) noexcept {
+    const std::uint32_t allowed = jc_game_allowed_actions(state, substates);
+    JCInputFrame out = frame;
+    out.actions = frame.actions & allowed;
+    if (allowed == 0) {
+        // No input is consumed in this state: the analog axes are zeroed
+        // too (menu/FMV/pause moments never move the simulation).
+        out.move_x = 0;
+        out.move_z = 0;
+        out.look_pitch = 0;
+        out.look_yaw = 0;
+    }
+    return out;
+}
+
+// --- the session ------------------------------------------------------------------
+
+JCGameSession::JCGameSession(JCCheckpointServicePolicy policy) : checkpoint_service_(policy) {}
+
+JCResult<std::unique_ptr<JCGameSession>>
+JCGameSession::create(float spawn_x, float spawn_z, float feet_y,
+                      const JCCheckpointServicePolicy &policy) {
+    // Inputs: the spawn point (x, z) with the feet at feet_y and the
+    // checkpoint servicing policy. Outputs: a heap session at tick 0 in the
+    // Boot flow state with the player standing (grounded) at the spawn.
+    // Errors (invalid_argument): a non-finite spawn float, or player
+    // controller creation failure (forwarded from JCPlayerController).
+    if (!std::isfinite(spawn_x) || !std::isfinite(spawn_z) || !std::isfinite(feet_y)) {
+        return JCResult<std::unique_ptr<JCGameSession>>::err(
+            session_error(JCErrorCode::invalid_argument, "spawn position component is non-finite"));
+    }
+    std::unique_ptr<JCGameSession> session(new JCGameSession(policy));
+    auto player = JCPlayerController::create(&session->collision_world_);
+    if (!player.has_value()) {
+        return JCResult<std::unique_ptr<JCGameSession>>::err(player.error());
+    }
+    JCPlayerState spawn;
+    spawn.position = {spawn_x, feet_y + player.value().feet_offset(), spawn_z};
+    spawn.grounded = true;
+    player.value().set_state(spawn);
+    session->player_ = std::move(player.value());
+    return JCResult<std::unique_ptr<JCGameSession>>::ok(std::move(session));
+}
+
+JCResult<JCGameFlowState> JCGameSession::transition(JCGameEvent event) {
+    // Inputs: one flow event. Outputs: the new flow state. Errors
+    // (invalid_argument): the state does not accept the event (nothing
+    // changes — the pure transition function rejected it).
+    auto next = jc_game_flow_transition(flow_, event);
+    if (!next.has_value()) {
+        return JCResult<JCGameFlowState>::err(next.error());
+    }
+    flow_ = next.value();
+    return JCResult<JCGameFlowState>::ok(flow_);
+}
+
+JCResult<JCGameFlowState> JCGameSession::start_mission(MissionDefinition definition) {
+    // Inputs: the decoded mission definition (taken by value — the type is
+    // move-only; it is MOVED into its home: the spawn realizer when a
+    // resolver is attached, otherwise the session's own storage). Outputs:
+    // the mission active at tick 0 of its own clock, the present spawns
+    // drained through the consumer/sink path, the flow state moved
+    // FrontEnd -> Loading (returned). Errors (invalid_argument): a flow
+    // state other than FrontEnd (nothing changes).
+    if (flow_ != JCGameFlowState::FrontEnd) {
+        return JCResult<JCGameFlowState>::err(session_error(
+            JCErrorCode::invalid_argument,
+            std::string("mission start requires the front_end flow state (current: ") +
+                jc_game_flow_state_name(flow_) + ")"));
+    }
+
+    // Move the definition into its home and build the spawn path when a
+    // resolver is attached: the realizer binds the definition, the registry
+    // and the resolver (it is bound to exactly one definition for its
+    // lifetime, so it is built here, not at attach time); the sink binds the
+    // realizer. Without a resolver the definition stays in the session's own
+    // storage (the MissionRuntime references it; no spawn path exists).
+    if (resolver_ != nullptr) {
+        spawn_realizer_.emplace(std::move(definition), registry_, *resolver_);
+        spawn_sink_.emplace(*spawn_realizer_);
+    } else {
+        definition_ = std::move(definition);
+    }
+    const MissionDefinition &home =
+        spawn_realizer_.has_value() ? spawn_realizer_->definition() : definition_;
+    mission_.emplace(home);
+    // Build the command realizer when an audio director is attached: it
+    // owns the eight non-spawn sinks (audio/music/hud/teleport/checkpoint/
+    // movie/status/enable_actor) and the transient flags.
+    if (audio_ != nullptr) {
+        command_realizer_.emplace(*audio_);
+    }
+    // Wire the consumer: the spawn sink's on_spawn plus the command
+    // realizer's eight remaining sinks (the documented composition; empty
+    // structs stay unregistered, so missing services simply record fewer
+    // effects — the consumer always records every command regardless).
+    JCWorldCommandSinks base =
+        spawn_sink_.has_value() ? spawn_sink_->sinks() : JCWorldCommandSinks{};
+    JCWorldCommandSinks overlay =
+        command_realizer_.has_value() ? command_realizer_->sinks() : JCWorldCommandSinks{};
+    consumer_.emplace(jc_compose_world_command_sinks(std::move(base), std::move(overlay)));
+
+    // Drain the present spawns: start_level() emits the spawn points with
+    // empty spawn_trigger_tokens (mission_runtime.hpp 2.8) in root order;
+    // the consumer classifies them and the spawn sink realizes each through
+    // the realizer (labelled skips stay skips — never a crash, never a
+    // fabricated actor).
+    drain_commands(mission_->start_level());
+
+    // FrontEnd -> Loading (the pure transition accepted it by construction;
+    // the result is checked anyway — total contract).
+    auto next = jc_game_flow_transition(flow_, JCGameEvent::start_loading);
+    if (!next.has_value()) {
+        return JCResult<JCGameFlowState>::err(next.error());
+    }
+    flow_ = next.value();
+    return JCResult<JCGameFlowState>::ok(flow_);
+}
+
+JCResult<std::size_t> JCGameSession::process_token(const MissionToken &token) {
+    // Inputs: one external mission token. Outputs: the VM effects applied,
+    // every emitted command drained through the consumer, and the drained
+    // command count. Errors (invalid_argument): no mission is active. Total
+    // afterwards (the VM has no error path).
+    if (!mission_.has_value()) {
+        return JCResult<std::size_t>::err(
+            session_error(JCErrorCode::invalid_argument, "no mission is active"));
+    }
+    const std::vector<WorldCommand> commands = mission_->process(token);
+    drain_commands(commands);
+    return JCResult<std::size_t>::ok(commands.size());
+}
+
+JCResult<std::size_t>
+JCGameSession::register_audio_mapping(const JCWorldCommandAudioMapping &mapping) {
+    // Inputs: one play_audio mapping. Errors (invalid_argument): no command
+    // realizer (attach an audio director and start a mission first), or the
+    // realizer's own validation (empty sound, unset bank slot, duplicate).
+    if (!command_realizer_.has_value()) {
+        return JCResult<std::size_t>::err(session_error(
+            JCErrorCode::invalid_argument,
+            "no world-command realizer: attach an audio director and start a mission first"));
+    }
+    return command_realizer_->register_audio_mapping(mapping);
+}
+
+JCResult<std::size_t> JCGameSession::submit_checkpoint_request(const JCCheckpointRequest &request) {
+    // Forwards to the checkpoint service (the documented injected-request
+    // input). Errors: duplicate_checkpoint_id / unknown_request_kind.
+    return checkpoint_service_.submit(request);
+}
+
+JCResult<std::size_t> JCGameSession::set_checkpoint_capture(const JCStateRecordSet &records) {
+    // Validates eagerly (serialize = validate + encode): an invalid set is
+    // rejected here and the previous set is kept, so phase-10 servicing can
+    // never fail on validation. Errors: forwarded save-system reasons.
+    // Outputs: the number of records stored.
+    auto serialized = jc_serialize_state_records(records);
+    if (!serialized.has_value()) {
+        return JCResult<std::size_t>::err(serialized.error());
+    }
+    checkpoint_capture_ = records;
+    return JCResult<std::size_t>::ok(records.size());
+}
+
+void JCGameSession::drain_commands(const std::vector<WorldCommand> &commands) {
+    // No consumer exists before start_mission; the drain is a no-op then
+    // (no mission means no commands — defensive total path).
+    if (consumer_.has_value()) {
+        consumer_->consume_all(commands);
+    }
+}
+
+bool JCGameSession::bridge_checkpoint_effects(std::uint64_t post_tick) {
+    // Bridges the consumer's capture_checkpoint effects recorded since the
+    // last call into the checkpoint service. The VM does not distinguish
+    // immediate/delayed yet (mission_tokens.hpp: the capture_checkpoint
+    // producer is deferred), so every bridged request is immediate at the
+    // post-step tick — labelled native policy. Ids are session-assigned
+    // (1-based, monotonic); a wrap collision is impossible within one run's
+    // bounded effect count and would surface as a submit error anyway.
+    if (!consumer_.has_value()) {
+        return true;
+    }
+    const std::vector<JCCheckpointEffect> &effects = consumer_->checkpoints();
+    for (std::size_t i = last_checkpoint_effects_; i < effects.size(); ++i) {
+        JCCheckpointRequest request;
+        request.checkpoint_id = static_cast<std::uint32_t>(next_checkpoint_id_++);
+        request.tick = post_tick;
+        request.kind = JCCheckpointRequestKind::immediate;
+        auto submitted = checkpoint_service_.submit(request);
+        if (!submitted.has_value()) {
+            return false; // impossible with fresh ids; the caller reports it
+        }
+    }
+    last_checkpoint_effects_ = effects.size();
+    return true;
+}
+
+JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
+    // The twelve phases of the plan's step order (player_controller.hpp
+    // header comment; the map in this library's header documents every
+    // phase and its owner). No wall clock, no map iteration, no allocation
+    // beyond the composed seams' own bounded paths.
+    if (flow_ != JCGameFlowState::Playing) {
+        return JCResult<JCGameSnapshot>::err(
+            session_error(JCErrorCode::invalid_argument,
+                          std::string("step requires the playing flow state (current: ") +
+                              jc_game_flow_state_name(flow_) + ")"));
+    }
+    // Pre-validation BEFORE any phase mutates: a non-finite player state
+    // rejects the whole step (the tick does not advance, nothing changes).
+    // This also makes the phase-3 capsule rejection unreachable (the
+    // capsule controller rejects exactly non-finite state), keeping the
+    // step atomic: phase-2 mission mutations cannot survive a rejected
+    // step.
+    if (player_.has_value() && !player_state_finite(player_->state())) {
+        return JCResult<JCGameSnapshot>::err(session_error(
+            JCErrorCode::invalid_argument, "player state has a non-finite component"));
+    }
+
+    const std::uint64_t post_tick = tick_ + 1;
+
+    // Phase 1: consume one quantized JCInputFrame, filtered through the
+    // W0.6 allowed-inputs table (menu/FMV/pause/modal states consume every
+    // action and axis; Playing passes them through).
+    const JCInputFrame consumed = jc_game_filter_frame(flow_, substates_, frame);
+
+    // Phase 2: mission VM boundary. Order (labelled native): (a) the VM
+    // advances one tick and fires due timers; (b) every enabled trigger with
+    // a decoded transform is volume-sampled at the player position (once per
+    // tick); (c) when an audio director is attached, the director clock
+    // advances to the post-step tick and the mission-input completion tokens
+    // (dialogue/music voices that finished) are fed back through
+    // MissionRuntime::process. Every emitted command list drains through the
+    // consumer; the spawn sink and command realizer realize as sinks fire.
+    if (mission_.has_value()) {
+        drain_commands(mission_->advance(1));
+        if (player_.has_value()) {
+            const JCPlayerState &player = player_->state();
+            const MissionVec3 position{player.position[0], player.position[1], player.position[2]};
+            drain_commands(mission_->sample_triggers(position));
+        }
+        if (audio_ != nullptr && command_realizer_.has_value()) {
+            auto events = audio_->advance_to_tick(post_tick);
+            if (!events.has_value()) {
+                // Unreachable: post_tick is strictly increasing and starts
+                // above the director's tick (the director is only advanced
+                // here). Forwarded for totality.
+                return JCResult<JCGameSnapshot>::err(events.error());
+            }
+            for (const MissionToken &token :
+                 command_realizer_->audio_mission_input_tokens(events.value())) {
+                drain_commands(mission_->process(token));
+            }
+        }
+    }
+
+    // World streaming update (labelled native placement: phase 2 world
+    // update, not one of the twelve original phases). The view is the
+    // player cell on the 64 m grid; no focus cells yet (mission-objective
+    // focus is a later wiring).
+    if (streamer_ != nullptr && player_.has_value()) {
+        const JCPlayerState &player = player_->state();
+        JcChunkStreamerView view;
+        view.has_player = true;
+        view.player.x = game_cell_coordinate(player.position[0]);
+        view.player.z = game_cell_coordinate(player.position[2]);
+        streamer_->advance(view);
+    }
+
+    // Phase 3: player and agent controllers — the player runs the fixed
+    // capsule tick with the filtered frame. Agent controllers: NO-OP seam
+    // (owner: W6/W5).
+    if (player_.has_value()) {
+        auto stepped = player_->step(consumed);
+        if (!stepped.has_value()) {
+            // Unreachable after the pre-validation above (the capsule
+            // controller rejects exactly non-finite state); forwarded for
+            // totality — nothing advances on a rejected step.
+            return JCResult<JCGameSnapshot>::err(stepped.error());
+        }
+    }
+
+    // Phases 4-6: AI decisions + spawn commands (owner W6/W5 — VM-emitted
+    // spawns already realized through the phase-2 sinks), vehicle controllers
+    // (owner W7), projectile and effect simulation (owner W6): NO-OP seams.
+
+    // Phase 7: physics step in stable ordinal order — one fixed Jolt tick
+    // when a world is attached; otherwise a labelled no-op seam (owner:
+    // W0.2 attach / W7). The player capsule is not yet a Jolt body
+    // (MoveKinematic integration deferred); the attached world steps
+    // independently. The cache-full return is unreachable under the stage-1
+    // caps (jc_physics_world.hpp) and ignored by design.
+    bool physics_stepped = false;
+    if (physics_ != nullptr) {
+        physics_->step();
+        physics_stepped = true;
+    }
+
+    // Phase 8: apply outcomes (bounded) — bridge the consumer's
+    // checkpoint-request effects into the checkpoint service. Teleport
+    // application and deaths/health/tokens: NO-OP seams (owners W0.2/W5 and
+    // W6; the command realizer records the teleport destination, the session
+    // does not move the player yet).
+    if (!bridge_checkpoint_effects(post_tick)) {
+        return JCResult<JCGameSnapshot>::err(
+            session_error(JCErrorCode::invalid_argument, "checkpoint request submission failed"));
+    }
+
+    // Phase 9: animation cursors and presentation state — NO-OP seam
+    // (owner: W3).
+
+    // Phase 10: checkpoint request service — service every pending request
+    // whose servicing tick is due at the post-step tick, capturing the
+    // session record set once. The capture set is validated at set time, so
+    // servicing cannot fail on validation; the error path is forwarded for
+    // totality.
+    auto served = checkpoint_service_.service_due(post_tick, checkpoint_capture_);
+    if (!served.has_value()) {
+        return JCResult<JCGameSnapshot>::err(served.error());
+    }
+    for (const JCServicedCheckpoint &entry : served.value()) {
+        diagnostics_.add(JCDiagnosticCounter::checkpoint_bytes, entry.blob.size());
+    }
+
+    // Phase 11: diagnostics + canonical hash. The tick advances by exactly
+    // one per successful step (plan section 6.1 fixed clock). W0.7: the
+    // per-phase counters are WORK counters fed here (mission ticks, physics
+    // steps, checkpoint bytes, spawned meshes/instances, played voices) —
+    // tick counts, never wall-clock measurements; the existing
+    // JCDiagnosticCounter enum covers the plan's set, so the registry is
+    // not extended.
+    tick_ = post_tick;
+    if (mission_.has_value()) {
+        diagnostics_.add(JCDiagnosticCounter::mission_ticks, 1);
+        diagnostics_.set_mission_state_hash(mission_->state_hash());
+    }
+    if (physics_stepped) {
+        diagnostics_.add(JCDiagnosticCounter::physics_steps, 1);
+    }
+    if (spawn_sink_.has_value()) {
+        const std::vector<JCSpawnSinkEntry> &entries = spawn_sink_->report().entries;
+        for (std::size_t i = last_spawn_entries_; i < entries.size(); ++i) {
+            if (entries[i].status == JCSpawnSinkStatus::spawned) {
+                diagnostics_.add(JCDiagnosticCounter::meshes, 1);
+                diagnostics_.add(JCDiagnosticCounter::mesh_instances, 1);
+            }
+        }
+        last_spawn_entries_ = entries.size();
+    }
+    if (command_realizer_.has_value()) {
+        const std::vector<JCWorldCommandAudioEntry> &entries = command_realizer_->report().audio;
+        for (std::size_t i = last_audio_entries_; i < entries.size(); ++i) {
+            if (entries[i].status == JCWorldCommandAudioStatus::played) {
+                diagnostics_.add(JCDiagnosticCounter::audio_voices, 1);
+            }
+        }
+        last_audio_entries_ = entries.size();
+    }
+    state_hash_ = compute_state_hash();
+
+    // Phase 12: visual interpolation state — the read-only snapshot below
+    // (rendering interpolates only; never mutates simulation).
+    return JCResult<JCGameSnapshot>::ok(build_snapshot());
+}
+
+std::uint64_t JCGameSession::compute_state_hash() const noexcept {
+    // Fixed field order (the class comment lists it): no map iteration, no
+    // wall clock, no randomness. The Jolt world contributes only the
+    // attached flag + body count (labelled limit: no public Jolt state
+    // hash; Jolt determinism is gated by the jc_physics_world tests).
+    std::uint64_t hash = kFnvOffsetBasis;
+    hash = fnv_feed_u64(hash, tick_);
+    hash = fnv_feed_u8(hash, static_cast<std::uint8_t>(flow_));
+    hash = fnv_feed_u8(hash, substates_);
+    if (player_.has_value()) {
+        const JCPlayerState &player = player_->state();
+        hash = fnv_feed_floats(hash, player.position);
+        hash = fnv_feed_floats(hash, player.velocity);
+        hash = fnv_feed_u8(hash, player_flag_byte(player));
+    }
+    const bool mission_active = mission_.has_value();
+    hash = fnv_feed_u8(hash, mission_active ? 1u : 0u);
+    hash = fnv_feed_u64(hash, mission_active ? mission_->state_hash() : 0ull);
+    hash = fnv_feed_u64(hash, registry_.state_hash());
+    hash = fnv_feed_u64(hash, spawn_realizer_.has_value() ? spawn_realizer_->state_hash() : 0ull);
+    hash = fnv_feed_u64(hash, consumer_.has_value() ? consumer_->state_hash() : 0ull);
+    hash =
+        fnv_feed_u64(hash, command_realizer_.has_value() ? command_realizer_->state_hash() : 0ull);
+    hash = fnv_feed_u64(hash, checkpoint_service_.state_hash());
+    hash = fnv_feed_u64(hash, streamer_ != nullptr ? streamer_->state_hash() : 0ull);
+    hash = fnv_feed_u64(hash, audio_ != nullptr ? audio_->state_hash() : 0ull);
+    hash = fnv_feed_u64(hash, diagnostics_.state_hash());
+    hash = fnv_feed_u8(hash, physics_ != nullptr ? 1u : 0u);
+    hash = fnv_feed_u64(hash, physics_ != nullptr ? physics_->body_count() : 0ull);
+    return hash;
+}
+
+JCGameSnapshot JCGameSession::build_snapshot() const {
+    // The phase-12 read-only snapshot: fixed field order, string copies only
+    // (allocation bounded by the objective key; no hot-path concern — the
+    // snapshot is the rendering hand-off, built once per step).
+    JCGameSnapshot snapshot;
+    snapshot.tick = tick_;
+    snapshot.flow = flow_;
+    snapshot.substates = substates_;
+    if (player_.has_value()) {
+        snapshot.player = player_->state();
+    }
+    snapshot.mission_active = mission_.has_value();
+    if (mission_.has_value()) {
+        snapshot.mission_state_hash = mission_->state_hash();
+        for (const MissionObjectiveState &objective : mission_->objectives()) {
+            if (objective.status == MissionObjectiveStatus::active) {
+                ++snapshot.objectives_active;
+            } else {
+                ++snapshot.objectives_satisfied;
+            }
+        }
+        const auto current = mission_->current_objective();
+        if (current.has_value()) {
+            snapshot.current_objective_key = mission_->objectives()[current.value()].key;
+        }
+    }
+    snapshot.actors = registry_.size();
+    snapshot.chunk_live = streamer_ != nullptr ? streamer_->live_count() : 0ull;
+    snapshot.checkpoints_served = checkpoint_service_.checkpoints().size();
+    snapshot.state_hash = state_hash_;
+    return snapshot;
+}
+
+} // namespace just_godot

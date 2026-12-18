@@ -1941,3 +1941,37 @@ Legend for provenance of decisions:
 - Verification: cmake debug build clean; ctest 786/786 (baseline 775 + 11);
   hygiene 0/0 (243 files); clang-format clean.
 - NEXT: W0.1 JCGameSession (12-phase fixed step) consumes this report.
+
+### P0 Step 2 — W0.1/W0.6/W0.7 JCGameSession shell (jc_game)
+- New pure-C++ jc_game lib: src/runtime/game_session.{hpp,cpp} (518+612
+  lines). JCGameSession owns the service graph (MissionRuntime, world-command
+  consumer/realizer/sink, JCSpawnRealizer, EntityRegistry, JCPhysicsWorld,
+  JCPlayerController, JcChunkStreamer, JCAudioDirector, CheckpointService,
+  SaveSystem, JCDiagnostics) and runs the 12-phase fixed step.
+- Architecture: direct JCPlayerController ownership (not JCSimulationStep)
+  so phase 2 (mission VM advance + command drain) runs between phases 1
+  and 3; whole-session canonical hash; heap-only create() (composed sinks
+  capture member addresses).
+- Wired now: phase 1 input, phase 2 VM advance + trigger sampling + command
+  drain + spawn realization, phase 3 player, phase 7 physics step when
+  attached (falling-box test), phase 8 checkpoint bridge, phase 10
+  CheckpointService::service_due, phase 11 diagnostics + hash. Phases 4/5/6/
+  9/12 remain labelled no-op seams with documented owners.
+- W0.6: JCGameFlowState Boot/FrontEnd/Loading/Playing/Complete/Failed with
+  exhaustive 6x6 transition table + allowed-inputs-per-state gate; pause =
+  input gate (labelled native policy).
+- W0.7: JCDiagnostics not extended (existing counters cover the set);
+  session feeds per-phase work counters (tick counts, no wall clock).
+- Fixed latent ODR bug: chunk_streamer.cpp mix_byte/mix_u32/mix_u64 had
+  external linkage (entity_registry.cpp outlier remains; follow-up).
+- Tests: tests/cpp/test_game_session.cpp, 13 cases / 1568 assertions
+  (determinism 240 ticks, spawn deferral, VM timer order, trigger->relay->
+  objective chain, flow table, checkpoint ticks, diagnostics, physics step,
+  streamer, audio completion, rejected-step freeze).
+- Verification: cmake debug clean; ctest 799/799 (786 + 13); hygiene 0/0
+  (246 files); clang-format clean.
+- Notes for W0.2/W0.3: bridge order create -> boot_complete -> attach_* ->
+  start_mission -> loading_complete -> step(frame) @120Hz -> snapshot;
+  JCGameSnapshot is read-only; spawn_report carries JCSpawnBridge payloads;
+  jc_game may join just_godot (Jolt already linked, export list confined).
+- NEXT: W0.2/W0.3/W0.5 JCGameBridge + scene tree + tick loop.

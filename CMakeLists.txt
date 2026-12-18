@@ -525,6 +525,29 @@ target_include_directories(jc_player_controller PUBLIC "${CMAKE_CURRENT_SOURCE_D
 target_link_libraries(jc_player_controller PUBLIC jc_capsule_controller)
 jc_enable_warnings(jc_player_controller)
 
+# Game session shell (docs/playability-plan.md W0.1/W0.6/W0.7): the
+# deterministic composition root — JCGameSession owns the service graph
+# (MissionRuntime, EntityRegistry, JCSpawnRealizer + JCSpawnSink +
+# JCWorldCommandConsumer/Realizer, JCPlayerController, JCCheckpointService,
+# JCDiagnostics) and runs the plan's twelve-phase fixed tick; plus the W0.6
+# flow state machine (pure transition/allowed-inputs functions) and the W0.7
+# per-phase work-counter feeds. Pure C++ headless lib — no Godot, no wall
+# clock. FIRST lib tying jc_runtime and jc_physics_world together (jc_runtime
+# does NOT link physics): the physics world is attached by pointer and is
+# optional (phase 7 is a labelled seam without it). Links jc_core
+# (JCResult/JCError), jc_mission (mission VM + command types), jc_runtime
+# (the runtime service spine), jc_player_controller (the input frame +
+# player controller + capsule collision world) and jc_physics_world (Jolt
+# joins jc_game only — the just_godot dylib below does NOT link jc_game, so
+# no Jolt symbol joins the extension and the exported-symbols list stays
+# unchanged).
+add_library(jc_game STATIC
+    src/runtime/game_session.cpp
+)
+target_include_directories(jc_game PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(jc_game PUBLIC jc_core jc_mission jc_runtime jc_player_controller jc_physics_world)
+jc_enable_warnings(jc_game)
+
 # Thin GDExtension wrapper compiled against the pinned godot-cpp bindings.
 # The mesh bridge (src/extension/mesh_bridge.cpp) turns parsed RBMDL into
 # ArrayMesh resources, the terrain bridge (src/extension/terrain_bridge.cpp)

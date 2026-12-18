@@ -496,6 +496,32 @@ target_link_libraries(jc_world_command_realizer_tests PRIVATE jc_runtime Catch2:
 
 catch_discover_tests(jc_world_command_realizer_tests)
 
+# Game session tests (docs/playability-plan.md W0.1/W0.6/W0.7): the
+# deterministic composition root (JCGameSession), the flow state machine and
+# the diagnostics counter feeds (src/runtime/game_session.hpp). Synthetic
+# in-memory MissionDefinitions, synthetic `.epe`/`.lod`/`.rbm` bytes via an
+# in-memory AssetResolver, synthetic sound providers and synthetic chunk
+# loaders only — no corpus, no Godot, no wall clock, no randomness, no
+# original assets. Covers the determinism gate (identical input sequences ->
+# identical tick/state/hash; perturbed -> different), mission-start present
+# spawns + deferred spawns on their trigger token, mission VM timer/trigger
+# ordering through the session, the W0.6 transition table (every valid edge +
+# rejection of every invalid pair) and the allowed-inputs gating, checkpoint
+# servicing at the right tick (immediate + delayed policy knob), deterministic
+# monotone diagnostics counters, safe mission-less stepping with flow gating,
+# the attached-physics phase-7 step, the attached chunk streamer, the audio
+# completion -> mission input feed, and non-finite player-state rejection.
+add_executable(jc_game_tests
+    test_game_session.cpp
+)
+jc_enable_warnings(jc_game_tests)
+target_link_libraries(jc_game_tests PRIVATE
+    jc_game
+    Catch2::Catch2WithMain
+)
+
+catch_discover_tests(jc_game_tests)
+
 # Skinning / rig seam tests (M5, docs/implementation-plan.md section 6.6;
 # docs/decoding-reference.md sections 3.3/2.2/3.1/3.2): synthetic SKL/ANIM/
 # RBMDL byte fixtures and hand-built rigs only — no corpus, no Godot, no
