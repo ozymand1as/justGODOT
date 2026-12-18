@@ -1,0 +1,277 @@
+extends "res://tests/test_case.gd"
+
+## Tests for the native JCGameBridge (playability plan W0.2/W0.4/W0.5): boot,
+## flow gating, mission start (bytes path), quantized stepping, snapshot/
+## state_hash, menu actions, the not-wired save-slot surface and the replay
+## pack/unpack round trip. Synthetic payloads only — no install root, no
+## corpus, no wall clock.
+##
+## The suite needs the native extension (ClassDB class JCGameBridge). When it
+## is not loaded (a bare CI checkout), every test returns early: the pure-GDScript
+## skeleton stays testable without the binary (run_tests.gd contract).
+
+const MISSION_CLASS_ID := 4019264788            # 0xEF91 1D14 (class)
+const MISSION_OBJECTIVE_KEY_ID := 2804470155    # 0xA728 D18B
+
+
+func _bridge_or_skip() -> RefCounted:
+	if not ClassDB.class_exists("JCGameBridge"):
+		return null
+	return ClassDB.instantiate("JCGameBridge") as RefCounted
+
+
+func _put_u8(bytes: PackedByteArray, value: int) -> void:
+	bytes.append(value & 0xFF)
+
+
+func _put_u16(bytes: PackedByteArray, value: int) -> void:
+	bytes.append(value & 0xFF)
+	bytes.append((value >> 8) & 0xFF)
+
+
+func _put_u32(bytes: PackedByteArray, value: int) -> void:
+	bytes.append(value & 0xFF)
+	bytes.append((value >> 8) & 0xFF)
+	bytes.append((value >> 16) & 0xFF)
+	bytes.append((value >> 24) & 0xFF)
+
+
+func _mission_var_string(text: String) -> PackedByteArray:
+	var bytes := PackedByteArray()
+	_put_u8(bytes, 3) # variant type 3: u16 length + bytes
+	_put_u16(bytes, text.length())
+	bytes.append_array(text.to_ascii_buffer())
+	return bytes
+
+
+func _mission_field(id: int, variant: PackedByteArray) -> PackedByteArray:
+	var bytes := PackedByteArray()
+	_put_u32(bytes, id)
+	bytes.append_array(variant)
+	return bytes
+
+
+func _mission_root(fields: Array) -> PackedByteArray:
+	# Inner node: the hashed-variant field list.
+	var inner := PackedByteArray()
+	_put_u8(inner, 1) # section_count
+	_put_u16(inner, 5) # type 5: hashed variants
+	_put_u16(inner, fields.size())
+	for field: PackedByteArray in fields:
+		inner.append_array(field)
+	# Outer node: one hashed child holding the fields (the shipped layout).
+	var outer := PackedByteArray()
+	_put_u8(outer, 1) # section_count
+	_put_u16(outer, 4) # type 4: hashed children
+	_put_u16(outer, 1)
+	_put_u32(outer, 0x1FF2AF9A) # arbitrary hashed child id
+	outer.append_array(inner)
+	return outer
+
+
+## One synthetic mission with a single CObjective root (the smoke fixture's
+## smallest shape): enough for the reader, the session and the flow.
+func _synthetic_mission_bytes() -> PackedByteArray:
+	var bytes := PackedByteArray()
+	bytes.append_array(_mission_root([
+		_mission_field(MISSION_CLASS_ID, _mission_var_string("CObjective")),
+		_mission_field(MISSION_OBJECTIVE_KEY_ID, _mission_var_string("test_key")),
+	]))
+	return bytes
+
+
+func test_class_is_registered() -> void:
+	if not ClassDB.class_exists("JCGameBridge"):
+		return # extension not loaded; nothing to test
+	expect_true(true, "JCGameBridge is registered in ClassDB")
+
+
+func test_boot_without_install_root() -> void:
+	var bridge := _bridge_or_skip()
+	if bridge == null:
+		return
+	var result: Dictionary = bridge.boot("")
+	expect_eq(result.get("disposition", ""), "ok", "boot succeeds without an install root")
+	expect_eq(result.get("flow", ""), "boot", "boot leaves the flow at boot")
+	expect_eq(bridge.booted(), true, "boot marks the bridge booted")
+	expect_eq(bridge.flow_state(), "boot", "flow_state reports boot")
+	# A second boot is rejected (nothing is reset underneath).
+	var again: Dictionary = bridge.boot("")
+	expect_eq(again.get("disposition", ""), "error", "second boot is rejected")
+
+
+func test_step_without_mission_is_safe() -> void:
+	var bridge := _bridge_or_skip()
+	if bridge == null:
+		return
+	bridge.boot("")
+	# Boot state rejects stepping (flow gating, W0.6 / session test 9).
+	var rejected: Dictionary = bridge.step_input({})
+	expect_eq(rejected.get("disposition", ""), "error", "step is rejected in the boot state")
+	# The flow reaches Playing without any mission through menu actions.
+	expect_eq(bridge.menu_action("boot_complete").get("flow", ""), "front_end", "boot_complete")
+	expect_eq(bridge.menu_action("start_loading").get("flow", ""), "loading", "start_loading")
+	var loading_step: Dictionary = bridge.step_input({})
+	expect_eq(loading_step.get("disposition", ""), "error", "step is rejected while loading")
+	expect_eq(bridge.menu_action("loading_complete").get("flow", ""), "playing", "loading_complete")
+	# Stepping without a mission is safe: the tick advances, no crash.
+	var last: Dictionary = {}
+	for _index: int in range(10):
+		var stepped: Dictionary = bridge.step_input({})
+		expect_eq(stepped.get("disposition", ""), "ok", "step succeeds in playing without a mission")
+		last = stepped.get("snapshot", {})
+	expect_eq(last.get("tick", 0), 10, "snapshot tick after 10 steps")
+	expect_eq(last.get("mission_active", true), false, "no mission is active")
+	expect_ne(last.get("state_hash", 0), 0, "state hash is nonzero after steps")
+	expect_eq(bridge.state_hash(), last.get("state_hash", 0), "bridge state_hash matches the snapshot")
+
+
+func test_snapshot_fields() -> void:
+	var bridge := _bridge_or_skip()
+	if bridge == null:
+		return
+	# Before boot: a zeroed snapshot with empty flow (never a crash).
+	var fresh: Dictionary = bridge.snapshot()
+	expect_eq(fresh.get("tick", -1), 0, "fresh snapshot tick is zero")
+	expect_eq(fresh.get("flow", "x"), "", "fresh snapshot flow is empty")
+	bridge.boot("")
+	var snap: Dictionary = bridge.snapshot()
+	for key: String in ["tick", "flow", "substates", "player", "mission_active", "mission_state_hash",
+			"objectives_active", "objectives_satisfied", "current_objective_key", "actors",
+			"chunk_live", "checkpoints_served", "state_hash"]:
+		expect_true(snap.has(key), "snapshot carries %s" % key)
+	var player: Dictionary = snap.get("player", {})
+	expect_eq((player.get("position", []) as Array).size(), 3, "player position is a triple")
+	expect_eq((player.get("velocity", []) as Array).size(), 3, "player velocity is a triple")
+
+
+func test_mission_start_paths() -> void:
+	var bridge := _bridge_or_skip()
+	if bridge == null:
+		return
+	bridge.boot("")
+	# An unknown id is a structured miss — never fabricated.
+	var miss: Dictionary = bridge.start_mission("no_such_mission")
+	expect_eq(miss.get("disposition", ""), "error", "unknown mission id is rejected")
+	expect_eq((miss.get("error", {}) as Dictionary).get("code", ""), "out_of_range", "miss is out_of_range")
+	# Registration rejects empty ids, duplicates and malformed payloads.
+	expect_eq(bridge.register_mission("", _synthetic_mission_bytes()).get("disposition", ""), "error",
+			"empty mission id is rejected")
+	expect_eq(bridge.register_mission("bad", PackedByteArray([0xFF, 0x00, 0x01])).get("disposition", ""),
+			"error", "malformed payload is rejected")
+	expect_eq(bridge.register_mission("test", _synthetic_mission_bytes()).get("disposition", ""), "ok",
+			"valid payload registers")
+	expect_eq(bridge.register_mission("test", _synthetic_mission_bytes()).get("disposition", ""), "error",
+			"duplicate mission id is rejected")
+	# Start before FrontEnd is rejected (flow gating).
+	expect_eq(bridge.start_mission("test").get("disposition", ""), "error", "start is rejected in boot state")
+	bridge.menu_action("boot_complete")
+	var started: Dictionary = bridge.start_mission("test")
+	expect_eq(started.get("disposition", ""), "ok", "registered mission starts")
+	expect_eq(started.get("flow", ""), "loading", "start moves to loading")
+	# The bytes path parses and starts too (a fresh bridge: one session per instance).
+	var bytes_bridge := _bridge_or_skip()
+	bytes_bridge.boot("")
+	bytes_bridge.menu_action("boot_complete")
+	var from_bytes: Dictionary = bytes_bridge.start_mission_bytes(_synthetic_mission_bytes())
+	expect_eq(from_bytes.get("disposition", ""), "ok", "mission bytes start")
+	expect_eq(from_bytes.get("flow", ""), "loading", "bytes start moves to loading")
+	var bad_bytes: Dictionary = bytes_bridge.start_mission_bytes(PackedByteArray([0xFF]))
+	expect_eq(bad_bytes.get("disposition", ""), "error", "malformed bytes are rejected")
+
+
+func test_menu_actions() -> void:
+	var bridge := _bridge_or_skip()
+	if bridge == null:
+		return
+	bridge.boot("")
+	# Unknown and empty actions are structured rejections.
+	expect_eq(bridge.menu_action("").get("disposition", ""), "error", "empty action is rejected")
+	expect_eq(bridge.menu_action("jump").get("disposition", ""), "error", "unknown action is rejected")
+	# The full documented round trip: Boot -> FrontEnd -> Loading -> Playing ->
+	# Complete -> FrontEnd (W0.6).
+	bridge.menu_action("boot_complete")
+	bridge.menu_action("start_loading")
+	bridge.menu_action("loading_complete")
+	expect_eq(bridge.menu_action("mission_complete").get("flow", ""), "complete", "mission_complete")
+	expect_eq(bridge.menu_action("to_front_end").get("flow", ""), "front_end", "to_front_end")
+	# A state that does not accept the event forwards the session rejection.
+	expect_eq(bridge.menu_action("mission_complete").get("disposition", ""), "error",
+			"front_end rejects mission_complete")
+
+
+func test_save_slots_report_not_wired() -> void:
+	var bridge := _bridge_or_skip()
+	if bridge == null:
+		return
+	bridge.boot("")
+	for method: String in ["save_slot", "load_slot", "list_slots"]:
+		var args: Array = [] if method == "list_slots" else [0]
+		var result: Dictionary = bridge.callv(method, args)
+		expect_eq(result.get("disposition", ""), "error", "%s reports an error" % method)
+		expect_eq(result.get("not_wired", false), true, "%s is labelled not_wired" % method)
+		expect_eq((result.get("error", {}) as Dictionary).get("code", ""), "unsupported",
+				"%s error code is unsupported" % method)
+
+
+func test_replay_pack_unpack_round_trip() -> void:
+	var bridge := _bridge_or_skip()
+	if bridge == null:
+		return
+	var packed: PackedByteArray = bridge.pack_input_frame(1.0, -1.0, 0.5, 0.0, 5)
+	expect_eq(packed.size(), 8, "a packed frame is 8 bytes")
+	var unpacked: Dictionary = bridge.unpack_input_frame(packed)
+	expect_eq(unpacked.get("disposition", ""), "ok", "unpack accepts a packed frame")
+	var frame: Dictionary = unpacked.get("frame", {})
+	# The round trip goes through the W0.4 quantization: 0.5 -> lroundf(63.5)
+	# = 64 -> 64/127 decoded. Expect the quantized value, not the raw input.
+	expect_true(absf(frame.get("move_x", 0.0) - 1.0) < 0.000001, "move_x round-trips")
+	expect_true(absf(frame.get("move_z", 0.0) + 1.0) < 0.000001, "move_z round-trips")
+	expect_true(absf(frame.get("look_pitch", 0.0) - 64.0 / 127.0) < 0.000001,
+			"look_pitch round-trips through quantization")
+	expect_eq(frame.get("action_bits", 0), 5, "action_bits round-trips")
+	# A wrong-sized frame is a structured rejection.
+	var bad: Dictionary = bridge.unpack_input_frame(PackedByteArray([0, 1, 2]))
+	expect_eq(bad.get("disposition", ""), "error", "wrong-sized frame is rejected")
+
+
+func test_replay_equality_across_bridges() -> void:
+	var first := _bridge_or_skip()
+	var second := _bridge_or_skip()
+	if first == null or second == null:
+		return
+	# One deterministic packed frame sequence (the replay file shape).
+	var replay: PackedByteArray = PackedByteArray()
+	for index: int in range(12):
+		replay.append_array(first.pack_input_frame(float(index % 4 - 2) * 0.5, -0.25, 0.125, 0.0,
+				index & 0xF))
+	for bridge: RefCounted in [first, second]:
+		bridge.boot("")
+		bridge.menu_action("boot_complete")
+		bridge.menu_action("start_loading")
+		bridge.menu_action("loading_complete")
+		for offset: int in range(0, replay.size(), 8):
+			var stepped: Dictionary = bridge.step_input_bytes(replay.slice(offset, offset + 8))
+			expect_eq(stepped.get("disposition", ""), "ok", "packed frame steps")
+	expect_eq(first.snapshot().get("tick", 0), 12, "first bridge tick after replay")
+	expect_eq(second.snapshot().get("tick", 0), 12, "second bridge tick after replay")
+	expect_eq(first.state_hash(), second.state_hash(), "identical packed frames give identical hashes")
+	expect_ne(first.state_hash(), 0, "replay hash is nonzero")
+
+
+func test_step_input_quantizes_axes() -> void:
+	var bridge := _bridge_or_skip()
+	if bridge == null:
+		return
+	bridge.boot("")
+	bridge.menu_action("boot_complete")
+	bridge.menu_action("start_loading")
+	bridge.menu_action("loading_complete")
+	# Out-of-range magnitudes clamp; missing keys read as zero (W0.4 contract).
+	var result: Dictionary = bridge.step_input({"move_x": 5.0, "move_z": -5.0, "action_bits": -3})
+	expect_eq(result.get("disposition", ""), "ok", "clamped step succeeds")
+	var snapshot: Dictionary = result.get("snapshot", {})
+	expect_eq(snapshot.get("tick", 0), 1, "tick advances with the quantized frame")
+	# Wrongly typed keys read as zero, never crash.
+	var typed: Dictionary = bridge.step_input({"move_x": "wide", "action_bits": 1.5})
+	expect_eq(typed.get("disposition", ""), "ok", "wrongly typed keys are tolerated")

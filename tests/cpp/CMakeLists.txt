@@ -522,6 +522,28 @@ target_link_libraries(jc_game_tests PRIVATE
 
 catch_discover_tests(jc_game_tests)
 
+# Game bridge pure-seam tests (docs/playability-plan.md W0.2/W0.4/W0.5): the
+# input quantization contract, the W0.6 menu-action name mapping and the W0.5
+# replay packer/unpacker + replay-equality gate (two sessions from the same
+# packed frames -> identical tick/snapshot/hash), over src/extension/
+# game_bridge.cpp's pure namespace (compiled directly, the spawn/mission
+# bridge test pattern). Synthetic frames and in-memory sessions only — no
+# Godot runtime calls, no corpus, no wall clock. The Godot-facing
+# JCGameBridge (Variant mapping) is covered by the extension smoke test and
+# godot/tests/test_game_bridge.gd.
+add_executable(jc_game_bridge_tests
+    test_game_bridge.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/game_bridge.cpp
+)
+jc_enable_warnings(jc_game_bridge_tests)
+target_link_libraries(jc_game_bridge_tests PRIVATE
+    jc_game
+    Catch2::Catch2WithMain
+    "$<IF:$<CONFIG:Debug>,godot-cpp.template_debug,godot-cpp.template_release>"
+)
+
+catch_discover_tests(jc_game_bridge_tests)
+
 # Skinning / rig seam tests (M5, docs/implementation-plan.md section 6.6;
 # docs/decoding-reference.md sections 3.3/2.2/3.1/3.2): synthetic SKL/ANIM/
 # RBMDL byte fixtures and hand-built rigs only — no corpus, no Godot, no

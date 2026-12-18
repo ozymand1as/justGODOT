@@ -4,3 +4,23 @@
 
 [node name="GameRoot" type="Node"]
 script = ExtResource("1_game_root")
+
+[node name="World3D" type="Node3D" parent="."]
+
+[node name="PlayerRig" type="Node3D" parent="."]
+
+[node name="Camera" type="Camera3D" parent="PlayerRig"]
+
+[node name="HudLayer" type="CanvasLayer" parent="."]
+
+[node name="MovieLayer" type="Node" parent="."]
+
+[node name="MenuLayer" type="Node" parent="."]
+
+[node name="Audio" type="Node" parent="."]
+
+[node name="Music" type="AudioStreamPlayer" parent="Audio"]
+
+[node name="Sfx" type="AudioStreamPlayer" parent="Audio"]
+
+[node name="Dialogue" type="AudioStreamPlayer" parent="Audio"]

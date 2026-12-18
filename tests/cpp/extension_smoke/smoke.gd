@@ -2599,6 +2599,194 @@ func _test_spawn_bridge() -> bool:
 	return true
 
 
+func _test_game_bridge() -> bool:
+	# Game bridge (playability plan W0.2/W0.4/W0.5): boot, flow gating,
+	# mission start, quantized stepping, snapshot/hash, menu actions, the
+	# not-wired save-slot surface and the replay pack/unpack. Synthetic
+	# fixtures only — no JC_GAME_ROOT, no corpus, no wall clock.
+	if not _check(ClassDB.class_exists("JCGameBridge"),
+			"game bridge: class not registered"):
+		return false
+	var bridge := JCGameBridge.new()
+	if not _check(bridge != null, "game bridge: instantiate"):
+		return false
+	# Boot without an install root: ok, flow "boot", never a crash.
+	var boot_result: Dictionary = bridge.boot("")
+	if not _check(str(boot_result.get("disposition", "")) == "ok",
+			"game bridge boot: %s" % [boot_result]):
+		return false
+	if not _check(str(boot_result.get("flow", "")) == "boot",
+			"game bridge boot flow: %s" % [boot_result.get("flow", "")]):
+		return false
+	if not _check(bridge.booted(), "game bridge booted flag"):
+		return false
+	# A second boot is rejected (nothing resets underneath).
+	var second_boot: Dictionary = bridge.boot("")
+	if not _check(str(second_boot.get("disposition", "")) == "error",
+			"game bridge second boot: %s" % [second_boot]):
+		return false
+	# Steps before the Playing state are structured rejections (W0.6 gating).
+	var boot_step: Dictionary = bridge.step_input({})
+	if not _check(str(boot_step.get("disposition", "")) == "error",
+			"game bridge boot-state step: %s" % [boot_step]):
+		return false
+	# The flow reaches Playing without any mission through menu actions;
+	# stepping is then safe (session test-9 semantics).
+	if not _check(str(bridge.menu_action("boot_complete").get("flow", "")) == "front_end",
+			"game bridge boot_complete"):
+		return false
+	if not _check(str(bridge.menu_action("start_loading").get("flow", "")) == "loading",
+			"game bridge start_loading"):
+		return false
+	if not _check(str(bridge.step_input({}).get("disposition", "")) == "error",
+			"game bridge loading-state step"):
+		return false
+	if not _check(str(bridge.menu_action("loading_complete").get("flow", "")) == "playing",
+			"game bridge loading_complete"):
+		return false
+	var last_snapshot: Dictionary = {}
+	for _index: int in range(10):
+		var stepped: Dictionary = bridge.step_input({})
+		if not _check(str(stepped.get("disposition", "")) == "ok",
+				"game bridge playing step: %s" % [stepped]):
+			return false
+		last_snapshot = stepped.get("snapshot", {})
+	if not _check(int(last_snapshot.get("tick", 0)) == 10,
+			"game bridge snapshot tick: %s" % [last_snapshot.get("tick", -1)]):
+		return false
+	if not _check(int(last_snapshot.get("state_hash", 0)) != 0,
+			"game bridge snapshot hash is nonzero"):
+		return false
+	if not _check(int(bridge.state_hash()) == int(last_snapshot.get("state_hash", 0)),
+			"game bridge state_hash matches the snapshot"):
+		return false
+	if not _check(bool(last_snapshot.get("mission_active", true)) == false,
+			"game bridge snapshot reports no mission"):
+		return false
+	# Snapshot shape before/after steps: all documented fields present.
+	var snap: Dictionary = bridge.snapshot()
+	for key: String in ["tick", "flow", "substates", "player", "mission_active",
+			"mission_state_hash", "objectives_active", "objectives_satisfied",
+			"current_objective_key", "actors", "chunk_live", "checkpoints_served",
+			"state_hash"]:
+		if not _check(snap.has(key), "game bridge snapshot field %s" % key):
+			return false
+	# Menu actions: unknown names and invalid transitions are rejections;
+	# the full round trip Complete -> FrontEnd works.
+	if not _check(str(bridge.menu_action("jump").get("disposition", "")) == "error",
+			"game bridge unknown menu action"):
+		return false
+	if not _check(str(bridge.menu_action("mission_complete").get("flow", "")) == "complete",
+			"game bridge mission_complete"):
+		return false
+	if not _check(str(bridge.menu_action("to_front_end").get("flow", "")) == "front_end",
+			"game bridge to_front_end"):
+		return false
+	# Save slots: structured not-wired errors, never a fabricated listing.
+	for method: String in ["save_slot", "load_slot", "list_slots"]:
+		var args: Array = [] if method == "list_slots" else [0]
+		var slot_result: Dictionary = bridge.callv(method, args)
+		if not _check(str(slot_result.get("disposition", "")) == "error"
+				and bool(slot_result.get("not_wired", false)) == true
+				and str((slot_result.get("error", {}) as Dictionary).get("code", ""))
+						== "unsupported",
+				"game bridge %s not wired: %s" % [method, slot_result]):
+			return false
+	return _test_game_bridge_missions()
+
+
+func _test_game_bridge_missions() -> bool:
+	# Mission start paths on a fresh bridge: unknown id (structured miss),
+	# registration (empty/duplicate/malformed rejections), the by-id start and
+	# the bytes path, then a mission-active step.
+	var bridge := JCGameBridge.new()
+	if not _check(bridge != null, "game bridge missions: instantiate"):
+		return false
+	bridge.boot("")
+	var miss: Dictionary = bridge.start_mission("no_such_mission")
+	if not _check(str(miss.get("disposition", "")) == "error"
+			and str((miss.get("error", {}) as Dictionary).get("code", "")) == "out_of_range",
+			"game bridge unknown mission id: %s" % [miss]):
+		return false
+	if not _check(str(bridge.register_mission("", _mission_bytes()).get("disposition", ""))
+			== "error",
+			"game bridge empty mission id"):
+		return false
+	if not _check(str(bridge.register_mission("bad", PackedByteArray([0xFF, 0x00, 0x01]))
+			.get("disposition", "")) == "error",
+			"game bridge malformed mission payload"):
+		return false
+	if not _check(str(bridge.register_mission("smoke", _mission_bytes()).get("disposition", ""))
+			== "ok",
+			"game bridge register smoke mission"):
+		return false
+	if not _check(str(bridge.register_mission("smoke", _mission_bytes()).get("disposition", ""))
+			== "error",
+			"game bridge duplicate mission id"):
+		return false
+	# Start before FrontEnd is rejected (flow gating).
+	if not _check(str(bridge.start_mission("smoke").get("disposition", "")) == "error",
+			"game bridge start outside front_end"):
+		return false
+	bridge.menu_action("boot_complete")
+	var started: Dictionary = bridge.start_mission("smoke")
+	if not _check(str(started.get("disposition", "")) == "ok"
+			and str(started.get("flow", "")) == "loading",
+			"game bridge start_mission: %s" % [started]):
+		return false
+	bridge.menu_action("loading_complete")
+	var stepped: Dictionary = bridge.step_input({"move_x": 1.0, "action_bits": 2})
+	if not _check(str(stepped.get("disposition", "")) == "ok",
+			"game bridge mission step: %s" % [stepped]):
+		return false
+	var snap: Dictionary = stepped.get("snapshot", {})
+	if not _check(bool(snap.get("mission_active", false)) == true,
+			"game bridge mission active after start"):
+		return false
+	# Objective rows appear only when the VM processes an add token
+	# (mission_runtime apply_objective); at mission start the count is zero.
+	if not _check(int(snap.get("objectives_active", -1)) == 0,
+			"game bridge objectives before any add token: %s" % [snap.get("objectives_active", -1)]):
+		return false
+	# The bytes path parses and starts on its own bridge.
+	var bytes_bridge := JCGameBridge.new()
+	bytes_bridge.boot("")
+	bytes_bridge.menu_action("boot_complete")
+	var from_bytes: Dictionary = bytes_bridge.start_mission_bytes(_mission_bytes())
+	if not _check(str(from_bytes.get("disposition", "")) == "ok"
+			and str(from_bytes.get("flow", "")) == "loading",
+			"game bridge start_mission_bytes: %s" % [from_bytes]):
+		return false
+	# Replay pack/unpack: 8-byte frames round-trip and step.
+	var packed: PackedByteArray = JCGameBridge.pack_input_frame(1.0, -1.0, 0.5, 0.0, 5)
+	if not _check(packed.size() == 8, "game bridge packed frame size: %d" % [packed.size()]):
+		return false
+	var unpacked: Dictionary = JCGameBridge.unpack_input_frame(packed)
+	if not _check(str(unpacked.get("disposition", "")) == "ok",
+			"game bridge unpack: %s" % [unpacked]):
+		return false
+	var frame: Dictionary = unpacked.get("frame", {})
+	if not _check(absf(float(frame.get("move_x", 0.0)) - 1.0) < 0.000001
+			and absf(float(frame.get("move_z", 0.0)) + 1.0) < 0.000001
+			and int(frame.get("action_bits", 0)) == 5,
+			"game bridge unpack round-trip: %s" % [frame]):
+		return false
+	if not _check(str(JCGameBridge.unpack_input_frame(PackedByteArray([0, 1, 2]))
+			.get("disposition", "")) == "error",
+			"game bridge wrong-sized unpack"):
+		return false
+	bytes_bridge.menu_action("loading_complete")
+	var replay_step: Dictionary = bytes_bridge.step_input_bytes(packed)
+	if not _check(str(replay_step.get("disposition", "")) == "ok",
+			"game bridge step_input_bytes: %s" % [replay_step]):
+		return false
+	if not _check(str(bridge.step_input_bytes(PackedByteArray([0, 1, 2])).get("disposition", ""))
+			== "error",
+			"game bridge step_input_bytes wrong size"):
+		return false
+	return true
+
+
 func _initialize() -> void:
 	if not _test_probe():
 		return
@@ -2643,6 +2831,8 @@ func _initialize() -> void:
 	if not _test_actor_bridge():
 		return
 	if not _test_spawn_bridge():
+		return
+	if not _test_game_bridge():
 		return
 	var probe := JCProbe.new()
 	var info: Dictionary = probe.get_build_info()

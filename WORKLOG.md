@@ -1975,3 +1975,29 @@ Legend for provenance of decisions:
   JCGameSnapshot is read-only; spawn_report carries JCSpawnBridge payloads;
   jc_game may join just_godot (Jolt already linked, export list confined).
 - NEXT: W0.2/W0.3/W0.5 JCGameBridge + scene tree + tick loop.
+
+### P0 Step 3 — W0.2/W0.3/W0.5 JCGameBridge + scene tree + tick loop
+- New JCGameBridge (src/extension/game_bridge.{hpp,cpp}, RefCounted,
+  ClassDB-registered): boot/register_mission/start_mission(_bytes)/
+  step_input(_bytes)/snapshot/state_hash/flow_state/menu_action/
+  save_slot/load_slot/list_slots (slots structured not_wired until the
+  save-file surface exists — owner W1.1). Pure seams: jc_quantize_input_
+  frame (lroundf(v*127), clamp, non-finite->0), jc_game_menu_event_from_name,
+  jc_pack/unpack_input_frames (8-byte frames: actions u32 LE + 4 axis bytes).
+- Scene tree (main.tscn): GameRoot -> World3D, PlayerRig/Camera, HudLayer,
+  MovieLayer, MenuLayer, Audio/{Music,Sfx,Dialogue}; game_root.gd boots the
+  bridge, step_once drives bridge step when flow=="playing", last_snapshot
+  is render-only, replay_frames() reader added.
+- start_mission uses a bridge-owned ordered byte map (MissionDefinition is
+  move-only; catalog could not hand it over) — documented deviation.
+- Tests: tests/cpp/test_game_bridge.cpp (6: quantization, frame mapping,
+  menu names, 8-byte layout, round-trip/malformed, replay equality incl.
+  perturbed-diverges); godot/tests/test_game_bridge.gd (10, skip-guarded);
+  test_main_scene.gd +2 (tree structure, 10 ticks); smoke.gd +2 (bridge
+  boot/step/snapshot/menu + mission objectives).
+- Verification: ctest 805/805 (799 + 6); hygiene 0/0; clang-format clean;
+  Godot headless import + run_tests 39/39 + smoke pass + shaders 17/17;
+  exported symbols still _just_godot_library_init only (nm -gU).
+- .gitignore: *.uid / *.import ignored (Godot 4.4 regenerates per machine).
+- NEXT: W0.4 full input bridge (InputMap actions + new action bits),
+  then W1.1 content service, W1.3 terrain, W4.2/W4.3 camera + movement.

@@ -99,3 +99,8 @@ desktop.ini
 !docs/
 !tests/fixtures/
 !tests/fixtures/**
+
+# Godot 4.4 regenerates resource identifiers and import metadata per machine;
+# headless CI never needs them tracked.
+*.uid
+*.import

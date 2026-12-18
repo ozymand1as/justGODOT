@@ -1,0 +1,307 @@
+#pragma once
+
+#include "core/jc_error.hpp"
+#include "runtime/game_session.hpp"
+#include "runtime/player_controller.hpp"
+
+#include <godot_cpp/classes/ref_counted.hpp>
+#include <godot_cpp/core/class_db.hpp>
+#include <godot_cpp/variant/dictionary.hpp>
+#include <godot_cpp/variant/packed_byte_array.hpp>
+
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+// ---------------------------------------------------------------------------
+// Godot-facing game bridge — docs/playability-plan.md W0.2 (JCGameBridge),
+// W0.4 (input quantization seam) and W0.5 (tick loop / replay frames). The
+// bridge wraps ONE JCGameSession (src/runtime/game_session.hpp, the
+// deterministic W0.1 composition root) and maps Godot Variants at the
+// boundary: pure types live in C++, Variant mapping lives here (the
+// JCSpawnBridge/JCMissionBridge pattern).
+//
+// Provenance (docs/playability-plan.md section 8): NATIVE ORCHESTRATION. The
+// session, the flow state machine and the input quantization contract are
+// native seams; this file adds ownership and Dictionary mapping on top and
+// makes no original-engine claim. Nothing is invented: a missing service or
+// an unknown mission id returns a structured error, never a substitute.
+//
+// Layering:
+//
+// - A pure seam (namespace just_godot, no Godot types): the W0.4 input
+//   quantization (JCGameInputSample -> JCInputFrame per the
+//   player_controller.hpp contract: axes * 127 rounded, clamped to
+//   [-127, 127]), the W0.6 menu-action name -> event mapping and the W0.5
+//   replay packer/unpacker (packed JCInputFrames, 8 bytes per frame).
+//   Unit-tested without a running engine (tests/cpp/test_game_bridge.cpp).
+// - The Godot-facing JCGameBridge class: a stateful RefCounted that owns the
+//   heap session (std::unique_ptr — the session is heap-only per its header)
+//   and the registered mission payloads, and returns structured Dictionaries
+//   for every call. Main-thread only: the session is single-threaded and not
+//   reentrant (its documented contract).
+//
+// Registered missions (W0.2 start_mission by id): the bridge stores the raw
+// `.bl`-format payloads in a std::map keyed by mission id (fixed lookup
+// order, no hash-container iteration) and re-parses on start. It does NOT
+// reuse MissionCatalog: a catalog entry stores a MissionDefinition by value,
+// and MissionDefinition is move-only (its retained raw tree carries
+// unique_ptr children), so a catalog lookup could never hand the definition
+// to session->start_mission without re-parsing anyway. Registration parses
+// once (fail fast, structured error) and keeps the original bytes, so the
+// same id can start again after a full mission round trip.
+//
+// Save slots (W0.2 save_slot/load_slot/list_slots): NOT WIRED yet. The
+// session exposes the checkpoint service (records/checkpoints), not file save
+// slots; the SaveSystem serialize/deserialize surface needs an install-root
+// content service (plan W1.1) before it can name a slot home. The bridge
+// returns a structured "not_wired" error (code "unsupported") instead of
+// fabricating a slot listing. Owner of the wiring: W1.1 + save integration.
+//
+// Input quantization (W0.4 seam only; the full input bridge is the next
+// step): a frame Dictionary {move_x, move_z, look_pitch, look_yaw: float in
+// [-1, 1], action_bits: int} maps through jc_quantize_input_frame to one
+// JCInputFrame. Missing or wrongly typed keys read as 0; action_bits clamp
+// to [0, 2^32-1] (the frame field is unsigned). A non-finite axis quantizes
+// to 0 (labelled native policy: a frame can never carry a non-finite value;
+// a rejected axis decays to neutral instead of crashing).
+//
+// Replay (W0.5): jc_pack_input_frames/jc_unpack_input_frames store frames as
+// 8 little-endian bytes each — actions u32, then move_x, move_z, look_pitch,
+// look_yaw as signed bytes — so live input (quantized) and replay share the
+// exact JCInputFrame stream (plan section 6.2). The static bridge methods
+// pack_input_frame/unpack_input_frame expose the same layout to GDScript for
+// the replay-file reader path (godot/scripts/game_root.gd).
+//
+// Determinism (plan 6.1/9.3): no wall clock, no randomness, no hidden
+// globals; every output Dictionary is built in fixed field order. Identical
+// boot/mission/input sequences produce identical tick, snapshot and
+// state_hash (the session's own guarantee, forwarded unchanged).
+// ---------------------------------------------------------------------------
+
+namespace just_godot {
+
+// --- W0.4 input quantization seam (pure) --------------------------------------
+
+// Quantizes one analog axis per the player_controller.hpp contract:
+// lroundf(value * 127.0f), clamped to [-127, 127]. A non-finite value
+// quantizes to 0 (labelled native policy — see the header comment). Pure and
+// total: the returned int8 can never be non-finite by construction.
+[[nodiscard]] std::int8_t jc_quantize_input_axis(float value) noexcept;
+
+// One unquantized input sample (the Dictionary/record shape the live input
+// bridge and the replay reader both produce before quantization). Value
+// type; the axes are analog floats in [-1, 1] (out-of-range magnitudes
+// clamp, they are never rejected) and action_bits is the raw action bitmask.
+struct JCGameInputSample {
+    float move_x = 0.0f;
+    float move_z = 0.0f;
+    float look_pitch = 0.0f;
+    float look_yaw = 0.0f;
+    std::uint32_t action_bits = 0;
+};
+
+// Maps one sample to its JCInputFrame through jc_quantize_input_axis (the
+// quantization contract above). Pure and total.
+[[nodiscard]] JCInputFrame jc_quantize_input_frame(const JCGameInputSample &sample) noexcept;
+
+// --- W0.6 menu-action mapping (pure) -------------------------------------------
+
+// Maps a menu action name to its flow event: the stable lowercase event names
+// of jc_game_event_name ("boot_complete", "start_loading", "loading_complete",
+// "mission_complete", "mission_failed", "to_front_end"). Any other name (or
+// an empty one) returns nullopt — the caller turns that into a structured
+// invalid_argument error. Pure and total.
+[[nodiscard]] std::optional<JCGameEvent>
+jc_game_menu_event_from_name(std::string_view name) noexcept;
+
+// --- W0.5 replay frames (pure) ---------------------------------------------------
+
+// Packed JCInputFrame size: actions u32 LE, then move_x, move_z, look_pitch,
+// look_yaw as signed bytes (8 bytes per frame). The replay file is a bare
+// concatenation of frames — no header, no per-frame length (the fixed size
+// IS the framing; plan section 6.2: live and replay share the frame stream).
+inline constexpr std::size_t kJCReplayFrameSize = 8;
+
+// Packs frames into the replay byte layout above. Pure; deterministic.
+[[nodiscard]] std::vector<std::uint8_t> jc_pack_input_frames(std::span<const JCInputFrame> frames);
+
+// Unpacks packed replay bytes. Errors (malformed): a length that is not a
+// multiple of kJCReplayFrameSize (truncation or trailing bytes — the frame
+// count is not recoverable, so nothing is returned). Action bits pass through
+// verbatim (unknown bits are ignored by consumers, player_controller.hpp).
+[[nodiscard]] JCResult<std::vector<JCInputFrame>>
+jc_unpack_input_frames(std::span<const std::uint8_t> bytes);
+
+} // namespace just_godot
+
+namespace godot {
+
+// Godot-facing game bridge: one instance owns one heap JCGameSession plus the
+// registered mission payloads. Stateful across calls (boot binds the session,
+// register_mission/start_mission drive the flow, step_input/step_input_bytes
+// advance the fixed clock). Every method returns structured results and never
+// crashes: a rejected call is a {disposition: "error", error: {...}} Dictionary
+// with the session state untouched.
+//
+// Result shapes (fixed field order; "error" is always the structured bridge
+// shape {code, source, offset, reason, formatted}, empty on success):
+//
+// - boot/register/start/step/menu/slot results: {disposition, flow, error}
+//   ("flow" is the session flow-state name after the call, "" when no
+//   session exists; slot results also carry "not_wired": true while the save
+//   surface is unwired).
+// - step results additionally carry "snapshot": the phase-12 snapshot
+//   Dictionary (below) on success.
+// - snapshot(): {tick: int, flow: String, substates: int, player:
+//   {position: [x, y, z], velocity: [x, y, z], grounded, stepped_up,
+//   snapped_down, blocked}, mission_active: bool, mission_state_hash: int,
+//   objectives_active: int, objectives_satisfied: int,
+//   current_objective_key: String, actors: int, chunk_live: int,
+//   checkpoints_served: int, state_hash: int} — the JCGameSnapshot fields as
+//   Variants, built from the session's live state (hash values above 2^63-1
+//   read as negative; equality is what matters).
+//
+// MAIN THREAD ONLY: the session is single-threaded and not reentrant; calling
+// these methods from a worker thread, or from inside another call, is a
+// contract violation.
+class JCGameBridge : public RefCounted {
+    GDCLASS(JCGameBridge, RefCounted)
+
+protected:
+    static void _bind_methods();
+
+public:
+    JCGameBridge();
+    ~JCGameBridge() override;
+
+    // Boots the session (W0.2). install_root is the installation root the
+    // content services will read from (plan W1.1); NOTHING consumes it yet —
+    // the session needs no assets — so it is recorded and reported back
+    // verbatim, never validated. Creates the session at the default spawn
+    // (0, 0) and leaves the flow state at "boot" (menu_action("boot_complete")
+    // drives Boot -> FrontEnd, W0.6). Returns {disposition, flow,
+    // install_root, error}. Errors (invalid_argument): already booted, or the
+    // session creation failed (non-finite defaults are impossible; forwarded
+    // verbatim). Never crashes.
+    Dictionary boot(const String &install_root);
+
+    // Registers one mission payload under a stable id (feeds start_mission
+    // by id; see the header comment for why this is a byte map and not the
+    // MissionCatalog). mission_id: non-empty and not already registered;
+    // payload: a complete mission `.bl`-format payload. Parses once with
+    // jc_parse_mission (fail fast) and stores the original bytes. Returns
+    // {disposition, flow, error}. Errors: invalid_argument (empty id,
+    // duplicate id, malformed payload — the parse failure passes through
+    // unchanged). Nothing partial is stored on failure.
+    Dictionary register_mission(const String &mission_id, const PackedByteArray &payload);
+
+    // Starts the registered mission with this id (W0.2). Requires the booted
+    // session in the "front_end" flow state. Misses are structured errors
+    // (out_of_range, the id named in the reason) — never fabricated. Returns
+    // {disposition, flow, error}; on success flow is "loading" (the session's
+    // start_mission moves FrontEnd -> Loading; menu_action("loading_complete")
+    // then moves Loading -> Playing).
+    Dictionary start_mission(const String &mission_id);
+
+    // Starts one mission from raw payload bytes without registering an id
+    // (the JCMissionBridge-style parse path: jc_parse_mission over the whole
+    // payload). Same contract/returns as start_mission.
+    Dictionary start_mission_bytes(const PackedByteArray &payload);
+
+    // Advances ONE fixed tick with one quantized input frame (W0.2/W0.5).
+    // frame: {move_x, move_z, look_pitch, look_yaw: float, action_bits: int}
+    // (missing/wrongly typed keys read as 0; see the header comment). The
+    // frame is quantized (W0.4 seam) and handed to session->step, which
+    // filters it through the W0.6 allowed-inputs table. Requires the Playing
+    // flow state (stepping without a mission is safe once Playing is reached:
+    // the tick advances, no mission state changes — the session's test-9
+    // semantics). Returns {disposition, flow, snapshot, error}.
+    Dictionary step_input(const Dictionary &frame);
+
+    // Advances ONE fixed tick with one packed replay frame (8 bytes, the
+    // jc_pack_input_frames layout; W0.5). Same contract/returns as
+    // step_input. Errors (malformed): a length that is not exactly
+    // kJCReplayFrameSize.
+    Dictionary step_input_bytes(const PackedByteArray &frame);
+
+    // The current snapshot Dictionary (see the class comment for the fields),
+    // built from the session's live state. Before boot: a zeroed snapshot
+    // with flow "" and state_hash 0 (never a crash).
+    Dictionary snapshot();
+
+    // The session's canonical 64-bit state hash as an int64 (0 before the
+    // first step / without a session). Bit pattern preserved; equality is
+    // what matters.
+    int64_t state_hash();
+
+    // The session flow-state name after the last call ("boot", "front_end",
+    // "loading", "playing", "complete", "failed"); "" before boot.
+    String flow_state();
+
+    // True once boot() has created the session.
+    bool booted();
+
+    // --- save slots: NOT WIRED (see the header comment; owner: W1.1) ---------
+
+    // Saves to one slot. Always a structured not_wired error today:
+    // {disposition: "error", not_wired: true, flow, error: {code:
+    // "unsupported", reason: "not_wired: ..."}}. Never fabricates a slot.
+    Dictionary save_slot(int64_t slot);
+
+    // Loads one slot. Same not_wired contract as save_slot.
+    Dictionary load_slot(int64_t slot);
+
+    // Lists the available slots. Same not_wired contract as save_slot (an
+    // empty listing would be a fabrication while no slot home exists).
+    Dictionary list_slots();
+
+    // Applies one menu action to the session flow (W0.2/W0.6). action: a
+    // jc_game_event_name name ("boot_complete", "start_loading",
+    // "loading_complete", "mission_complete", "mission_failed",
+    // "to_front_end"). Unknown names are structured invalid_argument errors;
+    // a state that does not accept the event forwards the session's
+    // rejection verbatim. Returns {disposition, flow, error}.
+    Dictionary menu_action(const String &action);
+
+    // --- static replay helpers (W0.5; pure seam exposure) ----------------------
+
+    // Quantizes one input sample and packs it into the 8-byte replay frame
+    // layout (the same bytes jc_pack_input_frames writes). Pure.
+    static PackedByteArray pack_input_frame(float move_x, float move_z, float look_pitch,
+                                            float look_yaw, int64_t action_bits);
+
+    // Unpacks one 8-byte replay frame into the step_input Dictionary shape
+    // (axes decoded to [-1, 1] floats, action_bits int). Errors (malformed):
+    // a length that is not exactly kJCReplayFrameSize. Pure.
+    static Dictionary unpack_input_frame(const PackedByteArray &bytes);
+
+private:
+    // Builds the snapshot Dictionary from the session's live public state
+    // (fixed field order; see the class comment). Returns a zeroed snapshot
+    // when no session exists.
+    Dictionary build_snapshot_dictionary() const;
+
+    // The structured not_wired error Dictionary shared by the three slot
+    // methods (the reason names the missing surface and its owner).
+    Dictionary not_wired_result(const char *operation) const;
+
+    // The heap session (heap-only per the session header: the unique_ptr is
+    // the stable-address home). nullptr before boot().
+    std::unique_ptr<just_godot::JCGameSession> session_;
+
+    // Registered mission payloads: id -> original `.bl`-format bytes.
+    // std::map: fixed ordered lookup, no hash-container iteration.
+    std::map<std::string, std::vector<std::uint8_t>> missions_;
+
+    // The install root recorded by boot() (reported back verbatim; unused
+    // until the W1.1 content service lands).
+    std::string install_root_;
+};
+
+} // namespace godot

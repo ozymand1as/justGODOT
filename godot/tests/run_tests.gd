@@ -14,6 +14,7 @@ const JCAssetManifest = preload("res://scripts/asset_manifest.gd")
 
 const TEST_SUITES: Array[String] = [
 	"res://tests/test_asset_manifest.gd",
+	"res://tests/test_game_bridge.gd",
 	"res://tests/test_game_root.gd",
 	"res://tests/test_main_scene.gd",
 	"res://tests/test_texture_material.gd",

@@ -537,10 +537,11 @@ jc_enable_warnings(jc_player_controller)
 # optional (phase 7 is a labelled seam without it). Links jc_core
 # (JCResult/JCError), jc_mission (mission VM + command types), jc_runtime
 # (the runtime service spine), jc_player_controller (the input frame +
-# player controller + capsule collision world) and jc_physics_world (Jolt
-# joins jc_game only — the just_godot dylib below does NOT link jc_game, so
-# no Jolt symbol joins the extension and the exported-symbols list stays
-# unchanged).
+# player controller + capsule collision world) and jc_physics_world. The
+# just_godot dylib below links jc_game through the game bridge (W0.2); Jolt
+# was already a direct dylib dependency via jc_physics_world (the physics
+# bridge), so linking jc_game adds no new external symbols, and the
+# exported-symbols list below stays confined to just_godot_library_init.
 add_library(jc_game STATIC
     src/runtime/game_session.cpp
 )
@@ -572,13 +573,22 @@ jc_enable_warnings(jc_game)
 # RBMDL parse); the spawn bridge (src/extension/spawn_bridge.cpp) turns
 # JCSpawnResult/JCSpawnReport data (jc_runtime, docs/next-steps.md step 1)
 # into actor nodes through JCActorBridge — the deferred Godot wiring named
-# in src/runtime/spawn_realizer.hpp — so the target links jc_runtime (the
-# Jolt-free runtime spine: jc_core/jc_mission/jc_assets/jc_archive/
-# jc_ragdoll; no Jolt symbols join the dylib and the exported-symbols list
-# below stays confined to just_godot_library_init).
+# in src/runtime/spawn_realizer.hpp — and the game bridge
+# (src/extension/game_bridge.cpp) wraps the deterministic JCGameSession
+# (jc_game, docs/playability-plan.md W0.2/W0.4/W0.5) as the stateful
+# JCGameBridge: boot/start_mission/step_input/snapshot/state_hash/menu_action
+# plus the pure input-quantization and replay-frame seams. The target links
+# jc_runtime (the runtime service spine: jc_core/jc_mission/jc_assets/
+# jc_archive/jc_ragdoll) and jc_game (jc_core/jc_mission/jc_runtime/
+# jc_player_controller/jc_physics_world — every one of those is already a
+# direct dependency of this target through the physics/character/actor
+# bridges, so linking jc_game adds no new external dependency and no link
+# cycle). The exported-symbols list below stays confined to
+# just_godot_library_init regardless.
 add_library(just_godot SHARED
     src/extension/actor_bridge.cpp
     src/extension/character_bridge.cpp
+    src/extension/game_bridge.cpp
     src/extension/jc_extension.cpp
     src/extension/mesh_bridge.cpp
     src/extension/mission_bridge.cpp
@@ -599,6 +609,7 @@ target_link_libraries(just_godot PRIVATE
     jc_assets
     jc_mission
     jc_runtime
+    jc_game
     jc_physics_world
     jc_pfx_mapping
     jc_capsule_controller
