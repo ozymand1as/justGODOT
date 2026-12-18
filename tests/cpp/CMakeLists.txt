@@ -682,6 +682,31 @@ target_link_libraries(jc_actor_bridge_tests PRIVATE
 
 catch_discover_tests(jc_actor_bridge_tests)
 
+# Spawn bridge planning-seam tests (docs/next-steps.md step 1, the deferred
+# Godot wiring named in src/runtime/spawn_realizer.hpp): spawn_bridge.cpp
+# also contains the Godot-facing JCSpawnBridge class, so this target compiles
+# it (plus the actor/mesh bridge translation units its Godot half references)
+# and links godot-cpp; the tests only call the pure jc_spawn_placement seam
+# (synthetic JCSpawnResult structs, no engine) and never touch the engine
+# interface (that would crash without a running Godot). The Godot-facing
+# node-creation behaviour is covered by the extension smoke test below.
+# Links jc_runtime for the JCSpawnResult/JCSpawnReport/JCSpawnRealizer types
+# (the Jolt-free runtime spine).
+add_executable(jc_spawn_bridge_tests
+    test_spawn_bridge.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/spawn_bridge.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/actor_bridge.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/mesh_bridge.cpp
+)
+jc_enable_warnings(jc_spawn_bridge_tests)
+target_link_libraries(jc_spawn_bridge_tests PRIVATE
+    jc_runtime
+    Catch2::Catch2WithMain
+    "$<IF:$<CONFIG:Debug>,godot-cpp.template_debug,godot-cpp.template_release>"
+)
+
+catch_discover_tests(jc_spawn_bridge_tests)
+
 # Extension smoke test: load the built GDExtension in a headless Godot project
 # and call JCProbe.get_build_info() plus the JCMeshBridge mesh bridge and the
 # JCTerrainBridge terrain patch bridge. Skipped when Godot is not installed.

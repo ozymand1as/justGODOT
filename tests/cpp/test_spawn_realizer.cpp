@@ -183,9 +183,11 @@ Bytes lod_text(std::string_view content) {
     return out;
 }
 
-// Minimal valid RBMDL: 49-byte header + one "Diffuse" material (quad,
-// interleaved 24-byte records, encoded-up normal, texture "a.dds").
-Bytes make_rbm_diffuse() {
+// Minimal valid RBMDL: 49-byte header + one material (quad, interleaved
+// 24-byte records, encoded-up normal, texture "a.dds"). The material name
+// is parameterized so two fixtures can differ only in name (the level-
+// selection byte-equality check needs distinguishable valid payloads).
+Bytes make_rbm_diffuse(std::string_view material_name = "Diffuse") {
     static constexpr std::array<std::array<float, 3>, 4> kQuad = {{
         {0.0f, 0.0f, 0.0f},
         {1.0f, 0.0f, 0.0f},
@@ -207,9 +209,9 @@ Bytes make_rbm_diffuse() {
     for (float value : {1.0f, 1.0f, 1.0f}) {
         append_f32(out, value);
     }
-    append_u32(out, 1);                             // material count
-    append_u32(out, static_cast<std::uint32_t>(7)); // "Diffuse" name length
-    append_text(out, "Diffuse");
+    append_u32(out, 1); // material count
+    append_u32(out, static_cast<std::uint32_t>(material_name.size()));
+    append_text(out, material_name);
     append_u32(out, static_cast<std::uint32_t>(5)); // texture slot 0: "a.dds"
     append_text(out, "a.dds");
     for (int slot = 1; slot < 4; ++slot) {
@@ -372,6 +374,12 @@ TEST_CASE("present agent spawn resolves prototype + mesh and registers the actor
     REQUIRE(result.mesh.model.materials[0].textures[0] == "a.dds");
     REQUIRE(result.mesh.model.materials[0].vertex_count == 4);
 
+    // The .rbm-bytes seam: the realized mesh carries the exact resolved
+    // `.rbm` entry bytes (the resolver payload verbatim) for the Godot
+    // wiring to feed JCActorBridge/JCMeshBridge.
+    REQUIRE_FALSE(result.mesh.rbm_bytes.empty());
+    REQUIRE(result.mesh.rbm_bytes == make_rbm_diffuse());
+
     // Agent prototype references (skeleton / animation sets / health /
     // weapon / faction / death tokens).
     REQUIRE(result.agent.has_value());
@@ -493,6 +501,78 @@ TEST_CASE("first parseable `.lod` level wins; earlier missing levels are skipped
     const JCSpawnResult &result = *report.value().outcomes[0].result;
     REQUIRE(result.mesh.rbm_reference == "HERO_BODY.RBM");
     REQUIRE(result.mesh.model.materials.size() == 1);
+}
+
+TEST_CASE("the realized mesh exposes the exact `.rbm` bytes of the selected level",
+          "[spawn_realizer]") {
+    // Path-prefixed level: the `.lod` lists a full build path, the resolver
+    // holds the bare basename (the documented archive rule); the exposed
+    // bytes must be the resolver payload verbatim.
+    {
+        MissionDefinition definition =
+            make_definition({make_spawn_object(1, "CAgentSpawnPoint", "HERO.EE", {}, true)});
+        EntityRegistry registry;
+        JCInMemoryAssetResolver resolver;
+        resolver.add("hero.epe", make_agent_epe());
+        resolver.add("agent_body.lod", lod_text("models\\sub\\hero_body.rbm\n"));
+        const Bytes input = make_rbm_diffuse();
+        resolver.add("hero_body.rbm", input);
+        JCSpawnRealizer realizer(std::move(definition), registry, resolver);
+
+        const JCResult<JCSpawnReport> report = realizer.spawn_level_load(1);
+        REQUIRE(report.has_value());
+        REQUIRE(report.value().spawned == 1);
+        const JCSpawnResult &result = *report.value().outcomes[0].result;
+        REQUIRE(result.mesh.rbm_reference == "models\\sub\\hero_body.rbm");
+        REQUIRE(result.mesh.rbm_bytes == input);
+    }
+
+    // Level selection: two listed levels, both resolvable, both parseable —
+    // the FIRST listed level wins, and the exposed bytes are that level's
+    // payload (distinguishable fixtures: the material name differs).
+    {
+        MissionDefinition definition =
+            make_definition({make_spawn_object(1, "CAgentSpawnPoint", "HERO.EE", {}, true)});
+        EntityRegistry registry;
+        JCInMemoryAssetResolver resolver;
+        resolver.add("hero.epe", make_agent_epe());
+        resolver.add("agent_body.lod", lod_text("VARIANT.RBM\nPLAIN.RBM\n"));
+        const Bytes variant = make_rbm_diffuse("Specular");
+        const Bytes plain = make_rbm_diffuse();
+        REQUIRE_FALSE(variant == plain); // the fixtures must be distinguishable
+        resolver.add("variant.rbm", variant);
+        resolver.add("plain.rbm", plain);
+        JCSpawnRealizer realizer(std::move(definition), registry, resolver);
+
+        const JCResult<JCSpawnReport> report = realizer.spawn_level_load(1);
+        REQUIRE(report.has_value());
+        REQUIRE(report.value().spawned == 1);
+        const JCSpawnResult &result = *report.value().outcomes[0].result;
+        REQUIRE(result.mesh.rbm_reference == "VARIANT.RBM");
+        REQUIRE(result.mesh.rbm_bytes == variant);
+        REQUIRE_FALSE(result.mesh.rbm_bytes == plain);
+    }
+
+    // Skips carry no bytes: an unresolvable `.rbm` is a labelled skip and
+    // the outcome has NO result at all — the mesh bytes are structurally
+    // absent, never empty-but-present and never fabricated.
+    {
+        MissionDefinition definition =
+            make_definition({make_spawn_object(1, "CAgentSpawnPoint", "HERO.EE", {}, true)});
+        EntityRegistry registry;
+        JCInMemoryAssetResolver resolver;
+        resolver.add("hero.epe", make_agent_epe());
+        resolver.add("agent_body.lod", lod_text("GHOST_BODY.RBM\n")); // level absent
+        JCSpawnRealizer realizer(std::move(definition), registry, resolver);
+
+        const JCResult<JCSpawnReport> report = realizer.spawn_level_load(1);
+        REQUIRE(report.has_value());
+        REQUIRE(report.value().spawned == 0);
+        REQUIRE(report.value().skipped == 1);
+        REQUIRE(report.value().outcomes[0].skip_reason == JCSpawnSkipReason::rbm_not_found);
+        REQUIRE_FALSE(report.value().outcomes[0].result.has_value());
+        REQUIRE(registry.empty()); // no phantom slot, no fabricated mesh
+    }
 }
 
 TEST_CASE("unresolvable references are labelled skips, never crashes or fabricated meshes",
@@ -734,6 +814,11 @@ TEST_CASE("spawn realization is deterministic across identical inputs", "[spawn_
             REQUIRE(a.template_reference == b.template_reference);
             REQUIRE(a.mesh.lod_reference == b.mesh.lod_reference);
             REQUIRE(a.mesh.rbm_reference == b.mesh.rbm_reference);
+            // The .rbm-bytes seam is deterministic too: identical inputs
+            // yield identical resolved entry bytes (and they are present —
+            // a spawned result always carries them).
+            REQUIRE_FALSE(a.mesh.rbm_bytes.empty());
+            REQUIRE(a.mesh.rbm_bytes == b.mesh.rbm_bytes);
             REQUIRE(a.mesh.model.materials.size() == b.mesh.model.materials.size());
             for (std::size_t m = 0; m < a.mesh.model.materials.size(); ++m) {
                 REQUIRE(a.mesh.model.materials[m].name == b.mesh.model.materials[m].name);

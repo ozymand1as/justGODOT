@@ -2561,6 +2561,44 @@ func _test_actor_bridge() -> bool:
 	return true
 
 
+## JCSpawnBridge (docs/next-steps.md step 1, the deferred Godot wiring named
+## in src/runtime/spawn_realizer.hpp): registration + the script-facing
+## surface. realize_spawn/realize_report take pure C++ JCSpawnResult/
+## JCSpawnReport types (not Variants), so GDScript cannot drive them; this
+## check guards the ClassDB registration, instantiation and the bound
+## passthrough to the owned actor bridge. The JCSpawnResult -> node mapping
+## is unit-tested (tests/cpp/test_spawn_bridge.cpp) and node creation itself
+## is covered headlessly by _test_actor_bridge above.
+func _test_spawn_bridge() -> bool:
+	if not _check(ClassDB.class_exists("JCSpawnBridge"),
+			"spawn bridge: class not registered"):
+		return false
+	var bridge := JCSpawnBridge.new()
+	if not _check(bridge != null, "spawn bridge: instantiate"):
+		return false
+	# The owned actor bridge starts empty.
+	if not _check(int(bridge.actor_count()) == 0,
+			"spawn bridge: actor_count %d" % [bridge.actor_count()]):
+		return false
+	# Unknown handles through the owned actor bridge: structured errors,
+	# never a crash.
+	var unknown_despawn: Dictionary = bridge.despawn_actor(9999)
+	if not _check(str(unknown_despawn.get("disposition", "")) == "error"
+			and str((unknown_despawn.get("error", {}) as Dictionary).get("code", ""))
+					== "invalid_argument",
+			"spawn bridge despawn unknown: %s" % [unknown_despawn]):
+		return false
+	var zero_despawn: Dictionary = bridge.despawn_actor(0)
+	if not _check(str(zero_despawn.get("disposition", "")) == "error",
+			"spawn bridge despawn zero: %s" % [zero_despawn]):
+		return false
+	# No actor was created by the error paths.
+	if not _check(int(bridge.actor_count()) == 0,
+			"spawn bridge: count after errors %d" % [bridge.actor_count()]):
+		return false
+	return true
+
+
 func _initialize() -> void:
 	if not _test_probe():
 		return
@@ -2603,6 +2641,8 @@ func _initialize() -> void:
 	if not _test_character_bridge_invalid():
 		return
 	if not _test_actor_bridge():
+		return
+	if not _test_spawn_bridge():
 		return
 	var probe := JCProbe.new()
 	var info: Dictionary = probe.get_build_info()

@@ -51,12 +51,16 @@ namespace just_godot {
 //    producer) must not depend on the runtime layer. Its only new dependency
 //    edge is jc_runtime -> jc_assets (the prototype/LOD/RBMDL readers), the
 //    same pattern jc_skinning and jc_capsule_controller use.
-//  - The Godot wiring (DEFERRED): turning a JCSpawnResult into scene nodes
-//    through JCActorBridge/JCMeshBridge in a running scene is a thin
-//    follow-up; this seam produces exactly the data that wiring needs
-//    (ActorHandle, transform, parsed RbmModel + material texture-slot names,
-//    prototype/animation/mount references). Audio/HUD/teleport/checkpoint/
-//    movie sinks (next-steps steps 2/5/6) and AI behaviour are out of scope.
+//  - The Godot wiring (src/extension/spawn_bridge.hpp, JCSpawnBridge): the
+//    thin JCSpawnResult -> scene-node mapping through JCActorBridge/
+//    JCMeshBridge now lives there; this seam produces exactly the data that
+//    wiring needs (ActorHandle, transform, the resolved `.rbm` entry bytes +
+//    parsed RbmModel + material texture-slot names, prototype/animation/
+//    mount references). The game-scene orchestration that calls the bridge
+//    (level load / trigger driving, the MissionDefinition + EntityRegistry +
+//    AssetResolver setup), audio/HUD/teleport/checkpoint/movie sinks
+//    (next-steps steps 2/5/6), animation/mount playback, MultiMesh batching,
+//    despawn-on-checkpoint and AI behaviour remain deferred.
 //
 // Determinism (plan 9.3): no wall clock, no randomness, no hidden globals, no
 // scene-tree access. Spawn points are walked in root order; state_hash() is a
@@ -192,15 +196,22 @@ enum class JCSpawnSkipReason : std::uint8_t {
 const char *jc_spawn_skip_reason_name(JCSpawnSkipReason reason) noexcept;
 
 // One resolved mesh for a spawned actor: the body `.lod` reference as
-// authored, the selected `.rbm` name (basename as listed) and the parsed
-// RBMDL model. The mesh bridge (a later Godot layer) consumes
-// model.materials directly — per-material names and the four texture-slot
+// authored, the selected `.rbm` name (basename as listed), the raw `.rbm`
+// entry bytes and the parsed RBMDL model. The Godot wiring (JCSpawnBridge ->
+// JCActorBridge -> JCMeshBridge) consumes rbm_bytes directly — the mesh
+// bridge parses the raw entry itself — and model.materials describes what
+// the built surfaces carry: per-material names and the four texture-slot
 // names live in RbmMaterial::name and RbmMaterial::textures; the actual
 // ArrayMesh is built there, never here.
 struct JCSpawnMeshData {
     std::string lod_reference; // body `.lod` reference as authored in the prototype
     std::string rbm_reference; // selected `.rbm` reference (as listed in the `.lod`)
-    RbmModel model;            // parsed RBMDL (provenance: decoded)
+    // The exact raw bytes of the selected `.rbm` entry as resolved (the
+    // resolver payload verbatim; provenance: decoded). Empty only when no
+    // level resolved — a skipped spawn carries no result and no bytes; the
+    // realizer never fabricates or re-reads them.
+    std::vector<std::uint8_t> rbm_bytes;
+    RbmModel model; // parsed RBMDL (provenance: decoded)
 };
 
 // The full spawn result of one actor lifetime (docs/next-steps.md step 1):

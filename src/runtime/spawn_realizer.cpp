@@ -389,6 +389,10 @@ JCSpawnRealizer::ResolvedVisuals JCSpawnRealizer::resolve_visuals(const JCSpawnP
         const JCResult<RbmModel> model = jc_parse_rbm(*rbm_result.value(), rbm_name, rbm_options_);
         if (model.has_value()) {
             visuals.mesh.rbm_reference = level.reference;
+            // The .rbm-bytes seam: store the exact resolved entry bytes (the
+            // resolver payload verbatim) so the Godot wiring feeds JCActorBridge
+            // the same bytes that parsed, without re-resolving or re-reading.
+            visuals.mesh.rbm_bytes = std::move(*rbm_result.value());
             visuals.mesh.model = std::move(model.value());
             return visuals;
         }

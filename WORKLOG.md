@@ -1855,3 +1855,51 @@ Legend for provenance of decisions:
 - NEXT: none — the plan is EXHAUSTED. Remaining acceptance (frame-4230 render, shader pixel
   parity vs the 16.3561/0.604380/19.6193 baselines, minimap) is frontend/GPU-verified; the
   user runs it with the tools + procedure above.
+
+### Godot spawn-realization node wiring — deferred seam (complete, verified)
+- Subagent added `src/extension/spawn_bridge.*` (new Godot class JCSpawnBridge + pure seam
+  jc_spawn_placement) + the `.rbm`-bytes fix in `spawn_realizer` + `register_types.cpp`
+  registration + CMake link jc_runtime->just_godot + 6 new tests. This is the deferred
+  follow-up named in spawn_realizer.hpp (lines 54-59): JCSpawnResult -> scene nodes.
+- **.rbm-BYTES FIX (jc_runtime, pure C++):** JCSpawnMeshData gains
+  `std::vector<std::uint8_t> rbm_bytes` (labelled decoded); the realizer stores the exact
+  resolver payload for the selected level (rbm_result.value()) verbatim. A skip carries no
+  bytes (nothing fabricated); jc_runtime stays Godot-free. Closes the gap: JCActorBridge/
+  JCMeshBridge need RAW `.rbm` bytes but the realizer only produced the parsed RbmModel.
+- **Spawn bridge (src/extension, Godot-facing):**
+  - Pure seam jc_spawn_placement(JCSpawnResult) -> JcSpawnPlacement: position verbatim
+    (float->double), yaw RADIANS->DEGREES (MissionTransform.yaw is radians, the actor
+    bridge takes degrees), actor_name = `.epe` basename-without-ext + "_" + spawn_index
+    ("HERO.epe" spawn 3 -> "HERO_3"; empty epe -> "actor_<index>"), kind =
+    jc_actor_kind_name ("agent"/"vehicle"). Non-authored point keeps zero values.
+  - realize_spawn(result, parent, allow_skinned): builds transform Dictionary
+    {position:[x,y,z], yaw:deg}, feeds result.mesh.rbm_bytes to the owned JCActorBridge::
+    spawn_actor, returns a report Dictionary. Empty mesh bytes -> structured
+    invalid_argument, never a placeholder.
+  - realize_report(report, parent, allow_skinned): one entry per outcome in root order —
+    spawned -> realize_spawn; skipped -> status:"skipped" + labelled skip_reason + the
+    step's structured error, no node.
+  - Script-facing binds: despawn_actor(handle), actor_count(). realize_* are NOT bindable
+    (JCSpawnResult/JCSpawnReport are pure C++, not Variants) — the in-dylib C++ API.
+  - Full realizer setup (MissionDefinition from `.bl` + EntityRegistry + JCAssetResolver)
+    DEFERRED + documented as the remaining seam (unbounded for this increment).
+- **register_types.cpp:** ClassDB::register_class<JCSpawnBridge> in
+  initialize_just_godot_module. **CMake:** just_godot links jc_runtime (Jolt-free spine) +
+  spawn_bridge.cpp. Exported-symbols list UNTOUCHED — `nm -gU` confirms the dylib exports
+  only _just_godot_library_init (Jolt-collision hygiene preserved).
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 775/775 (769 existing + 6
+  new); hygiene 0/0 (239 files); clang-format clean; dylib exports only the entry symbol;
+  extension loads headlessly (`--import` exit 0); ClassDB.class_exists("JCSpawnBridge")=true
+  + JCSpawnBridge.new() OK + actor_count()=0 + despawn_actor(9999)->invalid_argument (now a
+  permanent smoke.gd guard); Godot suite 27/27; shader parse 17/17.
+- Caveats: `ld: warning: ignoring duplicate libraries` at dylib link is benign (static-lib
+  transitive duplication; jc_runtime adds jc_assets/jc_mission dupes). realize_spawn's node
+  path can't be driven from GDScript (C++ types) — covered by pure-seam tests + frontend.
+- Deferred: running-scene orchestration (level-load/trigger driving + the
+  MissionDefinition/EntityRegistry/AssetResolver setup), animation/mount playback, MultiMesh
+  batching, despawn-on-checkpoint, AI behaviour.
+- Frontend-verify: actor node appearance/placement in a RUNNING scene (GPU pixels,
+  materials, yaw orientation) — i.e. driving JCSpawnBridge::realize_spawn/realize_report
+  from game-scene C++ orchestration with a live JCSpawnRealizer.
+- NEXT: none — the forward plan AND the deferred seam are exhausted. Remaining acceptance is
+  frontend/GPU (frame-4230 gate, shader pixels, running-scene spawn placement).

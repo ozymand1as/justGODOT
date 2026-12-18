@@ -540,7 +540,13 @@ jc_enable_warnings(jc_player_controller)
 # jc_core in through its own PUBLIC dependency; the actor bridge
 # (src/extension/actor_bridge.cpp) spawns MeshInstance3D actor nodes from
 # RBMDL bytes plus a transform through JCMeshBridge (mesh reuse, no second
-# RBMDL parse).
+# RBMDL parse); the spawn bridge (src/extension/spawn_bridge.cpp) turns
+# JCSpawnResult/JCSpawnReport data (jc_runtime, docs/next-steps.md step 1)
+# into actor nodes through JCActorBridge — the deferred Godot wiring named
+# in src/runtime/spawn_realizer.hpp — so the target links jc_runtime (the
+# Jolt-free runtime spine: jc_core/jc_mission/jc_assets/jc_archive/
+# jc_ragdoll; no Jolt symbols join the dylib and the exported-symbols list
+# below stays confined to just_godot_library_init).
 add_library(just_godot SHARED
     src/extension/actor_bridge.cpp
     src/extension/character_bridge.cpp
@@ -548,6 +554,7 @@ add_library(just_godot SHARED
     src/extension/mesh_bridge.cpp
     src/extension/mission_bridge.cpp
     src/extension/physics_bridge.cpp
+    src/extension/spawn_bridge.cpp
     src/extension/terrain_bridge.cpp
     src/extension/texture_bridge.cpp
     src/extension/world_assembler.cpp
@@ -562,6 +569,7 @@ target_compile_definitions(just_godot PRIVATE
 target_link_libraries(just_godot PRIVATE
     jc_assets
     jc_mission
+    jc_runtime
     jc_physics_world
     jc_pfx_mapping
     jc_capsule_controller
