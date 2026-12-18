@@ -35,13 +35,22 @@ and `docs/handoff.md` (D1–D5 decisions). Audit baseline: `main` @ `c2273c1`
   Vehicles → P5 Water → P6 Full presentation (shaders/particles/shadows/audio/
   menus) → P7 Breadth + release.** A1M1 is the acceptance slice; every phase
   closes with a named deterministic gate (headless) and a frontend check.
+- **All §7 questions resolved (2026-12-18)**: mission→world mapping ported
+  from jcause's cover-blo-instances rule; authored placement Y kept as-is
+  (u16-fitted, M72); AI decoded (`.fsm`/`.bfsm`/`.spg`) + converted to Godot
+  resources; visual parity = multi-screenshot comparison vs the jcause SW
+  renderer; all shipped missions must be playable; front-end matches the
+  authored `frontend_pc.bl` layout (settings deferred); minimap = closest
+  feasible decoded stack tuned to oracle captures.
 
 ---
 
 ## 1. Definition — "full playable, including visuals"
 
-**Primary acceptance target: A1M1** (the original game's first mission, `a1m1_mission.bl`,
-956 roots, 5 objectives) played by a human from the main menu to mission complete.
+**Primary acceptance target: A1M1 first, then all shipped missions** (A1M1 =
+the original game's first mission, `a1m1_mission.bl`, 956 roots, 5 objectives,
+played by a human from the main menu to mission complete; every other shipped
+mission becomes playable data-driven — W12 is mandatory, not stretch).
 
 1. **Human input.** Keyboard + mouse drives everything: menu → Play → intro FMV
    → `Start (Teleport)` → freefall → deploy parachute → land → 5 objectives →
@@ -57,8 +66,11 @@ and `docs/handoff.md` (D1–D5 decisions). Audit baseline: `main` @ `c2273c1`
 3. **Visuals.** Terrain composition + decoded sun, material/shader families,
    water body, vegetation, projected shadows + overlay, particles/decals,
    skinned/animated characters and agents, vehicles, HUD/minimap, FMV.
-   Pixels are frontend-verified; the existing frame-4230 gate is the named
-   baseline (`16.3561 / 0.604380 / 19.6193`, composition+sun).
+   Pixels are verified by **multi-screenshot comparison against the jcause
+   software (SW) renderer** (§6): Godot screenshots at the same frames/
+   cameras as oracle captures, scored with PSNR/SSIM/ROI. The frame-4230 gate
+   is the first named baseline (`16.3561 / 0.604380 / 19.6193`,
+   composition+sun); more oracle captures follow (walk-4600, npc-3000, …).
 4. **Audio.** Music (`MUSIC_*` assets), dialogue (`mission_sheldon_*` etc.),
    SFX (weapons, explosions, vehicles, water) through the AudioDirector.
 5. **Persistence.** Manual saves + automatic checkpoints, cross-process
@@ -262,15 +274,54 @@ loaded, streamed and attached deterministically in the Godot scene.
   `JCGameRoot`) owning `ArchiveReader` + `PackageCache`; name → bytes lookups
   for every asset type; exposes a read-only content handle to the other
   bridges. *Accept:* corpus test (JC_GAME_ROOT, opt-in) reads known entries.
-- **W1.2 Mission → world mapping (research first).** Determine which `.blo`
-  scene records / terrain chunks / `.cgd` placements belong to a mission
-  (the mission `.bl` carries a `level` field `1803395037`; the original
-  loader is the reference — dig `jcause/remaster/src/viewer/scene.cpp` /
-  `viewer_main.cpp` or the decoder). Write the answer as an evidence note
-  (likely into `decoding-reference.md` §2.5/§8.1 or a dedicated note) before
-  coding the loader. If not decodable: document the native rule (e.g.
-  load all `.blo` for the level) with a label. *Accept:* evidence note +
-  one called-out mapping for A1M1.
+- **W1.2 Mission → world mapping (RESOLVED — port the jcause viewer rule).**
+  Evidence: `jcause/remaster/gameplay/mission_catalog.{hpp,cpp}`
+  (`build_scene_index`, `nearest_scene`, `terrain_rect`) and
+  `jcause/remaster/src/viewer_main.cpp` (~6069–6098 selection/fallback,
+  6191–6295 mission-scoped attaches). The mapping is a **derived cover rule**,
+  not a field in the mission `.bl`:
+  * Collect mission world positions in this fixed order: objective markers,
+    trigger volume centres, vehicle spawns, agent spawns, weapon objects.
+    Keep only usable positions (finite; |x| or |z| > 1 m).
+  * Index every SARC `.blo` (unique basename) by its top-level instance
+    translations `(x, z)` + container/bytes. Exclude "world containers"
+    (`ws_*`, `smt_province*`, `test_*`).
+  * Score each `.blo` by (a) query positions it covers within 100 m of any
+    instance point (descending), (b) nearest distance ascending, (c) base
+    name ascending. `min_cover = 2` when the query has ≥ 2 positions, else 1.
+    Unresolved below that. Result `source = "cover-blo-instances"`.
+  * **A1M1 maps to `st_sea_puertoprimobeach.blo`** (`distance=1.276`,
+    `matched_positions=31`, `fallback=0`; observed in
+    `jcause/out/step16/a31/run.log`).
+  * A resolved scene is not guaranteed for every mission: if unresolved, the
+    reference falls back to `st_sea_puertoprimobeach.blo` labelled
+    `deterministic-fallback fallback=1 note="scene mapping unknown…"` — port
+    that labelled fallback.
+  * **Mission-scoped attaches** (evidence: the same viewer blocks):
+    A1M2 extra `si_prisonfortress.blo` + `si_prisonfortressentrance.blo` +
+    sibling `.cgd`; A3M15 sibling `.cgd` only; A3M20 extra
+    `na_key_montalbanairport.blo` + sibling `.cgd`; A2M16 extra
+    `se_lab_section.blo` + `se_fuel_tanks.blo` + sibling `.cgd`; A2M09 extra
+    `se_key_cocafield01..06.blo` (no `.cgd`). Sibling-`.cgd` fallback also
+    applies when no loaded container has a `.lod` reference (A3M19).
+  * **Terrain rect** = same query positions: `first = floor((min - (-16384))/64)
+    - 1`, `last = ceil((max - (-16384))/64) + 1`, clamp 0..511, inclusive;
+    `--terrain auto` / `--terrain_texture auto`. For the 4 m cache the mission
+    bounds also include every spawn + the start position.
+  * `mission.level` (`0x6b7d9fdd`) is retained as `level_hint` only; it is
+    **not** proven to select the world — do not use it for scene selection.
+  * Provenance: this is the remaster's evidence-backed derived rule
+    (`native` derivation with decoded inputs). No guest `.blo` loader
+    execution exists — state that caveat once in the evidence note.
+  Port this as pure C++ (`src/.../mission_world_map.*`) with deterministic
+  scoring/hashes and the same report strings; test with synthetic
+  `.blo`/mission data + an opt-in corpus test for A1M1 (`st_sea_puerto…`,
+  31 covered, 1.276 m). *Accept:* A1M1 → `st_sea_puertoprimobeach.blo`,
+  fallback + attach rules pinned, deterministic hash.
+- **W1.4b Mission-scoped attach + sibling `.cgd` fallback:** implement the
+  table above and the A3M19-style rule. *Accept:* per-mission attach test
+  (synthetic or corpus), `.cgd` sibling fallback only when no loaded
+  container has a `.lod` reference.
 - **W1.3 Terrain world mesh + collision:** build the terrain mesh from
   `GlobalTerrainData` chunks (base 128² DXT1 + 128² DXT5 normal + heights,
   grid 512 m chunks) using `JCTerrainBridge`; expose the terrain collision
@@ -442,10 +493,17 @@ emits tokens; VM emits commands; commands drive world/HUD/audio/movie/checkpoint
 
 **Goal:** the beach fight and the mounted-gun/shooting section work.
 
-- **W6.1 Weapons data (research/decoder):** locate weapon definitions
-  (agent prototype fields `weapon`/`ammo`/`health`; the original/remaster
-  `weapon.cpp` as reference); weapon models, muzzle, fire rate, damage,
-  ammo capacity, reload, projectile/instant model, spread/recoil.
+- **W6.1 Weapons data (decoder; reference exists):** decode the shipped
+  weapon table — the top-level text Raw Property document root
+  `<object name="weapons">` (`Settings\weapons_pc.bin`, 44 `<object name="weapon_N">`
+  records: `accuracy_ai`, `ammo_max_damage_ai`, `firerate`, …; the shipped
+  RBMDL, `WP_*` fire one-shot, damage/range/rate/magazine/reload, pellet
+  count, area radius). Agent prototype fields `0xca3d2419` weapon id,
+  `0x721305f0` max health, `0x00289e92` base behaviour `.xml`. Reference
+  decode: `jcause/remaster/gameplay/agent_data.{hpp,cpp}` +
+  `weapon_data.{hpp,cpp}`; native run: `jcause/remaster/src/viewer/weapon.{hpp,cpp}`.
+  Fields the original code owns (projectile flight, explosions, vehicle
+  mounts, scope FOV, aim cones) are labelled native where not decoded.
   *Accept:* decoded field table + tests.
 - **W6.2 Player combat:** aim mode/zoom, fire, reload, weapon switch, melee
   if in A1M1, ammo HUD; hitscan/projectile trace against terrain, bodies,
@@ -455,12 +513,38 @@ emits tokens; VM emits commands; commands drive world/HUD/audio/movie/checkpoint
   health/armour, damage sources (weapon, explosion, vehicle, fall), death,
   invulnerability flag, death tokens, destroyed `.lod` swap; `CSimpleRigidObject`
   physics bodies. *Accept:* unit tests.
-- **W6.4 Agent AI:** `.fsm`/`.bfsm` data if usable (decode from original
-  evidence; else native behaviour with a label); perception, patrol/alert/
-  engage/cover/dead, navigation (route planner/nav), targeting, firing,
-  faction relations (`CRelationControl`), `ai_blind_all`; agent skinned
-  animation; 31-agent population budget. *Accept:* deterministic AI tick
-  test; A1M1 kills count.
+- **W6.4 Agent AI — decode and convert to Godot formats (RESOLVED).**
+  Evidence base in jcause (all decoded):
+  * `.fsm` behaviour graphs are **Raw Property trees** (same grammar as `.bl`;
+    165 shipped entries / 65 distinct names all parse): `_fsm` →
+    `_variables` (`_type`/`_value`), `_inputs` (`_class`/`_neg`/`_invars`/
+    `_outvars`), `_states` (`_action`/`_invars`/`_outvars`), `_transitions`
+    (`_inputs`/`_sources`/`_target`), `_start_state`/`_done_state`/
+    `_failed_state`. `_action` strings name either an action class
+    (`CTimerInput`, `CVisionInput`, `CPlayAnimAction`, …) or a cooked stem
+    (`universal_soldier/foot/s_foot.xml`).
+  * `.bfsm` cooked container is decoded structurally (v1/v3; 10,478/10,513
+    parse, 9,860 v3 graphs resolve) and can be aligned to the authored graph
+    (`align_cooked_fsm`).
+  * `.spg` AI navigation graph (`Editor/AI_Graphs/*.spg`; e.g.
+    `st_sea_puertoprimobeach.spg` = 498 nodes / 2,866 directed edges):
+    node positions, hide/crouch/road/enter flags, edge indices, convex hull,
+    opaque kdtree bytes.
+  * Reference decoders: `jcause/remaster/gameplay/fsm.{hpp,cpp}`,
+    `cooked_fsm.{hpp,cpp}`, `ai_graph.{hpp,cpp}`; behaviour runtime reference
+    `combat.{hpp,cpp}` (`step_agent_ai`, `AgentBrain`/senses/config) and the
+    agent wiring in `viewer_main.cpp`.
+  **Plan:** port the decoders to pure C++ (`src/.../fsm_reader`,
+  `ai_graph_reader`; `.fsm` via the existing `raw_property_reader`), and
+  **convert to Godot formats**: behaviour graph → a Godot `Resource`
+  (`JCBehaviourGraph` with states/transitions/inputs/variables) + a Godot
+  nav graph (`AStar3D`/custom `Resource` from `.spg`, node flags retained);
+  keep the runtime interpreter deterministic in the C++ simulation (same
+  declarative evaluation as `FsmMachine`, labelled: not original engine tick
+  order). Add perception/patrol/alert/engage/cover/dead + navigation +
+  targeting/firing; faction relations (`CRelationControl`), `ai_blind_all`.
+  Agent skinned animation; 31-agent population budget. *Accept:* decoded
+  graph + Godot resource tests; deterministic AI tick test; A1M1 kills count.
 - **W6.5 Projectiles/explosions:** projectile simulation + material hit
   mapping; explosion damage/force + particle; bullet/shell impacts.
 - **W6.6 Ragdoll death:** wire ragdoll model + warm state to agent death
@@ -508,10 +592,31 @@ emits tokens; VM emits commands; commands drive world/HUD/audio/movie/checkpoint
   projection; native interpretations labelled).
 - **W9.3 HUD state:** `show_hud`/`hide_hud`, counters, objective text
   (mission CSV), subtitles (dialog start/finish), prompt state.
-- **W9.4 Minimap:** labelled ramp+raster+roads equivalent (tile bake not
-  decodable); `.rds` road strokes; zoom/projection; markers (objectives clamp
-  to edge; others outside radius skipped). *Accept:* layout tests + headless
-  resource checks + frontend.
+- **W9.4 Minimap — as close to the original as possible (RESOLVED).**
+  Evidence: `jcause-rework/docs/m74-hud-minimap-4230.md`,
+  `m76-minimap-compositing.md`, `m77-minimap-tint-table.md`,
+  `m78-inland-minimap-capture.md`, `m79-minimap-draw-path.md`.
+  * The guest base is a **runtime 8×8 grid of 512² render-target tiles**
+    (4096 m cells) — the bake is undecoded (`m79`: behind renderer-manager
+    `[0xd4d3d8]`, no M80 trace). Do **not** fabricate a tile bake.
+  * Closest feasible equivalent (all decoded / oracle-measured): hypsometric
+    **height→colour ramp** (oracle-measured, no shipped LUT; refit from the
+    oracle scatter — m77), shipped **`jun<island>.rds` road splines**
+    rasterised over it, `hud_minimap_mask.dds` (square inset ~2/128 texels),
+    `map_ocean.dds` (107,130,99) as the ocean fallback, icons
+    `pda_icon_briefing.dds`/`pda_icon_player.dds`/`pda_icon_objective.dds`,
+    compass `hud_compass_n.dds` + `hud_compass_arrow.dds`, minimap rect
+    `CGuiMiniMap (0.874, 0.00995, 0.112, 0.16)` → `(559,5,72,77)` at 640×480.
+  * **Zoom curve (decoded, m79):** `z ∈ [0.3, 1.3]`, target
+    `clamp(1.3 - (hspeed - 3)/20, 0.3, 1.3)`, lerp `1.2/s` in, `0.1/s` out,
+    visible radius `= (rect_w/2) * 4096 / z`; heading-up rotation (north =
+    screen right when facing west — m74 fix). Markers: objectives clamp to
+    the edge, others outside the radius skipped (`hud_layout` exists).
+  * Targets from the oracle runs: m77 minimap rect 14.08 dB / SSIM 0.513 /
+    MAD 32.7 at the frame-4230 transform — tune ramp/roads/art toward the
+    oracle captures (4230, walk-4600, npc-3000; see §6).
+  * `.cgd`/mask/etc. per-item evidence is in `hud_art` (`jcause/remaster/src/viewer/hud_art.{hpp,cpp}`).
+  *Accept:* layout tests + resource checks + multi-shot oracle comparison.
 
 ### W10 — Audio playback (G21)
 
@@ -534,12 +639,33 @@ emits tokens; VM emits commands; commands drive world/HUD/audio/movie/checkpoint
   play the manifest-driven video + audio inside the Godot movie layer;
   timing helpers from `fmv_manifest.hpp`; skip input; "decode never advances
   mission state" invariant.
-- **W11.2 Front-end:** main menu (`Play`, `Continue`, `Load`, `Options`,
-  `Quit`) with keyboard/mouse; a background scene; menu state in the game
-  session; new game → mission selection/loading.
+- **W11.2 Front-end — match the original menus/screens (RESOLVED).**
+  Evidence: `jcause/remaster/frontend/{menu,menu_art,frontend_layout,settings}.{hpp,cpp}`.
+  * Pages (`MenuPage`): `Main`, `Options`, `SaveLoad`, `Missions`, `General`,
+    `Hud`, `Video`, `Audio`, `Controls`; actions `Play`, `Continue`,
+    `Options`, `SaveLoad`, `Back`, `Quit`, `ToggleHud`, `SaveSlot`,
+    `LoadSlot`, `PlayMission`, `OpenGeneral/Hud/Video/Audio/Controls`,
+    `AdjustSetting`, `ResetSettings`.
+  * Layout is authored in `frontend_pc.bl` (78,244 B, 177 objects:
+    `CGuiMenuWindow` list anchors/spacing/scale/text-key list/action list/
+    font/arrow/selected-unselected colours; `CGuiTextObject` titles/footers;
+    `CGuiLoadSave`/`CGuiAnimatedWindow` page containers; `CGuiRadioBtnGrp`
+    options; `CGuiSpinner` step/width/height). Coordinates are authored
+    fractions of the 16:9 viewport; property ids documented in
+    `frontend_layout.hpp`.
+  * Strings from `frontend.csv` (with `frontend_pc.bl` keys); fonts
+    `gui\font\font_pda.dds` (255 codes, `.abc` sidecar) and
+    `font_pda_small.dds`; shipped DDS art via `menu_art.cpp` (largest decoded
+    copy wins, record id/payload/RGBA hashes kept).
+  * `Missions` page has no authored page evidence → keep labelled native
+    composition; everything else match the authored layout/art as close as
+    possible. Settings values (`settings.cpp`) can be deferred (user decision)
+    but the pages must render/navigate like the original.
+  *Accept:* menu state tests + headless layout/resource checks + oracle
+  screenshot comparison (multiple shots).
 - **W11.3 Loading/transition:** loading screen, fade, pause menu.
-- **W11.4 Settings:** audio volume/buses, video basics (window/resolution),
-  controls; persisted in `user://` (never inside installation).
+- **W11.4 Settings (deferred per decision):** values/persistence can wait;
+  pages exist per W11.2. Persist in `user://` (never inside installation).
 - **W11.5 Mission complete/fail screens** and next-mission flow.
 - **W11.6 Save/load/checkpoint integration (G23):** wire `SaveSystem` +
   `CheckpointService` into `JCGameSession` and a `user://` slot path (never
@@ -549,16 +675,24 @@ emits tokens; VM emits commands; commands drive world/HUD/audio/movie/checkpoint
   modal save/load UI. *Accept:* cross-process restore test, slot round-trip;
   frontend UI check.
 
-### W12 — Broader missions (G24)
+### W12 — All shipped missions playable (G24 — MANDATORY per decision §7.5)
 
 - **W12.1 Mission ids/data:** register the shipped missions in
   `MissionCatalog`; resolve each mission `.bl` from the archive; data-driven
-  loading.
+  loading (catalog lists every mission entry; no per-mission script in the
+  engine). World selection uses the W1.2 mapping + attach table.
 - **W12.2 Per-mission acceptance:** a named route + completion definition +
-  deterministic evidence per mission (style of the reference A1M1 route).
+  deterministic evidence per mission (style of the reference A1M1 route);
+  missions whose VM tokens are unhandled (45 in A1M1, more elsewhere) must
+  have their tokens lowered via W5 rows first — the mission VM gate is the
+  per-mission gate.
 - **W12.3 Mission-specific classes/mechanics:** whatever new classes the
   other missions use (decode as needed); interiors / multi-level navigation
-  ceiling from next-steps step 13; keep A1M1 green.
+  ceiling from next-steps step 13; keep A1M1 green throughout.
+- **W12.4 Playability sweep:** every mission loads its world (W1.2 mapping,
+  fallback labelled when unresolved), runs its VM to completion under the
+  route bot or scripted input, and renders; blocked missions are reported
+  with the exact missing token/class, never silently skipped.
 
 ### W13 — Performance, hardening, release (G25)
 
@@ -582,14 +716,14 @@ emits tokens; VM emits commands; commands drive world/HUD/audio/movie/checkpoint
 
 | Milestone | Includes | Exit gate (headless) | Frontend check |
 |---|---|---|---|
-| **P0 Runtime shell** | W0, W2.1 first pass, W1.1, W1.2 (research), W4.1, W4.2, W4.3, W1.3, W1.4, W1.6 | main scene boots; deterministic `JCGameSession`; mission→world plan; terrain collision capsule rests | scene shows terrain + props from the frame-4230 camera |
+| **P0 Runtime shell** | W0, W2.1 first pass, W1.1, W1.2+W1.4b (port mission→world mapping + attach table), W4.1, W4.2, W4.3, W1.3, W1.4, W1.6 | main scene boots; deterministic `JCGameSession`; A1M1 → `st_sea_puertoprimobeach.blo` mapping pinned; terrain collision capsule rests | scene shows terrain + props from the frame-4230 camera |
 | **P1 Walk the beach** | W3.1–W3.4, W4.4, W4.5, W2.2–W2.4, W1.5 | synthetic drop/land; movement/animation cursor hashes; streaming cells | Rico animated, walks/runs/jumps/lands/camera |
 | **P2 A1M1 runs** | W5.1–W5.6, W9.1–W9.3, W10.1–W10.4, W11.1, W11.3, W11.6 (basic save/checkpoint) | A1M1 VM + trigger + spawn + objectives 1→5 via scripted input; checkpoint round-trip | intro FMV → mission starts → objectives/HUD appear → outro FMV → complete |
 | **P3 Combat + AI** | W6.1–W6.6, W2.7 (first pass: muzzle/impact/explosion) | deterministic combat tick; kill tokens to VM; ragdoll room menu | beach fight visible; enemies animate and die |
 | **P4 Vehicles** | W7.1–W7.5 | headless drive test; route follow trace; enter/exit state | `sheldons_car`, mounted M60, route to roadblock |
 | **P5 Water** | W8.1–W8.3 | buoyancy/float tests | landing water, splash, swim |
 | **P6 Full presentation** | W2.5, W2.6, W2.7, W2.8, W2.9, W9.4, W10 (rest), W11.2, W11.4, W11.5, W11.6 (full) | material/vegetation/particle/HUD plans; save/load UI state tests | frame-4230 gate PASS; vegetation/shadows/particles; menu/options; saves |
-| **P7 Breadth + release** | W12, W13 | per-mission routes; two A1M1 runs byte-identical; cross-platform CI | human playthrough |
+| **P7 Breadth + release** | W12 (all missions), W13 | per-mission routes for **every shipped mission**; two A1M1 runs byte-identical; cross-platform CI | human playthrough of multiple missions |
 
 **Why this order.** P0 unblocks everything and removes the "no game exists"
 gap with the smallest change. P1 gets a character on the beach with the
@@ -625,12 +759,44 @@ complete A1M1 runs byte-identical.
 **Corpus gate (opt-in):** the shipped install (`JC_GAME_ROOT`) is read-only;
 no asset bytes are committed; corpus tests skip without it.
 
-**Frontend gates:** `tools/frame4230_gate.py --rendered frame4230.png
---reference <oracle-sw-4230.ppm>` (composition+sun target
-`16.3561 / 0.604380 / 19.6193`), plus per-milestone captures (A1M1 stages:
-freefall, landing, beach, vehicle, MG, roadblock, safehouse, outro, complete).
-ROI rects terrain/water/shadow are currently APPROX (no screen-space rects in
-the decoding reference) — confirm or override on the frontend.
+**Frontend gates — multi-screenshot comparison vs the jcause SW renderer
+(RESOLVED, decision §7.4/§7.8):** Godot screenshots are compared against
+captures from the jcause software renderer, not a single frame.
+
+*Oracle capture pipeline (read-only, from `jcause-rework/docs/m78`,
+`jcause/docs/jc2026-remaster.md`):*
+
+```sh
+JCAUSE_AUDIO=0 native_image_n3 --image game/JustCause.exe \
+  --renderer software --clock fixed --fixed-step 1/30 \
+  --replay-input <route.jcin> --render-from <N-10> \
+  --present-path-at <N>:<out.ppm> --camera-at <N-1>:<cam.txt> \
+  --stop-after-present <N>
+```
+
+*Existing oracle captures (SW renderer, 640×480):*
+`jcause/out/render-origin/oracle-sw-4230.ppm` (frame 4230 skydive, SHA-256
+`fe59a861…01eb88`, camera `oracle-camera-4230.txt`),
+`jcause-rework/out/m78/oracle-sw-walk-4400.ppm` (pause),
+`oracle-sw-walk-4600.ppm` (player on beach, heading 274°, R≈350 m),
+`oracle-sw-npc-3000.ppm` (inland, heading 212°, R≈385 m),
+`oracle-sw-npc-5000.ppm`.
+
+*Metric tooling:* `jcause/tools/render_compare.py` (PSNR/SSIM/ROI/masks,
+`--json`, `--min-psnr`); justGODOT mirrors it in `tools/frame4230_gate.py`
+— extend it into a **multi-shot batch gate**: a shot list (name, reference
+PPM, Godot PNG, camera file, ROI rects) producing per-shot metrics +
+aggregate JSON; the frame-4230 composition+sun target stays
+`16.3561 / 0.604380 / 19.6193`.
+
+*Per-milestone shots:* A1M1 stages (freefall, landing, beach, vehicle, MG,
+roadblock, safehouse, outro, complete) get oracle captures at the same
+frames/cameras as the Godot renders (new captures via the pipeline above +
+the A1M1 route replay); minimap shots at the m78 transforms (4230, walk
+4600, npc 3000 — targets m77: rect 14.08 dB / SSIM 0.513 / MAD 32.7);
+front-end shots at menu pages. ROI rects terrain/water/shadow are currently
+APPROX (no screen-space rects in the decoding reference) — confirm or
+override on the frontend.
 
 **Provenance:** every new decoder/behaviour is labelled (`decoded` /
 `oracle-measured` / `native` / `fallback` / `unknown`); a passing test never
@@ -638,32 +804,83 @@ promotes an approximation.
 
 ---
 
-## 7. Open questions / decisions needed (handoff candidates)
+## 7. Decisions (resolved 2026-12-18) + remaining unknowns
 
-1. **Mission → world content mapping** (W1.2) — the one blocking unknown.
-   Which `.blo` / terrain chunks / `.cgd` belong to a mission, and how does
-   the original select them? Investigate `jcause/remaster/src/viewer/scene.cpp`
-   + `viewer_main.cpp` / the original engine first (principle b); if not
-   decodable, agree on a native rule (label it).
-2. **Terrain placement Y** (decoding-reference §12.1) — guest `.blo`
-   placement Y and RDS road-Y paths are unexecuted; the world loader needs a
-   decision or evidence.
-3. **AI source** — `.fsm`/`.bfsm` data is not read by justGODOT yet. Decide
-   whether agent AI must be decoded from the original graphs (preferred per
-   principle b) or a native behaviour model is acceptable (label it).
-4. **Visual parity bar** — how strict is "looks right"? The frame-4230 metric
-   gate is the only named numeric baseline; vegetation/shadows/sky/particles
-   are currently native reconstructions (with decoded constants where known).
-   Confirm the acceptance tolerance / approval process.
-5. **Scope of "full playability"** — A1M1 is the reference slice; is the
-   target all shipped missions or A1M1-first (recommended) then the rest?
-6. **Front-end scope** — which original menus/settings/screens are required
-   (main menu, options, save/load slots, mission select, loading screens)?
-7. **Minimap** — tile bake is not decodable (M79/M80 gap); the labelled
-   ramp+raster+roads equivalent stands. Confirm that is acceptable for play.
-8. **Frontend verification** — every pixel/audio gate needs a display; the
-   user runs those checks. Confirm the capture procedure (Godot screenshot
-   at 1280×720 / 640×480; frame-4230 camera settings).
+User answers + jcause investigation. Each resolution names its evidence.
+
+1. **Mission → world mapping — RESOLVED (W1.2/W1.4b).** Port the jcause
+   viewer's derived cover rule (`jcause/remaster/gameplay/mission_catalog.
+   {hpp,cpp}`: `build_scene_index`/`nearest_scene`/`terrain_rect`;
+   `viewer_main.cpp` ~6069–6098 + 6191–6295): score `.blo` containers by
+   mission positions covered within 100 m (desc), nearest distance (asc),
+   name (asc); A1M1 → `st_sea_puertoprimobeach.blo` (`distance=1.276`,
+   `matched_positions=31`); unresolved → labelled `deterministic-fallback`;
+   mission-scoped attach table (A1M2, A3M15, A3M20, A2M16, A2M09) +
+   sibling-`.cgd` fallback (A3M19); terrain rect from the same positions
+   (origin −16384, cell 64, pad 1, clamp 0..511). `mission.level`
+   (`0x6b7d9fdd`) is a `level_hint` only — NOT the selector. Caveat to
+   record: the guest `.blo` loader is unexecuted; this is the remaster's
+   evidence-backed derivation (native rule over decoded inputs), labelled as
+   such in every report string.
+2. **Terrain placement Y — RESOLVED (no re-grounding).** Evidence:
+   `jcause-rework/docs/m72-coherent-byte-migration.md` §2 — authored
+   placements are **u16-fitted**: 17 land vehicles authored Y − u16 triangle
+   median −0.452 m (MAE 1.835) vs byte +2.477 (MAE 3.538); objective marker
+   +0.47 (u16) vs +1.66 (byte); 895 `.blo` instances fit
+   `world_y ≈ (u16/256)*7 + 0.14`. Guest static-placement re-grounding is
+   unproven (no guest loader execution). Rule: **keep authored transforms
+   as-is**; draw terrain u16; collision byte (D1); physics settles; ground
+   queries split per consumer (render-fits u16, physics/planner byte). Do
+   not invent a re-grounding switch.
+3. **AI source — RESOLVED: decode and convert to Godot formats (W6.4).**
+   `.fsm` = Raw Property tree (165 entries / 65 names, all parse);
+   `.bfsm` cooked v1/v3 decoded (10,478/10,513 parse, 9,860 v3 resolve,
+   `align_cooked_fsm` aligns to authored); `.spg` nav graph decoded (e.g.
+   `st_sea_puertoprimobeach.spg` 498 nodes / 2,866 edges). Port
+   `jcause/remaster/gameplay/{fsm,cooked_fsm,ai_graph}.{hpp,cpp}` +
+   `combat.{hpp,cpp}` runtime model; convert graphs to Godot resources
+   (`JCBehaviourGraph`, nav/AStar data from `.spg`); deterministic runtime
+   interpreter in the C++ sim; labels kept (not original tick order).
+4. **Visual parity bar — RESOLVED: multiple-screenshot comparison** against
+   the jcause SW renderer (see §6). Frame-4230 gate stays as the first named
+   baseline; new oracle captures per milestone/stage via the documented
+   `native_image_n3 --renderer software` pipeline; PSNR/SSIM/ROI metrics via
+   `render_compare.py`-equivalent batch tool.
+5. **Scope — RESOLVED: A1M1 first, then ALL shipped missions playable.**
+   W12 is mandatory (§4 W12, §5 P7); per-mission VM token gates; blocked
+   missions reported with exact missing tokens, never silently skipped.
+6. **Front-end — RESOLVED: menus/screens match the originals as closely as
+   possible; settings deferred (W11.2).** Evidence: `jcause/remaster/
+   frontend/{menu,menu_art,frontend_layout,settings}.{hpp,cpp}` — pages
+   Main/Options/SaveLoad/Missions/General/Hud/Video/Audio/Controls; layout
+   from `frontend_pc.bl` (177 objects, authored anchors/fonts/arrows/
+   colours); strings `frontend.csv`; fonts `font_pda.dds` (255 codes +
+   `.abc`) / `font_pda_small.dds`; shipped DDS art (largest decoded copy
+   wins, hashes kept). Missions page has no authored evidence → labelled
+   native composition. Settings *values/persistence* deferred; pages still
+   render/navigate like the original.
+7. **Minimap — RESOLVED: as close to the original as possible (W9.4).**
+   Tile bake undecodable (M79: behind `[0xd4d3d8]`, no M80) — never
+   fabricate. Equivalent stack, all decoded/oracle-measured: hypsometric
+   ramp (refit per m77), `jun<island>.rds` road raster,
+   `hud_minimap_mask.dds`, `map_ocean.dds` (107,130,99), PDA icons,
+   compass; decoded zoom curve (`z∈[0.3,1.3]`, target
+   `clamp(1.3−(hspeed−3)/20,…)`, lerp 1.2/s in / 0.1/s out, radius
+   `(rect_w/2)*4096/z`); rect `CGuiMiniMap (0.874,0.00995,0.112,0.16)`.
+   Tuned against oracle captures at the m78 transforms (targets m77:
+   14.08 dB / SSIM 0.513 / MAD 32.7).
+8. **Frontend verification — RESOLVED: compare Godot screenshots to the
+   jcause SW renderer** (user: "idk, compare godot screenshots to jcause SW
+   renderer"). Capture pipeline + shot list in §6; Godot side renders at the
+   same frame/camera (oracle camera files like `oracle-camera-4230.txt`
+   carry eye/target/FOV/viewport); the user runs the frontend captures,
+   the batch gate scores them headlessly.
+
+**Remaining unknowns (non-blocking, tracked in code/docs):** interior /
+multi-level navigation ceiling (next-steps step 13); `.spg` kdtree bytes
+(opaque, unused); `mission.level` semantics beyond hint; guest static-
+placement re-grounding (moot under rule §7.2); ROI screen rects (APPROX,
+frontend-confirmable).
 
 ---
 
