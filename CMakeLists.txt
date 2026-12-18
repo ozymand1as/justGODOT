@@ -241,7 +241,10 @@ add_library(jc_runtime STATIC
     src/runtime/diagnostics.cpp
 )
 target_include_directories(jc_runtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(jc_runtime PUBLIC jc_core jc_mission jc_assets jc_archive)
+# Step 4 remainder: the save system carries the versioned ragdoll warm-state
+# record (the blob layout constant of src/physics/ragdoll.hpp), so the runtime
+# links the pure ragdoll model lib (jc_ragdoll stays Jolt-free).
+target_link_libraries(jc_runtime PUBLIC jc_core jc_mission jc_assets jc_archive jc_ragdoll)
 jc_enable_warnings(jc_runtime)
 
 # Physics: the M8 tagged PFX graph reader (docs/implementation-plan.md section
@@ -379,8 +382,11 @@ target_include_directories(jc_physics_world PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/
 # Step 8 part 2: the Jolt VehicleConstraint backend carries the native RPM/
 # clutch engine state (JCVehicleEngineState) and the engine-model helpers
 # (net torque / clutch stand-in) in JCPhysicsWorld, so the world links the
-# pure engine model (jc_vehicle_engine, which stays Jolt-free).
-target_link_libraries(jc_physics_world PUBLIC jc_core jc_vehicle_engine Jolt)
+# pure engine model (jc_vehicle_engine, which stays Jolt-free). Step 4
+# remainder: the ragdoll piece links the pure ragdoll model + versioned warm
+# state (jc_ragdoll) and stamps the decoded ragdoll stable ordinals through
+# the pure ordinal policy (jc_stable_order).
+target_link_libraries(jc_physics_world PUBLIC jc_core jc_vehicle_engine jc_ragdoll jc_stable_order Jolt)
 jc_enable_warnings(jc_physics_world)
 
 # Step 4 (docs/next-steps.md): the stable body-ordering policy — the pure
@@ -397,6 +403,23 @@ add_library(jc_stable_order STATIC
 target_include_directories(jc_stable_order PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(jc_stable_order PUBLIC jc_core)
 jc_enable_warnings(jc_stable_order)
+
+# Step 4 remainder (docs/next-steps.md "Physics simulation integration"): the
+# ragdoll piece — the 11-part/10-joint native model tables (labelled masses/
+# damping, docs/decoding-reference.md section 7.11), the pure group-filter
+# decision policy and the SEPARATE VERSIONED warm state (magic + version +
+# payload hash + deterministic little-endian serialization + canonical hash;
+# never Jolt IDs/SaveState streams). Pure C++ headless lib: no Jolt, no
+# Godot, no clock — identical inputs produce bit-identical blobs and hashes.
+# The Jolt wiring (add_ragdoll / capture / restore) lives in jc_physics_world,
+# which links this lib for the model + warm-state types. jc_core supplies
+# JCResult/JCError.
+add_library(jc_ragdoll STATIC
+    src/physics/ragdoll.cpp
+)
+target_include_directories(jc_ragdoll PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(jc_ragdoll PUBLIC jc_core)
+jc_enable_warnings(jc_ragdoll)
 
 # Step 4 (docs/next-steps.md): terrain heightfield collision — the pure data
 # layer (docs/handoff.md decision D1: the runtime collision heightfield is

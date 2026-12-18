@@ -1682,3 +1682,49 @@ Legend for provenance of decisions:
 - Deferred: ragdolls (11-part/10-joint), collision filters (§7.6), sleep/warm state,
   buoyancy, full MOPP multi-leaf expansion, hkMultiSphereShape.
 - Next: step 12 render parity (frontend-verified), then ragdolls (last step-4 remainder).
+
+### Next-steps step 4 (remainder) — ragdolls (complete, verified)
+- Subagent added `src/physics/ragdoll.*` (new static lib jc_ragdoll; links jc_core only,
+  Jolt-free) + extended `jc_physics_world` (add_ragdoll, warm-state capture/restore,
+  velocity setters) + `save_system` (JCRecordKind::ragdoll_warm_state) + 11 Catch2 cases
+  (4004 ragdoll assertions). Split: pure model/warm-state/serialization in jc_ragdoll
+  (unit-testable without Jolt); Jolt wiring in jc_physics_world (the Jolt TU).
+- **Ragdoll model (decoded §7.11 topology):** 11 dynamic bodies (pelvis/torso boxes, head
+  sphere, 4 arm + 4 leg capsules; root = pelvis) + 10 JPH::SwingTwistConstraint (spine,
+  neck, shoulders, elbows, hips, knees) via the vehicle/constraint path. Stable ordinals:
+  part 0x200000 + logical*64 + part, joint 0x400000 + logical*64 + joint (decoded §7.9);
+  joint priority = joint ordinal + SetStableOrdinal stamp -> permutation-stable solver
+  order. Existing fixed step (1/120 s, gravity (0,-22,0)) reused.
+- **GroupFilterTable:** per instance one GroupFilterTable(11), all 55 intra-instance part
+  pairs DisableCollision -> self-collision DISABLED, collides with other ragdolls +
+  groupless bodies. Pure mirror jc_ragdoll_group_pair_can_collide.
+- **Versioned warm state:** JCRagdollWarmState — fixed-size self-contained blob (magic
+  "JCRW" + v1 + payload size + FNV-1a payload hash; 2428 B). Holds per-part pose/lin+ang
+  velocity/activation, per-joint point/twist/swing/motor lambdas (real GetTotalLambda*
+  reads), previous_dt; reserved zero slots for contacts/sleep spheres/capsule/vehicle
+  history (§7.9 slot list). NO Jolt IDs/SaveState: identity = logical_index + lane indices
+  only (proven: two worlds with shifted body handles -> byte-identical blobs). Restore
+  fail-closed on lambda mismatch (pinned Jolt has no lambda setter).
+- **Save integration:** JCRecordKind::ragdoll_warm_state (schema v1, fixed payload = blob);
+  existing kind values/bytes UNCHANGED. Flows end-to-end through serialize/checkpoint/
+  apply-restore (tested).
+- **Provenance:** decoded = 11/10 topology + shape kinds + swing-twist + GroupFilterTable
+  self-collision (§7.11), ordinal ranges + logical bound (§7.9), warm-state slot list
+  (§7.9). Native (labelled) = all masses/damping/friction/restitution, rest-pose layout,
+  pivots/axes/limits ("labelled defaults, not decoded rig values"); self-collision = every
+  intra-instance pair (wider than Jolt parent-child-only).
+- **Determinism/bit-exactness:** recreation/permutation bit-exact over fixed steps incl.
+  inter-ragdoll contacts (side-impact gate: B charges A; contact proven by bit-wise
+  difference vs single-ragdoll controls + A displacement > 0.05 m); capture/mutate/restore
+  == uninterrupted continuation. Existing physics bit-exact/determinism tests pass UNCHANGED.
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 769/769; hygiene 0/0 (215
+  files); clang-format clean.
+- Caveats: restore valid for capture -> mutate/restore WITHOUT stepping -> continue;
+  stepping past capture moves lambdas/contact cache -> restore fails closed on the lambda
+  check (bit-exact rewind of solver-internal state would need a Jolt patch; forbidden
+  SaveState path excluded). Restore never wakes a captured-sleeping part. No corpus gate:
+  shipped assets contain no ragdoll constraint set (§7.11).
+- Deferred: ragdoll-driven animation blending, NPC integration, ragdoll<->vehicle history
+  beyond the slot, per-body material assignment, joint-lambda write-back on restore,
+  contact-manifold/sleep-sphere capture (pinned Jolt public API doesn't expose them).
+- Next: step 12 render parity (frontend-verified) — the last remaining step.

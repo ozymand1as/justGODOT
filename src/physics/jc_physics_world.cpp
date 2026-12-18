@@ -11,6 +11,9 @@
 
 #include "physics/jc_physics_world.hpp"
 
+#include "physics/ragdoll.hpp"
+#include "physics/stable_order.hpp"
+
 // Jolt.h must come first: the Jolt headers assume Core.h (and its warning/
 // export macros) are already included — Jolt's own build hides this behind
 // its precompiled header, downstream users include the umbrella header.
@@ -24,6 +27,7 @@
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Body/BodyInterface.h>
 #include <Jolt/Physics/Collision/BroadPhase/BroadPhaseLayer.h>
+#include <Jolt/Physics/Collision/GroupFilterTable.h>
 #include <Jolt/Physics/Collision/ObjectLayer.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
@@ -34,6 +38,7 @@
 #include <Jolt/Physics/Collision/Shape/MutableCompoundShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
+#include <Jolt/Physics/Constraints/SwingTwistConstraint.h>
 #include <Jolt/Physics/EActivation.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <Jolt/Physics/Vehicle/VehicleCollisionTester.h>
@@ -378,6 +383,21 @@ struct VehicleRecord {
     float clutch_slip_rpm = 0.0f;         // authored slip RPM
 };
 
+// One ragdoll record (step 4 remainder). The constraints are held by shared
+// Ref (PhysicsSystem::AddConstraint stores them in the ConstraintManager as
+// Ref<Constraint>, so the manager and this record share ownership — the same
+// arrangement as VehicleRecord). The GroupFilterTable is owned by BOTH this
+// record and Impl::ragdoll_group_filters (declared before the PhysicsSystem,
+// so the table outlives every body whose CollisionGroup references it by raw
+// pointer). The part ids index impl.handles through the add_body path.
+struct RagdollRecord {
+    std::array<JPH::BodyID, kJCRagdollPartCount> part_ids{};
+    std::array<JPH::Ref<JPH::SwingTwistConstraint>, kJCRagdollJointCount> joints{};
+    JPH::Ref<JPH::GroupFilterTable> group_filter; // per instance; disables self-collision
+    std::uint32_t logical_index = 0;              // the stable logical slot (section 7.9)
+    std::uint32_t collision_group_id = 0;         // unique per instance within the world
+};
+
 struct JCPhysicsWorld::Impl {
     // Declared before the PhysicsSystem so the interfaces outlive it:
     // PhysicsSystem::Init stores references to them and members are
@@ -387,15 +407,25 @@ struct JCPhysicsWorld::Impl {
     JcWaterAwarePairFilter object_pair_filter;               // step 4: excludes water-proxy pairs
     JPH::JobSystemSingleThreaded jobs;
     JPH::TempAllocatorImpl temp_allocator;
+    // Step 4 remainder: the per-ragdoll-instance GroupFilterTables, in
+    // creation order. Declared BEFORE the PhysicsSystem so the tables
+    // outlive every body that references them through its CollisionGroup
+    // raw pointer (members are destroyed in reverse declaration order: the
+    // ragdoll records below release their refs first, and these keep the
+    // tables alive through the PhysicsSystem teardown — no dangling window).
+    std::vector<JPH::Ref<JPH::GroupFilterTable>> ragdoll_group_filters;
     JPH::PhysicsSystem physics;
     // Handle -> Jolt body id, in creation order. Handles are stable because
     // stage 1 has no body removal.
     std::vector<JPH::BodyID> handles;
     // Step 8 part 2: vehicle records, in creation order (vehicle handles).
-    // Declared LAST so the constraints are destroyed before the PhysicsSystem
-    // (PhysicsSystem's destructor only deletes its broadphase; it never
-    // touches step listeners or constraints, so the teardown order is safe).
+    // Declared before the ragdoll records so the ragdoll constraints are
+    // destroyed before the PhysicsSystem (PhysicsSystem's destructor only
+    // deletes its broadphase; it never touches step listeners or constraints,
+    // so the teardown order is safe — the same reasoning as VehicleRecord).
     std::vector<VehicleRecord> vehicles;
+    // Step 4 remainder: ragdoll records, in creation order (ragdoll handles).
+    std::vector<RagdollRecord> ragdolls;
 
     Impl() : temp_allocator(kTempAllocatorBytes) {
         jobs.Init(JPH::cMaxPhysicsJobs);
@@ -1367,6 +1397,392 @@ std::uint64_t jc_vehicle_state_hash(std::uint64_t seed,
     hash = jc_vehicle_mix_float(hash, state.clutch_strength_derived);
     hash = jc_vehicle_mix_float(hash, state.clutch_slip_rpm);
     return hash;
+}
+
+// --- Step 4 remainder: the ragdoll piece ------------------------------------
+//
+// The 11-part/10-joint model, the native masses/damping and the provenance
+// labels live in src/physics/ragdoll.hpp; this translation unit is the Jolt
+// wiring (the only place that includes Jolt headers). The parts go through
+// the existing add_body path (dynamic bodies, native surface/motion fields,
+// stable ordinals from the decoded section 7.9 ranges) and the joints through
+// the existing constraint registration path (PhysicsSystem::AddConstraint —
+// the same path the vehicle constraint uses). Each instance gets its own
+// JPH::GroupFilterTable with every intra-instance part pair disabled: the
+// instance ignores collisions with its own parts (self-collision) while
+// colliding with everything else — different instances have different group
+// ids (Jolt: different groups collide) and every non-ragdoll body is on
+// Jolt's cInvalidGroup (Jolt: a groupless body always collides).
+
+namespace {
+
+// Maps one native part model onto a JCPhysicsBodyDesc at its rest-pose world
+// position (root pose rotated by the normalized root rotation). The shape
+// kind mapping is total (box/sphere/capsule are the model's only kinds).
+JCPhysicsBodyDesc make_ragdoll_part_desc(const JCRagdollPartModel &model,
+                                         const std::array<float, 3> &root_position,
+                                         const std::array<float, 4> &root_rotation,
+                                         const std::array<float, 3> &linear_velocity,
+                                         const std::array<float, 3> &angular_velocity,
+                                         std::uint32_t stable_ordinal) {
+    JCPhysicsBodyDesc desc;
+    switch (model.shape) {
+    case JCRagdollShapeKind::box:
+        desc.shape = JCPhysicsShapeKind::box;
+        desc.box_half_extents = model.half_extents;
+        break;
+    case JCRagdollShapeKind::sphere:
+        desc.shape = JCPhysicsShapeKind::sphere;
+        desc.sphere_radius = model.radius;
+        break;
+    case JCRagdollShapeKind::capsule:
+        desc.shape = JCPhysicsShapeKind::capsule;
+        desc.capsule_radius = model.radius;
+        desc.capsule_half_height = model.capsule_half_height;
+        // The capsule axis stays the body +Y (the rest-pose limbs hang along
+        // Y; the root rotation carries the pose).
+        desc.capsule_axis_rotation = {0.0f, 0.0f, 0.0f, 1.0f};
+        break;
+    }
+    desc.motion = JCPhysicsMotionKind::dynamic;
+    const std::array<float, 3> rotated =
+        jc_ragdoll_rotate_by_rotation(root_rotation, model.local_offset);
+    desc.position = {root_position[0] + rotated[0], root_position[1] + rotated[1],
+                     root_position[2] + rotated[2]};
+    desc.rotation = root_rotation;
+    desc.mass = model.mass;
+    desc.linear_damping = model.linear_damping;
+    desc.angular_damping = model.angular_damping;
+    desc.friction = model.friction;
+    desc.restitution = model.restitution;
+    desc.linear_velocity = linear_velocity;
+    desc.angular_velocity = angular_velocity;
+    desc.stable_ordinal = stable_ordinal;
+    return desc;
+}
+
+} // namespace
+
+JCResult<std::uint32_t> JCPhysicsWorld::add_ragdoll(const JCRagdollDesc &desc) {
+    Impl &impl = *impl_;
+
+    // --- Validation (the JCRagdollDesc contract) -----------------------------
+    const bool finite_floats = all_finite(desc.root_position) && all_finite(desc.root_rotation) &&
+                               all_finite(desc.linear_velocity) &&
+                               all_finite(desc.angular_velocity);
+    if (!finite_floats)
+        return JCResult<std::uint32_t>::err(make_error(
+            JCErrorCode::invalid_argument, "ragdoll description contains a non-finite float"));
+    if (desc.logical_index >= kJCStableRagdollLogicalMax)
+        return JCResult<std::uint32_t>::err(make_error(
+            JCErrorCode::invalid_argument, "ragdoll logical index must be < 0x8000 (section 7.9)"));
+    if (desc.collision_group_id == kJCRagdollNoCollisionGroup)
+        return JCResult<std::uint32_t>::err(
+            make_error(JCErrorCode::invalid_argument,
+                       "ragdoll collision group id must not be Jolt's cInvalidGroup"));
+    for (const RagdollRecord &existing : impl.ragdolls) {
+        if (existing.collision_group_id == desc.collision_group_id)
+            return JCResult<std::uint32_t>::err(make_error(
+                JCErrorCode::invalid_argument,
+                "ragdoll collision group id is already used by another ragdoll in this world"));
+    }
+    // The pool is checked BEFORE any body is created: a rejected call creates
+    // nothing (the world has no removal API, so a partial build could not be
+    // rolled back).
+    if (impl.handles.size() + kJCRagdollPartCount > kJCPhysicsWorldMaxBodies)
+        return JCResult<std::uint32_t>::err(make_error(
+            JCErrorCode::invalid_argument, "body pool is full (kJCPhysicsWorldMaxBodies reached)"));
+
+    // The root rotation is normalized once (the same deterministic rule as
+    // JCPhysicsBodyDesc rotations; Jolt asserts unit quaternions).
+    JCResult<std::array<float, 4>> root_rotation = normalize_rotation(desc.root_rotation);
+    if (!root_rotation)
+        return JCResult<std::uint32_t>::err(std::move(root_rotation.error()));
+    const std::array<float, 4> &rotation = root_rotation.value();
+
+    // --- Stable ordinals (decoded section 7.9 ranges) ------------------------
+    // Part: 0x200000 + logical*64 + part; joint: 0x400000 + logical*64 +
+    // joint. Pure functions of (logical, lane): recreation/permutation with
+    // the same logical indices reproduces the same ordinals (the patch's
+    // contact sort keys and constraint tie-breaks consume them).
+    std::array<std::uint32_t, kJCRagdollPartCount> part_ordinals{};
+    std::array<std::uint32_t, kJCRagdollJointCount> joint_ordinals{};
+    for (std::size_t i = 0; i < kJCRagdollPartCount; ++i) {
+        const JCResult<std::uint32_t> ordinal = jc_stable_ordinal(
+            JCPhysicsBodyClass::ragdoll_part,
+            desc.logical_index * kJCStableRagdollSubPerLogical + static_cast<std::uint32_t>(i));
+        if (!ordinal)
+            return JCResult<std::uint32_t>::err(std::move(ordinal.error()));
+        part_ordinals[i] = ordinal.value();
+    }
+    for (std::size_t j = 0; j < kJCRagdollJointCount; ++j) {
+        const JCResult<std::uint32_t> ordinal = jc_stable_ordinal(
+            JCPhysicsBodyClass::ragdoll_joint,
+            desc.logical_index * kJCStableRagdollSubPerLogical + static_cast<std::uint32_t>(j));
+        if (!ordinal)
+            return JCResult<std::uint32_t>::err(std::move(ordinal.error()));
+        joint_ordinals[j] = ordinal.value();
+    }
+
+    // --- The per-instance GroupFilterTable (section 7.11) --------------------
+    // One table per ragdoll instance; every intra-instance part pair is
+    // disabled (the native "self-collision" scope of the ragdoll.hpp label).
+    // Different instances carry different group ids, so Jolt collides them
+    // without consulting the tables; groupless bodies (everything else in
+    // the world) always collide.
+    JPH::Ref<JPH::GroupFilterTable> group_filter =
+        new JPH::GroupFilterTable(static_cast<JPH::uint>(kJCRagdollPartCount));
+    for (std::size_t a = 0; a < kJCRagdollPartCount; ++a) {
+        for (std::size_t b = a + 1; b < kJCRagdollPartCount; ++b)
+            group_filter->DisableCollision(static_cast<std::uint32_t>(a),
+                                           static_cast<std::uint32_t>(b));
+    }
+
+    // --- The eleven part bodies through the existing add_body path -----------
+    RagdollRecord record;
+    record.logical_index = desc.logical_index;
+    record.collision_group_id = desc.collision_group_id;
+    record.group_filter = group_filter;
+    for (std::size_t i = 0; i < kJCRagdollPartCount; ++i) {
+        const JCRagdollPartModel &model = jc_ragdoll_part_model(i);
+        const JCPhysicsBodyDesc part_desc =
+            make_ragdoll_part_desc(model, desc.root_position, rotation, desc.linear_velocity,
+                                   desc.angular_velocity, part_ordinals[i]);
+        const JCResult<std::uint32_t> handle = add_body(part_desc);
+        if (!handle)
+            return JCResult<std::uint32_t>::err(std::move(handle.error()));
+        const JPH::BodyID body_id = impl.handles[handle.value()];
+        record.part_ids[i] = body_id;
+        // The collision group is assigned between creation and the first step
+        // (no pair query has run yet, so the assignment cannot race a broad
+        // phase pass; the group is consulted per pair during pair detection).
+        // Single-threaded job system: the unlocked TryGetBody read/write here
+        // follows the vehicle path's precedent.
+        JPH::Body *body = impl.physics.GetBodyLockInterfaceNoLock().TryGetBody(body_id);
+        if (body == nullptr)
+            return JCResult<std::uint32_t>::err(
+                make_error(JCErrorCode::unsupported, "Jolt lost the ragdoll part body"));
+        JPH::CollisionGroup &collision_group = body->GetCollisionGroup();
+        collision_group.SetGroupFilter(group_filter.GetPtr());
+        collision_group.SetGroupID(desc.collision_group_id);
+        collision_group.SetSubGroupID(static_cast<std::uint32_t>(i));
+    }
+
+    // --- The ten swing-twist joints through the constraint path --------------
+    // The joint frames follow the pinned Jolt's own ragdoll-loader convention
+    // (world-space shared pivot, one twist axis for both bodies): the
+    // rest-pose pivot/axes are root-local in the native model and rotated by
+    // the root rotation here. The constraint priority AND the stamped
+    // constraint ordinal are the decoded ragdoll-joint stable ordinals, so
+    // the solver order is total and permutation-stable (the patch orders
+    // same-priority constraints by stamped ordinal; the priority itself keeps
+    // ragdoll joints deterministically ordered against unstamped ones).
+    for (std::size_t j = 0; j < kJCRagdollJointCount; ++j) {
+        const JCRagdollJointModel &model = jc_ragdoll_joint_model(j);
+        const JPH::BodyID parent_id = record.part_ids[model.parent_part];
+        const JPH::BodyID child_id = record.part_ids[model.child_part];
+        JPH::Body *parent = impl.physics.GetBodyLockInterfaceNoLock().TryGetBody(parent_id);
+        JPH::Body *child = impl.physics.GetBodyLockInterfaceNoLock().TryGetBody(child_id);
+        if (parent == nullptr || child == nullptr)
+            return JCResult<std::uint32_t>::err(
+                make_error(JCErrorCode::unsupported, "Jolt lost a ragdoll joint body"));
+
+        JPH::SwingTwistConstraintSettings settings;
+        settings.mSpace = JPH::EConstraintSpace::WorldSpace;
+        const std::array<float, 3> pivot_world =
+            jc_ragdoll_rotate_by_rotation(rotation, model.pivot_local);
+        settings.mPosition1 = to_jolt_rvec({desc.root_position[0] + pivot_world[0],
+                                            desc.root_position[1] + pivot_world[1],
+                                            desc.root_position[2] + pivot_world[2]});
+        settings.mPosition2 = settings.mPosition1;
+        const std::array<float, 3> twist_world =
+            jc_ragdoll_rotate_by_rotation(rotation, model.twist_axis_local);
+        const std::array<float, 3> plane_world =
+            jc_ragdoll_rotate_by_rotation(rotation, model.plane_axis_local);
+        settings.mTwistAxis1 = to_jolt_vec(twist_world);
+        settings.mTwistAxis2 = settings.mTwistAxis1;
+        settings.mPlaneAxis1 = to_jolt_vec(plane_world);
+        settings.mPlaneAxis2 = settings.mPlaneAxis1;
+        settings.mNormalHalfConeAngle = model.normal_half_cone;
+        settings.mPlaneHalfConeAngle = model.plane_half_cone;
+        settings.mTwistMinAngle = model.twist_min;
+        settings.mTwistMaxAngle = model.twist_max;
+        settings.mMaxFrictionTorque = 0.0f; // native default (motors off)
+        settings.mConstraintPriority = joint_ordinals[j];
+
+        // Body1 is the parent, Body2 the child (TwoBodyConstraint's
+        // convention: "Body1 is usually considered the parent").
+        JPH::Ref<JPH::SwingTwistConstraint> constraint =
+            new JPH::SwingTwistConstraint(*parent, *child, settings);
+        constraint->SetStableOrdinal(joint_ordinals[j]);
+        impl.physics.AddConstraint(constraint.GetPtr());
+        record.joints[j] = std::move(constraint);
+    }
+
+    // The table is owned by the record AND by impl.ragdoll_group_filters
+    // (declared before the PhysicsSystem, so it outlives every body whose
+    // CollisionGroup references it — no dangling window at teardown).
+    impl.ragdoll_group_filters.push_back(group_filter);
+    const std::size_t ragdoll_handle = impl.ragdolls.size();
+    impl.ragdolls.push_back(std::move(record));
+    return JCResult<std::uint32_t>::ok(static_cast<std::uint32_t>(ragdoll_handle));
+}
+
+std::size_t JCPhysicsWorld::ragdoll_count() const noexcept {
+    return impl_->ragdolls.size();
+}
+
+JCResult<JCRagdollWarmState>
+JCPhysicsWorld::capture_ragdoll_warm_state(std::uint32_t handle) const {
+    // unique_ptr::operator* on a const unique_ptr still yields Impl& (the
+    // pointee is not const), so the read-only Jolt queries below are allowed
+    // (the get_transform precedent).
+    Impl &impl = *impl_;
+    if (handle >= impl.ragdolls.size())
+        return JCResult<JCRagdollWarmState>::err(
+            make_error(JCErrorCode::out_of_range, "ragdoll handle out of range"));
+    const RagdollRecord &record = impl.ragdolls[handle];
+
+    JCRagdollWarmState state;
+    state.logical_index = record.logical_index;
+    // previous_dt: the world's only fixed step (the slot exists per the
+    // section 7.9 warm-start list; a variable-dt future fills the real value).
+    state.previous_dt = kJCPhysicsWorldDefaultDt;
+
+    const JPH::BodyInterface &body_interface = impl.physics.GetBodyInterface();
+    for (std::size_t i = 0; i < kJCRagdollPartCount; ++i) {
+        const JPH::BodyID body_id = record.part_ids[i];
+        JCRagdollWarmStatePart &part = state.parts[i];
+        part.position = from_jolt_rvec(body_interface.GetCenterOfMassPosition(body_id));
+        part.rotation = from_jolt_quat(body_interface.GetRotation(body_id));
+        const JPH::Vec3 linear = body_interface.GetLinearVelocity(body_id);
+        part.linear_velocity = {linear.GetX(), linear.GetY(), linear.GetZ()};
+        const JPH::Vec3 angular = body_interface.GetAngularVelocity(body_id);
+        part.angular_velocity = {angular.GetX(), angular.GetY(), angular.GetZ()};
+        part.active = body_interface.IsActive(body_id) ? 1u : 0u;
+        // sleep_spheres/sleep_timer: reserved zero (the pinned Jolt v5.7.0
+        // public API does not expose them — ragdoll.hpp slot-coverage note).
+    }
+    for (std::size_t j = 0; j < kJCRagdollJointCount; ++j) {
+        const JPH::SwingTwistConstraint &constraint = *record.joints[j];
+        JCRagdollWarmStateJoint &joint = state.joints[j];
+        const JPH::Vec3 point = constraint.GetTotalLambdaPosition();
+        joint.point_lambda = {point.GetX(), point.GetY(), point.GetZ()};
+        joint.twist_lambda = constraint.GetTotalLambdaTwist();
+        joint.swing_y_lambda = constraint.GetTotalLambdaSwingY();
+        joint.swing_z_lambda = constraint.GetTotalLambdaSwingZ();
+        const JPH::Vec3 motor = constraint.GetTotalLambdaMotor();
+        joint.motor_lambda = {motor.GetX(), motor.GetY(), motor.GetZ()};
+    }
+    // contacts/capsule_history/vehicle_history: reserved zero (ragdoll.hpp).
+    return JCResult<JCRagdollWarmState>::ok(std::move(state));
+}
+
+JCResult<std::size_t> JCPhysicsWorld::restore_ragdoll_warm_state(std::uint32_t handle,
+                                                                 const JCRagdollWarmState &state) {
+    Impl &impl = *impl_;
+    if (handle >= impl.ragdolls.size())
+        return JCResult<std::size_t>::err(
+            make_error(JCErrorCode::out_of_range, "ragdoll handle out of range"));
+    const RagdollRecord &record = impl.ragdolls[handle];
+    if (state.logical_index != record.logical_index)
+        return JCResult<std::size_t>::err(make_error(
+            JCErrorCode::invalid_argument,
+            "ragdoll warm state logical index mismatch (the state belongs to another ragdoll)"));
+
+    // Finiteness/range gate on the APPLIED fields (the reserved slots are
+    // not applied and need no gate; the serializer validates everything for
+    // the blob path).
+    bool applied_finite = std::isfinite(state.previous_dt);
+    for (std::size_t i = 0; i < kJCRagdollPartCount && applied_finite; ++i) {
+        const JCRagdollWarmStatePart &part = state.parts[i];
+        applied_finite = all_finite(part.position) && all_finite(part.rotation) &&
+                         all_finite(part.linear_velocity) && all_finite(part.angular_velocity) &&
+                         part.active <= 1u;
+    }
+    if (!applied_finite)
+        return JCResult<std::size_t>::err(make_error(
+            JCErrorCode::invalid_argument, "ragdoll warm state contains a non-finite float"));
+
+    // Fail-closed lambda check (the contract above): the pinned Jolt exposes
+    // no lambda setter, so a state whose joint lambdas differ from the live
+    // solver (the world stepped between capture and restore) cannot be
+    // applied bit-exactly. Compare every multiplier exactly; reject on any
+    // difference BEFORE touching any body (atomic: nothing applied).
+    for (std::size_t j = 0; j < kJCRagdollJointCount; ++j) {
+        const JPH::SwingTwistConstraint &constraint = *record.joints[j];
+        const JCRagdollWarmStateJoint &joint = state.joints[j];
+        const JPH::Vec3 point = constraint.GetTotalLambdaPosition();
+        const JPH::Vec3 motor = constraint.GetTotalLambdaMotor();
+        const bool same =
+            point.GetX() == joint.point_lambda[0] && point.GetY() == joint.point_lambda[1] &&
+            point.GetZ() == joint.point_lambda[2] &&
+            constraint.GetTotalLambdaTwist() == joint.twist_lambda &&
+            constraint.GetTotalLambdaSwingY() == joint.swing_y_lambda &&
+            constraint.GetTotalLambdaSwingZ() == joint.swing_z_lambda &&
+            motor.GetX() == joint.motor_lambda[0] && motor.GetY() == joint.motor_lambda[1] &&
+            motor.GetZ() == joint.motor_lambda[2];
+        if (!same)
+            return JCResult<std::size_t>::err(make_error(
+                JCErrorCode::invalid_argument,
+                "ragdoll_warm_state_lambda_mismatch: joint " + std::to_string(j) +
+                    " lambda differs from the live solver (the world stepped between capture and "
+                    "restore; the pinned Jolt exposes no lambda setter — restore from a capture "
+                    "taken at the current step instead)"));
+    }
+
+    // Apply (the ordering keeps the sleep-timer invariant: a part captured
+    // sleeping is never woken — waking resets the sleep timer and would
+    // diverge from the uninterrupted world; a part captured active is never
+    // deactivated).
+    JPH::BodyInterface &body_interface = impl.physics.GetBodyInterface();
+    for (std::size_t i = 0; i < kJCRagdollPartCount; ++i) {
+        const JPH::BodyID body_id = record.part_ids[i];
+        const JCRagdollWarmStatePart &part = state.parts[i];
+        const bool want_active = part.active != 0u;
+        const bool now_active = body_interface.IsActive(body_id);
+        if (!want_active) {
+            // Zero the velocities FIRST: Jolt wakes a body on a non-zero
+            // velocity set, and the pose/velocity sets below must not wake a
+            // part that was sleeping at capture.
+            body_interface.SetLinearVelocity(body_id, JPH::Vec3::sZero());
+            body_interface.SetAngularVelocity(body_id, JPH::Vec3::sZero());
+        }
+        body_interface.SetPositionAndRotationWhenChanged(body_id, to_jolt_rvec(part.position),
+                                                         to_jolt_quat(part.rotation),
+                                                         JPH::EActivation::DontActivate);
+        body_interface.SetLinearVelocity(body_id, to_jolt_vec(part.linear_velocity));
+        body_interface.SetAngularVelocity(body_id, to_jolt_vec(part.angular_velocity));
+        if (want_active && !now_active)
+            body_interface.ActivateBody(body_id); // defensive: needs no step to reach
+        if (!want_active && now_active)
+            body_interface.DeactivateBody(body_id); // a mutate woke it; put it back
+    }
+    return JCResult<std::size_t>::ok(kJCRagdollPartCount);
+}
+
+void JCPhysicsWorld::set_body_linear_velocity(std::uint32_t handle,
+                                              const std::array<float, 3> &velocity) {
+    Impl &impl = *impl_;
+    if (handle >= impl.handles.size())
+        return; // documented no-op (the contract states it)
+    std::array<float, 3> safe{};
+    for (std::size_t i = 0; i < velocity.size(); ++i)
+        safe[i] = std::isfinite(velocity[i]) ? velocity[i] : 0.0f; // labelled policy
+    // Any nonzero component wakes a sleeping body (the Jolt rule; the same
+    // policy as the vehicle setters).
+    impl.physics.GetBodyInterface().SetLinearVelocity(impl.handles[handle], to_jolt_vec(safe));
+}
+
+void JCPhysicsWorld::set_body_angular_velocity(std::uint32_t handle,
+                                               const std::array<float, 3> &velocity) {
+    Impl &impl = *impl_;
+    if (handle >= impl.handles.size())
+        return; // documented no-op
+    std::array<float, 3> safe{};
+    for (std::size_t i = 0; i < velocity.size(); ++i)
+        safe[i] = std::isfinite(velocity[i]) ? velocity[i] : 0.0f; // labelled policy
+    impl.physics.GetBodyInterface().SetAngularVelocity(impl.handles[handle], to_jolt_vec(safe));
 }
 
 } // namespace just_godot

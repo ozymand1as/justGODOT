@@ -186,6 +186,12 @@ void mix_record(std::uint64_t &hash, const JCStateRecord &record) noexcept {
         } else if constexpr (std::is_same_v<T, JCCheckpointRecord>) {
             mix_u32(hash, payload.checkpoint_id);
             mix_u32(hash, payload.mission_tick);
+        } else if constexpr (std::is_same_v<T, JCRagdollWarmStateRecord>) {
+            // Opaque blob bytes: mixed byte-wise (the blob carries its own
+            // version + hash; the record hash covers exactly those bytes).
+            for (const std::uint8_t byte : payload.bytes) {
+                mix_byte(hash, byte);
+            }
         }
     }, record.payload);
 }
@@ -208,12 +214,14 @@ const char *jc_record_kind_name(JCRecordKind kind) noexcept {
         return "checkpoint_immediate";
     case JCRecordKind::checkpoint_delayed:
         return "checkpoint_delayed";
+    case JCRecordKind::ragdoll_warm_state:
+        return "ragdoll_warm_state";
     }
     return "unknown";
 }
 std::optional<JCRecordKind> jc_record_kind_from_name(std::string_view name) noexcept {
     for (std::uint16_t value = 1;
-         value <= static_cast<std::uint16_t>(JCRecordKind::checkpoint_delayed); ++value) {
+         value <= static_cast<std::uint16_t>(JCRecordKind::ragdoll_warm_state); ++value) {
         if (name == jc_record_kind_name(static_cast<JCRecordKind>(value))) {
             return static_cast<JCRecordKind>(value);
         }
@@ -233,6 +241,10 @@ std::uint16_t jc_record_kind_latest_schema_version(JCRecordKind kind) noexcept {
     case JCRecordKind::agent_entry:
     case JCRecordKind::vehicle_entry:
     case JCRecordKind::rng_state:
+    case JCRecordKind::ragdoll_warm_state:
+        // v1 = the versioned ragdoll warm-state blob (the blob carries its
+        // own inner format version; appending an inner schema bumps the
+        // blob's version AND this record schema together).
         return 1;
     }
     return 0;
@@ -263,6 +275,11 @@ std::uint16_t jc_record_payload_size(JCRecordKind kind, std::uint16_t schema_ver
             return 8; // checkpoint_id + mission_tick
         }
         return 0;
+    case JCRecordKind::ragdoll_warm_state:
+        // v1 = the complete versioned blob (magic + version + sizes + hash +
+        // payload); the size is the ragdoll layout constant (2428 bytes for
+        // the current inner format — inside the u16 record payload bound).
+        return schema_version == 1 ? static_cast<std::uint16_t>(kJCRagdollWarmStateBlobBytes) : 0;
     }
     return 0;
 }
@@ -350,6 +367,8 @@ JCResult<std::vector<std::uint8_t>> jc_serialize_state_records(const JCStateReco
             } else if constexpr (std::is_same_v<T, JCCheckpointRecord>) {
                 payload_matches = record.kind == JCRecordKind::checkpoint_immediate ||
                                   record.kind == JCRecordKind::checkpoint_delayed;
+            } else if constexpr (std::is_same_v<T, JCRagdollWarmStateRecord>) {
+                payload_matches = record.kind == JCRecordKind::ragdoll_warm_state;
             }
         }, record.payload);
         if (!payload_matches) {
@@ -432,6 +451,10 @@ JCResult<std::vector<std::uint8_t>> jc_serialize_state_records(const JCStateReco
             } else if constexpr (std::is_same_v<T, JCCheckpointRecord>) {
                 put_u32(payload, typed.checkpoint_id);
                 put_u32(payload, typed.mission_tick);
+            } else if constexpr (std::is_same_v<T, JCRagdollWarmStateRecord>) {
+                // Opaque blob bytes, verbatim (the blob is self-describing:
+                // magic + version + size + hash + payload).
+                payload.insert(payload.end(), typed.bytes.begin(), typed.bytes.end());
             }
         }, record.payload);
         const std::uint16_t payload_size =
@@ -546,7 +569,7 @@ JCResult<JCStateRecordSet> jc_deserialize_state_records(const std::span<const st
                 JCStateValidationError::truncated_data, JCErrorCode::malformed, reader.offset()));
         }
         if (raw_kind == 0 ||
-            raw_kind > static_cast<std::uint16_t>(JCRecordKind::checkpoint_delayed)) {
+            raw_kind > static_cast<std::uint16_t>(JCRecordKind::ragdoll_warm_state)) {
             return JCResult<JCStateRecordSet>::err(
                 validation_error(JCStateValidationError::unknown_record_kind,
                                  JCErrorCode::malformed, record_offset));
@@ -648,7 +671,8 @@ JCResult<JCStateRecordSet> jc_deserialize_state_records(const std::span<const st
                                      reader.offset()));
             }
             record.payload = typed;
-        } else { // checkpoint_immediate / checkpoint_delayed
+        } else if (kind == JCRecordKind::checkpoint_immediate ||
+                   kind == JCRecordKind::checkpoint_delayed) {
             JCCheckpointRecord typed;
             if (!reader.read_u32(typed.checkpoint_id)) {
                 return JCResult<JCStateRecordSet>::err(
@@ -661,6 +685,19 @@ JCResult<JCStateRecordSet> jc_deserialize_state_records(const std::span<const st
                                      reader.offset()));
             }
             // v1 checkpoints carry no mission_tick: it stays 0.
+            record.payload = typed;
+        } else { // ragdoll_warm_state
+            // Opaque fixed-size blob bytes (the size was validated against
+            // the kind/schema table above); the blob validates itself on
+            // jc_ragdoll_warm_state_deserialize, not here.
+            JCRagdollWarmStateRecord typed;
+            const std::uint8_t *first = nullptr;
+            if (!reader.read_bytes(typed.bytes.size(), first)) {
+                return JCResult<JCStateRecordSet>::err(
+                    validation_error(JCStateValidationError::truncated_data, JCErrorCode::malformed,
+                                     reader.offset()));
+            }
+            std::memcpy(typed.bytes.data(), first, typed.bytes.size());
             record.payload = typed;
         }
         if (finite_failed) {

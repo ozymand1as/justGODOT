@@ -224,6 +224,31 @@ target_link_libraries(jc_vehicle_engine_tests PRIVATE
 
 catch_discover_tests(jc_vehicle_engine_tests)
 
+# Step 4 remainder ragdoll tests (docs/next-steps.md step 4 "Ragdolls";
+# docs/decoding-reference.md sections 7.9/7.11): the 11-part/10-joint model,
+# the GroupFilterTable self-collision exclusion, inter-ragdoll contacts +
+# permutation bit-exactness, the versioned warm state (capture/mutate/
+# restore == uninterrupted continuation, no Jolt ids/SaveState, named
+# corruption rejections) and the save/checkpoint record path. Synthetic
+# scenes only — no corpus (the shipped assets have no ragdoll constraint
+# set), no Godot, no wall clock. Links the pure ragdoll model + warm state
+# (jc_ragdoll), the world (jc_physics_world, which pulls the pinned Jolt in
+# through its own PUBLIC dependency), the ordinal policy (jc_stable_order)
+# and the runtime save/checkpoint seams (jc_runtime).
+add_executable(jc_ragdoll_tests
+    test_ragdoll.cpp
+)
+jc_enable_warnings(jc_ragdoll_tests)
+target_link_libraries(jc_ragdoll_tests PRIVATE
+    jc_ragdoll
+    jc_physics_world
+    jc_stable_order
+    jc_runtime
+    Catch2::Catch2WithMain
+)
+
+catch_discover_tests(jc_ragdoll_tests)
+
 # Buoyancy math tests (step 9, docs/next-steps.md; M10): synthetic
 # sphere/params/byte payloads only — no corpus, no Godot, no Jolt, no wall
 # clock. Covers the exact guest sphere-cap formula, lift, the drag

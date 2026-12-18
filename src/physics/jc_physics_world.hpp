@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/jc_error.hpp"
+#include "physics/ragdoll.hpp"
 #include "physics/vehicle_engine.hpp"
 
 #include <array>
@@ -68,9 +69,12 @@ namespace just_godot {
 // terrain collision only), collision filters
 // (section 7.6 — step 4 adds only the water-proxy exclusion below; general
 // layer/group filtering stays deferred), the capsule controller (section
-// 7.10), land/sea vehicles and buoyancy (sections 7.4/7.5/7.12-7.16),
-// ragdolls (section 7.11), warm state / sleep serialization / checkpoints
-// (section 7.9, plan section 9.2), and the Godot GDExtension wrapper.
+// 7.10), land/sea vehicles and buoyancy (sections 7.4/7.5/7.12-7.16), and
+// the Godot GDExtension wrapper. The step 4 remainder added the ragdoll
+// piece below (section 7.11: the 11-part/10-joint model + the per-instance
+// GroupFilterTable self-collision exclusion) and its versioned warm state
+// (section 7.9 warm-start coverage; the separate versioned structure in
+// src/physics/ragdoll.hpp — never Jolt IDs/SaveState streams).
 // Bodies cannot be removed at this stage; the world lifetime is the
 // simulation lifetime.
 //
@@ -682,6 +686,103 @@ public:
     // (out_of_range): handle >= vehicle_count(). Deterministic: identical
     // simulation state -> identical snapshot bits.
     [[nodiscard]] JCResult<JCPhysicsVehicleState> get_vehicle_state(std::uint32_t handle) const;
+
+    // --- Step 4 remainder: the ragdoll piece (docs/next-steps.md step 4
+    // "Ragdolls"; docs/decoding-reference.md section 7.11) -------------------
+    //
+    // The 11-part/10-joint Jolt ragdoll model with NATIVE masses/damping
+    // (labelled, not decoded — the model tables and their provenance live in
+    // src/physics/ragdoll.hpp) built on the existing dynamic-body path
+    // (add_body per part, stable ordinals from the decoded section 7.9
+    // ranges) and the existing constraint registration path (Jolt
+    // SwingTwistConstraint via PhysicsSystem::AddConstraint, the same path
+    // the vehicle constraint uses). Each instance gets its own Jolt
+    // GroupFilterTable (owned by the world) that disables ONLY self-
+    // collision between the instance's own parts: parts of one instance
+    // ignore collisions with each other, parts of different instances and
+    // parts against every other body collide (inter-ragdoll contacts are
+    // simulated — section 7.9).
+    //
+    // The warm state (capture/restore below) is the separate versioned data
+    // structure of src/physics/ragdoll.hpp: never Jolt IDs, never Jolt
+    // SaveState streams; the ragdoll is identified by its logical_index and
+    // its parts/joints by their lane indices, so the blob is cross-process
+    // stable.
+
+    // Adds one ragdoll per the JCRagdollDesc contract (src/physics/
+    // ragdoll.hpp): eleven dynamic part bodies through the add_body path
+    // (the native model tables; stable ordinals 0x200000 + logical*64 +
+    // part, section 7.9), one per-instance JPH::GroupFilterTable disabling
+    // every intra-instance part pair (the collision groups below), and ten
+    // JPH::SwingTwistConstraints (the joint priority AND the stamped
+    // constraint ordinal are the decoded ragdoll-joint stable ordinals
+    // 0x400000 + logical*64 + joint, so the solver order is
+    // permutation-stable). Returns the ragdoll handle (an index into this
+    // world's ragdoll list; separate from body handles; stable for the world
+    // lifetime — there is no removal API at this stage). The eleven parts
+    // count toward kJCPhysicsWorldMaxBodies (the pool is checked BEFORE any
+    // body is created, so a rejected call creates nothing).
+    // Errors (invalid_argument): a non-finite float, a zero-length root
+    // rotation, a logical_index >= 0x8000, a collision_group_id equal to
+    // Jolt's cInvalidGroup (kJCRagdollNoCollisionGroup) or already used by
+    // another ragdoll in this world, or a full body pool; (unsupported):
+    // Jolt rejected a body or the constraint despite valid inputs (the world
+    // has no removal API, so a mid-build Jolt rejection leaves the parts
+    // created so far in place — labelled, the inputs are native constants
+    // that cannot fail validation, so this path is not reachable in
+    // practice). The description is never mutated.
+    [[nodiscard]] JCResult<std::uint32_t> add_ragdoll(const JCRagdollDesc &desc);
+
+    // Number of ragdolls added so far (handles 0..ragdoll_count()-1 valid).
+    [[nodiscard]] std::size_t ragdoll_count() const noexcept;
+
+    // Captures one ragdoll's warm state into the versioned JCRagdollWarmState
+    // (src/physics/ragdoll.hpp): per part the COM pose, the linear/angular
+    // velocity and the activation (sleep) state; per joint the point/
+    // swing/twist/motor Lagrange multipliers of the last physics update
+    // (the "joint point/motor lambdas" of section 7.9, read through the
+    // pinned Jolt public API); previous_dt = the world's fixed step. The
+    // contact-manifold, sleep-sphere/timer, kinematic-capsule and vehicle-
+    // history slots stay zero (reserved: the pinned Jolt v5.7.0 public API
+    // does not expose them — see the ragdoll.hpp slot-coverage note).
+    // Errors (out_of_range): handle >= ragdoll_count(). Deterministic:
+    // identical simulation state -> identical struct bits (and identical
+    // serialized blob + canonical hash).
+    [[nodiscard]] JCResult<JCRagdollWarmState>
+    capture_ragdoll_warm_state(std::uint32_t handle) const;
+
+    // Restores one captured warm state onto one ragdoll: the per-part pose,
+    // velocities and activation (sleep) state are applied through the pinned
+    // Jolt public API (a part captured sleeping is put back to sleep WITHOUT
+    // waking it — the sleep-timer-reset-on-wake would diverge from the
+    // uninterrupted world; a part captured active is never deactivated).
+    // Restore FAILS CLOSED on a joint-lambda mismatch: the pinned Jolt
+    // exposes no lambda setter, so a warm state whose lambdas differ from
+    // the live solver (the world stepped between capture and restore) cannot
+    // be applied bit-exactly; the call is rejected with the named reason
+    // "ragdoll_warm_state_lambda_mismatch" and NOTHING is applied (the
+    // supported flow is capture -> mutate/restore without stepping ->
+    // continue; the tests gate exactly that). Errors (invalid_argument): a
+    // non-finite float in the applied fields, an out-of-range active flag, a
+    // logical_index different from the ragdoll's, or the lambda mismatch
+    // above; (out_of_range): handle >= ragdoll_count(). On success returns
+    // the number of parts applied (kJCRagdollPartCount). Deterministic.
+    [[nodiscard]] JCResult<std::size_t> restore_ragdoll_warm_state(std::uint32_t handle,
+                                                                   const JCRagdollWarmState &state);
+
+    // Sets one body's linear velocity (m/s) through the pinned Jolt public
+    // API. Any nonzero component wakes a sleeping body (the Jolt rule: a
+    // sleeping body ignores non-zero velocity without a wake — the vehicle
+    // setters follow the same policy). Non-finite components are zeroed
+    // (labelled policy: never reaches the solver). An out-of-range handle is
+    // a documented no-op (the vehicle setters mirror the same void-input
+    // path). Used by the warm-state capture/mutate/restore gates and by
+    // future impulse integrations.
+    void set_body_linear_velocity(std::uint32_t handle, const std::array<float, 3> &velocity);
+
+    // Sets one body's angular velocity (rad/s); the same contracts as
+    // set_body_linear_velocity.
+    void set_body_angular_velocity(std::uint32_t handle, const std::array<float, 3> &velocity);
 
 private:
     struct Impl;

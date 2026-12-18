@@ -1,5 +1,7 @@
 #pragma once
 #include "core/jc_error.hpp"
+#include "physics/ragdoll.hpp" // ragdoll warm-state record payload size (step 4 remainder)
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -111,6 +113,15 @@ enum class JCRecordKind : std::uint16_t {
     rng_state,
     checkpoint_immediate,
     checkpoint_delayed,
+    // Step 4 remainder (docs/next-steps.md "Physics simulation integration"):
+    // one versioned ragdoll warm-state blob (the separate versioned data
+    // structure of src/physics/ragdoll.hpp — never Jolt IDs/SaveState
+    // streams). APPENDED after every earlier kind, so the existing kind
+    // values (and every earlier serialized set) are unchanged; the record
+    // payload is the fixed-size blob (magic + version + payload hash +
+    // payload), which carries its own version tag and is cross-process
+    // stable. Schema v1 = the blob of kJCRagdollWarmStateFormatVersion.
+    ragdoll_warm_state,
 };
 // Returns the stable lowercase name of a record kind; out-of-range values
 // return "unknown". Deterministic and allocation-free.
@@ -191,9 +202,23 @@ struct JCCheckpointRecord {
     std::uint32_t checkpoint_id = 0;
     std::uint32_t mission_tick = 0;
 };
+// Ragdoll warm-state record (step 4 remainder; docs/next-steps.md step 4
+// "Ragdolls": warm state as separate versioned data — never Jolt IDs/
+// SaveState streams). The payload is the complete versioned blob produced by
+// jc_ragdoll_warm_state_serialize (magic "JCRW" + format version + payload
+// size + FNV-1a payload hash + payload): self-contained, its own version tag
+// and hash, cross-process stable. The record's stable_id carries the same
+// ragdoll logical index (the blob's identity field) for lookup. Opaque fixed
+// bytes: the save system's per-field finiteness validation does not apply —
+// the blob format validates itself on jc_ragdoll_warm_state_deserialize, and
+// JCPhysicsWorld::restore_ragdoll_warm_state gates the applied fields.
+struct JCRagdollWarmStateRecord {
+    std::array<std::uint8_t, kJCRagdollWarmStateBlobBytes> bytes{};
+};
 using JCStateRecordPayload =
     std::variant<JCMissionCursorRecord, JCPlayerStateRecord, JCSpawnMaskRecord, JCAgentStateRecord,
-                 JCVehicleStateRecord, JCRngStateRecord, JCCheckpointRecord>;
+                 JCVehicleStateRecord, JCRngStateRecord, JCCheckpointRecord,
+                 JCRagdollWarmStateRecord>;
 // One record: kind, a stable identity unique within the set (agents/
 // vehicles/missions are addressed by stable index/id), and the typed payload.
 struct JCStateRecord {
