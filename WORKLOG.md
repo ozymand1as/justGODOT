@@ -1804,3 +1804,54 @@ Legend for provenance of decisions:
   §6.4) stands as the labelled base.
 - Next: step 12 part 2 (frame-4230 PSNR/SSIM gates + HUD ROI baselines) is frontend/GPU-
   verified (user runs it); the plan is otherwise exhausted.
+
+### Next-steps step 12 (part 2) — frame-4230 metric gate tool (complete, verified) — PLAN EXHAUSTED
+- Subagent added `tools/frame4230_gate.py` (headless metric-gate tool, Python 3 stdlib-only)
+  + `tests/python/test_frame4230_gate.py` (28 self-checks, synthetic only). The gate needs a
+  rendered frame (GPU/frontend); this deliverable is the headless METRIC COMPUTATION +
+  baseline comparison + run procedure.
+- **Language: Python 3, stdlib only.** No PIL/numpy/skimage/cv2 (verified, Python 3.15).
+  Required formats — binary P6 PPM (oracle capture) + non-interlaced PNG (Godot screenshots)
+  — decode with stdlib zlib/struct alone. Repo precedent: check_hygiene.py is stdlib-only.
+  PNG reader: bit depths 8/16, color types 0/2/3/4/6, CRC-verified, alpha dropped, Adam7
+  rejected with a clear error.
+- **Metric API — exact mirror of tools/render_compare.py** (the tool that produced the
+  baselines, jcause-rework tree, READ-ONLY): psnr = 10*log10(255^2/MSE) over every RGB
+  channel (inf if equal); ssim = single global window on Rec.709 luma (0.2126/0.7152/
+  0.0722), population mean/var, C1=(0.01*255)^2, C2=(0.03*255)^2 — the baseline convention
+  is the GLOBAL form, NOT Wang et al. 11x11 local windows (cited); mean_abs = mean |a-b|
+  over channels (an ERROR, lower is better). Regions: full, world (minus decoded minimap
+  540,0,100,112 + player 240,170,165,310), named ROIs terrain/water/shadow/hud + decoded
+  beach (y20..139)/interior (y160..479) bands. ROIs normalized -> scale to any capture.
+- **Baselines encoded** (data + provenance): composition+sun 16.3561/0.604380/19.6193 (gate
+  target), stand-in 16.3449/0.555720/22.4097 (worse reference). Evidence: jcause-rework/
+  docs/m11-terrain-composition.md re-measure table + decoding-reference.md §5.2. Gate: psnr
+  >=, ssim >=, mean_abs <= composition+sun; boundary inclusive; --baseline selector.
+- **Reference FOUND:** frame-4230 oracle at jcause/out/render-origin/oracle-sw-4230.ppm
+  (640x480 P6, SHA-256 fe59a861...01eb88 — matches m11-doc citation). Not in repo / not
+  under JC_GAME_ROOT ("not committed" per doc) -> no in-repo default; tool default lookup
+  $JC_FRAME4230_REFERENCE, else --reference. Original tree untouched (read-only).
+- **Run procedure:** reference = oracle PPM; rendered = Godot frontend capture (NOT headless)
+  of the frame-4230 camera (eye (14803.628,123.680,-13790.794), target (14607.6937,
+  -103.3252,-13799.6454), FOV 65, per decoding-reference §5.2/§7), 640x480 PNG; then
+  `python3 tools/frame4230_gate.py --rendered frame4230.png --reference oracle-sw-4230.ppm`.
+  Exit 0 PASS / 1 FAIL / 2 error. Non-640x480 input flagged "indicative only".
+- **Verification (orchestrator re-ran):** self-test PASS; unittest 28/28 OK (known-value
+  PSNR/SSIM/mean, hand-computed SSIM recheck, PNG/PPM round-trips incl 16-bit + CRC/
+  interlace rejection, ROI independence, world-exclude count 244850 = decoded
+  compare-world.json count, gate pass/fail/boundary/direction, determinism, CLI exit codes);
+  cross-validated vs render_compare.py BIT-IDENTICAL on synthetic pairs; end-to-end with the
+  real oracle (near-identical render -> PASS exit 0; oracle-vs-oracle ROI table correct);
+  `ctest --preset debug` 769/769 no regression; hygiene 0/0 (236 files).
+- Caveats: ROI rects terrain/water/shadow labelled APPROX (decoding-reference has no
+  screen-space metric rects; water uses the unnamed y140..159 band; shadow derived from the
+  1024^2 mask-texture bbox); hud/beach/interior DECODED (cited). All need frontend
+  confirmation; overridable via --roi/--roi-config. SSIM/PSNR/mean conventions mirror
+  render_compare.py (the baseline-producing tool); re-verify against baselines once a real
+  frame exists (PNG vs PPM / color management).
+- Deferred (needs rendered frame / GPU / frontend): the frame-4230 render itself; shadow-mask
+  1024^2 X8R8G8B8 receiver-UV verification; TerrainDetailHighEnd overlay pixel check. The
+  tool computes their ROI metrics the moment a frame is supplied.
+- NEXT: none — the plan is EXHAUSTED. Remaining acceptance (frame-4230 render, shader pixel
+  parity vs the 16.3561/0.604380/19.6193 baselines, minimap) is frontend/GPU-verified; the
+  user runs it with the tools + procedure above.
