@@ -257,6 +257,22 @@ target_include_directories(jc_physics PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(jc_physics PUBLIC jc_core)
 jc_enable_warnings(jc_physics)
 
+# Step 8 part 2 (docs/next-steps.md): the NATIVE RPM/clutch engine model —
+# the deterministic engine step from the authored `.pfx` powertrain curves
+# (docs/decoding-reference.md section 7.12 formula chain, section 7.4 member
+# offsets; ported from the original project's native model per docs/handoff.md
+# decision D2). Pure C++ headless lib: no Godot, no Jolt, no clock — identical
+# inputs produce bit-identical engine state and canonical hash. The `.pfx`
+# curve decoder consumes the raw payload spans of src/physics/pfx_reader.hpp
+# (jc_physics) without linking it (spans only; class-name selection stays
+# with the caller). jc_core supplies JCResult/JCError.
+add_library(jc_vehicle_engine STATIC
+    src/physics/vehicle_engine.cpp
+)
+target_include_directories(jc_vehicle_engine PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(jc_vehicle_engine PUBLIC jc_core)
+jc_enable_warnings(jc_vehicle_engine)
+
 # --- Pinned JoltPhysics (M8 physics foundation, stage 1) ---------------------
 # docs/implementation-plan.md section 7.1 (option B: a dedicated JCPhysicsWorld
 # using a pinned Jolt library directly), sections 7.3/7.9 (stable solver
@@ -360,7 +376,11 @@ add_library(jc_physics_world STATIC
     src/physics/jc_physics_world.cpp
 )
 target_include_directories(jc_physics_world PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(jc_physics_world PUBLIC jc_core Jolt)
+# Step 8 part 2: the Jolt VehicleConstraint backend carries the native RPM/
+# clutch engine state (JCVehicleEngineState) and the engine-model helpers
+# (net torque / clutch stand-in) in JCPhysicsWorld, so the world links the
+# pure engine model (jc_vehicle_engine, which stays Jolt-free).
+target_link_libraries(jc_physics_world PUBLIC jc_core jc_vehicle_engine Jolt)
 jc_enable_warnings(jc_physics_world)
 
 # Step 4 (docs/next-steps.md): the stable body-ordering policy — the pure

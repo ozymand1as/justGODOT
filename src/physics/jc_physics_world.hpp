@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/jc_error.hpp"
+#include "physics/vehicle_engine.hpp"
 
 #include <array>
 #include <cstddef>
@@ -289,6 +290,229 @@ struct JCPhysicsTerrainDesc {
     std::uint32_t stable_ordinal = 0;
 };
 
+// --- Step 8 part 2 (docs/next-steps.md): the Jolt VehicleConstraint backend --
+//
+// The land-vehicle seam of docs/decoding-reference.md section 7.12 and the
+// step 8 plan: a real Jolt VehicleConstraint (built through Jolt's
+// WheeledVehicleController — the only supported VehicleController in
+// v5.7.0) attached to a dynamic chassis body created through the existing
+// add_body path, four ray-cast spring/damper wheels, the decoded engine/
+// transmission curves mapped onto the Jolt controller and the native RPM/
+// clutch engine model (src/physics/vehicle_engine.hpp) carried as checkpoint
+// state and — in the native drive mode — applied as the drive torque.
+//
+// Explicit labels (docs/decoding-reference.md section 7.12, "Jolt clutch
+// final policy" and the M33/M34 mapping notes):
+// - steering sign is negated at the Jolt call site ONLY
+//   (SetDriverInput(forward, -steering, brake, handbrake)); every backend
+//   keeps the native +1 = right convention;
+// - any nonzero driver input wakes a sleeping chassis;
+// - the Jolt clutch strength is the labelled stand-in max(derived, 100)
+//   (five derived forms failed; do NOT refit without new Havok evidence),
+//   the torque cap stays disabled (mMaxClutchTorque = 0) and the lock-up
+//   branch stays off (mClutchLockSlipOmega = 0);
+// - springs are read as kN/m and kN·s/m and scaled by max(1, |g| / 9.81)
+//   (clamped to [1, 3]) to compensate the scene gravity 22 — a labelled
+//   arcade-gravity compensation, not a Havok unit claim;
+// - engine inertia 0.5 is the Jolt default (NATIVE, not authored);
+// - native RPM/gear/clutch-slip/torque are checkpoint state (the engine
+//   model hashes exactly those fields).
+//
+// Provenance: the mapping policy above is decoded (section 7.12 records the
+// original mapping decisions); the stand-in floor and the gravity scaling
+// clamp are NATIVE labels; the VehicleConstraint substrate is the pinned
+// Jolt library (plan section 7.1 option B). Deferred here (later increments):
+// seats/mounts, the driving-loop integration and the shift-point refit.
+
+// The drive mode of one vehicle (JCPhysicsVehicleDesc::drive_mode).
+enum class JCPhysicsVehicleDriveMode : std::uint8_t {
+    // The engine model's axle_force is the sole drive torque: the Jolt
+    // controller engine is muted (mMaxTorque = 0 — labelled NATIVE override)
+    // and the Jolt clutch is disengaged (mClutchStrength = 0 — the engine
+    // model owns the clutch; a live Jolt clutch would double-count and drag
+    // the wheels back toward the muted engine speed). This increment's
+    // default: the native RPM/clutch model from step 8 wires the constraint.
+    native,
+    // Reference-faithful Jolt backend: Jolt's WheeledVehicleController engine
+    // drives through the mapped curves and the labelled clutch stand-in
+    // max(derived, 100) (section 7.12 "Jolt clutch final policy"). Kept for
+    // the native-vs-Jolt A/B the plan describes; not the default here.
+    jolt_engine,
+};
+
+// One wheel of the four-wheel layout (reference layout: wheels[0]/[1] front
+// steerable, wheels[2]/[3] rear driven — the differential binds the two
+// driven wheels). Contracts:
+// - every float must be finite (never coerced);
+// - radius > 0; width >= 0; suspension_min_length > 0 and
+//   suspension_max_length >= suspension_min_length;
+// - suspension_strength_kn_per_m > 0 and suspension_damping_kn_s_per_m >= 0
+//   are the AUTHORED kN/m and kN·s/m spring literals (section 7.12: read as
+//   kN/m and kN·s/m, scaled by max(1, |g|/9.81) clamped to [1, 3] — the
+//   labelled gravity compensation; the derived frequency/damping ratio are
+//   reported through the state readback so the mapping stays visible);
+// - brake_torque >= 0, handbrake_torque >= 0 (N m);
+// - max_steer_angle is the wheel's maximum steer in radians, clamped to
+//   [0.05, 1.2] for steerable wheels and forced to 0 for non-steerable ones
+//   (the reference clamp; the default 0.6 is the authored lave_028 steering);
+// - tire_friction/tire_max_friction are the authored unitless tyre
+//   coefficients (0 keeps the Jolt default curve); wheel_mass > 0 derives the
+//   Jolt wheel inertia 0.5 * m * r^2 (0 keeps the Jolt default 0.9);
+// - suspension_direction defaults to straight down (0, -1, 0);
+//   suspension_force_point_offset places the suspension force point
+//   (the reference maps it to the hardpoint + offset, default (0, -0.25, 0),
+//   with mEnableSuspensionForcePoint on).
+struct JCPhysicsVehicleWheelDesc {
+    std::array<float, 3> position{};
+    std::array<float, 3> suspension_direction{0.0f, -1.0f, 0.0f};
+    std::array<float, 3> suspension_force_point_offset{0.0f, -0.25f, 0.0f};
+    float radius = 0.3f;
+    float width = 0.1f;
+    float suspension_min_length = 0.04f;
+    float suspension_max_length = 0.5f;
+    float suspension_strength_kn_per_m = 30.0f;
+    float suspension_damping_kn_s_per_m = 3.0f;
+    bool steerable = false;
+    bool driven = false;
+    bool handbrake = false;
+    float brake_torque = 1500.0f;
+    float handbrake_torque = 4000.0f;
+    float max_steer_angle = 0.6f;
+    float tire_friction = 0.0f;
+    float tire_max_friction = 0.0f;
+    float wheel_mass = 0.0f;
+    float wheel_angular_damping = 0.2f;
+};
+
+// The decoded engine/transmission curves for the Jolt controller mapping
+// (docs/decoding-reference.md section 7.4 members; the same fields the pure
+// engine model consumes). Contracts: every float finite; peak_torque > 0;
+// rpm_min > 0; clutch_slip_rpm > 0; primary_ratio > 0; gear_count in
+// 1..kJCVehicleMaxGears with every gear ratio > 0; reverse_ratio,
+// upshift_rpm, downshift_rpm, clutch_delay >= 0 (0 = absent: the shift
+// thresholds fall back to rpm_opt/rpm_min, section 7.12). The resistance
+// fractions feed the derived clutch strength (the M34 crawl-point
+// derivation) and are clamped like the engine model clamps them.
+struct JCPhysicsVehicleEngineDesc {
+    float peak_torque = 0.0f;
+    float torque_at_min = 0.0f;
+    float torque_at_max = 0.0f;
+    float resistance_at_min = 0.0f;
+    float resistance_at_opt = 0.0f;
+    float resistance_at_max = 0.0f;
+    float rpm_min = 0.0f;
+    float rpm_opt = 0.0f;
+    float rpm_max = 0.0f;
+    float clutch_slip_rpm = 0.0f;
+    float primary_ratio = 0.0f;
+    float reverse_ratio = 0.0f;
+    float upshift_rpm = 0.0f;
+    float downshift_rpm = 0.0f;
+    float clutch_delay = 0.0f;
+    std::array<float, kJCVehicleMaxGears> gear_ratios{};
+    std::uint32_t gear_count = 0;
+};
+
+// One vehicle. Contracts:
+// - chassis is created through the existing add_body path (the step 8 plan:
+//   "reuse the existing static-collider/dynamic-body path") and must be
+//   dynamic with mass > 0 (add_body validates the rest); the caller stamps
+//   chassis.stable_ordinal from the vehicle stable slot
+//   (jc_stable_class_base(JCPhysicsBodyClass::vehicle) = 0x140000,
+//   docs/decoding-reference.md section 7.9);
+// - up/forward are normalized once at creation (the same deterministic rule
+//   as JCPhysicsBodyDesc rotations); zero-length vectors are rejected;
+// - max_pitch_roll_angle is in radians (the default is the section 7.12
+//   70-degree land-chassis limiter); it must lie in (0, pi];
+// - exactly two wheels must be driven (the rear pair; the differential binds
+//   them in list order, left = first, right = second, the reference layout);
+//   steerable wheels are optional (a non-steerable set simply drives
+//   straight — the steering input then only affects wheels flagged steerable);
+// - drive_mode selects the native axle-force wiring or the reference-faithful
+//   Jolt engine (see JCPhysicsVehicleDriveMode);
+// - the engine curves follow JCPhysicsVehicleEngineDesc.
+// Errors (invalid_argument): any contract violation above; (unsupported):
+// Jolt rejected the constraint despite valid inputs. The description is
+// never mutated.
+struct JCPhysicsVehicleDesc {
+    JCPhysicsBodyDesc chassis;
+    std::array<float, 3> up{0.0f, 1.0f, 0.0f};
+    std::array<float, 3> forward{0.0f, 0.0f, 1.0f};
+    float max_pitch_roll_angle = 1.2217304763960306f; // 70 degrees (section 7.12)
+    std::array<JCPhysicsVehicleWheelDesc, 4> wheels{};
+    JCPhysicsVehicleEngineDesc engine{};
+    JCPhysicsVehicleDriveMode drive_mode = JCPhysicsVehicleDriveMode::native;
+};
+
+// One driver input frame. The native convention: throttle signed in [-1, 1]
+// (the sign selects reverse in the engine model), steering signed in [-1, 1]
+// with +1 = right (clockwise from above), brake in [0, 1]. Out-of-range and
+// non-finite components are clamped/zeroed at the setter (labelled policy:
+// Jolt input ranges; a non-finite component never reaches the solver).
+struct JCPhysicsVehicleInput {
+    float throttle = 0.0f;
+    float steering = 0.0f;
+    float brake = 0.0f;
+    bool handbrake = false;
+};
+
+// The native engine model's outputs for one vehicle (the step 8 wiring:
+// "wire the engine model's axle_force/omega into a Jolt vehicle constraint").
+// `axle_force` is the signed force at the driven axle in N (the engine
+// model's axle_force output); in JCPhysicsVehicleDriveMode::native it is
+// applied at the next step as wheel torque, half per driven wheel (section
+// 7.12 "Each rear wheel receives half the axle force"). `engine_omega` is
+// the engine angular velocity in rad/s: checkpoint state only — seeding the
+// Jolt wheels from it would fight the tire solver, so the wheel-side
+// rotation emerges from the torque path (labelled; direct seeding deferred).
+struct JCPhysicsVehicleEngineOutput {
+    float axle_force = 0.0f;
+    float engine_omega = 0.0f;
+};
+
+// One wheel's runtime state (readback after a step).
+struct JCPhysicsVehicleWheelState {
+    bool contact = false;
+    float suspension_length = 0.0f; // m from the hardpoint (Jolt Wheel)
+    float angular_velocity = 0.0f;  // rad/s, positive = vehicle-forward
+    float steer_angle = 0.0f;       // rad, positive = left (Jolt convention)
+};
+
+// The full vehicle readback. `engine_state` is the native engine model's
+// checkpoint state (carried by the vehicle record; the driving loop feeds it
+// from jc_vehicle_engine_step); `engine_output` is the last wired axle
+// force/omega. The clutch fields are the configured readback (the reference
+// JoltVehicleProbe precedent: the mapping stays visible): `clutch_strength`
+// is the Jolt clutch strength actually configured (the stand-in
+// max(derived, 100) in jolt_engine mode, 0 in native mode),
+// `clutch_strength_derived` is the M34 linear viscous equivalent derived
+// from the curves, `clutch_slip_rpm` the authored slip RPM.
+// `suspension_frequency_hz`/`suspension_damping_ratio` per wheel report the
+// mapped spring (the kN/m + gravity-scale derivation of section 7.12).
+struct JCPhysicsVehicleState {
+    JCPhysicsBodyTransform transform{};
+    std::array<JCPhysicsVehicleWheelState, 4> wheels{};
+    std::array<float, 4> suspension_frequency_hz{};
+    std::array<float, 4> suspension_damping_ratio{};
+    std::uint32_t grounded_wheels = 0;
+    bool chassis_active = false;
+    JCVehicleEngineState engine_state{};
+    JCPhysicsVehicleEngineOutput engine_output{};
+    JCPhysicsVehicleDriveMode drive_mode = JCPhysicsVehicleDriveMode::native;
+    float clutch_strength = 0.0f;
+    float clutch_strength_derived = 0.0f;
+    float clutch_slip_rpm = 0.0f;
+};
+
+// The canonical 64-bit hash of one vehicle readback, in fixed field order
+// (transform, wheels, engine state via jc_vehicle_engine_state_hash, engine
+// output, grounded count, chassis_active, clutch readback). Determinism
+// gate: identical inputs -> identical state -> identical hash (the step 8
+// verification contract). Deterministic; no wall clock, no iteration-order
+// dependence (fixed array order throughout).
+[[nodiscard]] std::uint64_t jc_vehicle_state_hash(std::uint64_t seed,
+                                                  const JCPhysicsVehicleState &state) noexcept;
+
 // A minimal deterministic rigid-body world over the pinned, patched Jolt
 // (stage 1). Move-only; non-copyable. The constructor is infallible: it
 // initializes a single-threaded Jolt system with fixed limits and the
@@ -364,6 +588,66 @@ public:
     // handle >= body_count(). The snapshot narrows Jolt's double-precision
     // position to float exactly once (see JCPhysicsBodyTransform).
     [[nodiscard]] JCResult<JCPhysicsBodyTransform> get_transform(std::uint32_t handle) const;
+
+    // --- Step 8 part 2: the Jolt VehicleConstraint backend -------------------
+
+    // Adds one land vehicle per the JCPhysicsVehicleDesc contract: the
+    // chassis body through the existing add_body path, a real Jolt
+    // VehicleConstraint (WheeledVehicleController, four ray-cast wheels)
+    // registered as a constraint AND step listener, and the engine/transmission
+    // curves mapped onto the controller with the labelled section 7.12 policy
+    // (clutch stand-in max(derived, 100), cap disabled, lock-up off, spring
+    // kN/m + gravity scaling, 70-degree pitch/roll limiter). Returns the
+    // vehicle handle (an index into this world's vehicle list; separate from
+    // body handles; stable for the world lifetime — there is no removal API
+    // at this stage). The chassis counts toward kJCPhysicsWorldMaxBodies.
+    // Errors (invalid_argument): any JCPhysicsVehicleDesc contract violation
+    // or a full body pool; (unsupported): Jolt rejected the constraint or the
+    // chassis despite valid inputs. The description is never mutated.
+    [[nodiscard]] JCResult<std::uint32_t> add_vehicle(const JCPhysicsVehicleDesc &desc);
+
+    // Number of vehicles added so far (handles 0..vehicle_count()-1 valid).
+    [[nodiscard]] std::size_t vehicle_count() const noexcept;
+
+    // Sets one driver input frame for one vehicle, applied immediately to the
+    // Jolt controller: SetDriverInput(throttle, -steering, brake, handbrake)
+    // — the steering sign is negated at this call site ONLY (section 7.12:
+    // every backend keeps the native +1 = right convention). Any nonzero
+    // component wakes a sleeping chassis before the input is applied (the
+    // M30 precedent: a sleeping chassis ignores driver input). Components
+    // are clamped to the documented ranges; non-finite components are zeroed
+    // (labelled policy — never coerced silently: the contract comment states
+    // it). Inputs persist on the controller until the next set (Jolt state).
+    // Errors: none reported — an out-of-range handle is a documented no-op
+    // (the setters mirror the reference's void input path; readbacks report
+    // out_of_range for bad handles).
+    void set_vehicle_input(std::uint32_t handle, const JCPhysicsVehicleInput &input);
+
+    // Carries the native engine model's checkpoint state (RPM/gear/clutch
+    // slip/torque — section 7.12: "native RPM/gear/clutch-slip/torque are
+    // checkpoint state") for one vehicle. The state is stored and reported
+    // through JCPhysicsVehicleState (hashable, checkpoint-ready); it does NOT
+    // feed the Jolt solver directly (the drive wiring goes through
+    // set_vehicle_engine_output). An out-of-range handle is a no-op.
+    void set_vehicle_engine_state(std::uint32_t handle, const JCVehicleEngineState &state);
+
+    // Wires the native engine model's outputs for one vehicle: `axle_force`
+    // is applied at the next world step as wheel torque in
+    // JCPhysicsVehicleDriveMode::native (half per driven wheel — section 7.12
+    // "Each rear wheel receives half the axle force"; torque = force *
+    // wheel radius / 2 per wheel); in jolt_engine mode the outputs are stored
+    // and reported only (the Jolt engine drives there). A nonzero axle force
+    // wakes a sleeping chassis (the same policy as the driver input).
+    // `engine_omega` is checkpoint state (see JCPhysicsVehicleEngineOutput).
+    // Non-finite values are zeroed (labelled policy). An out-of-range handle
+    // is a no-op.
+    void set_vehicle_engine_output(std::uint32_t handle,
+                                   const JCPhysicsVehicleEngineOutput &output);
+
+    // Returns the full vehicle readback (JCPhysicsVehicleState). Errors
+    // (out_of_range): handle >= vehicle_count(). Deterministic: identical
+    // simulation state -> identical snapshot bits.
+    [[nodiscard]] JCResult<JCPhysicsVehicleState> get_vehicle_state(std::uint32_t handle) const;
 
 private:
     struct Impl;

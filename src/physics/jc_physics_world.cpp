@@ -18,6 +18,7 @@
 
 #include <Jolt/Core/Factory.h>
 #include <Jolt/Core/JobSystemSingleThreaded.h>
+#include <Jolt/Core/RTTI.h>
 #include <Jolt/Core/TempAllocator.h>
 #include <Jolt/Math/Mat44.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
@@ -34,9 +35,16 @@
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/EActivation.h>
 #include <Jolt/Physics/PhysicsSystem.h>
+#include <Jolt/Physics/Vehicle/VehicleCollisionTester.h>
+#include <Jolt/Physics/Vehicle/VehicleConstraint.h>
+#include <Jolt/Physics/Vehicle/WheeledVehicleController.h>
 #include <Jolt/RegisterTypes.h>
 
+#include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -305,6 +313,39 @@ JCResult<JPH::RefConst<JPH::Shape>> make_body_shape(const JCPhysicsBodyDesc &des
 
 } // namespace
 
+// One land vehicle record (step 8 part 2). The constraint is held by shared
+// Ref: PhysicsSystem::AddConstraint stores it in the ConstraintManager as a
+// Ref<Constraint>, so the manager and this record share ownership and the
+// refcount settles at zero when both are gone (the record is declared after
+// the PhysicsSystem, so the record's Ref releases first and the manager's
+// releases during the PhysicsSystem teardown — the Constraint destructor
+// never touches the system). The controller pointer is owned by the
+// constraint (WheeledVehicleController constructed from the settings). The
+// PostCollide callback (native drive mode) re-indexes impl->vehicles by
+// handle on every step, so vector growth never invalidates it.
+struct VehicleRecord {
+    JPH::BodyID chassis_id;
+    // The wheel collision tester (Jolt does not create one in the
+    // VehicleConstraint constructor and does not take ownership: the record
+    // owns it for the constraint's lifetime). The ray tester casts against
+    // the default object layer — the same layer the chassis and the static
+    // ground live on (the general layer/group filter stays deferred, stage 1).
+    JPH::Ref<JPH::VehicleCollisionTester> collision_tester;
+    JPH::Ref<JPH::VehicleConstraint> constraint;
+    JPH::WheeledVehicleController *controller = nullptr;
+    JCPhysicsVehicleDriveMode drive_mode = JCPhysicsVehicleDriveMode::native;
+    JCPhysicsVehicleInput input{};
+    JCVehicleEngineState engine_state{};
+    JCPhysicsVehicleEngineOutput engine_output{};
+    std::array<float, 4> wheel_radius{};
+    std::array<std::size_t, 2> driven_wheels{}; // differential left/right indices
+    std::array<float, 4> suspension_frequency_hz{};
+    std::array<float, 4> suspension_damping_ratio{};
+    float clutch_strength = 0.0f;         // configured Jolt clutch strength
+    float clutch_strength_derived = 0.0f; // M34 linear viscous equivalent
+    float clutch_slip_rpm = 0.0f;         // authored slip RPM
+};
+
 struct JCPhysicsWorld::Impl {
     // Declared before the PhysicsSystem so the interfaces outlive it:
     // PhysicsSystem::Init stores references to them and members are
@@ -318,6 +359,11 @@ struct JCPhysicsWorld::Impl {
     // Handle -> Jolt body id, in creation order. Handles are stable because
     // stage 1 has no body removal.
     std::vector<JPH::BodyID> handles;
+    // Step 8 part 2: vehicle records, in creation order (vehicle handles).
+    // Declared LAST so the constraints are destroyed before the PhysicsSystem
+    // (PhysicsSystem's destructor only deletes its broadphase; it never
+    // touches step listeners or constraints, so the teardown order is safe).
+    std::vector<VehicleRecord> vehicles;
 
     Impl() : temp_allocator(kTempAllocatorBytes) {
         jobs.Init(JPH::cMaxPhysicsJobs);
@@ -704,6 +750,562 @@ JCResult<JCPhysicsBodyTransform> JCPhysicsWorld::get_transform(std::uint32_t han
     transform.position = from_jolt_rvec(body_interface.GetCenterOfMassPosition(body_id));
     transform.rotation = from_jolt_quat(body_interface.GetRotation(body_id));
     return JCResult<JCPhysicsBodyTransform>::ok(transform);
+}
+
+// --- Step 8 part 2: the Jolt VehicleConstraint backend -----------------------
+
+namespace {
+
+// Validates one wheel description (the JCPhysicsVehicleWheelDesc contract).
+// Returns nullptr when valid, else the rejection reason. Deterministic.
+const char *validate_vehicle_wheel(const JCPhysicsVehicleWheelDesc &wheel) {
+    const float floats[] = {wheel.position[0],
+                            wheel.position[1],
+                            wheel.position[2],
+                            wheel.suspension_direction[0],
+                            wheel.suspension_direction[1],
+                            wheel.suspension_direction[2],
+                            wheel.suspension_force_point_offset[0],
+                            wheel.suspension_force_point_offset[1],
+                            wheel.suspension_force_point_offset[2],
+                            wheel.radius,
+                            wheel.width,
+                            wheel.suspension_min_length,
+                            wheel.suspension_max_length,
+                            wheel.suspension_strength_kn_per_m,
+                            wheel.suspension_damping_kn_s_per_m,
+                            wheel.brake_torque,
+                            wheel.handbrake_torque,
+                            wheel.max_steer_angle,
+                            wheel.tire_friction,
+                            wheel.tire_max_friction,
+                            wheel.wheel_mass,
+                            wheel.wheel_angular_damping};
+    for (const float value : floats) {
+        if (!std::isfinite(value))
+            return "wheel description contains a non-finite float";
+    }
+    if (!(wheel.radius > 0.0f))
+        return "wheel radius must be > 0";
+    if (wheel.width < 0.0f)
+        return "wheel width must be >= 0";
+    if (!(wheel.suspension_min_length > 0.0f) ||
+        wheel.suspension_max_length < wheel.suspension_min_length)
+        return "wheel suspension lengths must satisfy 0 < min <= max";
+    if (!(wheel.suspension_strength_kn_per_m > 0.0f))
+        return "wheel suspension strength must be > 0";
+    if (wheel.suspension_damping_kn_s_per_m < 0.0f)
+        return "wheel suspension damping must be >= 0";
+    if (wheel.brake_torque < 0.0f || wheel.handbrake_torque < 0.0f)
+        return "wheel brake torques must be >= 0";
+    if (wheel.tire_friction < 0.0f || wheel.tire_max_friction < 0.0f)
+        return "wheel tyre friction coefficients must be >= 0";
+    if (wheel.wheel_mass < 0.0f || wheel.wheel_angular_damping < 0.0f)
+        return "wheel mass/damping must be >= 0";
+    const double direction_length = std::sqrt(
+        static_cast<double>(wheel.suspension_direction[0]) * wheel.suspension_direction[0] +
+        static_cast<double>(wheel.suspension_direction[1]) * wheel.suspension_direction[1] +
+        static_cast<double>(wheel.suspension_direction[2]) * wheel.suspension_direction[2]);
+    if (!(direction_length > 1.0e-6))
+        return "wheel suspension direction must be non-zero";
+    return nullptr;
+}
+
+// Validates the vehicle engine description (the JCPhysicsVehicleEngineDesc
+// contract). Returns nullptr when valid, else the rejection reason.
+// Deterministic.
+const char *validate_vehicle_engine(const JCPhysicsVehicleEngineDesc &engine) {
+    const float floats[] = {
+        engine.peak_torque,       engine.torque_at_min,     engine.torque_at_max,
+        engine.resistance_at_min, engine.resistance_at_opt, engine.resistance_at_max,
+        engine.rpm_min,           engine.rpm_opt,           engine.rpm_max,
+        engine.clutch_slip_rpm,   engine.primary_ratio,     engine.reverse_ratio,
+        engine.upshift_rpm,       engine.downshift_rpm,     engine.clutch_delay};
+    for (const float value : floats) {
+        if (!std::isfinite(value))
+            return "engine description contains a non-finite float";
+    }
+    if (!(engine.peak_torque > 0.0f) || !(engine.rpm_min > 0.0f) ||
+        !(engine.clutch_slip_rpm > 0.0f) || !(engine.primary_ratio > 0.0f))
+        return "engine peak torque / rpm min / clutch slip / primary ratio must be > 0";
+    if (engine.gear_count == 0 || engine.gear_count > kJCVehicleMaxGears)
+        return "engine gear count outside 1..kJCVehicleMaxGears";
+    for (std::uint32_t i = 0; i < engine.gear_count; ++i) {
+        const float ratio = engine.gear_ratios[i];
+        if (!std::isfinite(ratio) || !(ratio > 0.0f))
+            return "engine gear ratio must be finite and positive";
+    }
+    if (engine.reverse_ratio < 0.0f || engine.upshift_rpm < 0.0f || engine.downshift_rpm < 0.0f ||
+        engine.clutch_delay < 0.0f)
+        return "engine reverse/upshift/downshift/clutch-delay must be >= 0";
+    return nullptr;
+}
+
+// The murmur-style 64-bit finalizer shared by the canonical vehicle hashes
+// (the reference vehicle_dynamics_hash pattern).
+std::uint64_t jc_vehicle_mix(std::uint64_t value) noexcept {
+    value ^= value >> 33;
+    value *= 0xff51afd7ed558ccdull;
+    value ^= value >> 33;
+    value *= 0xc4ceb9fe1a85ec53ull;
+    value ^= value >> 33;
+    return value;
+}
+
+std::uint64_t jc_vehicle_mix_float(std::uint64_t hash, float value) noexcept {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return jc_vehicle_mix(hash ^ bits);
+}
+
+} // namespace
+
+JCResult<std::uint32_t> JCPhysicsWorld::add_vehicle(const JCPhysicsVehicleDesc &desc) {
+    Impl &impl = *impl_;
+
+    // --- Validation (the JCPhysicsVehicleDesc contract) ----------------------
+    const bool frame_finite =
+        all_finite(desc.up) && all_finite(desc.forward) && std::isfinite(desc.max_pitch_roll_angle);
+    if (!frame_finite)
+        return JCResult<std::uint32_t>::err(
+            make_error(JCErrorCode::invalid_argument, "vehicle frame contains a non-finite float"));
+    const double up_length = std::sqrt(static_cast<double>(desc.up[0]) * desc.up[0] +
+                                       static_cast<double>(desc.up[1]) * desc.up[1] +
+                                       static_cast<double>(desc.up[2]) * desc.up[2]);
+    const double forward_length = std::sqrt(static_cast<double>(desc.forward[0]) * desc.forward[0] +
+                                            static_cast<double>(desc.forward[1]) * desc.forward[1] +
+                                            static_cast<double>(desc.forward[2]) * desc.forward[2]);
+    if (!(up_length > 1.0e-6) || !(forward_length > 1.0e-6))
+        return JCResult<std::uint32_t>::err(
+            make_error(JCErrorCode::invalid_argument, "vehicle up/forward must be non-zero"));
+    if (!(desc.max_pitch_roll_angle > 0.0f) || desc.max_pitch_roll_angle > JPH::JPH_PI)
+        return JCResult<std::uint32_t>::err(make_error(
+            JCErrorCode::invalid_argument, "vehicle max pitch/roll angle must lie in (0, pi]"));
+    if (desc.chassis.motion != JCPhysicsMotionKind::dynamic)
+        return JCResult<std::uint32_t>::err(
+            make_error(JCErrorCode::invalid_argument, "vehicle chassis must be dynamic"));
+    std::size_t driven_count = 0;
+    for (std::size_t i = 0; i < desc.wheels.size(); ++i) {
+        if (const char *reason = validate_vehicle_wheel(desc.wheels[i]))
+            return JCResult<std::uint32_t>::err(make_error(
+                JCErrorCode::invalid_argument, "wheel " + std::to_string(i) + ": " + reason));
+        if (desc.wheels[i].driven)
+            ++driven_count;
+    }
+    if (driven_count != 2)
+        return JCResult<std::uint32_t>::err(
+            make_error(JCErrorCode::invalid_argument, "vehicle needs exactly two driven wheels"));
+    if (const char *reason = validate_vehicle_engine(desc.engine))
+        return JCResult<std::uint32_t>::err(make_error(JCErrorCode::invalid_argument, reason));
+
+    // --- Chassis body through the existing add_body path (step 8 plan:
+    // "reuse the existing static-collider/dynamic-body path") ---------------
+    const JCResult<std::uint32_t> chassis_handle = add_body(desc.chassis);
+    if (!chassis_handle)
+        return JCResult<std::uint32_t>::err(std::move(chassis_handle.error()));
+    const JPH::BodyID chassis_id = impl.handles[chassis_handle.value()];
+
+    // --- Labelled clutch mapping (section 7.12 "Jolt clutch final policy") --
+    // The M34 crawl-point derivation: T_net(min) from the authored curves at
+    // rpm_min, divided by the authored slip RPM in rad/s; the stand-in floor
+    // max(derived, 100) applies in jolt_engine mode. In native mode the Jolt
+    // clutch is disengaged (the engine model owns the clutch; a live Jolt
+    // clutch would double-count and drag the wheels back toward the muted
+    // engine speed) — the derived value and the stand-in stay reported.
+    JCVehicleEngineCurves curves{};
+    curves.peak_torque = desc.engine.peak_torque;
+    curves.torque_at_min = desc.engine.torque_at_min;
+    curves.torque_at_max = desc.engine.torque_at_max;
+    curves.resistance_at_min = desc.engine.resistance_at_min;
+    curves.resistance_at_opt = desc.engine.resistance_at_opt;
+    curves.resistance_at_max = desc.engine.resistance_at_max;
+    curves.rpm_min = desc.engine.rpm_min;
+    curves.rpm_opt = desc.engine.rpm_opt;
+    curves.rpm_max = desc.engine.rpm_max;
+    curves.clutch_slip_rpm = desc.engine.clutch_slip_rpm;
+    curves.primary_ratio = desc.engine.primary_ratio;
+    curves.reverse_ratio = desc.engine.reverse_ratio;
+    curves.upshift_rpm = desc.engine.upshift_rpm;
+    curves.downshift_rpm = desc.engine.downshift_rpm;
+    curves.clutch_delay = desc.engine.clutch_delay;
+    curves.wheel_radius = desc.wheels[2].radius;
+    curves.gear_count = desc.engine.gear_count;
+    for (std::uint32_t i = 0; i < desc.engine.gear_count; ++i)
+        curves.gear_ratios[i] = desc.engine.gear_ratios[i];
+    const float net_torque_at_min = jc_vehicle_engine_net_torque(curves, curves.rpm_min);
+    const float clutch_derived =
+        jc_vehicle_clutch_strength_derived(net_torque_at_min, desc.engine.clutch_slip_rpm);
+    const float clutch_stand_in = jc_vehicle_clutch_stand_in_strength(clutch_derived);
+    // Jolt asserts the clutch strength is > 0 (WheeledVehicleController
+    // constructor), so the native mode disengages the Jolt clutch with a
+    // labelled near-zero epsilon instead of 0: at 1e-6 the viscous clutch
+    // torque (S * d_omega, N m) stays below 0.03 N m against the ~1000 N m
+    // wheel torques — numerically inert, and the engine model owns the
+    // clutch. The solve has no division by the strength (the linear system
+    // takes S as a coefficient), so the epsilon is solver-safe.
+    constexpr float kNativeClutchEpsilon = 1.0e-6f;
+    const float clutch_strength = desc.drive_mode == JCPhysicsVehicleDriveMode::native
+                                      ? kNativeClutchEpsilon
+                                      : clutch_stand_in;
+
+    // --- Spring mapping (section 7.12, labelled) ------------------------------
+    // Authored kN/m and kN·s/m over the quarter mass, scaled by
+    // max(1, |g| / 9.81) clamped to [1, 3] to compensate the scene gravity
+    // 22 (the labelled arcade-gravity compensation; the derived frequency
+    // and damping ratio are reported through the state readback).
+    const float gravity = impl.physics.GetGravity().GetY();
+    const float gravity_scale = std::clamp(std::abs(gravity) / 9.81f, 1.0f, 3.0f);
+    const float quarter_mass = std::max(desc.chassis.mass, 0.0f) / 4.0f;
+
+    JPH::VehicleConstraintSettings vehicle_settings;
+    vehicle_settings.mUp = to_jolt_vec(desc.up).Normalized();
+    vehicle_settings.mForward = to_jolt_vec(desc.forward).Normalized();
+    vehicle_settings.mMaxPitchRollAngle = desc.max_pitch_roll_angle;
+    vehicle_settings.mWheels.resize(4);
+    std::array<float, 4> spring_hz{};
+    std::array<float, 4> spring_ratio{};
+    std::size_t driven_slots[2] = {0, 0};
+    std::size_t driven_found = 0;
+    for (std::size_t i = 0; i < desc.wheels.size(); ++i) {
+        const JCPhysicsVehicleWheelDesc &wheel = desc.wheels[i];
+        JPH::Ref<JPH::WheelSettingsWV> settings = new JPH::WheelSettingsWV();
+        settings->mPosition = to_jolt_vec(wheel.position);
+        settings->mSuspensionDirection = to_jolt_vec(wheel.suspension_direction).Normalized();
+        settings->mSuspensionMinLength = wheel.suspension_min_length;
+        settings->mSuspensionMaxLength = wheel.suspension_max_length;
+        settings->mSuspensionPreloadLength = 0.0f;
+        // The authored spring literals -> Jolt frequency + damping ratio
+        // (the reference unit mapping, labelled; see the header comment).
+        float frequency = 2.2f;
+        float damping_ratio = 0.55f;
+        float stiffness = 0.0f;
+        if (quarter_mass > 0.0f) {
+            stiffness = wheel.suspension_strength_kn_per_m * 1000.0f * gravity_scale;
+            if (std::isfinite(stiffness) && stiffness > 0.0f) {
+                frequency =
+                    std::clamp(std::sqrt(stiffness / quarter_mass) / 6.2831853f, 0.4f, 4.0f);
+                const float critical = 2.0f * std::sqrt(stiffness * quarter_mass);
+                const float damping = wheel.suspension_damping_kn_s_per_m * 1000.0f * gravity_scale;
+                if (critical > 1.0e-3f && damping > 0.0f)
+                    damping_ratio = std::clamp(damping / critical, 0.05f, 1.5f);
+            }
+        }
+        settings->mSuspensionSpring.mMode = JPH::ESpringMode::FrequencyAndDamping;
+        settings->mSuspensionSpring.mFrequency = frequency;
+        settings->mSuspensionSpring.mDamping = damping_ratio;
+        spring_hz[i] = frequency;
+        spring_ratio[i] = damping_ratio;
+        // The suspension force point (the reference maps it to the hardpoint
+        // plus the offset with mEnableSuspensionForcePoint on: forces apply
+        // at a fixed body point, which keeps the chassis stable).
+        settings->mEnableSuspensionForcePoint = true;
+        settings->mSuspensionForcePoint =
+            to_jolt_vec(wheel.position) + to_jolt_vec(wheel.suspension_force_point_offset);
+        settings->mRadius = wheel.radius;
+        settings->mWidth = wheel.width;
+        // Authored tyre friction: the Jolt curve's Y axis is the coefficient,
+        // so the authored peak maps directly (clamped); the slip-ratio/
+        // slip-angle X points stay Jolt's documented defaults (reference).
+        if (wheel.tire_friction > 0.0f) {
+            const float peak = std::clamp(wheel.tire_friction, 0.2f, 4.0f);
+            settings->mLongitudinalFriction.Clear();
+            settings->mLongitudinalFriction.AddPoint(0.0f, 0.0f);
+            settings->mLongitudinalFriction.AddPoint(0.06f, peak);
+            settings->mLongitudinalFriction.AddPoint(0.2f, peak * 0.85f);
+            settings->mLateralFriction.Clear();
+            settings->mLateralFriction.AddPoint(0.0f, 0.0f);
+            settings->mLateralFriction.AddPoint(3.0f, peak);
+            settings->mLateralFriction.AddPoint(20.0f, peak * 0.85f);
+        }
+        // tire_max_friction stays raw: the reference keeps an authored max
+        // below the working coefficient visible in diagnostics but maps the
+        // working coefficient (documented, not applied here either).
+        if (wheel.wheel_mass > 0.0f)
+            settings->mInertia = 0.5f * wheel.wheel_mass * wheel.radius * wheel.radius;
+        settings->mMaxSteerAngle =
+            wheel.steerable ? std::clamp(wheel.max_steer_angle, 0.05f, 1.2f) : 0.0f;
+        settings->mMaxBrakeTorque = wheel.brake_torque;
+        settings->mMaxHandBrakeTorque = wheel.handbrake ? wheel.handbrake_torque : 0.0f;
+        settings->mAngularDamping = wheel.wheel_angular_damping;
+        vehicle_settings.mWheels[i] = settings;
+        if (wheel.driven) {
+            driven_slots[driven_found] = i;
+            ++driven_found;
+        }
+    }
+
+    // --- Controller (engine / transmission / differential mapping) -----------
+    JPH::Ref<JPH::WheeledVehicleControllerSettings> controller_settings =
+        new JPH::WheeledVehicleControllerSettings();
+    // Engine (section 7.4/7.12 mapping, reference policy). NATIVE: engine
+    // inertia 0.5 is the Jolt default, not authored. In native drive mode the
+    // engine torque is muted (labelled NATIVE override: the engine model's
+    // axle_force is the sole drive torque).
+    controller_settings->mEngine.mMaxTorque = desc.drive_mode == JCPhysicsVehicleDriveMode::native
+                                                  ? 0.0f
+                                                  : std::max(desc.engine.peak_torque, 1.0f);
+    controller_settings->mEngine.mMinRPM = std::max(desc.engine.rpm_min, 100.0f);
+    controller_settings->mEngine.mMaxRPM =
+        std::max(desc.engine.rpm_max, controller_settings->mEngine.mMinRPM + 100.0f);
+    controller_settings->mEngine.mInertia = 0.5f; // NATIVE Jolt default
+    controller_settings->mEngine.mNormalizedTorque.Clear();
+    {
+        const float span =
+            controller_settings->mEngine.mMaxRPM - controller_settings->mEngine.mMinRPM;
+        const float optimal = std::clamp(
+            (desc.engine.rpm_opt - controller_settings->mEngine.mMinRPM) / std::max(span, 1.0f),
+            0.0f, 1.0f);
+        controller_settings->mEngine.mNormalizedTorque.AddPoint(
+            0.0f, std::clamp(desc.engine.torque_at_min, 0.05f, 1.0f));
+        if (optimal > 0.01f && optimal < 0.99f)
+            controller_settings->mEngine.mNormalizedTorque.AddPoint(optimal, 1.0f);
+        controller_settings->mEngine.mNormalizedTorque.AddPoint(
+            1.0f, std::clamp(desc.engine.torque_at_max, 0.05f, 1.0f));
+    }
+    // Transmission (section 7.4/7.12). The clutch strength is the labelled
+    // stand-in max(derived, 100) in jolt_engine mode (section 7.12 "Jolt
+    // clutch final policy"; five derived forms failed — do NOT refit without
+    // Havok evidence); the torque cap stays disabled (mMaxClutchTorque = 0,
+    // the vendored M36 patch field) and the lock-up branch stays off
+    // (mClutchLockSlipOmega = 0, M38). The authored clutch delay is mapped
+    // by Jolt but unused by the native shift logic (section 7.12).
+    controller_settings->mTransmission.mMode = JPH::ETransmissionMode::Auto;
+    controller_settings->mTransmission.mGearRatios.clear();
+    for (std::uint32_t i = 0; i < desc.engine.gear_count; ++i)
+        controller_settings->mTransmission.mGearRatios.push_back(desc.engine.gear_ratios[i]);
+    if (desc.engine.reverse_ratio > 0.0f) {
+        controller_settings->mTransmission.mReverseGearRatios.clear();
+        controller_settings->mTransmission.mReverseGearRatios.push_back(-desc.engine.reverse_ratio);
+    }
+    if (desc.engine.upshift_rpm > 0.0f)
+        controller_settings->mTransmission.mShiftUpRPM = desc.engine.upshift_rpm;
+    if (desc.engine.downshift_rpm > 0.0f)
+        controller_settings->mTransmission.mShiftDownRPM = desc.engine.downshift_rpm;
+    if (desc.engine.clutch_delay > 0.0f)
+        controller_settings->mTransmission.mClutchReleaseTime = desc.engine.clutch_delay;
+    controller_settings->mTransmission.mClutchStrength = clutch_strength;
+    controller_settings->mTransmission.mMaxClutchTorque = 0.0f;     // cap disabled (labelled)
+    controller_settings->mTransmission.mClutchLockSlipOmega = 0.0f; // lock-up off (labelled)
+    // Differential: the reference binds the two driven wheels and sets the
+    // differential ratio to primary / first-gear, so the total first-gear
+    // ratio equals the authored primary ratio (the M36 conversion note).
+    controller_settings->mDifferentials.resize(1);
+    controller_settings->mDifferentials[0].mLeftWheel = static_cast<JPH::uint>(driven_slots[0]);
+    controller_settings->mDifferentials[0].mRightWheel = static_cast<JPH::uint>(driven_slots[1]);
+    controller_settings->mDifferentials[0].mDifferentialRatio =
+        desc.engine.primary_ratio / desc.engine.gear_ratios[0];
+    controller_settings->mDifferentials[0].mEngineTorqueRatio = 1.0f;
+    vehicle_settings.mController = controller_settings;
+    // Solver overrides (the reference policy for the land chassis).
+    vehicle_settings.mNumVelocityStepsOverride = 20;
+    vehicle_settings.mNumPositionStepsOverride = 4;
+
+    // --- Constraint creation + registration ----------------------------------
+    JPH::Body *chassis = impl.physics.GetBodyLockInterfaceNoLock().TryGetBody(chassis_id);
+    if (chassis == nullptr)
+        return JCResult<std::uint32_t>::err(
+            make_error(JCErrorCode::unsupported, "Jolt lost the chassis body"));
+    JPH::Ref<JPH::VehicleConstraint> constraint =
+        new JPH::VehicleConstraint(*chassis, vehicle_settings);
+    JPH::WheeledVehicleController *controller =
+        JPH::StaticCast<JPH::WheeledVehicleController>(constraint->GetController());
+    if (controller == nullptr)
+        return JCResult<std::uint32_t>::err(
+            make_error(JCErrorCode::unsupported, "Jolt built no wheeled controller"));
+    // The wheel ground query (the four-wheel ray-cast suspension of section
+    // 7.12): Jolt ships the ray tester; world up is +Y (the scene gravity is
+    // (0, -22, 0)) and the 80-degree slope limit keeps the wheels off
+    // vertical walls (the Jolt default). The record owns the tester for the
+    // constraint's lifetime (Jolt does not take ownership).
+    JPH::Ref<JPH::VehicleCollisionTester> collision_tester =
+        new JPH::VehicleCollisionTesterRay(kJcDefaultObjectLayer);
+    constraint->SetVehicleCollisionTester(collision_tester.GetPtr());
+
+    const std::size_t vehicle_handle = impl.vehicles.size();
+    VehicleRecord record;
+    record.chassis_id = chassis_id;
+    record.collision_tester = std::move(collision_tester);
+    record.constraint = std::move(constraint);
+    record.controller = controller;
+    record.drive_mode = desc.drive_mode;
+    record.engine_state = jc_vehicle_engine_initial_state(curves);
+    for (std::size_t i = 0; i < desc.wheels.size(); ++i)
+        record.wheel_radius[i] = desc.wheels[i].radius;
+    record.driven_wheels[0] = driven_slots[0];
+    record.driven_wheels[1] = driven_slots[1];
+    record.suspension_frequency_hz = spring_hz;
+    record.suspension_damping_ratio = spring_ratio;
+    record.clutch_strength = clutch_strength;
+    record.clutch_strength_derived = clutch_derived;
+    record.clutch_slip_rpm = desc.engine.clutch_slip_rpm;
+
+    // Native drive wiring (step 8: "wire the engine model's axle_force/omega
+    // into a Jolt vehicle constraint"): the PostCollide callback (section
+    // 7.12 hook: fires after the wheel collision checks, before the
+    // controller's engine/brake solve) applies the stored axle force as wheel
+    // torque, half per driven wheel ("Each rear wheel receives half the axle
+    // force", section 7.12). The callback re-indexes impl->vehicles by handle
+    // each step, so vector growth never invalidates it. jolt_engine mode sets
+    // no callback (the Jolt engine drives there).
+    if (desc.drive_mode == JCPhysicsVehicleDriveMode::native) {
+        Impl *impl_ptr = &impl;
+        record.constraint->SetPostCollideCallback(
+            [impl_ptr, vehicle_handle](JPH::VehicleConstraint &in_vehicle,
+                                       const JPH::PhysicsStepListenerContext &in_context) {
+            VehicleRecord &rec = impl_ptr->vehicles[vehicle_handle];
+            const float force = rec.engine_output.axle_force;
+            if (force == 0.0f)
+                return;
+            for (std::size_t k = 0; k < 2; ++k) {
+                const std::size_t wheel_index = rec.driven_wheels[k];
+                auto *wheel = JPH::StaticCast<JPH::WheelWV>(
+                    in_vehicle.GetWheel(static_cast<JPH::uint>(wheel_index)));
+                if (wheel == nullptr)
+                    continue;
+                const float torque = force * rec.wheel_radius[wheel_index] * 0.5f;
+                wheel->ApplyTorque(torque, in_context.mDeltaTime);
+            }
+        });
+    }
+
+    impl.physics.AddConstraint(record.constraint.GetPtr());
+    impl.physics.AddStepListener(record.constraint.GetPtr());
+    impl.vehicles.push_back(std::move(record));
+    return JCResult<std::uint32_t>::ok(static_cast<std::uint32_t>(vehicle_handle));
+}
+
+std::size_t JCPhysicsWorld::vehicle_count() const noexcept {
+    return impl_->vehicles.size();
+}
+
+void JCPhysicsWorld::set_vehicle_input(std::uint32_t handle, const JCPhysicsVehicleInput &input) {
+    Impl &impl = *impl_;
+    if (handle >= impl.vehicles.size())
+        return; // documented no-op (the contract states it)
+    VehicleRecord &record = impl.vehicles[handle];
+
+    // Sanitise (labelled policy: Jolt input ranges; a non-finite component
+    // is zeroed, never sent to the solver).
+    JCPhysicsVehicleInput safe;
+    safe.throttle = std::isfinite(input.throttle) ? std::clamp(input.throttle, -1.0f, 1.0f) : 0.0f;
+    safe.steering = std::isfinite(input.steering) ? std::clamp(input.steering, -1.0f, 1.0f) : 0.0f;
+    safe.brake = std::isfinite(input.brake) ? std::clamp(input.brake, 0.0f, 1.0f) : 0.0f;
+    safe.handbrake = input.handbrake;
+    record.input = safe;
+
+    // Any nonzero input wakes a sleeping chassis (the M30 precedent, section
+    // 7.12: a sleeping chassis ignores driver input; zero input on a parked
+    // vehicle leaves it asleep).
+    const bool nonzero =
+        safe.throttle != 0.0f || safe.steering != 0.0f || safe.brake != 0.0f || safe.handbrake;
+    JPH::BodyInterface &body_interface = impl.physics.GetBodyInterface();
+    if (nonzero && !body_interface.IsActive(record.chassis_id))
+        body_interface.ActivateBody(record.chassis_id);
+
+    // The steering sign is negated at THIS call site only (section 7.12:
+    // "negate steering only at the Jolt call site" — every backend keeps the
+    // native +1 = right convention; the M33 measurement: without the negation
+    // a full-left command yawed the Jolt vehicle right).
+    record.controller->SetDriverInput(safe.throttle, -safe.steering, safe.brake,
+                                      safe.handbrake ? 1.0f : 0.0f);
+}
+
+void JCPhysicsWorld::set_vehicle_engine_state(std::uint32_t handle,
+                                              const JCVehicleEngineState &state) {
+    Impl &impl = *impl_;
+    if (handle >= impl.vehicles.size())
+        return; // documented no-op
+    // The engine model guarantees finite state (its step rejects non-finite
+    // input/state); the value is carried verbatim as checkpoint state.
+    impl.vehicles[handle].engine_state = state;
+}
+
+void JCPhysicsWorld::set_vehicle_engine_output(std::uint32_t handle,
+                                               const JCPhysicsVehicleEngineOutput &output) {
+    Impl &impl = *impl_;
+    if (handle >= impl.vehicles.size())
+        return; // documented no-op
+    JCPhysicsVehicleEngineOutput safe;
+    // Labelled policy: non-finite values are zeroed (never reach the solver).
+    safe.axle_force = std::isfinite(output.axle_force) ? output.axle_force : 0.0f;
+    safe.engine_omega = std::isfinite(output.engine_omega) ? output.engine_omega : 0.0f;
+    VehicleRecord &record = impl.vehicles[handle];
+    record.engine_output = safe;
+    // A nonzero axle force is drive input: it wakes a sleeping chassis
+    // (the same policy as the driver input — a sleeping body ignores the
+    // wheel torque the PostCollide callback would apply).
+    if (safe.axle_force != 0.0f && !impl.physics.GetBodyInterface().IsActive(record.chassis_id))
+        impl.physics.GetBodyInterface().ActivateBody(record.chassis_id);
+}
+
+JCResult<JCPhysicsVehicleState> JCPhysicsWorld::get_vehicle_state(std::uint32_t handle) const {
+    Impl &impl = *impl_;
+    if (handle >= impl.vehicles.size())
+        return JCResult<JCPhysicsVehicleState>::err(
+            make_error(JCErrorCode::out_of_range, "vehicle handle out of range"));
+    const VehicleRecord &record = impl.vehicles[handle];
+
+    JCPhysicsVehicleState state;
+    const JPH::BodyInterface &body_interface = impl.physics.GetBodyInterface();
+    state.transform.position =
+        from_jolt_rvec(body_interface.GetCenterOfMassPosition(record.chassis_id));
+    state.transform.rotation = from_jolt_quat(body_interface.GetRotation(record.chassis_id));
+    state.chassis_active = body_interface.IsActive(record.chassis_id);
+
+    const JPH::VehicleConstraint &constraint = *record.constraint;
+    std::uint32_t grounded = 0;
+    for (std::size_t i = 0; i < state.wheels.size(); ++i) {
+        const JPH::Wheel &wheel = *constraint.GetWheel(static_cast<JPH::uint>(i));
+        JCPhysicsVehicleWheelState &wheel_state = state.wheels[i];
+        wheel_state.contact = wheel.HasContact();
+        wheel_state.suspension_length = wheel.GetSuspensionLength();
+        wheel_state.angular_velocity = wheel.GetAngularVelocity();
+        wheel_state.steer_angle = wheel.GetSteerAngle();
+        state.suspension_frequency_hz[i] = record.suspension_frequency_hz[i];
+        state.suspension_damping_ratio[i] = record.suspension_damping_ratio[i];
+        if (wheel_state.contact)
+            ++grounded;
+    }
+    state.grounded_wheels = grounded;
+    state.engine_state = record.engine_state;
+    state.engine_output = record.engine_output;
+    state.drive_mode = record.drive_mode;
+    state.clutch_strength = record.clutch_strength;
+    state.clutch_strength_derived = record.clutch_strength_derived;
+    state.clutch_slip_rpm = record.clutch_slip_rpm;
+    return JCResult<JCPhysicsVehicleState>::ok(std::move(state));
+}
+
+std::uint64_t jc_vehicle_state_hash(std::uint64_t seed,
+                                    const JCPhysicsVehicleState &state) noexcept {
+    // Fixed field order (no iteration-order dependence): transform, wheels,
+    // spring readback, engine state (via the engine-model hash), engine
+    // output, grounded count, chassis_active, drive mode, clutch readback.
+    std::uint64_t hash = seed;
+    for (const float value : state.transform.position)
+        hash = jc_vehicle_mix_float(hash, value);
+    for (const float value : state.transform.rotation)
+        hash = jc_vehicle_mix_float(hash, value);
+    for (const JCPhysicsVehicleWheelState &wheel : state.wheels) {
+        hash = jc_vehicle_mix_float(hash, wheel.suspension_length);
+        hash = jc_vehicle_mix_float(hash, wheel.angular_velocity);
+        hash = jc_vehicle_mix_float(hash, wheel.steer_angle);
+        hash = jc_vehicle_mix(hash ^ (wheel.contact ? 1ull : 0ull));
+    }
+    for (const float value : state.suspension_frequency_hz)
+        hash = jc_vehicle_mix_float(hash, value);
+    for (const float value : state.suspension_damping_ratio)
+        hash = jc_vehicle_mix_float(hash, value);
+    hash = jc_vehicle_engine_state_hash(hash, state.engine_state);
+    hash = jc_vehicle_mix_float(hash, state.engine_output.axle_force);
+    hash = jc_vehicle_mix_float(hash, state.engine_output.engine_omega);
+    hash = jc_vehicle_mix(hash ^ static_cast<std::uint64_t>(state.grounded_wheels));
+    hash = jc_vehicle_mix(hash ^ (state.chassis_active ? 1ull : 0ull));
+    hash = jc_vehicle_mix(hash ^ static_cast<std::uint64_t>(state.drive_mode));
+    hash = jc_vehicle_mix_float(hash, state.clutch_strength);
+    hash = jc_vehicle_mix_float(hash, state.clutch_strength_derived);
+    hash = jc_vehicle_mix_float(hash, state.clutch_slip_rpm);
+    return hash;
 }
 
 } // namespace just_godot

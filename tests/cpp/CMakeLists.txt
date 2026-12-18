@@ -200,6 +200,30 @@ target_link_libraries(jc_route_planner_tests PRIVATE
 
 catch_discover_tests(jc_route_planner_tests)
 
+# Step 8 part 2 vehicle tests (docs/next-steps.md step 8; docs/decoding-
+# reference.md sections 7.4/7.12): synthetic `.pfx` payload bytes and synthetic
+# scenes only — no original assets, no Godot, no wall clock. Covers the native
+# RPM/clutch engine model (determinism + bit-exact state/hash, f_r <= 0.95
+# clamp, T_net = peak*f_t*(1-f_r), reverse gear -1 on negative throttle, one
+# shift per step, RPM clamps, the labelled clutch stand-in max(derived, 100))
+# and the Jolt VehicleConstraint backend (chassis rest on the static ground,
+# four-wheel grounding, native axle-force drive, steering-sign negation,
+# nonzero-input wake, clutch stand-in readback, bit-exact recreation). The
+# target links jc_physics_world (which pulls the pinned Jolt library in
+# through its own PUBLIC dependency) alongside the pure engine model.
+add_executable(jc_vehicle_engine_tests
+    test_vehicle_engine.cpp
+)
+jc_enable_warnings(jc_vehicle_engine_tests)
+target_link_libraries(jc_vehicle_engine_tests PRIVATE
+    jc_vehicle_engine
+    jc_physics_world
+    jc_stable_order
+    Catch2::Catch2WithMain
+)
+
+catch_discover_tests(jc_vehicle_engine_tests)
+
 # Buoyancy math tests (step 9, docs/next-steps.md; M10): synthetic
 # sphere/params/byte payloads only — no corpus, no Godot, no Jolt, no wall
 # clock. Covers the exact guest sphere-cap formula, lift, the drag

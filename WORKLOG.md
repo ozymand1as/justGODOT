@@ -1606,3 +1606,39 @@ Legend for provenance of decisions:
   seats/mounts, stuck-reverse driving-loop recovery.
 - Next: step 8 part 2 (RPM/clutch model + VehicleConstraint backend + seats), then step
   12 render parity.
+
+### Next-steps step 8 (part 2) — land-vehicle engine model + VehicleConstraint (complete, verified)
+- Subagent added `src/physics/vehicle_engine.*` (new static lib jc_vehicle_engine; links
+  jc_core only, Jolt-free) + extended `jc_physics_world` (add_vehicle / set_vehicle_input /
+  engine-state setters, purely additive) + 20 Catch2 cases (synthetic fixtures only).
+- **Engine model (decoded §7.4/§7.12):** jc_pfx_decode_vehicle_engine_curves (peak/torque/
+  resistance fractions, RPM min/opt/max, clutch slip, primary/reverse/gear ratios, shift
+  RPMs, clutch delay, wheel radius; bounds-checked, structured rejection); jc_vehicle_engine_
+  step — gear demand -> one shift/step -> ratio/slip/engagement/torque/axle_force -> RPM
+  update + clamp. f_r clamped <=0.95; T_net = peak*f_t*(1-f_r); negative throttle -> reverse
+  gear -1; Sheldon launch arithmetic (262.5 Nm, engagement 0.5, ~7153 N axle force).
+- **Labelled native:** engine inertia 0.5 + damping 0.2 (Jolt defaults, not authored);
+  ±0.05 reverse threshold, opt/min shift fallbacks, idle-at-rpm_min (native policy);
+  clutch stand-in strength = max(derived,100) floor (native; five derived forms failed, no
+  refit without Havok evidence).
+- **Jolt VehicleConstraint (real constraint, not a fake):** add_vehicle builds the chassis
+  through the existing add_body path; WheeledVehicleController, 4 ray-cast wheels;
+  axle_force -> PostCollide wheel torque (half per driven wheel, §7.12); steering sign
+  negated at the call site ONLY (M33); nonzero input wakes the chassis (M30); native mode
+  (default) mutes the Jolt engine (labelled override) and disengages the Jolt clutch with a
+  1e-6 epsilon (Jolt asserts strength > 0; no division-by-strength in the solve, solver-
+  safe). Springs kN/m + kN*s/m scaled max(1,|g|/9.81) clamped [1,3] (Jeep 2.38 Hz readback).
+- **Determinism/bit-exactness:** identical inputs -> identical engine + constraint state +
+  canonical hash (memcmp); bit-exact recreation. Existing physics bit-exact/determinism
+  tests pass UNCHANGED.
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 744/744; hygiene 0/0 (212
+  files); clang-format clean.
+- Caveats: jolt_engine mode is reference-faithful but not oracle-verified in this increment
+  (no route run); native mode is the gated path. Epsilon-clutch workaround labelled in code
+  + contract; revisit if Havok lock evidence lands. tire_max_friction stays raw
+  (diagnostic-only). omega->wheel seeding deliberately not done (would fight the tire
+  solver; labelled, deferred).
+- Deferred: seats/mounts, driving-loop integration, shift-point refit (needs Havok
+  evidence), real-vehicle JC_GAME_ROOT gate (needs prototype string-field linkage §2.6).
+- Next: step 12 render parity (frontend-verified), then step 4 remainder (PFX hkBvShape
+  children, ragdolls).
