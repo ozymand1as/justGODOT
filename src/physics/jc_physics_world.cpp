@@ -30,6 +30,7 @@
 #include <Jolt/Physics/Collision/Shape/CompoundShape.h>
 #include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
 #include <Jolt/Physics/Collision/Shape/HeightFieldShape.h>
+#include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/MutableCompoundShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
@@ -217,6 +218,8 @@ make_primitive_shape(JCPhysicsShapeKind kind, const std::array<float, 3> &half_e
     }
     case JCPhysicsShapeKind::compound:
         break; // handled by the caller
+    case JCPhysicsShapeKind::mesh:
+        break; // handled by make_body_shape (the static mesh collider)
     }
     return JCResult<JPH::RefConst<JPH::Shape>>::err(
         make_error(JCErrorCode::invalid_argument, "unknown shape kind"));
@@ -283,6 +286,35 @@ JCResult<JPH::RefConst<JPH::Shape>> make_body_shape(const JCPhysicsBodyDesc &des
         }
         return place_shape(JPH::RefConst<JPH::Shape>(compound), desc.shape_offset,
                            {0.0f, 0.0f, 0.0f, 1.0f});
+    }
+
+    if (desc.shape == JCPhysicsShapeKind::mesh) {
+        // Step 4 remainder: the static triangle-soup collider (the decoded
+        // storage-mesh geometry, docs section 7.7: static storage mesh ->
+        // MeshShape). The authored per-triangle material bytes stay preserved
+        // in the desc for provenance but are NOT instantiated as Jolt
+        // materials at this stage: the Jolt material list stays empty and
+        // every triangle uses material index 0 (a labelled native choice —
+        // the authored bytes index the mesh's own material table, not Jolt
+        // PhysicsMaterials). Jolt validates the soup at Create() (whole
+        // triples, indices within the vertex list, non-degenerate triangles)
+        // and its rejection surfaces as an unsupported error. The section 7.7
+        // COM/shape-offset rule wraps the mesh like every other shape kind.
+        JPH::VertexList vertices; // JPH::Float3 lanes (the mesh vertex type)
+        vertices.reserve(static_cast<JPH::uint>(desc.mesh_vertices.size()));
+        for (const std::array<float, 3> &vertex : desc.mesh_vertices)
+            vertices.push_back(JPH::Float3(vertex[0], vertex[1], vertex[2]));
+        JPH::IndexedTriangleList triangles;
+        triangles.reserve(static_cast<JPH::uint>(desc.mesh_indices.size() / 3));
+        for (std::size_t i = 0; i + 2 < desc.mesh_indices.size(); i += 3) {
+            triangles.push_back(JPH::IndexedTriangle(desc.mesh_indices[i], desc.mesh_indices[i + 1],
+                                                     desc.mesh_indices[i + 2], 0));
+        }
+        JPH::MeshShapeSettings settings(std::move(vertices), std::move(triangles));
+        JCResult<JPH::RefConst<JPH::Shape>> shape = shape_result(settings.Create(), "mesh");
+        if (!shape)
+            return shape;
+        return place_shape(std::move(shape.value()), desc.shape_offset, {0.0f, 0.0f, 0.0f, 1.0f});
     }
 
     // The primitive radius is per-kind: sphere_radius for a sphere,
@@ -432,6 +464,12 @@ JCResult<std::uint32_t> JCPhysicsWorld::add_body(const JCPhysicsBodyDesc &desc) 
             break;
         }
     }
+    for (const std::array<float, 3> &vertex : desc.mesh_vertices) {
+        if (!all_finite(vertex)) {
+            finite_floats = false;
+            break;
+        }
+    }
     for (const JCPhysicsBodyDesc::CompoundChild &child : desc.compound_children) {
         if (!all_finite(child.half_extents) || !std::isfinite(child.radius) ||
             !std::isfinite(child.capsule_half_height) || !all_finite(child.capsule_axis_rotation) ||
@@ -485,6 +523,29 @@ JCResult<std::uint32_t> JCPhysicsWorld::add_body(const JCPhysicsBodyDesc &desc) 
         if (!(desc.convex_radius >= 0.0f))
             return JCResult<std::uint32_t>::err(
                 make_error(JCErrorCode::invalid_argument, "convex radius must be >= 0"));
+        break;
+    case JCPhysicsShapeKind::mesh:
+        // Step 4 remainder: the static triangle-soup collider (contract
+        // above). Dynamic storage meshes never reach this path — the PFX
+        // mapping sends them to the convex-hull shape (section 7.7: Jolt
+        // MeshShape has no mass properties) — so a dynamic mesh here is a
+        // contract violation, rejected rather than silently rebuilt.
+        if (desc.motion != JCPhysicsMotionKind::static_)
+            return JCResult<std::uint32_t>::err(make_error(
+                JCErrorCode::invalid_argument, "mesh shape is a static collider (dynamic storage "
+                                               "meshes map to the convex-hull path)"));
+        if (desc.mesh_vertices.size() < 3)
+            return JCResult<std::uint32_t>::err(
+                make_error(JCErrorCode::invalid_argument, "mesh needs at least 3 vertices"));
+        if (desc.mesh_indices.size() < 3 || desc.mesh_indices.size() % 3 != 0)
+            return JCResult<std::uint32_t>::err(make_error(
+                JCErrorCode::invalid_argument,
+                "mesh indices must form whole triangle triples (at least one triangle)"));
+        for (std::uint32_t index : desc.mesh_indices) {
+            if (index >= desc.mesh_vertices.size())
+                return JCResult<std::uint32_t>::err(
+                    make_error(JCErrorCode::invalid_argument, "mesh index beyond the vertex list"));
+        }
         break;
     case JCPhysicsShapeKind::compound:
         if (desc.compound_children.empty())

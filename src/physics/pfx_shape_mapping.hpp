@@ -83,6 +83,22 @@ namespace just_godot {
 //                         (children then filters)
 //   hkTransformShape      0x50; child object reference @0x04, row-major
 //                         4x4 @0x10 (64 bytes)
+//   hkExtendedBvShape     0x10; bounding proxy @0x04, detailed child @0x08,
+//                         extended convex hull @0x0C (not decoded)
+//   hkBvShape             0x0C; bounding proxy @0x04, detailed child @0x08
+//   hkMoppBvTreeShape     0x0C; collection child @0x04, moppcode reference
+//                         @0x08
+//   hkStorageMeshShape    0x2C; inherited radius/margin @0x04, indices array
+//                         header @0x08 (u32), vector4 vertices array header
+//                         @0x14, u8 materials array header @0x20, inline
+//                         elements @0x2C in member order (indices, vertices,
+//                         materials)
+//   hkMeshShape           0xC0; radius @0x04, scaling vector4 @0x10, 12
+//                         subpart array headers @0x24..0xB4 (0x0C stride:
+//                         stale host pointer, count, capacity),
+//                         numBitsForSubpartIndex @0xB4; the pointed vertex/
+//                         index buffers are host memory and are NOT
+//                         serialized (section 7.3)
 //
 // Collision coordinates are body-local and match RBMDL local space (section
 // 7.3). Vector4 members use x/y/z; the w lane is Havok padding except for
@@ -95,14 +111,44 @@ namespace just_godot {
 // not, so the decoders here walk the inline tail themselves from the class
 // fixed size and bounds-check every element span against the payload.
 //
-// Deferred shape classes (section 7.3/7.7, stage 2 scope): hkStorageMeshShape
-// (dynamic -> convex hull, static -> MeshShape), hkMeshShape, hkMoppBvTreeShape
-// (MOPP terrain), hkExtendedBvShape/hkBvShape (bounding-vs-detailed child
-// selection: the detailed child lives at 0x08 and the bounding proxy at
-// 0x04, but the selection logic is out of scope), hkMultiSphereShape and
-// storage-mesh triangle triples. A shape tree that reaches any of them is
-// reported as JCPhysicsPfxShapeKind::deferred with a reason and the owning
-// body is skipped, never partially mapped.
+// Step 4 remainder (docs/next-steps.md "PFX shapes -> Jolt (done) +"): the
+// previously deferred shape classes are decoded here.
+// - hkExtendedBvShape/hkBvShape: the detailed child @0x08 is the collision
+//   shape (the decoder recurses into it and the selected child tree IS the
+//   shape); the bounding proxy @0x04 is recorded on the descriptor
+//   (bounding_object + bounding_broad_phase_only) and is broad-phase /
+//   plane-gate ONLY — it never becomes collision geometry. Child selection
+//   follows the original pointer semantics (jcause-rework remaster
+//   physics/pfx_graph.cpp): the detailed child is used when it resolves to a
+//   shape-class object, otherwise the bounding proxy is used as fallback.
+// - hkStorageMeshShape: the stored triangle soup decodes (inline u32 indices,
+//   vector4 vertices, u8 materials after the 0x2C fixed part). The motion
+//   kind picks the Jolt shape: dynamic -> convex hull of the decoded
+//   vertices, static -> MeshShape (section 7.7: Jolt MeshShape has no mass
+//   properties). The per-triangle material bytes are preserved verbatim.
+// - hkMoppBvTreeShape: the MOPP code object's bytecode is walked with a
+//   bounded port of the documented VM (section 5.4; jcause-rework remaster
+//   physics/mopp.cpp) into its sorted unique terminal keys. A one-leaf MOPP
+//   wrapper flattens into the collection primitive the single terminal key
+//   selects (the plan's "MOPP one-leaf flatten"); a missing or malformed code
+//   falls back to the decoded child shape (the original's documented
+//   fallback). Multi-leaf expansion (terminal-mask filtering) stays deferred:
+//   a tree whose code walks to more than one terminal is reported deferred
+//   with a reason. The walk is decoded; the one-leaf flatten is labelled
+//   NATIVE relative to a full MOPP decode (full multi-leaf expansion is not
+//   decoded here, so the single terminal leaf is a scope simplification, not
+//   a full BVH/terminal-mask evaluation).
+// - hkMeshShape: the 0xC0 fixed part decodes (radius, scaling, the 12 subpart
+//   array headers, numBitsForSubpartIndex), but the subpart vertex/index
+//   buffers are host pointers and are NOT serialized (section 7.3: zero
+//   shipped instances; the original decoder "fabricates no geometry"). The
+//   shape therefore carries no collision geometry and is reported deferred
+//   with that exact reason — fabricating an inline layout would contradict
+//   the decoded evidence. The mesh -> MeshShape/convex-hull path is exercised
+//   by hkStorageMeshShape, the class that does serialize geometry.
+// Still deferred: hkMultiSphereShape. A shape tree that reaches a deferred
+// class is reported as JCPhysicsPfxShapeKind::deferred with a reason and the
+// owning body is skipped, never partially mapped.
 //
 // Transform conversion (section 7.3 warning). PfxTransform is labelled
 // row-major, but consumer math uses column-vector multiplication and
@@ -234,14 +280,57 @@ inline constexpr std::size_t kPfxTransformMatrixWords = 16;
 // consumer math uses column-vector multiplication and translation m12..14).
 inline constexpr std::size_t kPfxTransformTranslationWord = 12;
 
-// Shape classes whose interpretation is deferred at this stage (see the
-// header comment). A tree reaching one of them is reported as deferred.
+// Shape class names of the step 4 remainder (decoded) plus the class still
+// deferred at this stage (hkMultiSphereShape; see the header comment).
 inline constexpr std::string_view kPfxClassNameStorageMeshShape = "hkStorageMeshShape";
 inline constexpr std::string_view kPfxClassNameMeshShape = "hkMeshShape";
 inline constexpr std::string_view kPfxClassNameMoppBvTreeShape = "hkMoppBvTreeShape";
 inline constexpr std::string_view kPfxClassNameExtendedBvShape = "hkExtendedBvShape";
 inline constexpr std::string_view kPfxClassNameBvShape = "hkBvShape";
 inline constexpr std::string_view kPfxClassNameMultiSphereShape = "hkMultiSphereShape";
+
+// --- Step 4 remainder: BV / MOPP / storage-mesh member offsets ---------------
+// (docs sections 7.3/7.7; the jcause-rework remaster physics/pfx_graph.cpp
+// kExtendedBvBounding/kExtendedBvChild/kMoppChild/kMoppCode/kStorageMesh*.)
+
+// hkBvShape / hkExtendedBvShape (bounding-vs-detailed child selection).
+inline constexpr std::size_t kPfxBvShapeSize = 0x0C;         // hkBvShape fixed part
+inline constexpr std::size_t kPfxExtendedBvShapeSize = 0x10; // hkExtendedBvShape fixed part
+inline constexpr std::size_t kPfxBvBounding = 0x04;          // bounding proxy (broad phase only)
+inline constexpr std::size_t kPfxBvChild = 0x08;             // detailed collision child
+// hkMoppBvTreeShape (MOPP terrain).
+inline constexpr std::size_t kPfxMoppBvTreeShapeSize = 0x0C;
+inline constexpr std::size_t kPfxMoppChild = 0x04; // shape collection child
+inline constexpr std::size_t kPfxMoppCode = 0x08;  // moppcode object reference
+// hkStorageMeshShape (stored triangle soup).
+inline constexpr std::size_t kPfxStorageMeshShapeSize = 0x2C;
+inline constexpr std::size_t kPfxStorageMeshRadius = 0x04;      // inherited radius/margin
+inline constexpr std::size_t kPfxStorageMeshIndices = 0x08;     // [ptr, count, capacity], u32
+inline constexpr std::size_t kPfxStorageMeshVertices = 0x14;    // [ptr, count, capacity], vector4
+inline constexpr std::size_t kPfxStorageMeshMaterials = 0x20;   // [ptr, count, capacity], u8
+inline constexpr std::size_t kPfxStorageMeshInlineStart = 0x2C; // indices, vertices, materials
+// hkMeshShape (fixed part only; the subpart buffers are host memory).
+inline constexpr std::size_t kPfxMeshShapeSize = 0xC0;
+inline constexpr std::size_t kPfxMeshShapeScaling = 0x10;  // vector4 (scale/shear dropped)
+inline constexpr std::size_t kPfxMeshShapeSubparts = 0x24; // 12 array headers, 0x0C stride
+inline constexpr std::size_t kPfxMeshShapeSubpartStride = 0x0C;
+inline constexpr std::size_t kPfxMeshShapeSubpartCount = 12;
+inline constexpr std::size_t kPfxMeshShapeNumBits = 0xB4; // numBitsForSubpartIndex
+
+// MOPP code frame (docs section 5.4; the jcause-rework remaster
+// physics/mopp.hpp kMoppHeaderSize): a 0x30-byte quantization/build header
+// (offset vector4 @0x00, scale @0x0C, 0xFF constant @0x10, payload byte count
+// @0x20, build type @0x24) followed by the big-endian bytecode at @0x30.
+inline constexpr std::size_t kPfxMoppCodeHeaderSize = 0x30;
+inline constexpr std::size_t kPfxMoppCodeScale = 0x0C;
+inline constexpr std::size_t kPfxMoppCodeTotalSize = 0x20;
+// Native safety rails for the bytecode walk (the decoded remaster reader uses
+// 1<<24 for both; shipped codes average a few hundred commands, so these
+// bounds never truncate real data while keeping the walk's memory bounded).
+// Labelled native: a walk that exceeds a rail is a structured MOPP failure
+// (the decoded child-shape fallback then applies), never a crash.
+inline constexpr std::uint32_t kPfxMoppMaxCommands = 1u << 22;
+inline constexpr std::uint32_t kPfxMoppMaxStates = 1u << 20;
 
 // Recursion guard for shape-tree child references (cycles are structured
 // errors, never infinite recursion).
@@ -300,6 +389,7 @@ enum class JCPhysicsPfxShapeKind : std::uint8_t {
     capsule,
     convex_hull,
     compound, // hkListShape / hkTransformShape, flattened to primitives
+    mesh,     // hkStorageMeshShape triangle soup (vertices + indices)
     deferred, // a deferred class was reached; see deferred_reason
 };
 
@@ -308,11 +398,19 @@ enum class JCPhysicsPfxShapeKind : std::uint8_t {
 // composed body-local placement (offset/rotation); hkTransformShape wrappers
 // are transparent and their raw 4x4 is preserved per child in
 // source_matrix (zeros when the child chain passed through no transform).
-// Capsule children keep the authored endpoints; the midpoint/axis conversion
-// happens in the mapping layer. filter_info is the verbatim per-child filter
-// word (collision filters are deferred, section 7.6; preserved, never
-// interpreted). record_offset is the payload span's position within the
-// graph source for provenance.
+// A mesh (hkStorageMeshShape) carries the decoded triangle soup: indices are
+// triangle triples into vertices (validated against the vertex count at
+// decode time) and materials are the authored per-triangle material bytes
+// verbatim (preserved, never interpreted — Jolt material instantiation is a
+// later increment). Capsule children keep the authored endpoints; the
+// midpoint/axis conversion happens in the mapping layer. filter_info is the
+// verbatim per-child filter word (collision filters are deferred, section
+// 7.6; preserved, never interpreted). record_offset is the payload span's
+// position within the graph source for provenance. bounding_object /
+// bounding_broad_phase_only record the hkExtendedBvShape/hkBvShape bounding
+// proxy (broad-phase/plane-gate only, never collision geometry);
+// mopp_terminal records the terminal key a hkMoppBvTreeShape one-leaf
+// flatten selected (kPfxNoParent when no flatten happened).
 struct JCPhysicsPfxShapeDesc {
     JCPhysicsPfxShapeKind kind = JCPhysicsPfxShapeKind::deferred;
     std::uint32_t object_index = 0;
@@ -321,7 +419,9 @@ struct JCPhysicsPfxShapeDesc {
     float radius = 0.0f;                 // sphere radius / capsule radius / convex margin
     std::array<float, 3> capsule_a{};    // capsule endpoints (body-local)
     std::array<float, 3> capsule_b{};
-    std::vector<std::array<float, 3>> vertices; // convex hull vertices
+    std::vector<std::array<float, 3>> vertices; // convex hull vertices / mesh vertices
+    std::vector<std::uint32_t> indices;         // mesh triangle indices (vertex triples)
+    std::vector<std::uint8_t> materials;        // mesh per-triangle material bytes (verbatim)
     struct Child {
         JCPhysicsPfxShapeKind kind = JCPhysicsPfxShapeKind::box; // primitive only
         std::array<float, 3> half_extents{};
@@ -337,22 +437,42 @@ struct JCPhysicsPfxShapeDesc {
     std::vector<Child> children;
     std::string deferred_reason;
     std::size_t record_offset = 0;
+    // hkExtendedBvShape/hkBvShape bounding proxy (kPfxNoParent when the
+    // payload authored none). bounding_broad_phase_only is true when the
+    // tree passed through a BV wrapper: the proxy at 0x04 feeds broad phase /
+    // plane gate ONLY and never becomes collision geometry (docs section
+    // 7.7; the jcause-rework remaster pointer semantics).
+    std::uint32_t bounding_object = kPfxNoParent;
+    bool bounding_broad_phase_only = false;
+    // hkMoppBvTreeShape one-leaf flatten: the sorted-unique terminal key the
+    // bounded MOPP bytecode walk selected (kPfxNoParent when no flatten
+    // happened, e.g. the code-missing/code-malformed decoded-child fallback).
+    std::uint32_t mopp_terminal = kPfxNoParent;
 };
 
 // Decodes the shape tree rooted at one object. Inputs: the parsed graph, the
 // root object index and an optional `source` label. Child references
-// (hkListShape children, hkTransformShape child) resolve through
+// (hkListShape children, hkTransformShape child, the BV detailed child /
+// bounding fallback, the MOPP collection child) resolve through
 // PfxGraph::find_object; transform wrappers flatten into their parent with
-// the composed placement described in the header comment. Cycles deeper than
-// kPfxMaxShapeDepth or a reference to an already-visiting object are
-// structured errors. Errors (malformed): the root or a child object index is
-// not in the graph, or a child reference cycle. Errors (out_of_range): a
-// payload is shorter than its class fixed size or an inline element span
-// runs past the payload (offset = the failing member's byte position within
-// that payload). Errors (invalid_argument): a decoded float is non-finite.
-// Deferred classes are NOT errors: the tree comes back as
-// JCPhysicsPfxShapeKind::deferred with the reason filled in. Testable purely
-// from a PfxGraph. Provenance: decoded.
+// the composed placement described in the header comment. BV wrappers
+// recurse into the selected child (detailed @0x08, bounding @0x04 fallback)
+// and record the bounding proxy as broad-phase-only. MOPP wrappers walk the
+// referenced moppcode bytecode (bounded, deterministic) and flatten the one
+// terminal leaf, or fall back to the decoded child when the code object is
+// missing/malformed. Cycles deeper than kPfxMaxShapeDepth or a reference to
+// an already-visiting object are structured errors. Errors (malformed): the
+// root or a child object index is not in the graph, or a child reference
+// cycle. Errors (out_of_range): a payload is shorter than its class fixed
+// size or an inline element span runs past the payload (offset = the failing
+// member's byte position within that payload). Errors (invalid_argument): a
+// decoded float is non-finite. Deferred classes are NOT errors: the tree
+// comes back as JCPhysicsPfxShapeKind::deferred with the reason filled in
+// (hkMultiSphereShape, hkMeshShape's unserialized geometry, multi-leaf
+// MOPP, invalid storage-mesh soup). Testable purely from a PfxGraph.
+// Provenance: decoded (the MOPP bytecode walk is a bounded port of the
+// documented remaster VM; the walk safety rails are labelled native in the
+// header constants).
 [[nodiscard]] JCResult<JCPhysicsPfxShapeDesc>
 jc_pfx_decode_shape_tree(const PfxGraph &graph, std::uint32_t object_index,
                          std::string_view source = "PFX");
@@ -409,10 +529,14 @@ void jc_pfx_apply_com_rule(JCPhysicsBodyPlan &plan) noexcept;
 // references (0x04), apply the COM rule, map the motion-type byte and run the
 // mappability policy (dynamic needs mass > 0; box half extents > 0; sphere
 // radius > 0; capsule radius > 0 and half length > radius; convex hull needs
-// 4 vertices; compounds need at least one mappable child; deferred shapes and
-// unresolved references skip with a reason). Nothing here fails the scan:
-// per-body problems become skip_reason. Deterministic: record order only.
-// Provenance: decoded (see the header comment for the labelled conventions).
+// 4 vertices; compounds need at least one mappable child; a mesh needs at
+// least 3 vertices and valid triangle indices, and a DYNAMIC mesh needs
+// 4..kJCPhysicsWorldMaxConvexHullPoints vertices because it maps to a
+// convex hull (section 7.7: Jolt MeshShape has no mass properties); deferred
+// shapes and unresolved references skip with a reason). Nothing here fails
+// the scan: per-body problems become skip_reason. Deterministic: record
+// order only. Provenance: decoded (see the header comment for the labelled
+// conventions).
 [[nodiscard]] std::vector<JCPhysicsBodyPlan> jc_pfx_plan_bodies(const PfxGraph &graph);
 
 // Stamps the section 7.9 stable ordinals in plan order: bodies with
@@ -452,7 +576,11 @@ jc_pfx_axis_rotation_from_plus_y(std::array<float, 3> axis);
 // half height = |B - A| / 2 - radius (must be > 0), axis rotation from +Y,
 // offset = midpoint. Convex hull: the decoded vertices (4..256 points) and
 // the decoded margin as the Jolt convex radius. Compound: the flattened
-// children (primitives only). Friction, restitution and damping: negative
+// children (primitives only). Mesh (docs section 7.7): a dynamic body takes
+// the convex hull of the decoded mesh vertices with the decoded margin as
+// the Jolt convex radius; a static body takes JCPhysicsShapeKind::mesh
+// (the static MeshShape collider) with the decoded vertices, triangle
+// indices and verbatim material bytes. Friction, restitution and damping: negative
 // values are clamped to zero (labelled policy; Jolt requires non-negative
 // combine inputs). Inertia: provided_inertia is true when the tensor
 // diagonal is all finite and all > 0 (the verbatim MassAndInertiaProvided

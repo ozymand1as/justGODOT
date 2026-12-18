@@ -55,11 +55,17 @@ namespace just_godot {
 // Stage 2 (the PFX mapping increment, src/physics/pfx_shape_mapping.*) added
 // the basic shape set (capsule, convex hull, one-level compound), the
 // section 7.7 COM/shape-offset rule (shape_offset), the surface/motion
-// fields and the verbatim inertia override. Still deliberately NOT here,
-// deferred to later increments: storage-mesh/mesh-shape bodies, MOPP terrain
-// flattening and BV child selection (reference sections 7.2-7.7; the step 4
-// terrain heightfield body added below covers the height-cache terrain
-// collision only), collision filters
+// fields and the verbatim inertia override. The step 4 remainder
+// (docs/next-steps.md "PFX shapes -> Jolt (done) +") added the static mesh
+// collider (JCPhysicsShapeKind::mesh, the decoded storage-mesh triangle
+// soup) on top of that foundation; the PFX mapping resolves BV child
+// selection (detailed child @0x08 for collision, bounding @0x04 broad-phase
+// only) and MOPP one-leaf flattening before bodies reach this world. Still
+// deliberately NOT here, deferred to later increments: multispheres and the
+// hkMeshShape class (its subpart buffers are host pointers, never
+// serialized), full MOPP multi-leaf expansion (reference sections 7.2-7.7;
+// the step 4 terrain heightfield body added below covers the height-cache
+// terrain collision only), collision filters
 // (section 7.6 — step 4 adds only the water-proxy exclusion below; general
 // layer/group filtering stays deferred), the capsule controller (section
 // 7.10), land/sea vehicles and buoyancy (sections 7.4/7.5/7.12-7.16),
@@ -99,16 +105,21 @@ inline constexpr std::uint32_t kJCPhysicsWorldMaxBodies = 1024;
 
 // Collision shape kinds (stage 1: boxes and spheres; stage 2 adds the basic
 // PFX shape set of reference section 7.3/7.7 — capsules, convex hulls and
-// one-level static-style compounds. The step 4 terrain heightfield is not a
-// JCPhysicsBodyDesc kind: it is its own static-body entry point
-// (add_terrain_heightfield). Storage-mesh bodies, MOPP terrain flattening,
-// BV child selection, multispheres and mesh shapes remain deferred).
+// one-level static-style compounds; step 4 remainder adds the static mesh
+// collider of the decoded storage-mesh triangle soup. The step 4 terrain
+// heightfield is not a JCPhysicsBodyDesc kind: it is its own static-body
+// entry point (add_terrain_heightfield). Multispheres and the hkMeshShape
+// class (its subpart buffers are host pointers, never serialized) remain
+// deferred; MOPP terrain arrives here as flattened primitives/meshes through
+// the PFX mapping, and BV child selection is resolved in the PFX mapping).
 enum class JCPhysicsShapeKind : std::uint8_t {
     box,         // axis-aligned box in body space; uses box_half_extents
     sphere,      // sphere; uses sphere_radius
     capsule,     // Y-axis capsule; uses the capsule_* fields
     convex_hull, // convex hull; uses convex_vertices + convex_radius
     compound,    // primitive children; uses compound_children
+    mesh,        // static triangle soup; uses mesh_vertices + mesh_indices
+                 // (+ mesh_materials, preserved verbatim; step 4 remainder)
 };
 
 // Convex-hull vertex cap: Jolt v5.7.0 ConvexHullShape::cMaxPointsInHull.
@@ -132,8 +143,12 @@ enum class JCPhysicsMotionKind : std::uint8_t {
 //   4..kJCPhysicsWorldMaxConvexHullPoints convex_vertices and a finite
 //   convex_radius >= 0; compound bodies need at least one compound_children
 //   entry and every child is a validated primitive (box/sphere/capsule;
-//   nested compounds are not supported at this stage); the unused dimension
-//   fields of the other shape kinds are ignored;
+//   nested compounds are not supported at this stage); mesh bodies are
+//   STATIC-only (the PFX mapping sends dynamic storage meshes to the
+//   convex-hull path, section 7.7: Jolt MeshShape has no mass properties),
+//   need at least 3 mesh_vertices, at least 3 mesh_indices forming whole
+//   triangle triples and every index within the vertex count; the unused
+//   dimension fields of the other shape kinds are ignored;
 // - dynamic bodies need mass > 0 (kg); static_ bodies ignore mass;
 // - rotation is a world-space quaternion in (x, y, z, w) order; Jolt asserts
 //   unit quaternions in its rotation paths (tolerance 1e-5), so every
@@ -202,6 +217,22 @@ struct JCPhysicsBodyDesc {
         float convex_radius = 0.05f;
     };
     std::vector<CompoundChild> compound_children;
+    // --- Step 4 remainder additive fields (step 4 PFX shape classes) ----------
+    //
+    // Mesh (JCPhysicsShapeKind::mesh): the decoded storage-mesh triangle soup
+    // as a STATIC mesh collider (docs/next-steps.md step 4 "PFX shapes ->
+    // Jolt"; reference section 7.7: dynamic storage meshes become convex
+    // hulls because Jolt MeshShape has no mass properties). mesh_indices are
+    // triangle triples indexing mesh_vertices; mesh_materials are the authored
+    // per-triangle material bytes, preserved verbatim for provenance — they
+    // are NOT instantiated as Jolt materials at this stage (the Jolt material
+    // list stays empty and every triangle uses material index 0; a labelled
+    // native choice, since the authored bytes index the mesh's own material
+    // table, not Jolt PhysicsMaterials). The shape-offset rule applies to the
+    // mesh like every other shape kind.
+    std::vector<std::array<float, 3>> mesh_vertices;
+    std::vector<std::uint32_t> mesh_indices;
+    std::vector<std::uint8_t> mesh_materials;
     // Reference section 7.7 COM/shape-offset rule (see the contract above).
     std::array<float, 3> shape_offset{};
     // Surface and motion (Jolt defaults; see the contract above).
@@ -550,9 +581,12 @@ public:
     // index into this world's body list; handles are stable for the world
     // lifetime because stage 1 has no removal API). The body is created
     // active. Errors (invalid_argument): non-finite floats, non-positive box
-    // half extents or sphere radius, non-positive dynamic mass, unknown
-    // shape kind, or a full body pool; (unsupported): Jolt rejected the body
-    // despite valid inputs. The description is never mutated.
+    // half extents or sphere radius, non-positive dynamic mass, a mesh body
+    // that is not static_ or whose triangle indices do not form whole
+    // triples within the vertex count, an unknown shape kind, or a full body
+    // pool; (unsupported): Jolt rejected the body despite valid inputs (the
+    // mesh path surfaces Jolt's MeshShape validation: degenerate triangles,
+    // out-of-range indices). The description is never mutated.
     [[nodiscard]] JCResult<std::uint32_t> add_body(const JCPhysicsBodyDesc &desc);
 
     // Adds one static terrain heightfield collision body per the

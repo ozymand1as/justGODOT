@@ -10,8 +10,10 @@
 
 #include "physics/pfx_shape_mapping.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <unordered_set>
 #include <utility>
 
 namespace just_godot {
@@ -267,13 +269,353 @@ void transform_to_placement(const std::array<float, 16> &matrix, std::array<floa
     rotation = quat_normalize(quat_from_rows(rows));
 }
 
+// --- MOPP bytecode walk (docs section 5.4) -------------------------------------
+//
+// Bounded, deterministic port of the jcause-rework remaster physics/mopp.cpp
+// decode_mopp (decoded: the reader is validated against all 3,629 shipped
+// moppcode objects, which decode into contiguous terminal sets). The payload
+// is a 0x30-byte quantization/build header (offset vector4 @0x00, scale
+// @0x0C, payload byte count @0x20, build type @0x24) followed by the
+// big-endian bytecode at @0x30. The walk executes every branch of the small
+// VM and collects the sorted unique terminal keys (shape leaf indexes).
+// Malformed/oversized code is refused (ok = false with a reason), never
+// partially interpreted. The command/state rails are the labelled native
+// safety caps from the header constants (the decoded reader uses 1<<24 for
+// both; shipped codes average a few hundred commands, far below these).
+
+struct PfxMoppWalk {
+    bool ok = false;
+    std::string error;
+    std::uint32_t commands = 0;
+    std::vector<std::uint32_t> leaves; // sorted unique terminal keys
+};
+
+std::uint32_t read_be(std::span<const std::uint8_t> code, std::size_t at, std::size_t length) {
+    std::uint32_t value = 0;
+    for (std::size_t i = 0; i < length; ++i)
+        value = (value << 8) | code[at + i];
+    return value;
+}
+
+bool mopp_read_be(std::span<const std::uint8_t> code, std::size_t at, std::size_t length,
+                  std::uint32_t &value) noexcept {
+    if (length > 4 || at > code.size() || length > code.size() - at)
+        return false;
+    value = read_be(code, at, length);
+    return true;
+}
+
+struct PfxMoppFrame {
+    std::uint32_t pc = 0;
+    std::uint32_t terminal_offset = 0;
+};
+
+PfxMoppWalk decode_mopp_payload(std::span<const std::uint8_t> payload) {
+    PfxMoppWalk walk;
+    if (payload.size() < kPfxMoppCodeHeaderSize) {
+        walk.error = "MOPP payload shorter than the 0x30-byte header";
+        return walk;
+    }
+    // Header frame (the decoded validation: finite offset, positive finite
+    // scale, self-sized payload).
+    for (std::size_t i = 0; i < 3; ++i) {
+        const float offset_lane = read_f32_le(payload.data() + i * sizeof(float));
+        if (!std::isfinite(offset_lane)) {
+            walk.error = "MOPP header offset is non-finite";
+            return walk;
+        }
+    }
+    const float scale = read_f32_le(payload.data() + kPfxMoppCodeScale);
+    if (!std::isfinite(scale) || !(scale > 0.0f)) {
+        walk.error = "MOPP header scale is non-positive or non-finite";
+        return walk;
+    }
+    const std::uint32_t total_size = read_u32_le(payload.data() + kPfxMoppCodeTotalSize);
+    if (total_size != payload.size() || total_size < kPfxMoppCodeHeaderSize) {
+        walk.error = "MOPP header is not a finite, self-sized 0x30-byte frame";
+        return walk;
+    }
+    const std::span<const std::uint8_t> code =
+        payload.subspan(kPfxMoppCodeHeaderSize, payload.size() - kPfxMoppCodeHeaderSize);
+    if (code.empty()) {
+        walk.error = "MOPP code is empty";
+        return walk;
+    }
+
+    std::vector<std::uint32_t> leaves;
+    std::unordered_set<std::uint64_t> seen;
+    std::vector<PfxMoppFrame> stack;
+    stack.push_back({0, 0});
+    while (!stack.empty()) {
+        PfxMoppFrame frame = stack.back();
+        stack.pop_back();
+        std::uint32_t pc = frame.pc;
+        std::uint32_t terminal_offset = frame.terminal_offset;
+        while (true) {
+            const std::uint64_t state_key =
+                (static_cast<std::uint64_t>(pc) << 32) | terminal_offset;
+            if (!seen.insert(state_key).second)
+                break;
+            if (seen.size() > kPfxMoppMaxStates) {
+                walk.error = "MOPP code exceeds the state limit";
+                return walk;
+            }
+            if (pc >= code.size()) {
+                walk.error = "MOPP execution leaves the code bytes";
+                return walk;
+            }
+            if (walk.commands >= kPfxMoppMaxCommands) {
+                walk.error = "MOPP code exceeds the command limit";
+                return walk;
+            }
+            const std::uint8_t op = code[pc];
+            ++walk.commands;
+            std::uint32_t value = 0;
+            // Pushes a branch target; the walk is bounded by the code size.
+            auto push_target = [&](std::uint64_t target) -> bool {
+                if (target > code.size())
+                    return false;
+                stack.push_back({static_cast<std::uint32_t>(target), terminal_offset});
+                return true;
+            };
+            switch (op) {
+            case 0x01:
+            case 0x02:
+            case 0x03:
+            case 0x04:
+                // Rescale: three frame bytes; the query frame shifts.
+                if (!mopp_read_be(code, pc + 1, 3, value) || pc + 4 > code.size()) {
+                    walk.error = "MOPP rescale runs past the code";
+                    return walk;
+                }
+                pc += 4;
+                break;
+            case 0x05:
+            case 0x06: {
+                // Relative jump: the target is queued AND the path continues
+                // there (the decoded reader's semantics; the seen-state set
+                // makes the double visit a no-op).
+                const std::size_t size = op == 0x05 ? 1 : 2;
+                if (!mopp_read_be(code, pc + 1, size, value)) {
+                    walk.error = "MOPP jump argument runs past the code";
+                    return walk;
+                }
+                const std::uint64_t next = static_cast<std::uint64_t>(pc) + 1 + size;
+                if (!push_target(next + value)) {
+                    walk.error = "MOPP jump target is outside the code";
+                    return walk;
+                }
+                pc = static_cast<std::uint32_t>(next + value);
+                continue;
+            }
+            case 0x70:
+                // Absolute jump.
+                if (!mopp_read_be(code, pc + 1, 4, value)) {
+                    walk.error = "MOPP absolute jump argument runs past the code";
+                    return walk;
+                }
+                if (value > code.size()) {
+                    walk.error = "MOPP absolute jump target is outside the code";
+                    return walk;
+                }
+                pc = value;
+                continue;
+            case 0x09:
+                if (!mopp_read_be(code, pc + 1, 1, value)) {
+                    walk.error = "MOPP terminal offset runs past the code";
+                    return walk;
+                }
+                if (terminal_offset > 0xFFFFFFFFu - value) {
+                    walk.error = "MOPP terminal offset overflows 32 bits";
+                    return walk;
+                }
+                terminal_offset += value;
+                pc += 2;
+                break;
+            case 0x0A:
+                if (!mopp_read_be(code, pc + 1, 2, value)) {
+                    walk.error = "MOPP terminal offset runs past the code";
+                    return walk;
+                }
+                if (terminal_offset > 0xFFFFFFFFu - value) {
+                    walk.error = "MOPP terminal offset overflows 32 bits";
+                    return walk;
+                }
+                terminal_offset += value;
+                pc += 3;
+                break;
+            case 0x0B:
+                if (!mopp_read_be(code, pc + 1, 4, terminal_offset)) {
+                    walk.error = "MOPP terminal offset runs past the code";
+                    return walk;
+                }
+                pc += 5;
+                break;
+            case 0x10:
+            case 0x11:
+            case 0x12:
+            case 0x13:
+            case 0x14:
+            case 0x15:
+            case 0x16:
+            case 0x17:
+            case 0x18:
+            case 0x19:
+            case 0x1A:
+            case 0x1B:
+            case 0x1C: {
+                // Split: left_max, right_min, right_jump8; left is the next
+                // command, right is the queued target.
+                std::uint32_t left_max = 0;
+                std::uint32_t right_min = 0;
+                std::uint32_t jump = 0;
+                if (!mopp_read_be(code, pc + 1, 1, left_max) ||
+                    !mopp_read_be(code, pc + 2, 1, right_min) ||
+                    !mopp_read_be(code, pc + 3, 1, jump)) {
+                    walk.error = "MOPP split runs past the code";
+                    return walk;
+                }
+                const std::uint64_t end = static_cast<std::uint64_t>(pc) + 4;
+                if (!push_target(end + jump)) {
+                    walk.error = "MOPP split target is outside the code";
+                    return walk;
+                }
+                pc = static_cast<std::uint32_t>(end);
+                break;
+            }
+            case 0x20:
+            case 0x21:
+            case 0x22: {
+                // Single-sided split: split_value, jump.
+                std::uint32_t split_value = 0;
+                std::uint32_t jump = 0;
+                if (!mopp_read_be(code, pc + 1, 1, split_value) ||
+                    !mopp_read_be(code, pc + 2, 1, jump)) {
+                    walk.error = "MOPP single-sided split runs past the code";
+                    return walk;
+                }
+                const std::uint64_t end = static_cast<std::uint64_t>(pc) + 3;
+                if (!push_target(end + jump)) {
+                    walk.error = "MOPP split target is outside the code";
+                    return walk;
+                }
+                pc = static_cast<std::uint32_t>(end);
+                break;
+            }
+            case 0x23:
+            case 0x24:
+            case 0x25: {
+                // 16-bit split: left_max, right_min, left_jump16, right_jump16.
+                std::uint32_t left_max = 0;
+                std::uint32_t right_min = 0;
+                std::uint32_t left_jump = 0;
+                std::uint32_t right_jump = 0;
+                if (!mopp_read_be(code, pc + 1, 1, left_max) ||
+                    !mopp_read_be(code, pc + 2, 1, right_min) ||
+                    !mopp_read_be(code, pc + 3, 2, left_jump) ||
+                    !mopp_read_be(code, pc + 5, 2, right_jump)) {
+                    walk.error = "MOPP 16-bit split runs past the code";
+                    return walk;
+                }
+                const std::uint64_t end = static_cast<std::uint64_t>(pc) + 7;
+                if (!push_target(end + right_jump) || !push_target(end + left_jump)) {
+                    walk.error = "MOPP split target is outside the code";
+                    return walk;
+                }
+                pc = static_cast<std::uint32_t>(end + left_jump);
+                continue;
+            }
+            case 0x26:
+            case 0x27:
+            case 0x28:
+                // Bound an axis: three bytes, the query frame narrows.
+                if (pc + 3 > code.size()) {
+                    walk.error = "MOPP bounds run past the code";
+                    return walk;
+                }
+                pc += 3;
+                break;
+            case 0x50:
+            case 0x51:
+            case 0x52:
+            case 0x53: {
+                // Terminal with an explicit argument.
+                const std::size_t size = op - 0x4F;
+                if (!mopp_read_be(code, pc + 1, size, value)) {
+                    walk.error = "MOPP terminal argument runs past the code";
+                    return walk;
+                }
+                if (terminal_offset > 0xFFFFFFFFu - value) {
+                    walk.error = "MOPP terminal key overflows 32 bits";
+                    return walk;
+                }
+                leaves.push_back(terminal_offset + value);
+                pc = static_cast<std::uint32_t>(pc + 1 + size);
+                break;
+            }
+            default:
+                if (op >= 0x30 && op <= 0x4F) {
+                    // Terminal: key = terminal_offset + (op - 0x30).
+                    leaves.push_back(terminal_offset + (op - 0x30));
+                } else {
+                    walk.error = "unsupported MOPP opcode " + std::to_string(op);
+                    return walk;
+                }
+                break;
+            }
+            // A terminal ends this path; the next queued branch follows.
+            if (op >= 0x30 && op <= 0x53)
+                break;
+        }
+        if (seen.size() > kPfxMoppMaxStates) {
+            walk.error = "MOPP code exceeds the state limit";
+            return walk;
+        }
+    }
+
+    std::sort(leaves.begin(), leaves.end());
+    leaves.erase(std::unique(leaves.begin(), leaves.end()), leaves.end());
+    walk.ok = true;
+    walk.leaves = std::move(leaves);
+    return walk;
+}
+
 // --- Shape-tree decode helpers -------------------------------------------------
 
 bool is_deferred_shape_class(std::string_view class_name) noexcept {
-    return class_name == kPfxClassNameStorageMeshShape || class_name == kPfxClassNameMeshShape ||
-           class_name == kPfxClassNameMoppBvTreeShape ||
-           class_name == kPfxClassNameExtendedBvShape || class_name == kPfxClassNameBvShape ||
-           class_name == kPfxClassNameMultiSphereShape;
+    // Step 4 remainder decoded hkStorageMeshShape, hkMoppBvTreeShape and
+    // hkExtendedBvShape/hkBvShape (and the hkMeshShape fixed part); only
+    // hkMultiSphereShape stays deferred at this stage. hkMeshShape decodes
+    // its fixed part but carries no serialized geometry, so its branch
+    // reports deferred from within the decoder (see decode_shape_tree_at).
+    return class_name == kPfxClassNameMultiSphereShape;
+}
+
+// "Is this class a shape class?" — port of the jcause-rework remaster
+// physics/pfx_graph.cpp class_is_shape (decoded): the name contains "Shape"
+// but is neither a "ShapePhantom" nor a "ShapeCollection". Used by the BV
+// child selection to decide whether the 0x08 reference points at real
+// collision geometry. Provenance: decoded.
+bool pfx_class_is_shape(std::string_view class_name) noexcept {
+    return class_name.find("Shape") != std::string_view::npos &&
+           class_name.find("ShapePhantom") == std::string_view::npos &&
+           class_name.find("ShapeCollection") == std::string_view::npos;
+}
+
+// Copies the decoded geometry of `source` into `dest` (the wrapper keeps its
+// own object_index/class_name/record_offset and provenance fields). Used by
+// the transparent BV wrapper and the MOPP one-leaf flatten. Field-by-field,
+// deterministic.
+void copy_shape_geometry(const JCPhysicsPfxShapeDesc &source, JCPhysicsPfxShapeDesc &dest) {
+    dest.kind = source.kind;
+    dest.half_extents = source.half_extents;
+    dest.radius = source.radius;
+    dest.capsule_a = source.capsule_a;
+    dest.capsule_b = source.capsule_b;
+    dest.vertices = source.vertices;
+    dest.indices = source.indices;
+    dest.materials = source.materials;
+    dest.children = source.children;
 }
 
 // Primitive kinds only (a compound child is never a compound or deferred).
@@ -296,6 +638,7 @@ JCPhysicsShapeKind to_world_shape_kind(JCPhysicsPfxShapeKind kind) noexcept {
     case JCPhysicsPfxShapeKind::convex_hull:
         return JCPhysicsShapeKind::convex_hull;
     case JCPhysicsPfxShapeKind::compound:
+    case JCPhysicsPfxShapeKind::mesh:
     case JCPhysicsPfxShapeKind::deferred:
         break;
     }
@@ -625,7 +968,308 @@ decode_shape_tree_at(const PfxGraph &graph, std::uint32_t object_index, std::str
         return JCResult<JCPhysicsPfxShapeDesc>::ok(std::move(desc));
     }
 
-    // Unknown shape class (not one of the six decoded classes and not a
+    // --- Step 4 remainder: hkExtendedBvShape / hkBvShape ----------------------
+    //
+    // Bounding-vs-detailed child selection (docs section 7.7; the
+    // jcause-rework remaster physics/pfx_graph.cpp pointer semantics): the
+    // DETAILED child @0x08 is the collision shape — the decoder recurses into
+    // it and the selected child tree IS the shape (the wrapper is
+    // transparent). The bounding proxy @0x04 feeds broad phase / plane gate
+    // ONLY and never becomes collision geometry; it is recorded on the
+    // descriptor (bounding_object + bounding_broad_phase_only). The detailed
+    // child is selected when it resolves to a shape-class object; otherwise
+    // the bounding proxy is the fallback (the original's semantics). The
+    // hkExtendedBvShape extended-convex-hull member @0x0C is not decoded (the
+    // original does not read it either). Provenance: decoded.
+    if (class_name == kPfxClassNameExtendedBvShape || class_name == kPfxClassNameBvShape) {
+        const std::size_t fixed_size =
+            class_name == kPfxClassNameExtendedBvShape ? kPfxExtendedBvShapeSize : kPfxBvShapeSize;
+        if (payload.size() < fixed_size)
+            return JCResult<JCPhysicsPfxShapeDesc>::err(
+                make_error(JCErrorCode::out_of_range, source, payload.size(),
+                           std::string(class_name) + " payload " + std::to_string(payload.size()) +
+                               " bytes < fixed size 0x" + std::to_string(fixed_size)));
+        JCResult<std::uint32_t> bounding =
+            read_u32(payload, kPfxBvBounding, "bounding proxy", source);
+        if (!bounding)
+            return JCResult<JCPhysicsPfxShapeDesc>::err(std::move(bounding.error()));
+        JCResult<std::uint32_t> child_ref =
+            read_u32(payload, kPfxBvChild, "detailed child", source);
+        if (!child_ref)
+            return JCResult<JCPhysicsPfxShapeDesc>::err(std::move(child_ref.error()));
+
+        std::uint32_t selected = child_ref.value();
+        const PfxObject *child_object = graph.find_object(selected);
+        if (child_object == nullptr || !pfx_class_is_shape(child_object->class_name))
+            selected = bounding.value(); // the original's fallback
+
+        desc.bounding_object = bounding.value();
+        desc.bounding_broad_phase_only = true;
+        JCResult<JCPhysicsPfxShapeDesc> decoded = decode_child(selected);
+        if (!decoded)
+            return JCResult<JCPhysicsPfxShapeDesc>::err(std::move(decoded.error()));
+        if (decoded.value().kind == JCPhysicsPfxShapeKind::deferred) {
+            desc.kind = JCPhysicsPfxShapeKind::deferred;
+            desc.deferred_reason = std::string(class_name) + " child " + std::to_string(selected) +
+                                   ": " + decoded.value().deferred_reason;
+            return JCResult<JCPhysicsPfxShapeDesc>::ok(std::move(desc));
+        }
+        copy_shape_geometry(decoded.value(), desc);
+        return JCResult<JCPhysicsPfxShapeDesc>::ok(std::move(desc));
+    }
+
+    // --- Step 4 remainder: hkStorageMeshShape ---------------------------------
+    //
+    // The stored triangle soup (docs section 7.3): the 0x2C fixed part carries
+    // the inherited radius/margin @0x04 and the three array headers (indices
+    // @0x08 u32, vector4 vertices @0x14, u8 materials @0x20); the inline
+    // elements follow at 0x2C in member order (section 7.1 grammar). Indices
+    // are validated against the vertex count (a bad soup is deferred, never
+    // partially mapped); the material bytes are preserved verbatim. The
+    // dynamic-vs-static Jolt choice (convex hull vs MeshShape, section 7.7)
+    // happens in the plan/desc layer, which sees the motion kind.
+    // Provenance: decoded.
+    if (class_name == kPfxClassNameStorageMeshShape) {
+        if (payload.size() < kPfxStorageMeshShapeSize)
+            return JCResult<JCPhysicsPfxShapeDesc>::err(
+                make_error(JCErrorCode::out_of_range, source, payload.size(),
+                           "hkStorageMeshShape payload " + std::to_string(payload.size()) +
+                               " bytes < fixed size 0x2C"));
+        JCResult<float> margin = read_f32(payload, kPfxStorageMeshRadius, "radius", source);
+        if (!margin)
+            return JCResult<JCPhysicsPfxShapeDesc>::err(std::move(margin.error()));
+        desc.radius = margin.value(); // inherited radius/margin (the convex margin)
+
+        std::size_t cursor = kPfxStorageMeshInlineStart;
+        JCResult<PfxInlineArray> indices = take_inline_array(
+            payload, kPfxStorageMeshIndices, kPfxU32Bytes, cursor, "trianglesIndices", source);
+        if (!indices)
+            return JCResult<JCPhysicsPfxShapeDesc>::err(std::move(indices.error()));
+        const std::size_t vertex_inline_start = cursor;
+        JCResult<PfxInlineArray> vertices =
+            take_inline_array(payload, kPfxStorageMeshVertices, kPfxVector4Bytes, cursor,
+                              "trianglesVertices", source);
+        if (!vertices)
+            return JCResult<JCPhysicsPfxShapeDesc>::err(std::move(vertices.error()));
+        JCResult<PfxInlineArray> materials = take_inline_array(payload, kPfxStorageMeshMaterials, 1,
+                                                               cursor, "materialIndices", source);
+        if (!materials)
+            return JCResult<JCPhysicsPfxShapeDesc>::err(std::move(materials.error()));
+
+        desc.vertices.reserve(vertices.value().count);
+        for (std::uint32_t i = 0; i < vertices.value().count; ++i) {
+            const std::uint8_t *element =
+                vertices.value().elements.data() + static_cast<std::size_t>(i) * kPfxVector4Bytes;
+            std::array<float, 3> vertex{};
+            for (std::size_t lane = 0; lane < 3; ++lane) {
+                vertex[lane] = read_f32_le(element + lane * sizeof(float));
+                if (!std::isfinite(vertex[lane]))
+                    return JCResult<JCPhysicsPfxShapeDesc>::err(make_error(
+                        JCErrorCode::invalid_argument, source,
+                        vertex_inline_start + static_cast<std::size_t>(i) * kPfxVector4Bytes +
+                            lane * sizeof(float),
+                        "hkStorageMeshShape vertex " + std::to_string(i) + " lane " +
+                            std::to_string(lane) + " is non-finite"));
+            }
+            desc.vertices.push_back(vertex); // the vector4 w lane is padding
+        }
+        desc.indices.reserve(indices.value().count);
+        for (std::uint32_t i = 0; i < indices.value().count; ++i) {
+            const std::uint8_t *element =
+                indices.value().elements.data() + static_cast<std::size_t>(i) * kPfxU32Bytes;
+            desc.indices.push_back(read_u32_le(element));
+        }
+        desc.materials.reserve(materials.value().count);
+        for (std::uint32_t i = 0; i < materials.value().count; ++i)
+            desc.materials.push_back(materials.value().elements[i]); // verbatim
+
+        // Structural validation (fail closed -> deferred, never partial):
+        // triangle triples, at least 3 vertices, indices within the vertex
+        // count. The material count is NOT gate-checked (the bytes are
+        // preserved verbatim; a mismatch is data quality, the mapping layer
+        // does not instantiate Jolt materials at this stage).
+        if (desc.indices.size() < 3 || desc.indices.size() % 3 != 0 || desc.vertices.size() < 3) {
+            desc.kind = JCPhysicsPfxShapeKind::deferred;
+            desc.deferred_reason = "hkStorageMeshShape invalid index/vertex counts";
+            return JCResult<JCPhysicsPfxShapeDesc>::ok(std::move(desc));
+        }
+        for (std::uint32_t index : desc.indices) {
+            if (index >= desc.vertices.size()) {
+                desc.kind = JCPhysicsPfxShapeKind::deferred;
+                desc.deferred_reason = "hkStorageMeshShape index " + std::to_string(index) +
+                                       " is beyond the vertex count " +
+                                       std::to_string(desc.vertices.size());
+                return JCResult<JCPhysicsPfxShapeDesc>::ok(std::move(desc));
+            }
+        }
+        desc.kind = JCPhysicsPfxShapeKind::mesh;
+        return JCResult<JCPhysicsPfxShapeDesc>::ok(std::move(desc));
+    }
+
+    // --- Step 4 remainder: hkMeshShape ----------------------------------------
+    //
+    // The 0xC0 fixed part decodes (radius @0x04, scaling vector4 @0x10, the
+    // 12 subpart array headers @0x24..0xB4 with a 0x0C stride,
+    // numBitsForSubpartIndex @0xB4), but the subpart vertex/index buffers are
+    // host pointers and are NOT serialized (docs section 7.3: zero shipped
+    // instances; the jcause-rework remaster "fabricates no geometry"). The
+    // shape therefore carries no collision geometry and is reported deferred
+    // with that exact reason; the mesh -> MeshShape/convex-hull path is
+    // exercised by hkStorageMeshShape, the class that does serialize
+    // geometry. The subpart headers are bounds-checked and read for
+    // provenance but never interpreted. Provenance: decoded.
+    if (class_name == kPfxClassNameMeshShape) {
+        if (payload.size() < kPfxMeshShapeSize)
+            return JCResult<JCPhysicsPfxShapeDesc>::err(
+                make_error(JCErrorCode::out_of_range, source, payload.size(),
+                           "hkMeshShape payload " + std::to_string(payload.size()) +
+                               " bytes < fixed size 0xC0"));
+        JCResult<float> margin = read_f32(payload, kPfxShapeMargin, "radius", source);
+        if (!margin)
+            return JCResult<JCPhysicsPfxShapeDesc>::err(std::move(margin.error()));
+        desc.radius = margin.value();
+        JCResult<std::array<float, 4>> scaling =
+            read_vec4(payload, kPfxMeshShapeScaling, "scaling", source);
+        if (!scaling)
+            return JCResult<JCPhysicsPfxShapeDesc>::err(std::move(scaling.error()));
+        // The 12 subpart array headers [stale host pointer, count, capacity]:
+        // read (bounds-checked) and dropped — the pointed buffers are host
+        // memory, not payload bytes.
+        for (std::uint32_t subpart = 0; subpart < kPfxMeshShapeSubpartCount; ++subpart) {
+            const std::size_t at = kPfxMeshShapeSubparts + subpart * kPfxMeshShapeSubpartStride;
+            for (std::size_t word = 0; word < 3; ++word) {
+                JCResult<std::uint32_t> header_word =
+                    read_u32(payload, at + word * kPfxU32Bytes, "subpart header", source);
+                if (!header_word)
+                    return JCResult<JCPhysicsPfxShapeDesc>::err(std::move(header_word.error()));
+            }
+        }
+        JCResult<std::uint32_t> num_bits =
+            read_u32(payload, kPfxMeshShapeNumBits, "numBitsForSubpartIndex", source);
+        if (!num_bits)
+            return JCResult<JCPhysicsPfxShapeDesc>::err(std::move(num_bits.error()));
+        desc.kind = JCPhysicsPfxShapeKind::deferred;
+        desc.deferred_reason = "hkMeshShape subpart vertex buffers are host pointers; no "
+                               "inline mesh data serialized (docs section 7.3)";
+        return JCResult<JCPhysicsPfxShapeDesc>::ok(std::move(desc));
+    }
+
+    // --- Step 4 remainder: hkMoppBvTreeShape ----------------------------------
+    //
+    // MOPP terrain (docs sections 5.4/7.7): the collection child @0x04 is
+    // decoded normally; the moppcode reference @0x08 names a graph object
+    // whose payload is the 0x30-byte frame + big-endian bytecode walked by
+    // decode_mopp_payload (a bounded port of the documented remaster VM). A
+    // one-leaf MOPP wrapper flattens into the collection primitive the single
+    // terminal key selects (the plan's "MOPP one-leaf flatten"); a missing or
+    // malformed code falls back to the decoded child shape (the original's
+    // documented fallback). Multi-leaf expansion (terminal-mask filtering) is
+    // deferred: more than one terminal is reported deferred with a reason.
+    // Provenance: the bytecode walk is decoded (a port of the validated
+    // remaster VM) and the code-missing/malformed child fallback is decoded
+    // (the original's documented behavior). The one-leaf flatten itself is
+    // labelled NATIVE relative to a full MOPP decode: full multi-leaf
+    // expansion is not decoded here, so selecting the single terminal leaf as
+    // the collision geometry is the step 4 scope simplification, not a full
+    // BVH/terminal-mask evaluation.
+    if (class_name == kPfxClassNameMoppBvTreeShape) {
+        if (payload.size() < kPfxMoppBvTreeShapeSize)
+            return JCResult<JCPhysicsPfxShapeDesc>::err(
+                make_error(JCErrorCode::out_of_range, source, payload.size(),
+                           "hkMoppBvTreeShape payload " + std::to_string(payload.size()) +
+                               " bytes < fixed size 0x0C"));
+        JCResult<std::uint32_t> child_ref =
+            read_u32(payload, kPfxMoppChild, "collection child", source);
+        if (!child_ref)
+            return JCResult<JCPhysicsPfxShapeDesc>::err(std::move(child_ref.error()));
+        JCResult<std::uint32_t> code_ref =
+            read_u32(payload, kPfxMoppCode, "moppcode reference", source);
+        if (!code_ref)
+            return JCResult<JCPhysicsPfxShapeDesc>::err(std::move(code_ref.error()));
+
+        JCResult<JCPhysicsPfxShapeDesc> child = decode_child(child_ref.value());
+        if (!child)
+            return JCResult<JCPhysicsPfxShapeDesc>::err(std::move(child.error()));
+        if (child.value().kind == JCPhysicsPfxShapeKind::deferred) {
+            desc.kind = JCPhysicsPfxShapeKind::deferred;
+            desc.deferred_reason = "hkMoppBvTreeShape child " + std::to_string(child_ref.value()) +
+                                   ": " + child.value().deferred_reason;
+            return JCResult<JCPhysicsPfxShapeDesc>::ok(std::move(desc));
+        }
+
+        // Missing or malformed code: the decoded child shape is the fallback
+        // (the jcause-rework remaster's documented behavior).
+        const PfxObject *code_object = graph.find_object(code_ref.value());
+        if (code_object == nullptr || code_object->payload.empty()) {
+            copy_shape_geometry(child.value(), desc);
+            return JCResult<JCPhysicsPfxShapeDesc>::ok(std::move(desc));
+        }
+        const PfxMoppWalk walk = decode_mopp_payload(code_object->payload);
+        if (!walk.ok) {
+            copy_shape_geometry(child.value(), desc);
+            return JCResult<JCPhysicsPfxShapeDesc>::ok(std::move(desc));
+        }
+        if (walk.leaves.empty()) {
+            desc.kind = JCPhysicsPfxShapeKind::deferred;
+            desc.deferred_reason = "hkMoppBvTreeShape MOPP code has no terminal keys";
+            return JCResult<JCPhysicsPfxShapeDesc>::ok(std::move(desc));
+        }
+        if (walk.leaves.size() > 1) {
+            desc.kind = JCPhysicsPfxShapeKind::deferred;
+            desc.deferred_reason =
+                "hkMoppBvTreeShape multi-leaf MOPP (" + std::to_string(walk.leaves.size()) +
+                " terminals); full expansion is deferred (one-leaf flatten only)";
+            return JCResult<JCPhysicsPfxShapeDesc>::ok(std::move(desc));
+        }
+
+        // One-leaf flatten: the sorted-unique terminal key selects the
+        // collection primitive. A compound collection indexes its flattened
+        // primitive children; a single-primitive collection only accepts key 0.
+        const std::uint32_t key = walk.leaves.front();
+        if (child.value().kind == JCPhysicsPfxShapeKind::compound) {
+            if (key >= child.value().children.size()) {
+                desc.kind = JCPhysicsPfxShapeKind::deferred;
+                desc.deferred_reason =
+                    "hkMoppBvTreeShape terminal key " + std::to_string(key) + " is out of range (" +
+                    std::to_string(child.value().children.size()) + " collection primitives)";
+                return JCResult<JCPhysicsPfxShapeDesc>::ok(std::move(desc));
+            }
+            const JCPhysicsPfxShapeDesc::Child &leaf = child.value().children[key];
+            const bool identity_placement =
+                leaf.offset == std::array<float, 3>{0.0f, 0.0f, 0.0f} &&
+                leaf.rotation == std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f};
+            if (identity_placement) {
+                // The selected primitive is body-centered: a bare primitive.
+                desc.kind = leaf.kind;
+                desc.half_extents = leaf.half_extents;
+                desc.radius = leaf.radius;
+                desc.capsule_a = leaf.capsule_a;
+                desc.capsule_b = leaf.capsule_b;
+                desc.vertices = leaf.vertices;
+                desc.mopp_terminal = key;
+                return JCResult<JCPhysicsPfxShapeDesc>::ok(std::move(desc));
+            }
+            // The selected primitive carries a composed placement (a transform
+            // wrapper inside the collection): keep it as a one-child compound
+            // so the placement survives the flatten.
+            desc.kind = JCPhysicsPfxShapeKind::compound;
+            JCPhysicsPfxShapeDesc::Child kept = leaf;
+            desc.children.push_back(kept);
+            desc.mopp_terminal = key;
+            return JCResult<JCPhysicsPfxShapeDesc>::ok(std::move(desc));
+        }
+        if (key != 0) {
+            desc.kind = JCPhysicsPfxShapeKind::deferred;
+            desc.deferred_reason = "hkMoppBvTreeShape terminal key " + std::to_string(key) +
+                                   " is out of range (single-primitive collection)";
+            return JCResult<JCPhysicsPfxShapeDesc>::ok(std::move(desc));
+        }
+        copy_shape_geometry(child.value(), desc);
+        desc.mopp_terminal = 0;
+        return JCResult<JCPhysicsPfxShapeDesc>::ok(std::move(desc));
+    }
+
+    // Unknown shape class (not one of the decoded classes and not a
     // documented deferred class): reported as deferred so the owning body is
     // skipped with a named reason instead of failing the scan.
     desc.kind = JCPhysicsPfxShapeKind::deferred;
@@ -817,8 +1461,9 @@ bool primitive_mappable(const JCPhysicsPfxShapeDesc &shape, std::string &reason)
         }
         return true;
     case JCPhysicsPfxShapeKind::compound:
+    case JCPhysicsPfxShapeKind::mesh:
     case JCPhysicsPfxShapeKind::deferred:
-        break; // handled by the callers
+        break; // handled by the callers (mesh carries its own motion policy)
     }
     reason = "shape kind is not mappable";
     return false;
@@ -868,6 +1513,7 @@ bool child_mappable(const JCPhysicsPfxShapeDesc::Child &child, std::string &reas
         }
         return true;
     case JCPhysicsPfxShapeKind::compound:
+    case JCPhysicsPfxShapeKind::mesh:
     case JCPhysicsPfxShapeKind::deferred:
         break;
     }
@@ -1015,6 +1661,35 @@ std::vector<JCPhysicsBodyPlan> jc_pfx_plan_bodies(const PfxGraph &graph) {
                 continue;
             }
             break;
+        case JCPhysicsPfxShapeKind::mesh: {
+            // Mesh policy (docs section 7.7): static -> MeshShape; dynamic ->
+            // convex hull of the decoded vertices (Jolt MeshShape has no mass
+            // properties). The decode layer already validated the triangle
+            // soup (a bad soup is deferred); the checks here are the
+            // defense-in-depth re-validation plus the dynamic convex-hull
+            // vertex bound (the Jolt ConvexHullShape cap).
+            bool indices_ok = out.shape.indices.size() >= 3 && out.shape.indices.size() % 3 == 0;
+            for (std::uint32_t index : out.shape.indices) {
+                if (index >= out.shape.vertices.size())
+                    indices_ok = false;
+            }
+            if (out.shape.vertices.size() < 3 || !indices_ok) {
+                out.skip_reason =
+                    "hkStorageMeshShape needs >= 3 vertices and valid triangle indices";
+                continue;
+            }
+            if (out.motion == JCPhysicsMotionKind::dynamic && out.shape.vertices.size() < 4) {
+                out.skip_reason = "dynamic storage mesh convex hull needs at least 4 vertices";
+                continue;
+            }
+            if (out.motion == JCPhysicsMotionKind::dynamic &&
+                out.shape.vertices.size() > kJCPhysicsWorldMaxConvexHullPoints) {
+                out.skip_reason = "dynamic storage mesh convex hull exceeds " +
+                                  std::to_string(kJCPhysicsWorldMaxConvexHullPoints) + " vertices";
+                continue;
+            }
+            break;
+        }
         case JCPhysicsPfxShapeKind::deferred:
             out.skip_reason = "shape: " + out.shape.deferred_reason;
             continue;
@@ -1155,10 +1830,29 @@ JCResult<JCPhysicsBodyDesc> jc_pfx_body_desc(const JCPhysicsBodyPlan &plan) {
                 break;
             case JCPhysicsPfxShapeKind::box:
             case JCPhysicsPfxShapeKind::compound:
+            case JCPhysicsPfxShapeKind::mesh:
             case JCPhysicsPfxShapeKind::deferred:
                 break;
             }
             desc.compound_children.push_back(out);
+        }
+        break;
+    }
+    case JCPhysicsPfxShapeKind::mesh: {
+        // Docs section 7.7: dynamic storage mesh -> convex hull of the
+        // decoded vertices with the decoded margin as the Jolt convex radius
+        // (Jolt MeshShape has no mass properties); static -> the MeshShape
+        // static collider with the decoded vertices, triangle indices and
+        // verbatim material bytes.
+        if (plan.motion == JCPhysicsMotionKind::dynamic) {
+            desc.shape = JCPhysicsShapeKind::convex_hull;
+            desc.convex_vertices = plan.shape.vertices;
+            desc.convex_radius = plan.shape.radius;
+        } else {
+            desc.shape = JCPhysicsShapeKind::mesh;
+            desc.mesh_vertices = plan.shape.vertices;
+            desc.mesh_indices = plan.shape.indices;
+            desc.mesh_materials = plan.shape.materials;
         }
         break;
     }
@@ -1177,6 +1871,12 @@ JCResult<JCPhysicsBodyDesc> jc_pfx_body_desc(const JCPhysicsBodyPlan &plan) {
         return JCResult<JCPhysicsBodyDesc>::err(
             make_error(JCErrorCode::invalid_argument, "jc_pfx_body_desc", 0,
                        "body description contains a non-finite float"));
+    for (const std::array<float, 3> &vertex : desc.mesh_vertices) {
+        if (!finite(vertex))
+            return JCResult<JCPhysicsBodyDesc>::err(
+                make_error(JCErrorCode::invalid_argument, "jc_pfx_body_desc", 0,
+                           "mesh description contains a non-finite float"));
+    }
     return JCResult<JCPhysicsBodyDesc>::ok(desc);
 }
 

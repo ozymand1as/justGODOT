@@ -144,6 +144,8 @@ const char *to_string_kind(JCPhysicsPfxShapeKind kind) noexcept {
         return "convex_hull";
     case JCPhysicsPfxShapeKind::compound:
         return "compound";
+    case JCPhysicsPfxShapeKind::mesh:
+        return "mesh";
     case JCPhysicsPfxShapeKind::deferred:
         return "deferred";
     }
@@ -282,6 +284,97 @@ std::vector<std::uint8_t> transform_payload(std::uint32_t child) {
     return payload;
 }
 
+// --- Step 4 remainder fixtures (BV / MOPP / storage mesh / mesh shape) --------
+
+// BV fixture: bounding proxy @0x04 + detailed child @0x08. hkExtendedBvShape
+// carries the 0x10 fixed part (the extended-convex-hull member @0x0C stays
+// zero — it is not decoded); hkBvShape is 0x0C.
+std::vector<std::uint8_t> bv_payload(std::uint32_t bounding, std::uint32_t child,
+                                     bool extended = false) {
+    std::vector<std::uint8_t> payload = zeros(extended ? kPfxExtendedBvShapeSize : kPfxBvShapeSize);
+    push_u32_at(payload, kPfxBvBounding, bounding);
+    push_u32_at(payload, kPfxBvChild, child);
+    return payload;
+}
+
+// MOPP fixture: collection child @0x04 + moppcode reference @0x08.
+std::vector<std::uint8_t> mopp_payload(std::uint32_t child, std::uint32_t code) {
+    std::vector<std::uint8_t> payload = zeros(kPfxMoppBvTreeShapeSize);
+    push_u32_at(payload, kPfxMoppChild, child);
+    push_u32_at(payload, kPfxMoppCode, code);
+    return payload;
+}
+
+// moppcode fixture: the 0x30-byte frame + big-endian bytecode. The frame is
+// self-sized (total_size @0x20 = the full payload size), scale 1, zero
+// offset — the header validation of the decoded remaster reader (docs
+// section 5.4). build_type @0x24 = 1 (the shipped constant; the walk does
+// not validate it).
+std::vector<std::uint8_t> mopp_code_payload(const std::vector<std::uint8_t> &bytecode) {
+    std::vector<std::uint8_t> payload = zeros(kPfxMoppCodeHeaderSize + bytecode.size());
+    put_f32(payload, kPfxMoppCodeScale, 1.0f);
+    push_u32_at(payload, kPfxMoppCodeTotalSize, static_cast<std::uint32_t>(payload.size()));
+    push_u32_at(payload, 0x24, 1); // build type (shipped constant)
+    std::copy(bytecode.begin(), bytecode.end(), payload.begin() + kPfxMoppCodeHeaderSize);
+    return payload;
+}
+
+// Storage mesh fixture: the triangle soup. Inline elements in member order
+// (u32 indices, vector4 vertices, u8 materials) after the 0x2C fixed part.
+std::vector<std::uint8_t> storage_mesh_payload(const std::vector<std::array<float, 3>> &vertices,
+                                               const std::vector<std::uint32_t> &indices,
+                                               const std::vector<std::uint8_t> &materials,
+                                               float radius = 0.05f) {
+    std::vector<std::uint8_t> payload =
+        zeros(kPfxStorageMeshShapeSize + indices.size() * kPfxU32Bytes +
+              vertices.size() * kPfxVector4Bytes + materials.size());
+    put_f32(payload, kPfxStorageMeshRadius, radius);
+    push_u32_at(payload, kPfxStorageMeshIndices, 0xAAAAu); // stale host pointer
+    push_u32_at(payload, kPfxStorageMeshIndices + 4, static_cast<std::uint32_t>(indices.size()));
+    push_u32_at(payload, kPfxStorageMeshIndices + 8, static_cast<std::uint32_t>(indices.size()));
+    push_u32_at(payload, kPfxStorageMeshVertices, 0xBBBBu);
+    push_u32_at(payload, kPfxStorageMeshVertices + 4, static_cast<std::uint32_t>(vertices.size()));
+    push_u32_at(payload, kPfxStorageMeshVertices + 8, static_cast<std::uint32_t>(vertices.size()));
+    push_u32_at(payload, kPfxStorageMeshMaterials, 0xCCCCu);
+    push_u32_at(payload, kPfxStorageMeshMaterials + 4,
+                static_cast<std::uint32_t>(materials.size()));
+    push_u32_at(payload, kPfxStorageMeshMaterials + 8,
+                static_cast<std::uint32_t>(materials.size()));
+    std::size_t cursor = kPfxStorageMeshInlineStart;
+    for (std::uint32_t index : indices) {
+        push_u32_at(payload, cursor, index);
+        cursor += kPfxU32Bytes;
+    }
+    for (const std::array<float, 3> &vertex : vertices) {
+        put_vec3(payload, cursor, vertex, 0.5f); // w is padding
+        cursor += kPfxVector4Bytes;
+    }
+    for (std::uint8_t material : materials)
+        payload[cursor++] = material;
+    return payload;
+}
+
+// hkMeshShape fixture: the 0xC0 fixed part (radius + scaling; the subpart
+// headers stay zero — the pointed buffers are host memory, never serialized).
+std::vector<std::uint8_t> mesh_shape_payload(float radius = 0.05f) {
+    std::vector<std::uint8_t> payload = zeros(kPfxMeshShapeSize);
+    put_f32(payload, kPfxShapeMargin, radius);
+    put_vec3(payload, kPfxMeshShapeScaling, {1.0f, 1.0f, 1.0f}, 1.0f);
+    return payload;
+}
+
+// The tetrahedron vertex set used by the convex fixture, reused by the mesh
+// fixtures (4 vertices -> a valid convex hull for the dynamic path; the 4
+// face triangles below form a closed, non-degenerate soup for the static
+// MeshShape path).
+std::vector<std::array<float, 3>> tetra_vertices() {
+    return {{1.0f, 1.0f, 1.0f}, {1.0f, -1.0f, -1.0f}, {-1.0f, 1.0f, -1.0f}, {-1.0f, -1.0f, 1.0f}};
+}
+
+std::vector<std::uint32_t> tetra_indices() {
+    return {0, 1, 2, 0, 3, 1, 0, 2, 3, 1, 3, 2};
+}
+
 // The -90 degree about Z quaternion, recomputed with the same operation
 // order as the implementation (quat_from_rows + quat_normalize) so the pin
 // is bit-exact: tr = 1, s = sqrt(2), q.z = (R[1][0] - R[0][1]) * (0.5 / s)
@@ -340,6 +433,141 @@ std::vector<JCPhysicsBodyTransform> snapshot(const JCPhysicsWorld &world) {
 
 bool transforms_bit_equal(const JCPhysicsBodyTransform &a, const JCPhysicsBodyTransform &b) {
     return std::memcmp(&a, &b, sizeof(a)) == 0;
+}
+
+// --- Canonical plan/desc hashes (step 4 remainder determinism gate) -----------
+//
+// FNV-1a 64 over a fixed field order (no map/wall-clock/iteration-order
+// dependence): the decoded shape descriptor and the mapped body descriptor.
+// Identical payloads must produce identical hashes (the determinism contract).
+
+struct JcHash {
+    std::uint64_t h = 0xcbf29ce484222325ull; // FNV-1a 64 offset basis
+    void raw(const void *data, std::size_t n) {
+        const auto *b = static_cast<const std::uint8_t *>(data);
+        for (std::size_t i = 0; i < n; ++i) {
+            h ^= b[i];
+            h *= 0x100000001b3ull; // FNV-1a 64 prime
+        }
+    }
+    void u32(std::uint32_t v) { raw(&v, sizeof(v)); }
+    void u64(std::uint64_t v) { raw(&v, sizeof(v)); }
+    void u8(std::uint8_t v) { raw(&v, sizeof(v)); }
+    void f32(float v) { raw(&v, sizeof(v)); }
+    void vec3(const std::array<float, 3> &v) {
+        f32(v[0]);
+        f32(v[1]);
+        f32(v[2]);
+    }
+    void vec4(const std::array<float, 4> &v) {
+        f32(v[0]);
+        f32(v[1]);
+        f32(v[2]);
+        f32(v[3]);
+    }
+    void str(std::string_view s) {
+        u64(s.size());
+        raw(s.data(), s.size());
+    }
+};
+
+void hash_shape_child(JcHash &jh, const JCPhysicsPfxShapeDesc::Child &c) {
+    jh.u32(static_cast<std::uint32_t>(c.kind));
+    jh.vec3(c.half_extents);
+    jh.f32(c.radius);
+    jh.vec3(c.capsule_a);
+    jh.vec3(c.capsule_b);
+    jh.u64(c.vertices.size());
+    for (const auto &v : c.vertices)
+        jh.vec3(v);
+    jh.vec3(c.offset);
+    jh.vec4(c.rotation);
+    for (float word : c.source_matrix)
+        jh.f32(word);
+    jh.u32(c.filter_info);
+}
+
+std::uint64_t hash_shape_desc(const JCPhysicsPfxShapeDesc &d) {
+    JcHash jh;
+    jh.u32(static_cast<std::uint32_t>(d.kind));
+    jh.u32(d.object_index);
+    jh.str(d.class_name);
+    jh.vec3(d.half_extents);
+    jh.f32(d.radius);
+    jh.vec3(d.capsule_a);
+    jh.vec3(d.capsule_b);
+    jh.u64(d.vertices.size());
+    for (const auto &v : d.vertices)
+        jh.vec3(v);
+    jh.u64(d.indices.size());
+    for (std::uint32_t index : d.indices)
+        jh.u32(index);
+    jh.u64(d.materials.size());
+    for (std::uint8_t material : d.materials)
+        jh.u8(material);
+    jh.u64(d.children.size());
+    for (const auto &child : d.children)
+        hash_shape_child(jh, child);
+    jh.str(d.deferred_reason);
+    jh.u64(d.record_offset);
+    jh.u32(d.bounding_object);
+    jh.u8(d.bounding_broad_phase_only ? 1 : 0);
+    jh.u32(d.mopp_terminal);
+    return jh.h;
+}
+
+std::uint64_t hash_body_desc(const JCPhysicsBodyDesc &d) {
+    JcHash jh;
+    jh.u32(static_cast<std::uint32_t>(d.shape));
+    jh.u32(static_cast<std::uint32_t>(d.motion));
+    jh.vec3(d.box_half_extents);
+    jh.f32(d.sphere_radius);
+    jh.vec3(d.position);
+    jh.vec4(d.rotation);
+    jh.f32(d.mass);
+    jh.u32(d.stable_ordinal);
+    jh.f32(d.capsule_radius);
+    jh.f32(d.capsule_half_height);
+    jh.vec4(d.capsule_axis_rotation);
+    jh.vec3(d.capsule_offset);
+    jh.f32(d.convex_radius);
+    jh.u64(d.convex_vertices.size());
+    for (const auto &v : d.convex_vertices)
+        jh.vec3(v);
+    jh.u64(d.compound_children.size());
+    for (const auto &child : d.compound_children) {
+        jh.u32(static_cast<std::uint32_t>(child.shape));
+        jh.vec3(child.half_extents);
+        jh.f32(child.radius);
+        jh.f32(child.capsule_half_height);
+        jh.vec4(child.capsule_axis_rotation);
+        jh.vec3(child.offset);
+        jh.vec4(child.rotation);
+        jh.u64(child.convex_vertices.size());
+        for (const auto &v : child.convex_vertices)
+            jh.vec3(v);
+        jh.f32(child.convex_radius);
+    }
+    jh.u64(d.mesh_vertices.size());
+    for (const auto &v : d.mesh_vertices)
+        jh.vec3(v);
+    jh.u64(d.mesh_indices.size());
+    for (std::uint32_t index : d.mesh_indices)
+        jh.u32(index);
+    jh.u64(d.mesh_materials.size());
+    for (std::uint8_t material : d.mesh_materials)
+        jh.u8(material);
+    jh.vec3(d.shape_offset);
+    jh.f32(d.friction);
+    jh.f32(d.restitution);
+    jh.f32(d.linear_damping);
+    jh.f32(d.angular_damping);
+    jh.vec3(d.linear_velocity);
+    jh.vec3(d.angular_velocity);
+    jh.u8(d.provided_inertia ? 1 : 0);
+    jh.vec3(d.inertia_diagonal);
+    jh.u8(d.water_proxy ? 1 : 0);
+    return jh.h;
 }
 
 std::string lower_extension(std::string_view name) {
@@ -608,11 +836,15 @@ TEST_CASE("pfx mapping: transform shape is transparent with composed placement",
 }
 
 TEST_CASE("pfx mapping: deferred classes are reported, not errors", "[physics][pfx-mapping]") {
+    // Step 4 remainder: hkStorageMeshShape, hkMoppBvTreeShape and
+    // hkExtendedBvShape/hkBvShape are decoded (their own test cases below);
+    // hkMultiSphereShape is the class still deferred at this stage, so it
+    // carries the "reported, not errors" gate here.
     GraphBuilder builder;
-    builder.add_name(kPfxClassNameStorageMeshShape, 0);
+    builder.add_name(kPfxClassNameMultiSphereShape, 0);
     builder.add_name(kPfxClassNameListShape, 1);
     builder.add_name(kPfxClassNameBoxShape, 2);
-    builder.add_object(60, kPfxNoParent, 0, zeros(0x2C));
+    builder.add_object(60, kPfxNoParent, 0, zeros(0x10));
     builder.add_object(61, kPfxNoParent, 2, box_payload({1.0f, 1.0f, 1.0f}));
     builder.add_object(62, kPfxNoParent, 1, list_payload({60, 61}, {0, 0}));
     const PfxGraph graph = require_graph(builder);
@@ -621,14 +853,14 @@ TEST_CASE("pfx mapping: deferred classes are reported, not errors", "[physics][p
     JCResult<JCPhysicsPfxShapeDesc> bare = jc_pfx_decode_shape_tree(graph, 60);
     REQUIRE(bare.has_value());
     REQUIRE(bare.value().kind == JCPhysicsPfxShapeKind::deferred);
-    REQUIRE(bare.value().deferred_reason.find("hkStorageMeshShape") != std::string::npos);
+    REQUIRE(bare.value().deferred_reason.find("hkMultiSphereShape") != std::string::npos);
 
     // A list reaching a deferred child is deferred as a whole (fail closed,
     // never partially mapped).
     JCResult<JCPhysicsPfxShapeDesc> list = jc_pfx_decode_shape_tree(graph, 62);
     REQUIRE(list.has_value());
     REQUIRE(list.value().kind == JCPhysicsPfxShapeKind::deferred);
-    REQUIRE(list.value().deferred_reason.find("hkStorageMeshShape") != std::string::npos);
+    REQUIRE(list.value().deferred_reason.find("hkMultiSphereShape") != std::string::npos);
     REQUIRE(list.value().children.empty());
 }
 
@@ -1136,10 +1368,12 @@ TEST_CASE("pfx mapping: the COM rule places the shape offset in the world",
 
 TEST_CASE("pfx mapping: deferred shapes skip the body, populate still succeeds",
           "[physics][pfx-mapping]") {
+    // Step 4 remainder: hkMultiSphereShape carries the deferred gate (the
+    // storage-mesh class is decoded now and has its own cases below).
     GraphBuilder builder;
     builder.add_name(kPfxClassNameRigidBody, 0);
-    builder.add_name(kPfxClassNameStorageMeshShape, 1);
-    builder.add_object(110, kPfxNoParent, 1, zeros(0x2C));
+    builder.add_name(kPfxClassNameMultiSphereShape, 1);
+    builder.add_object(110, kPfxNoParent, 1, zeros(0x10));
     builder.add_object(111, kPfxNoParent, 0, rb_payload(110));
     const PfxGraph graph = require_graph(builder);
 
@@ -1152,6 +1386,443 @@ TEST_CASE("pfx mapping: deferred shapes skip the body, populate still succeeds",
     REQUIRE(summary.value().skipped.size() == 1);
     REQUIRE(summary.value().skipped[0].first == 111);
     REQUIRE(summary.value().skipped[0].second.find("deferred") != std::string::npos);
+}
+
+// --- Step 4 remainder: the deferred shape classes (docs/next-steps.md
+// "PFX shapes -> Jolt (done) +"; docs/decoding-reference.md sections 7.3/7.7) --
+
+TEST_CASE("pfx mapping: BV shape selects the detailed child @0x08 for collision",
+          "[physics][pfx-mapping]") {
+    GraphBuilder builder;
+    builder.add_name(kPfxClassNameBoxShape, 0);
+    builder.add_name(kPfxClassNameSphereShape, 1);
+    builder.add_name(kPfxClassNameBvShape, 2);
+    // Bounding proxy (a large sphere, broad-phase only) + the detailed child
+    // (the box) that must become the collision shape.
+    builder.add_object(200, kPfxNoParent, 1, sphere_payload(5.0f));
+    builder.add_object(201, kPfxNoParent, 0, box_payload({1.0f, 2.0f, 3.0f}));
+    builder.add_object(202, kPfxNoParent, 2, bv_payload(200, 201));
+    const PfxGraph graph = require_graph(builder);
+
+    JCResult<JCPhysicsPfxShapeDesc> decoded = jc_pfx_decode_shape_tree(graph, 202);
+    REQUIRE(decoded.has_value());
+    // The detailed child (box) is the collision shape — not the bounding sphere.
+    REQUIRE(decoded.value().kind == JCPhysicsPfxShapeKind::box);
+    REQUIRE(decoded.value().half_extents == (std::array<float, 3>{1.0f, 2.0f, 3.0f}));
+    // The bounding proxy is recorded as broad-phase/plane-gate only.
+    REQUIRE(decoded.value().bounding_object == 200);
+    REQUIRE(decoded.value().bounding_broad_phase_only);
+    // Not deferred (the step 4 remainder implements this class).
+    REQUIRE(decoded.value().kind != JCPhysicsPfxShapeKind::deferred);
+}
+
+TEST_CASE("pfx mapping: BV shape falls back to the bounding proxy", "[physics][pfx-mapping]") {
+    // The detailed child @0x08 is used when it resolves to a shape-class
+    // object; otherwise the bounding proxy @0x04 is the fallback (the
+    // jcause-rework remaster pointer semantics).
+    GraphBuilder builder;
+    builder.add_name(kPfxClassNameSphereShape, 0);
+    builder.add_name(kPfxClassNameRigidBody, 1);
+    builder.add_name(kPfxClassNameExtendedBvShape, 2);
+    builder.add_object(210, kPfxNoParent, 0, sphere_payload(2.5f));
+    // A non-shape-class object (the payload is never read; only the class
+    // name matters for the selection).
+    builder.add_object(211, kPfxNoParent, 1, zeros(kPfxRigidBodySize));
+
+    // Case 1: the child reference does not resolve -> fall back to bounding.
+    builder.add_object(212, kPfxNoParent, 2, bv_payload(210, 999, true));
+    // Case 2: the child reference resolves to a non-shape class -> fall back.
+    builder.add_object(213, kPfxNoParent, 2, bv_payload(210, 211, true));
+    const PfxGraph graph = require_graph(builder);
+
+    for (std::uint32_t object : {212u, 213u}) {
+        JCResult<JCPhysicsPfxShapeDesc> decoded = jc_pfx_decode_shape_tree(graph, object);
+        REQUIRE(decoded.has_value());
+        REQUIRE(decoded.value().kind == JCPhysicsPfxShapeKind::sphere);
+        REQUIRE(decoded.value().radius == 2.5f);
+        REQUIRE(decoded.value().bounding_object == 210);
+        REQUIRE(decoded.value().bounding_broad_phase_only);
+    }
+}
+
+TEST_CASE("pfx mapping: hkExtendedBvShape carries the 0x10 fixed part", "[physics][pfx-mapping]") {
+    GraphBuilder builder;
+    builder.add_name(kPfxClassNameBoxShape, 0);
+    builder.add_name(kPfxClassNameExtendedBvShape, 1);
+    builder.add_object(220, kPfxNoParent, 0, box_payload({1.0f, 1.0f, 1.0f}));
+    builder.add_object(221, kPfxNoParent, 1, bv_payload(220, 220, true));
+    const PfxGraph graph = require_graph(builder);
+
+    JCResult<JCPhysicsPfxShapeDesc> decoded = jc_pfx_decode_shape_tree(graph, 221);
+    REQUIRE(decoded.has_value());
+    REQUIRE(decoded.value().kind == JCPhysicsPfxShapeKind::box);
+    REQUIRE(decoded.value().class_name == "hkExtendedBvShape");
+
+    // A hkBvShape (0x0C) payload shorter than its fixed part is rejected.
+    GraphBuilder short_builder;
+    short_builder.add_name(kPfxClassNameBvShape, 0);
+    short_builder.add_object(222, kPfxNoParent, 0, zeros(kPfxBvShapeSize - 1));
+    const PfxGraph short_graph = require_graph(short_builder);
+    JCResult<JCPhysicsPfxShapeDesc> short_result = jc_pfx_decode_shape_tree(short_graph, 222);
+    REQUIRE(!short_result.has_value());
+    REQUIRE(short_result.error().code == JCErrorCode::out_of_range);
+}
+
+TEST_CASE("pfx mapping: storage mesh decodes the triangle soup", "[physics][pfx-mapping]") {
+    GraphBuilder builder;
+    builder.add_name(kPfxClassNameStorageMeshShape, 0);
+    builder.add_object(
+        310, kPfxNoParent, 0,
+        storage_mesh_payload(tetra_vertices(), tetra_indices(), {0, 1, 2, 3}, 0.07f));
+    const PfxGraph graph = require_graph(builder);
+
+    JCResult<JCPhysicsPfxShapeDesc> decoded = jc_pfx_decode_shape_tree(graph, 310);
+    REQUIRE(decoded.has_value());
+    REQUIRE(decoded.value().kind == JCPhysicsPfxShapeKind::mesh);
+    REQUIRE(decoded.value().radius == 0.07f);
+    REQUIRE(decoded.value().vertices == tetra_vertices());
+    REQUIRE(decoded.value().indices == tetra_indices());
+    REQUIRE(decoded.value().materials == (std::vector<std::uint8_t>{0, 1, 2, 3}));
+}
+
+TEST_CASE("pfx mapping: storage mesh dynamic -> convex hull, static -> mesh",
+          "[physics][pfx-mapping]") {
+    GraphBuilder builder;
+    builder.add_name(kPfxClassNameRigidBody, 0);
+    builder.add_name(kPfxClassNameStorageMeshShape, 1);
+    builder.add_object(
+        300, kPfxNoParent, 1,
+        storage_mesh_payload(tetra_vertices(), tetra_indices(), {0, 1, 2, 3}, 0.07f));
+    builder.add_object(
+        301, kPfxNoParent, 0,
+        rb_payload(300, kPfxRigidBodySize, kPfxMotionTypeDynamic, 200.0f, {0, 0, 0}));
+    builder.add_object(302, kPfxNoParent, 0,
+                       rb_payload(300, kPfxRigidBodySize, kPfxMotionTypeStatic, 0.0f, {0, 0, 0}));
+    const PfxGraph graph = require_graph(builder);
+
+    std::vector<JCPhysicsBodyPlan> plans = jc_pfx_plan_bodies(graph);
+    jc_pfx_assign_stable_ordinals(plans);
+    const JCPhysicsBodyPlan *dyn = find_plan(plans, 301);
+    const JCPhysicsBodyPlan *sta = find_plan(plans, 302);
+    REQUIRE(dyn != nullptr);
+    REQUIRE(sta != nullptr);
+    REQUIRE(dyn->skip_reason.empty());
+    REQUIRE(sta->skip_reason.empty());
+
+    JCResult<JCPhysicsBodyDesc> dyn_desc = jc_pfx_body_desc(*dyn);
+    REQUIRE(dyn_desc.has_value());
+    // Dynamic storage mesh -> convex hull of the decoded vertices (Jolt
+    // MeshShape has no mass properties; docs section 7.7).
+    REQUIRE(dyn_desc.value().shape == JCPhysicsShapeKind::convex_hull);
+    REQUIRE(dyn_desc.value().convex_vertices == tetra_vertices());
+    REQUIRE(dyn_desc.value().convex_radius == 0.07f);
+
+    JCResult<JCPhysicsBodyDesc> sta_desc = jc_pfx_body_desc(*sta);
+    REQUIRE(sta_desc.has_value());
+    // Static storage mesh -> the MeshShape static collider with the decoded
+    // soup and the verbatim material bytes.
+    REQUIRE(sta_desc.value().shape == JCPhysicsShapeKind::mesh);
+    REQUIRE(sta_desc.value().mesh_vertices == tetra_vertices());
+    REQUIRE(sta_desc.value().mesh_indices == tetra_indices());
+    REQUIRE(sta_desc.value().mesh_materials == (std::vector<std::uint8_t>{0, 1, 2, 3}));
+}
+
+TEST_CASE("pfx mapping: invalid storage mesh soup is deferred, not an error",
+          "[physics][pfx-mapping]") {
+    // Empty soup (zero counts) -> deferred.
+    GraphBuilder empty;
+    empty.add_name(kPfxClassNameStorageMeshShape, 0);
+    empty.add_object(320, kPfxNoParent, 0, zeros(kPfxStorageMeshShapeSize));
+    const PfxGraph empty_graph = require_graph(empty);
+    JCResult<JCPhysicsPfxShapeDesc> empty_decoded = jc_pfx_decode_shape_tree(empty_graph, 320);
+    REQUIRE(empty_decoded.has_value());
+    REQUIRE(empty_decoded.value().kind == JCPhysicsPfxShapeKind::deferred);
+    REQUIRE(empty_decoded.value().deferred_reason.find("invalid index/vertex counts") !=
+            std::string::npos);
+
+    // An index beyond the vertex count -> deferred.
+    GraphBuilder oob;
+    oob.add_name(kPfxClassNameStorageMeshShape, 0);
+    oob.add_object(321, kPfxNoParent, 0,
+                   storage_mesh_payload(tetra_vertices(), {0, 1, 99}, {}, 0.05f));
+    const PfxGraph oob_graph = require_graph(oob);
+    JCResult<JCPhysicsPfxShapeDesc> oob_decoded = jc_pfx_decode_shape_tree(oob_graph, 321);
+    REQUIRE(oob_decoded.has_value());
+    REQUIRE(oob_decoded.value().kind == JCPhysicsPfxShapeKind::deferred);
+    REQUIRE(oob_decoded.value().deferred_reason.find("beyond the vertex count") !=
+            std::string::npos);
+}
+
+TEST_CASE("pfx mapping: hkMeshShape reports its unserialized geometry", "[physics][pfx-mapping]") {
+    GraphBuilder builder;
+    builder.add_name(kPfxClassNameMeshShape, 0);
+    builder.add_object(330, kPfxNoParent, 0, mesh_shape_payload(0.05f));
+    const PfxGraph graph = require_graph(builder);
+
+    JCResult<JCPhysicsPfxShapeDesc> decoded = jc_pfx_decode_shape_tree(graph, 330);
+    REQUIRE(decoded.has_value());
+    // The 0xC0 fixed part decodes, but the subpart vertex/index buffers are
+    // host pointers and are NOT serialized (docs section 7.3): the shape
+    // carries no collision geometry and is reported deferred with that exact
+    // reason (fabricating an inline layout would contradict the decoded
+    // evidence; the mesh -> MeshShape/convex-hull path is exercised by
+    // hkStorageMeshShape, the class that does serialize geometry).
+    REQUIRE(decoded.value().kind == JCPhysicsPfxShapeKind::deferred);
+    REQUIRE(decoded.value().deferred_reason.find("host pointers") != std::string::npos);
+    REQUIRE(decoded.value().radius == 0.05f);
+
+    // A payload shorter than the 0xC0 fixed part is a structured error.
+    GraphBuilder short_builder;
+    short_builder.add_name(kPfxClassNameMeshShape, 0);
+    short_builder.add_object(331, kPfxNoParent, 0, zeros(kPfxMeshShapeSize - 1));
+    const PfxGraph short_graph = require_graph(short_builder);
+    JCResult<JCPhysicsPfxShapeDesc> short_result = jc_pfx_decode_shape_tree(short_graph, 331);
+    REQUIRE(!short_result.has_value());
+    REQUIRE(short_result.error().code == JCErrorCode::out_of_range);
+}
+
+TEST_CASE("pfx mapping: MOPP one-leaf flatten selects the terminal primitive",
+          "[physics][pfx-mapping]") {
+    GraphBuilder builder;
+    builder.add_name(kPfxClassNameBoxShape, 0);
+    builder.add_name(kPfxClassNameListShape, 1);
+    builder.add_name(kPfxClassNameMoppBvTreeShape, 2);
+    builder.add_name("moppcode", 3);
+    // Collection: two boxes; the MOPP code walks to a single terminal (key 0).
+    builder.add_object(340, kPfxNoParent, 0, box_payload({1.0f, 1.0f, 1.0f})); // box A
+    builder.add_object(341, kPfxNoParent, 0, box_payload({2.0f, 2.0f, 2.0f})); // box B
+    builder.add_object(342, kPfxNoParent, 1, list_payload({340, 341}, {0, 0}));
+    builder.add_object(343, kPfxNoParent, 2, mopp_payload(342, 344));
+    builder.add_object(344, kPfxNoParent, 3, mopp_code_payload({0x30})); // terminal key 0
+    const PfxGraph graph = require_graph(builder);
+
+    JCResult<JCPhysicsPfxShapeDesc> decoded = jc_pfx_decode_shape_tree(graph, 343);
+    REQUIRE(decoded.has_value());
+    // One-leaf flatten: terminal 0 selects box A (the first collection primitive).
+    REQUIRE(decoded.value().kind == JCPhysicsPfxShapeKind::box);
+    REQUIRE(decoded.value().half_extents == (std::array<float, 3>{1.0f, 1.0f, 1.0f}));
+    REQUIRE(decoded.value().mopp_terminal == 0);
+    REQUIRE(decoded.value().kind != JCPhysicsPfxShapeKind::deferred);
+}
+
+TEST_CASE("pfx mapping: MOPP multi-leaf is deferred (full expansion deferred)",
+          "[physics][pfx-mapping]") {
+    GraphBuilder builder;
+    builder.add_name(kPfxClassNameBoxShape, 0);
+    builder.add_name(kPfxClassNameListShape, 1);
+    builder.add_name(kPfxClassNameMoppBvTreeShape, 2);
+    builder.add_name("moppcode", 3);
+    builder.add_object(350, kPfxNoParent, 0, box_payload({1.0f, 1.0f, 1.0f}));
+    builder.add_object(351, kPfxNoParent, 0, box_payload({2.0f, 2.0f, 2.0f}));
+    builder.add_object(352, kPfxNoParent, 1, list_payload({350, 351}, {0, 0}));
+    builder.add_object(353, kPfxNoParent, 2, mopp_payload(352, 354));
+    // Split bytecode (0x10) -> two terminals {0, 1}: full multi-leaf expansion
+    // (terminal-mask filtering) is deferred at this stage.
+    builder.add_object(354, kPfxNoParent, 3,
+                       mopp_code_payload({0x10, 0x00, 0x00, 0x01, 0x31, 0x30}));
+    const PfxGraph graph = require_graph(builder);
+
+    JCResult<JCPhysicsPfxShapeDesc> decoded = jc_pfx_decode_shape_tree(graph, 353);
+    REQUIRE(decoded.has_value());
+    REQUIRE(decoded.value().kind == JCPhysicsPfxShapeKind::deferred);
+    REQUIRE(decoded.value().deferred_reason.find("multi-leaf") != std::string::npos);
+}
+
+TEST_CASE("pfx mapping: MOPP code missing or malformed falls back to the child",
+          "[physics][pfx-mapping]") {
+    GraphBuilder builder;
+    builder.add_name(kPfxClassNameBoxShape, 0);
+    builder.add_name(kPfxClassNameListShape, 1);
+    builder.add_name(kPfxClassNameMoppBvTreeShape, 2);
+    builder.add_name("moppcode", 3);
+    builder.add_object(360, kPfxNoParent, 0, box_payload({1.0f, 1.0f, 1.0f}));
+    builder.add_object(361, kPfxNoParent, 0, box_payload({2.0f, 2.0f, 2.0f}));
+    builder.add_object(362, kPfxNoParent, 1, list_payload({360, 361}, {0, 0}));
+    // Missing code object (unresolved reference) -> the decoded child is used.
+    builder.add_object(363, kPfxNoParent, 2, mopp_payload(362, 999));
+    // Malformed code (header total_size does not match the payload) -> child.
+    builder.add_object(364, kPfxNoParent, 2, mopp_payload(362, 365));
+    std::vector<std::uint8_t> bad_code = mopp_code_payload({0x30});
+    push_u32_at(bad_code, kPfxMoppCodeTotalSize, 0xDEADBEEFu);
+    builder.add_object(365, kPfxNoParent, 3, bad_code);
+    const PfxGraph graph = require_graph(builder);
+
+    for (std::uint32_t object : {363u, 364u}) {
+        JCResult<JCPhysicsPfxShapeDesc> decoded = jc_pfx_decode_shape_tree(graph, object);
+        REQUIRE(decoded.has_value());
+        // The fallback is the decoded child (the compound list), un-flattened.
+        REQUIRE(decoded.value().kind == JCPhysicsPfxShapeKind::compound);
+        REQUIRE(decoded.value().children.size() == 2);
+        REQUIRE(decoded.value().mopp_terminal == kPfxNoParent);
+    }
+}
+
+TEST_CASE("pfx mapping: MOPP terminal out of range is deferred", "[physics][pfx-mapping]") {
+    GraphBuilder builder;
+    builder.add_name(kPfxClassNameBoxShape, 0);
+    builder.add_name(kPfxClassNameListShape, 1);
+    builder.add_name(kPfxClassNameMoppBvTreeShape, 2);
+    builder.add_name("moppcode", 3);
+    builder.add_object(370, kPfxNoParent, 0, box_payload({1.0f, 1.0f, 1.0f}));
+    builder.add_object(371, kPfxNoParent, 0, box_payload({2.0f, 2.0f, 2.0f}));
+    builder.add_object(372, kPfxNoParent, 1, list_payload({370, 371}, {0, 0}));
+    builder.add_object(373, kPfxNoParent, 2, mopp_payload(372, 374));
+    // Opcode 0x35 -> terminal key 5, out of range for a two-primitive collection.
+    builder.add_object(374, kPfxNoParent, 3, mopp_code_payload({0x35}));
+    const PfxGraph graph = require_graph(builder);
+
+    JCResult<JCPhysicsPfxShapeDesc> decoded = jc_pfx_decode_shape_tree(graph, 373);
+    REQUIRE(decoded.has_value());
+    REQUIRE(decoded.value().kind == JCPhysicsPfxShapeKind::deferred);
+    REQUIRE(decoded.value().deferred_reason.find("out of range") != std::string::npos);
+}
+
+TEST_CASE("pfx mapping: step 4 remainder short/non-finite payloads are structured errors",
+          "[physics][pfx-mapping]") {
+    GraphBuilder builder;
+    builder.add_name(kPfxClassNameBvShape, 0);
+    builder.add_name(kPfxClassNameExtendedBvShape, 1);
+    builder.add_name(kPfxClassNameMoppBvTreeShape, 2);
+    builder.add_name(kPfxClassNameStorageMeshShape, 3);
+    builder.add_name(kPfxClassNameMeshShape, 4);
+    // Each new class with a payload shorter than its fixed size.
+    builder.add_object(380, kPfxNoParent, 0, zeros(kPfxBvShapeSize - 1));
+    builder.add_object(381, kPfxNoParent, 1, zeros(kPfxExtendedBvShapeSize - 1));
+    builder.add_object(382, kPfxNoParent, 2, zeros(kPfxMoppBvTreeShapeSize - 1));
+    builder.add_object(383, kPfxNoParent, 3, zeros(kPfxStorageMeshShapeSize - 1));
+    builder.add_object(384, kPfxNoParent, 4, zeros(kPfxMeshShapeSize - 1));
+    const PfxGraph graph = require_graph(builder);
+    for (std::uint32_t object : {380u, 381u, 382u, 383u, 384u}) {
+        JCResult<JCPhysicsPfxShapeDesc> decoded = jc_pfx_decode_shape_tree(graph, object);
+        REQUIRE(!decoded.has_value());
+        REQUIRE(decoded.error().code == JCErrorCode::out_of_range);
+    }
+
+    // A non-finite storage-mesh vertex is a structured invalid_argument
+    // (never coerced, never a crash).
+    GraphBuilder nan_builder;
+    nan_builder.add_name(kPfxClassNameStorageMeshShape, 0);
+    std::vector<std::array<float, 3>> bad_vertices = tetra_vertices();
+    bad_vertices[0][0] = kNaN;
+    nan_builder.add_object(385, kPfxNoParent, 0,
+                           storage_mesh_payload(bad_vertices, tetra_indices(), {}, 0.05f));
+    const PfxGraph nan_graph = require_graph(nan_builder);
+    JCResult<JCPhysicsPfxShapeDesc> nan_decoded = jc_pfx_decode_shape_tree(nan_graph, 385);
+    REQUIRE(!nan_decoded.has_value());
+    REQUIRE(nan_decoded.error().code == JCErrorCode::invalid_argument);
+}
+
+TEST_CASE("pfx mapping: step 4 remainder identical payloads produce identical plans and hashes",
+          "[physics][pfx-mapping]") {
+    auto build = []() {
+        GraphBuilder builder;
+        builder.add_name(kPfxClassNameBoxShape, 0);
+        builder.add_name(kPfxClassNameSphereShape, 1);
+        builder.add_name(kPfxClassNameBvShape, 2);
+        builder.add_name(kPfxClassNameListShape, 3);
+        builder.add_name(kPfxClassNameMoppBvTreeShape, 4);
+        builder.add_name(kPfxClassNameStorageMeshShape, 5);
+        builder.add_name(kPfxClassNameRigidBody, 6);
+        builder.add_name("moppcode", 7);
+        // BV body: bounding sphere + detailed box child, dynamic rigid body.
+        builder.add_object(400, kPfxNoParent, 1, sphere_payload(5.0f));
+        builder.add_object(401, kPfxNoParent, 0, box_payload({1.0f, 2.0f, 3.0f}));
+        builder.add_object(402, kPfxNoParent, 2, bv_payload(400, 401));
+        builder.add_object(
+            403, kPfxNoParent, 6,
+            rb_payload(402, kPfxRigidBodySize, kPfxMotionTypeDynamic, 100.0f, {0, 0, 0}));
+        // MOPP body: one-leaf flatten over a two-box collection.
+        builder.add_object(410, kPfxNoParent, 0, box_payload({1.0f, 1.0f, 1.0f}));
+        builder.add_object(411, kPfxNoParent, 0, box_payload({2.0f, 2.0f, 2.0f}));
+        builder.add_object(412, kPfxNoParent, 3, list_payload({410, 411}, {0, 0}));
+        builder.add_object(413, kPfxNoParent, 4, mopp_payload(412, 414));
+        builder.add_object(414, kPfxNoParent, 7, mopp_code_payload({0x30}));
+        builder.add_object(
+            415, kPfxNoParent, 6,
+            rb_payload(413, kPfxRigidBodySize, kPfxMotionTypeDynamic, 50.0f, {0, 0, 0}));
+        // Storage mesh bodies: dynamic -> convex hull, static -> MeshShape.
+        builder.add_object(
+            420, kPfxNoParent, 5,
+            storage_mesh_payload(tetra_vertices(), tetra_indices(), {0, 1, 2, 3}, 0.07f));
+        builder.add_object(
+            421, kPfxNoParent, 6,
+            rb_payload(420, kPfxRigidBodySize, kPfxMotionTypeDynamic, 200.0f, {0, 0, 0}));
+        builder.add_object(
+            422, kPfxNoParent, 6,
+            rb_payload(420, kPfxRigidBodySize, kPfxMotionTypeStatic, 0.0f, {0, 0, 0}));
+        return require_graph(builder);
+    };
+
+    PfxGraph graph_a = build();
+    PfxGraph graph_b = build();
+    std::vector<JCPhysicsBodyPlan> plans_a = jc_pfx_plan_bodies(graph_a);
+    std::vector<JCPhysicsBodyPlan> plans_b = jc_pfx_plan_bodies(graph_b);
+    jc_pfx_assign_stable_ordinals(plans_a);
+    jc_pfx_assign_stable_ordinals(plans_b);
+    REQUIRE(plans_a.size() == plans_b.size());
+    REQUIRE(plans_a.size() == 4);
+    for (std::size_t i = 0; i < plans_a.size(); ++i) {
+        REQUIRE(plans_a[i].body_object == plans_b[i].body_object);
+        REQUIRE(plans_a[i].skip_reason == plans_b[i].skip_reason);
+        REQUIRE(plans_a[i].stable_ordinal == plans_b[i].stable_ordinal);
+        REQUIRE(plans_a[i].shape_offset == plans_b[i].shape_offset);
+        REQUIRE(hash_shape_desc(plans_a[i].shape) == hash_shape_desc(plans_b[i].shape));
+        JCResult<JCPhysicsBodyDesc> desc_a = jc_pfx_body_desc(plans_a[i]);
+        JCResult<JCPhysicsBodyDesc> desc_b = jc_pfx_body_desc(plans_b[i]);
+        REQUIRE(desc_a.has_value() == desc_b.has_value());
+        if (desc_a.has_value())
+            REQUIRE(hash_body_desc(desc_a.value()) == hash_body_desc(desc_b.value()));
+    }
+    // All four bodies map (BV box, MOPP box, dynamic mesh hull, static mesh).
+    for (const JCPhysicsBodyPlan &plan : plans_a)
+        REQUIRE(plan.skip_reason.empty());
+}
+
+TEST_CASE("pfx mapping: world builds and steps the step 4 remainder shapes deterministically",
+          "[physics][pfx-mapping]") {
+    auto build = []() {
+        GraphBuilder builder;
+        builder.add_name(kPfxClassNameBoxShape, 0);
+        builder.add_name(kPfxClassNameBvShape, 1);
+        builder.add_name(kPfxClassNameStorageMeshShape, 2);
+        builder.add_name(kPfxClassNameRigidBody, 3);
+        builder.add_object(430, kPfxNoParent, 0, box_payload({1.0f, 1.0f, 1.0f}));
+        builder.add_object(431, kPfxNoParent, 1, bv_payload(430, 430)); // bounding == child
+        builder.add_object(
+            432, kPfxNoParent, 3,
+            rb_payload(431, kPfxRigidBodySize, kPfxMotionTypeDynamic, 10.0f, {0, 0, 0}));
+        // Static mesh ground: a flat triangle soup with upward-facing winding.
+        std::vector<std::array<float, 3>> ground{{-10.0f, 0.0f, -10.0f},
+                                                 {10.0f, 0.0f, -10.0f},
+                                                 {10.0f, 0.0f, 10.0f},
+                                                 {-10.0f, 0.0f, 10.0f}};
+        std::vector<std::uint32_t> ground_indices{0, 2, 1, 0, 3, 2};
+        builder.add_object(433, kPfxNoParent, 2,
+                           storage_mesh_payload(ground, ground_indices, {0, 0}, 0.05f));
+        builder.add_object(
+            434, kPfxNoParent, 3,
+            rb_payload(433, kPfxRigidBodySize, kPfxMotionTypeStatic, 0.0f, {0, 0, 0}));
+        return require_graph(builder);
+    };
+    auto run = [&]() {
+        PfxGraph graph = build();
+        JCPhysicsWorld world;
+        JCResult<JCPhysicsPopulateSummary> summary = jc_pfx_populate_world(world, graph);
+        REQUIRE(summary.has_value());
+        REQUIRE(summary.value().bodies_created == 2); // the dynamic BV box + the static mesh
+        for (int i = 0; i < 60; ++i)
+            REQUIRE(world.step());
+        return snapshot(world);
+    };
+    std::vector<JCPhysicsBodyTransform> run_a = run();
+    std::vector<JCPhysicsBodyTransform> run_b = run();
+    REQUIRE(run_a.size() == run_b.size());
+    REQUIRE(run_a.size() == 2);
+    // Bit-exact determinism over the new shape kinds (handle order: the
+    // dynamic BV box first, the static mesh ground second).
+    REQUIRE(hash_snapshots(run_a) == hash_snapshots(run_b));
+    for (std::size_t i = 0; i < run_a.size(); ++i)
+        REQUIRE(transforms_bit_equal(run_a[i], run_b[i]));
 }
 
 // --- Optional corpus gate ------------------------------------------------------------
@@ -1366,6 +2037,7 @@ TEST_CASE("corpus: PFX rigid body + basic shape gate when JC_GAME_ROOT is set",
                     break;
                 }
                 case JCPhysicsPfxShapeKind::compound:
+                case JCPhysicsPfxShapeKind::mesh:
                     break;
                 case JCPhysicsPfxShapeKind::sphere:
                 case JCPhysicsPfxShapeKind::deferred:

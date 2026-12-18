@@ -1642,3 +1642,43 @@ Legend for provenance of decisions:
   evidence), real-vehicle JC_GAME_ROOT gate (needs prototype string-field linkage §2.6).
 - Next: step 12 render parity (frontend-verified), then step 4 remainder (PFX hkBvShape
   children, ragdolls).
+
+### Next-steps step 4 (remainder, stage 2) — PFX deferred shape classes (complete, verified)
+- Subagent extended `src/physics/pfx_shape_mapping.*` + `jc_physics_world` (new `mesh`
+  shape kind) + 14 Catch2 cases. Implements the stage-2 deferred shape classes; the base
+  mapping (sphere/capsule/convex, COM rule D3, plan/ordinals/populate) is unchanged.
+- **hkExtendedBvShape/hkBvShape:** detailed child @0x08 = collision, bounding @0x04 =
+  broad-phase/plane-gate ONLY (records bounding_object + bounding_broad_phase_only).
+  Selection follows the original remaster pointer semantics (child @0x08 used when it
+  resolves to a shape-class object, else bounding fallback). The bounding proxy never
+  becomes collision geometry.
+- **hkStorageMeshShape:** triangle soup; dynamic -> convex hull, static -> MeshShape
+  (chosen by jc_pfx_motion_kind). The mesh->MeshShape/convex-hull path is fully
+  implemented + tested (this class DOES serialize geometry; 56 shipped instances).
+- **hkMoppBvTreeShape (one-leaf):** bounded MOPP VM walk (0x30-byte frame + big-endian
+  bytecode) + one-leaf flatten; sorted-unique terminal keys (vector+sort+unique, no
+  hash/map iteration). Missing/malformed code -> decoded-child fallback (original's
+  documented behavior). >1 terminal -> deferred.
+- **hkMeshShape (deliberate, evidence-based deviation):** fixed part decoded
+  (radius/scaling/12 subpart headers/numBits, bounds-checked) but reported deferred —
+  decoded evidence (§7.3 "host buffers are not serialized", zero shipped instances) says
+  its geometry does not exist in serialized form; fabricating an inline layout would
+  contradict "layout comes from executable reflection." NOT a shortcut.
+- **MeshShape addition:** JCPhysicsShapeKind::mesh + mesh_vertices/indices/materials;
+  built via Jolt MeshShapeSettings(VertexList, IndexedTriangleList); STATIC-only (add_body
+  rejects dynamic mesh — dynamic storage meshes route to convex hull since Jolt MeshShape
+  has no mass properties, §7.7). Authored material bytes preserved verbatim but NOT
+  instantiated as Jolt materials (labelled native; all triangles material 0).
+- **COM rule applied** to the new shapes (shape offset -c, mesh shift +c; D3).
+- **Determinism/bit-exactness:** identical payloads -> identical plans/descs + canonical
+  hash; world build+step bit-exact. Existing physics bit-exact/determinism tests pass
+  UNCHANGED.
+- **Verification (orchestrator re-ran):** `ctest --preset debug` 758/758; hygiene 0/0
+  (212 files); clang-format clean.
+- Caveats: opt-in corpus gate not exercised (no JC_GAME_ROOT); MOPP opcodes beyond the
+  tested subset (jumps 0x05/0x06/0x70, terminal-offset 0x09-0x0B, splits 0x20-0x25, bounds
+  0x26-0x28) are faithful ports of the validated reader but only single-terminal/split
+  paths are unit-covered.
+- Deferred: ragdolls (11-part/10-joint), collision filters (§7.6), sleep/warm state,
+  buoyancy, full MOPP multi-leaf expansion, hkMultiSphereShape.
+- Next: step 12 render parity (frontend-verified), then ragdolls (last step-4 remainder).
