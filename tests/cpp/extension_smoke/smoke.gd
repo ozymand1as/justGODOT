@@ -187,8 +187,9 @@ func _put_open_sheet_block(bytes: PackedByteArray) -> void:
 
 
 # Skinned bind pose: SoA positions, 28-byte attribute records, bone stream
-# with the single global bone 11 (weight 255 in slot 2 of every vertex).
-func _put_skinned_block(bytes: PackedByteArray) -> void:
+# with the single global bone `bone_index` (weight 255 in slot 2 of every
+# vertex; default 11 keeps the JCMeshBridge fixture unchanged).
+func _put_skinned_block(bytes: PackedByteArray, bone_index: int = 11) -> void:
 	_put_u32(bytes, 3)
 	_put_u32(bytes, 4)
 	for position in QUAD_POSITIONS:
@@ -215,7 +216,7 @@ func _put_skinned_block(bytes: PackedByteArray) -> void:
 	_put_u32(bytes, 1)  # palette flag
 	_put_u32(bytes, 4)  # palette count
 	_put_u32(bytes, 0)
-	_put_u32(bytes, 11)  # palette entry 0: global bone 11
+	_put_u32(bytes, bone_index)  # palette entry 0: the global skeleton bone
 	for entry in range(17):
 		_put_u32(bytes, 0xFFFFFFFF)
 	_put_u32(bytes, 6)
@@ -267,6 +268,17 @@ func _skinned_bytes() -> PackedByteArray:
 	_put_header(bytes, 1)
 	_put_material_prefix(bytes, "ShirtSkinnedBump")
 	_put_skinned_block(bytes)
+	return bytes
+
+
+# W3.1: the skinned RBM retargeted to the synthetic 3-bone SKL (the palette
+# maps to global skeleton bone 2, "child_b", instead of the JCMeshBridge
+# fixture's 11-bone target).
+func _skinned_character_rbm_bytes() -> PackedByteArray:
+	var bytes := PackedByteArray()
+	_put_header(bytes, 1)
+	_put_material_prefix(bytes, "ShirtSkinnedBump")
+	_put_skinned_block(bytes, 2)
 	return bytes
 
 
@@ -368,12 +380,14 @@ func _character_anim_bytes() -> PackedByteArray:
 	_put_u16(bytes, H_ZERO)
 	_put_u16(bytes, H_ZERO)
 	_put_u16(bytes, H_ONE)
-	# Key t=0.5: quaternion (0, 0.5, 0, 0.5).
+	# Key t=0.5: quaternion (0, 1, 0, 0) — a normalized 180-degree yaw
+	# (docs section 3.2: ANIM quaternions are normalized; Godot's rotation
+	# tracks only apply unit-length keys, so the fixture ships one).
 	_put_u16(bytes, H_HALF)
 	_put_u16(bytes, H_ZERO)
-	_put_u16(bytes, H_HALF)
+	_put_u16(bytes, H_ONE)
 	_put_u16(bytes, H_ZERO)
-	_put_u16(bytes, H_HALF)
+	_put_u16(bytes, H_ZERO)
 	_put_u32(bytes, 2)  # translation key count
 	_put_u16(bytes, 0)  # separator before the keys
 	# Key t=0: translation (1.0, 0.5, 0.25).
@@ -2675,6 +2689,241 @@ func _test_character_bridge_invalid() -> bool:
 	return true
 
 
+# W3.1 + W3.2: the whole-character build (Skeleton3D + AnimationPlayer +
+# skinned MeshInstance3D + Skin) and the deterministic playback passthroughs.
+# Synthetic bytes only; the skinned RBM retargets the JCMeshBridge fixture's
+# palette to the synthetic 3-bone SKL.
+func _test_character_skinned() -> bool:
+	var bridge := JCCharacterBridge.new()
+	var clips: Array = [{"name": "clip", "bytes": _character_anim_bytes()}]
+	var result: Dictionary = bridge.build_character(_character_skl_bytes(), clips,
+			_skinned_character_rbm_bytes())
+	if not _check(str(result.get("disposition", "")) == "ok",
+			"character skinned: disposition %s (%s)" % [
+				result.get("disposition"), result.get("error", {})
+			]):
+		return false
+	var skeleton: Skeleton3D = result.get("skeleton")
+	var player: AnimationPlayer = result.get("player")
+	var mesh_instance: MeshInstance3D = result.get("skinned")
+	var skin: Skin = result.get("skin")
+	if not _check(skeleton != null and player != null and mesh_instance != null
+			and skin != null, "character skinned: null node in %s" % [result.keys()]):
+		return false
+	if not _check((result.get("error", {}) as Dictionary).is_empty(),
+			"character skinned: error not empty"):
+		return false
+
+	# Structure: the player and the skinned mesh are children of the
+	# skeleton (freeing it frees them); the mesh is bound to the skeleton
+	# through the NodePath and carries the jc_skinning Skin.
+	if not _check(player.get_parent() == skeleton
+			and mesh_instance.get_parent() == skeleton,
+			"character skinned: node ownership"):
+		return false
+	if not _check(mesh_instance.get_skeleton_path() == NodePath(".."),
+			"character skinned: skeleton NodePath %s" % [mesh_instance.get_skeleton_path()]):
+		return false
+	if not _check(mesh_instance.get_skin() == skin
+			and skin.get_bind_count() == 3,
+			"character skinned: skin bind count %d" % [skin.get_bind_count()]):
+		return false
+	if not _check(str(skin.get_bind_name(0)) == "root_bone"
+			and str(skin.get_bind_name(1)) == "child_a"
+			and str(skin.get_bind_name(2)) == "child_b",
+			"character skinned: skin bind names %s/%s/%s" % [
+				skin.get_bind_name(0), skin.get_bind_name(1), skin.get_bind_name(2)
+			]):
+		return false
+	if not _check(skin.get_bind_pose(0).origin == Vector3.ZERO
+			and skin.get_bind_pose(1).origin == Vector3(-1.0, -0.5, -0.25),
+			"character skinned: bind poses %s/%s" % [
+				skin.get_bind_pose(0).origin, skin.get_bind_pose(1).origin
+			]):
+		return false
+	if not _check(mesh_instance.mesh != null
+			and mesh_instance.mesh.get_surface_count() == 1
+			and mesh_instance.mesh.surface_get_array_len(0) == 4,
+			"character skinned: mesh surface"):
+		return false
+	# Skin arrays: the palette-mapped bone index (2) in slot 2, weights
+	# normalized (slot 2 carries 1.0).
+	var arrays: Array = mesh_instance.mesh.surface_get_arrays(0)
+	var bones: PackedInt32Array = arrays[Mesh.ARRAY_BONES]
+	var weights: PackedFloat32Array = arrays[Mesh.ARRAY_WEIGHTS]
+	if not _check(bones.size() == 16 and bones[2] == 2
+			and weights.size() == 16 and is_equal_approx(weights[2], 1.0),
+			"character skinned: skin arrays %s/%s" % [bones.slice(0, 4), weights.slice(0, 4)]):
+		return false
+
+	# The playback contract: MANUAL processing, speed scale 1.0 (the fixed
+	# simulation delta drives advance(); no wall clock).
+	if not _check(int(player.get_callback_mode_process())
+			== AnimationMixer.ANIMATION_CALLBACK_MODE_PROCESS_MANUAL
+			and is_equal_approx(player.get_speed_scale(), 1.0),
+			"character skinned: playback contract mode %d speed %f" % [
+				player.get_callback_mode_process(), player.get_speed_scale()
+			]):
+		return false
+
+	# The report: provenance labels, counts and hashes.
+	var report: Dictionary = result.get("report", {})
+	if not _check(int(report.get("bone_count", -1)) == 3
+			and int(report.get("clip_count", -1)) == 1
+			and str(report.get("skinned_disposition", "")) == "built"
+			and int(report.get("surface_count", -1)) == 1
+			and int(report.get("skinned_vertex_count", -1)) == 4
+			and int(report.get("skin_bind_count", -1)) == 3
+			and bool(report.get("remapped", true)) == false,
+			"character skinned: report counts %s" % [report]):
+		return false
+	var prov: Dictionary = report.get("provenance", {})
+	if not _check(str(prov.get("skin_stream", "")) == "decoded"
+			and str(prov.get("skinning_formulas", "")) == "decoded"
+			and str(prov.get("skin_bind_poses", "")) == "decoded"
+			and str(prov.get("godot_mapping", "")) == "native"
+			and str(prov.get("playback_wiring", "")) == "native",
+			"character skinned: provenance %s" % [prov]):
+		return false
+	if not _check(int(report.get("pose_hash", 0)) != 0
+			and int(report.get("mesh_hash", 0)) != 0,
+			"character skinned: hashes zero"):
+		return false
+	var pose_hash := int(report.get("pose_hash", 0))
+	var mesh_hash := int(report.get("mesh_hash", 0))
+
+	# Determinism: identical bytes build identical hashes. The rebuild
+	# retargets the bridge's playback cache to the new player; the first
+	# skeleton (with its player) is freed afterwards — the cache resolves
+	# through the live ObjectID, so freeing a dead character never dangles.
+	var again: Dictionary = bridge.build_character(_character_skl_bytes(), clips,
+			_skinned_character_rbm_bytes())
+	var again_report: Dictionary = again.get("report", {})
+	if not _check(str(again.get("disposition", "")) == "ok"
+			and int(again_report.get("pose_hash", 0)) == pose_hash
+			and int(again_report.get("mesh_hash", 0)) == mesh_hash,
+			"character skinned: rebuild hashes %s vs %s" % [again_report, report]):
+		return false
+	var stale_skeleton: Skeleton3D = result.get("skeleton")
+	if stale_skeleton != null:
+		stale_skeleton.free()
+	# The cache retargeted to the rebuild's player: play works on the live
+	# character and freeing the stale skeleton never dangles.
+	if not _check(str(bridge.play("clip").get("disposition", "")) == "ok",
+			"character skinned: play after freeing the stale skeleton"):
+		return false
+	var live_skeleton: Skeleton3D = again.get("skeleton")
+	if not _check(live_skeleton != null, "character skinned: rebuild skeleton null"):
+		return false
+
+	# Deterministic playback: two advances of the same fixed delta land at
+	# the same position; a fresh bridge replaying the same deltas agrees.
+	if not _check(str(bridge.play("clip").get("disposition", "")) == "ok",
+			"character skinned: play"):
+		return false
+	if not _check(is_equal_approx(float(bridge.playback_position().get("position", -1.0)), 0.0),
+			"character skinned: initial position %s" % [bridge.playback_position()]):
+		return false
+	var fixed_delta := 1.0 / 120.0
+	if not _check(str(bridge.advance(fixed_delta).get("disposition", "")) == "ok"
+			and is_equal_approx(float(bridge.playback_position().get("position", -1.0)),
+					fixed_delta),
+			"character skinned: first advance %s" % [bridge.playback_position()]):
+		return false
+	if not _check(str(bridge.advance(fixed_delta).get("disposition", "")) == "ok"
+			and is_equal_approx(float(bridge.playback_position().get("position", -1.0)),
+					2.0 * fixed_delta),
+			"character skinned: second advance %s" % [bridge.playback_position()]):
+		return false
+	var replay := JCCharacterBridge.new()
+	replay.build_character(_character_skl_bytes(), clips, _skinned_character_rbm_bytes())
+	replay.play("clip")
+	replay.advance(fixed_delta)
+	replay.advance(fixed_delta)
+	if not _check(is_equal_approx(float(replay.playback_position().get("position", -1.0)),
+			float(bridge.playback_position().get("position", -1.0))),
+			"character skinned: replay position %s vs %s" % [
+				replay.playback_position(), bridge.playback_position()
+			]):
+		return false
+
+	# The cursor seam: seek(t) sets the playback position immediately and
+	# applies the pose (child_a's t=0.5 keys are exact: the normalized
+	# quaternion (0, 1, 0, 0) and the translation lerp midpoint
+	# (0, 0.625, 0.3125) from the f16 keys 0.125 -> 0.5).
+	if not _check(str(bridge.seek(0.5).get("disposition", "")) == "ok"
+			and is_equal_approx(float(bridge.playback_position().get("position", -1.0)), 0.5),
+			"character skinned: seek position %s" % [bridge.playback_position()]):
+		return false
+	var pose_rotation: Quaternion = live_skeleton.get_bone_pose_rotation(1)
+	var pose_position: Vector3 = live_skeleton.get_bone_pose_position(1)
+	if not _check(pose_rotation.is_equal_approx(Quaternion(0.0, 1.0, 0.0, 0.0))
+			and pose_position.is_equal_approx(Vector3(0.0, 0.625, 0.3125)),
+			"character skinned: seek pose %s/%s" % [pose_rotation, pose_position]):
+		return false
+	if not _check(str(bridge.seek(0.0).get("disposition", "")) == "ok"
+			and is_equal_approx(float(bridge.playback_position().get("position", -1.0)), 0.0),
+			"character skinned: seek back"):
+		return false
+
+	# Root motion: the fixture clip has no "root_bone" track, so the sample
+	# is a structured present=false with the zero translation (never an
+	# error); an unknown clip name is a structured error.
+	var root: Dictionary = bridge.root_motion("clip", 0.0)
+	if not _check(str(root.get("disposition", "")) == "ok"
+			and bool(root.get("present", true)) == false
+			and root.get("translation") == Vector3.ZERO,
+			"character skinned: root motion %s" % [root]):
+		return false
+	if not _check(not (bridge.root_motion("missing", 0.0).get("error", {}) as Dictionary).is_empty(),
+			"character skinned: root motion unknown clip"):
+		return false
+
+	# Error paths: unknown clip, negative delta, no character built — all
+	# structured, never a crash.
+	if not _check(not (bridge.play("missing").get("error", {}) as Dictionary).is_empty(),
+			"character skinned: play unknown clip"):
+		return false
+	if not _check(not (bridge.advance(-1.0).get("error", {}) as Dictionary).is_empty(),
+			"character skinned: negative delta"):
+		return false
+	var fresh := JCCharacterBridge.new()
+	if not _check(not (fresh.play("clip").get("error", {}) as Dictionary).is_empty()
+			and not (fresh.advance(fixed_delta).get("error", {}) as Dictionary).is_empty()
+			and not (fresh.playback_position().get("error", {}) as Dictionary).is_empty(),
+			"character skinned: playback before build"):
+		return false
+
+	# Freeing the live character kills the playback target: a structured
+	# error, never a crash or a dangling call.
+	if live_skeleton != null:
+		live_skeleton.free()
+	if not _check(not (bridge.play("clip").get("error", {}) as Dictionary).is_empty()
+			and not (bridge.advance(fixed_delta).get("error", {}) as Dictionary).is_empty()
+			and not (bridge.playback_position().get("error", {}) as Dictionary).is_empty(),
+			"character skinned: playback on freed character"):
+		return false
+
+	# Structured skip: an empty RBM payload builds the skeleton and player
+	# without a skinned mesh (skinned null, report says skipped). This
+	# rebuild retargets the cache again; both skeletons free cleanly.
+	var skip_result: Dictionary = bridge.build_character(_character_skl_bytes(), clips,
+			PackedByteArray())
+	var skip_report: Dictionary = skip_result.get("report", {})
+	if not _check(str(skip_result.get("disposition", "")) == "ok"
+			and skip_result.get("skinned") == null
+			and skip_result.get("skin") == null
+			and skip_result.get("player") != null
+			and str(skip_report.get("skinned_disposition", "")) == "skipped"
+			and str(skip_report.get("skipped_reason", "")) != "",
+			"character skinned: skip path %s" % [skip_result.get("disposition")]):
+		return false
+	var skip_skeleton: Skeleton3D = skip_result.get("skeleton")
+	if skip_skeleton != null:
+		skip_skeleton.free()
+	return true
+
+
 # --- actor bridge (synthetic RBMDL + transform only; no original assets) -----
 func _test_actor_bridge() -> bool:
 	var bridge := JCActorBridge.new()
@@ -3341,6 +3590,8 @@ func _initialize() -> void:
 	if not _test_character_bridge():
 		return
 	if not _test_character_bridge_invalid():
+		return
+	if not _test_character_skinned():
 		return
 	if not _test_actor_bridge():
 		return

@@ -630,6 +630,9 @@ target_link_libraries(just_godot PRIVATE
     jc_physics_world
     jc_pfx_mapping
     jc_capsule_controller
+    # W3.1: the character bridge computes skinned vertices and inverse binds
+    # through jc_skinning (the sim/pure side); no other bridge touches it.
+    jc_skinning
     "$<IF:$<CONFIG:Debug>,godot-cpp.template_debug,godot-cpp.template_release>"
 )
 # GDExtension symbol hygiene: export only the entry symbol. Godot 4.4 ships a

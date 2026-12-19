@@ -2216,3 +2216,35 @@ Legend for provenance of decisions:
   terrain + props from the frame-4230 camera).
 - NEXT: P1 — W3.1-3.4 characters/skinning/animation, W4.4 freefall +
   parachute, W4.5 water locomotion, W2.2-2.4 terrain/sky/water rendering.
+
+### P1 Step 11 — W3.1 skinned mesh node + W3.2 animation playback
+- Character bridge (additive): build_character(skl, anim, skinned rbm) ->
+  {skeleton, animations (AnimationPlayer, named clips), skinned
+  MeshInstance3D bound via Skin resource + skeleton path, report}.
+  Skinned vertices computed in pure C++ via jc_skinning (jc_skin_mesh at
+  bind pose); Skin binds = jc_mat4_inverse(bind_global) (SKL stored
+  inverse-bind payload deliberately unused — convention unestablished);
+  rig parents forced back to decoded (anatomical inference would diverge
+  from the Skeleton3D rest hierarchy — test pins this).
+- Playback: MANUAL callback mode, speed_scale 1.0, cursor advances only
+  via advance(delta) (game_root drives from the 120 Hz tick; not wired
+  yet — W3.4); seek(t) applies pose immediately = deterministic cursor
+  seam; play/stop/pause/playback_position/root_motion passthroughs;
+  cached playback target held as ObjectID (freed skeleton -> structured
+  error, never dangling).
+- ANIM v2 carries no loop flags (report: clip_loop_mode linear, native
+  provenance, docs-3.2 note). Root motion via jc_sample_skin_pose
+  (TravelFrame fit), integration labelled native.
+- Corpus: KC_001.skl + kc_003_lod1.rbm + mhstd.anim: 33 bones, 6 skinned
+  surfaces, 6663 skinned vertices, pose_hash 0xd152889f9edc4e4,
+  mesh_hash 0x487ce53e395d9b0a; mhstd 33 tracks 1.66667 s; seek hashes
+  deterministic, wrap(1.9167)==seek(0.25). Rico pairing still unlocated
+  (rico_pc.skl record 0x1a769b65, no matching skinned RBM by name).
+- Fixture fix: normalized quaternion key (Godot 4.4 rotation tracks
+  ignore non-unit keys; shipped ANIM quats are normalized).
+- Tests: +7 C++, +8 GDScript, +1 smoke (skinned character).
+- Verification: ctest 875/875 (868 + 7); corpus green; hygiene 0/0
+  (276 files); clang-format clean; Godot headless import + run_tests
+  86/86 + smoke + shaders 17/17.
+- NEXT: W3.3 animation state machine (sim side, cursor in checkpoint
+  state), W3.4 player + NPC visuals.

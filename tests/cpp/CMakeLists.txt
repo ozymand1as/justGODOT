@@ -870,6 +870,9 @@ add_executable(jc_character_bridge_tests
 jc_enable_warnings(jc_character_bridge_tests)
 target_link_libraries(jc_character_bridge_tests PRIVATE
     jc_assets
+    # W3.1: the skinning seam (jc_character_skinning / jc_character_seek)
+    # calls jc_skinning; the tests only call the pure seam (no engine).
+    jc_skinning
     Catch2::Catch2WithMain
     "$<IF:$<CONFIG:Debug>,godot-cpp.template_debug,godot-cpp.template_release>"
 )
