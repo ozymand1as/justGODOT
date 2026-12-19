@@ -520,6 +520,11 @@ jc_enable_warnings(jc_capsule_controller)
 # dependency); no Godot, no Jolt, no wall clock.
 add_library(jc_player_controller STATIC
     src/runtime/player_controller.cpp
+    # W3.3: the animation state machine (anim_state.hpp — sim-side JcAnimState
+    # transition function + fixed-tick cursor). Lives HERE, not jc_runtime:
+    # it consumes JCPlayerState/JCInputFrame and the decoded capsule constants
+    # (jc_capsule_controller), and jc_runtime must stay physics-free.
+    src/runtime/anim_state.cpp
 )
 target_include_directories(jc_player_controller PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(jc_player_controller PUBLIC jc_capsule_controller)

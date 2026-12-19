@@ -319,6 +319,11 @@ catch_discover_tests(jc_capsule_controller_tests)
 # tick clock and the documented camera constants.
 add_executable(jc_player_controller_tests
     test_player_controller.cpp
+    # W3.3: the animation state machine + fixed-tick cursor (transition
+    # table, cursor determinism, hash separation). The opt-in corpus drive
+    # over the W3.2-verified skinned pair lives in jc_character_bridge_tests
+    # (it needs jc_character_seek).
+    test_anim_state.cpp
 )
 jc_enable_warnings(jc_player_controller_tests)
 target_link_libraries(jc_player_controller_tests PRIVATE
@@ -873,6 +878,9 @@ target_link_libraries(jc_character_bridge_tests PRIVATE
     # W3.1: the skinning seam (jc_character_skinning / jc_character_seek)
     # calls jc_skinning; the tests only call the pure seam (no engine).
     jc_skinning
+    # W3.3: the corpus cursor-drive case advances the sim-side animation
+    # cursor (jc_player_controller's anim_state seam).
+    jc_player_controller
     Catch2::Catch2WithMain
     "$<IF:$<CONFIG:Debug>,godot-cpp.template_debug,godot-cpp.template_release>"
 )

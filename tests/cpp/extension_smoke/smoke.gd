@@ -2924,6 +2924,64 @@ func _test_character_skinned() -> bool:
 	return true
 
 
+# --- W3.4: character-on-rig + weapon socket + cursor drive (synthetic) -------
+func _test_character_on_rig() -> bool:
+	# The W3.4 node-structure check: the character rides under a rig Node3D,
+	# a BoneAttachment3D weapon socket binds a named rig bone and the cursor
+	# drive (play + advance + seek per synthetic cursor) is deterministic —
+	# the game_root contract, exercised at the bridge level (the smoke dir
+	# carries no scripts/). Synthetic bytes only.
+	var rig := Node3D.new()
+	rig.name = "PlayerRig"
+	var bridge := JCCharacterBridge.new()
+	var clips: Array = [{"name": "mhstd", "bytes": _character_anim_bytes()}]
+	var built: Dictionary = bridge.build_character(_character_skl_bytes(), clips,
+			_skinned_character_rbm_bytes())
+	if not _check(str(built.get("disposition", "")) == "ok",
+			"character on rig: build %s" % [built]):
+		return false
+	var skeleton: Skeleton3D = built.get("skeleton")
+	if not _check(skeleton != null, "character on rig: skeleton"):
+		return false
+	rig.add_child(skeleton)
+	if not _check(rig.get_node_or_null(^"PlayerCharacter") == null
+			and skeleton.get_parent() == rig, "character on rig: skeleton rides under the rig"):
+		return false
+
+	# The weapon-attach socket (W3.4 seam): a BoneAttachment3D bound to a
+	# named rig bone (the synthetic rig's tracked bone; the shipped rigs bind
+	# attach_right — see game_root._weapon_socket_bone).
+	var socket := BoneAttachment3D.new()
+	socket.name = "WeaponSocket"
+	skeleton.add_child(socket)
+	socket.bone_name = "child_a"
+	if not _check(socket.get_bone_name() == "child_a"
+			and skeleton.find_bone(socket.get_bone_name()) >= 0,
+			"character on rig: weapon socket binds a rig bone"):
+		return false
+
+	# The cursor drive: two identical cursor streams end at identical
+	# playback positions (the game_root apply_anim_cursor contract).
+	var positions: Array[float] = []
+	for run: int in range(2):
+		for step: int in range(6):
+			if step == 0:
+				if not _check(str(bridge.play("mhstd").get("disposition", "")) == "ok",
+						"character on rig: cursor play (run %d)" % run):
+					return false
+			if not _check(str(bridge.advance(1.0 / 120.0).get("disposition", "")) == "ok"
+					and str(bridge.seek(0.05 * step).get("disposition", "")) == "ok",
+					"character on rig: cursor tick (run %d step %d)" % [run, step]):
+				return false
+		positions.append(float(bridge.playback_position().get("position", -1.0)))
+	if not _check(positions.size() == 2 and absf(positions[0] - positions[1]) < 0.0000001,
+			"character on rig: cursor drive deterministic %s" % [positions]):
+		return false
+
+	rig.free() # frees the skeleton + its player/socket children
+	return true
+
+
 # --- actor bridge (synthetic RBMDL + transform only; no original assets) -----
 func _test_actor_bridge() -> bool:
 	var bridge := JCActorBridge.new()
@@ -3592,6 +3650,8 @@ func _initialize() -> void:
 	if not _test_character_bridge_invalid():
 		return
 	if not _test_character_skinned():
+		return
+	if not _test_character_on_rig():
 		return
 	if not _test_actor_bridge():
 		return

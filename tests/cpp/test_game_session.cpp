@@ -991,3 +991,122 @@ TEST_CASE("game session: non-finite player state rejects the step without mutati
     REQUIRE(session->step(pattern_frame(1)).has_value());
     REQUIRE(session->tick() == 2);
 }
+
+// --- W3.3: the phase-9 animation cursor in the hash + snapshot ---------------
+
+TEST_CASE("game session: the animation cursor advances in phase 9 and joins the canonical hash") {
+    auto first = create_playing_session_no_mission();
+    auto second = create_playing_session_no_mission();
+
+    // Walk/run/jump/land pattern: identical runs produce identical cursors,
+    // snapshots and hashes.
+    for (std::uint64_t i = 0; i < 120; ++i) {
+        JCInputFrame frame = pattern_frame(i);
+        auto r1 = first->step(frame);
+        auto r2 = second->step(frame);
+        REQUIRE(r1.has_value());
+        REQUIRE(r2.has_value());
+        const JcAnimCursor c1 = r1.value().anim_cursor;
+        const JcAnimCursor c2 = r2.value().anim_cursor;
+        REQUIRE(jc_anim_cursor_equal(c1, c2));
+        REQUIRE(c1.tick == i + 1);
+        REQUIRE(jc_anim_state_name(c1.state) != std::string("unknown"));
+    }
+    REQUIRE(first->state_hash() == second->state_hash());
+    REQUIRE(jc_anim_cursor_equal(first->anim_cursor(), second->anim_cursor()));
+
+    // The cursor is part of the canonical hash: a perturbed stream (one
+    // different frame — a walk tick where the pattern idles) diverges the
+    // hash.
+    auto perturbed = create_playing_session_no_mission();
+    for (std::uint64_t i = 0; i < 120; ++i) {
+        JCInputFrame frame = pattern_frame(i);
+        if (i == 60) {
+            frame.move_x = 127;
+        }
+        REQUIRE(perturbed->step(frame).has_value());
+    }
+    REQUIRE(perturbed->state_hash() != first->state_hash());
+}
+
+TEST_CASE("game session: the animation cursor resets on transitions and reaches states") {
+    auto session = create_playing_session_no_mission();
+    // A walkable ground box under the spawn (the capsule otherwise falls; the
+    // ladder's grounded branch is what this test drives).
+    add_ground_box(*session);
+
+    // Grounded idle: the cursor holds Idle and accumulates time.
+    JcAnimCursor last;
+    for (std::uint64_t i = 0; i < 30; ++i) {
+        auto result = session->step(JCInputFrame{});
+        REQUIRE(result.has_value());
+        last = result.value().anim_cursor;
+        REQUIRE(last.state == JcAnimState::Idle);
+    }
+    CHECK(last.time_in_state == Approx(30.0f / 120.0f).margin(1e-6));
+
+    // A walk stream flips the state and resets the time (the transition tick
+    // reads 0, the next accumulate); the tick keeps its fixed cadence.
+    for (std::uint64_t i = 0; i < 30; ++i) {
+        JCInputFrame frame;
+        frame.move_x = 127;
+        auto result = session->step(frame);
+        REQUIRE(result.has_value());
+        last = result.value().anim_cursor;
+        REQUIRE(last.state == JcAnimState::Walk);
+        REQUIRE(last.time_in_state ==
+                Approx(static_cast<float>(i) * kJCCapsuleFixedDt).margin(1e-6));
+    }
+
+    // The snapshot carries the same cursor (phase-12 read-only surface).
+    const JCGameSnapshot snapshot = session->step(JCInputFrame{}).value();
+    CHECK(jc_anim_cursor_equal(snapshot.anim_cursor, session->anim_cursor()));
+}
+
+TEST_CASE("game session: checkpoint captures stay byte-identical with the cursor hashed") {
+    // The capture set is caller-provided (set_checkpoint_capture), so the
+    // cursor reaches a checkpoint through the canonical hash: identical
+    // input sequences service identical blobs and hashes (cursor included);
+    // a perturbed run diverges. A cursor persistence record kind is a
+    // save-system follow-up (documented on game_session.hpp).
+    JCInMemoryAssetResolver resolver = make_resolver();
+    auto first = create_playing_session(make_spawn_definition(), &resolver);
+    add_ground_box(*first);
+    REQUIRE(first->set_checkpoint_capture(make_capture()).has_value());
+    JCCheckpointRequest request;
+    request.checkpoint_id = 1;
+    request.tick = 90;
+    request.kind = JCCheckpointRequestKind::immediate;
+    REQUIRE(first->submit_checkpoint_request(request).has_value());
+
+    auto second = create_playing_session(make_spawn_definition(), &resolver);
+    add_ground_box(*second);
+    REQUIRE(second->set_checkpoint_capture(make_capture()).has_value());
+    REQUIRE(second->submit_checkpoint_request(request).has_value());
+
+    for (std::uint64_t i = 0; i < 120; ++i) {
+        JCInputFrame frame = pattern_frame(i);
+        REQUIRE(first->step(frame).has_value());
+        REQUIRE(second->step(frame).has_value());
+    }
+    const auto &checkpoints = first->checkpoint_service().checkpoints();
+    REQUIRE(checkpoints.size() == 1);
+    const auto &second_checkpoints = second->checkpoint_service().checkpoints();
+    REQUIRE(second_checkpoints.size() == 1);
+    CHECK(checkpoints[0].blob == second_checkpoints[0].blob);
+    CHECK(checkpoints[0].state_hash == second_checkpoints[0].state_hash);
+
+    // A perturbed stream (one different frame) diverges the canonical hash.
+    auto perturbed = create_playing_session(make_spawn_definition(), &resolver);
+    add_ground_box(*perturbed);
+    REQUIRE(perturbed->set_checkpoint_capture(make_capture()).has_value());
+    REQUIRE(perturbed->submit_checkpoint_request(request).has_value());
+    for (std::uint64_t i = 0; i < 120; ++i) {
+        JCInputFrame frame = pattern_frame(i);
+        if (i == 30) {
+            frame.move_z = -127;
+        }
+        REQUIRE(perturbed->step(frame).has_value());
+    }
+    REQUIRE(perturbed->state_hash() != first->state_hash());
+}

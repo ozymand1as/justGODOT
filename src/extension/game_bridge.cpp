@@ -429,7 +429,9 @@ Array float_array(const std::array<float, 3> &values) {
 }
 
 // The JCGameSnapshot fields as the snapshot Dictionary (fixed field order;
-// see the class comment).
+// see the class comment). W3.3: the "anim" sub-Dictionary carries the
+// phase-9 player animation cursor (state name + raw state byte + time +
+// tick) — the Godot driver's clip-name + seek input.
 Dictionary snapshot_dictionary(const JCGameSnapshot &snapshot) {
     Dictionary player;
     player["position"] = float_array(snapshot.player.position);
@@ -439,11 +441,19 @@ Dictionary snapshot_dictionary(const JCGameSnapshot &snapshot) {
     player["snapped_down"] = snapshot.player.snapped_down;
     player["blocked"] = snapshot.player.blocked;
 
+    Dictionary anim;
+    anim["state"] = static_cast<int64_t>(snapshot.anim_cursor.state);
+    anim["state_name"] =
+        string_from_view(just_godot::jc_anim_state_name(snapshot.anim_cursor.state));
+    anim["time_in_state"] = static_cast<double>(snapshot.anim_cursor.time_in_state);
+    anim["tick"] = static_cast<int64_t>(snapshot.anim_cursor.tick);
+
     Dictionary result;
     result["tick"] = static_cast<int64_t>(snapshot.tick);
     result["flow"] = string_from_view(just_godot::jc_game_flow_state_name(snapshot.flow));
     result["substates"] = static_cast<int64_t>(snapshot.substates);
     result["player"] = player;
+    result["anim"] = anim;
     result["mission_active"] = snapshot.mission_active;
     result["mission_state_hash"] = static_cast<int64_t>(snapshot.mission_state_hash);
     result["objectives_active"] = static_cast<int64_t>(snapshot.objectives_active);
@@ -1072,6 +1082,20 @@ bool JCGameBridge::content_has(const String &name) {
     return content_ != nullptr && content_->has(string_to_view(name));
 }
 
+PackedByteArray JCGameBridge::content_resolve_record(int64_t id) {
+    if (content_ == nullptr || id < 0 || id > 0xffffffffll) {
+        return PackedByteArray();
+    }
+    const auto resolved =
+        content_->resolve_record(static_cast<std::uint32_t>(static_cast<std::uint64_t>(id)));
+    // Empty covers miss, not-open and a lookup error (the same convention
+    // content_resolve documents).
+    if (!resolved.has_value() || !resolved.value().has_value()) {
+        return PackedByteArray();
+    }
+    return packed_from_bytes(resolved.value().value());
+}
+
 String JCGameBridge::content_cache_key() {
     return content_ != nullptr ? string_from_view(content_->cache_key_text()) : String();
 }
@@ -1654,11 +1678,14 @@ Dictionary JCGameBridge::realize_pending_spawns(Node *parent) {
         return result;
     }
 
-    // The new tail -> the batch report -> the owned spawn bridge.
+    // The new tail -> the batch report -> the owned spawn bridge. W3.4: the
+    // agent-visuals path resolves template `.skl` names through the opened
+    // content service (nullptr keeps every agent on the static mesh path).
     const just_godot::JCSpawnReport batch = just_godot::jc_spawn_sink_report_tail(*report, from);
     if (spawn_bridge_ == nullptr) {
         spawn_bridge_ = std::make_unique<JCSpawnBridge>();
     }
+    spawn_bridge_->set_content(content_.get());
     const Dictionary realized = spawn_bridge_->realize_report(batch, parent, false);
     realized_spawn_entries_ = total;
     for (const char *key :
@@ -1821,6 +1848,7 @@ Dictionary JCGameBridge::build_snapshot_dictionary() const {
     snapshot.chunk_live = 0;
     snapshot.checkpoints_served = session_->checkpoint_service().checkpoints().size();
     snapshot.state_hash = session_->state_hash();
+    snapshot.anim_cursor = session_->anim_cursor();
     return snapshot_dictionary(snapshot);
 }
 
@@ -1928,6 +1956,8 @@ void JCGameBridge::_bind_methods() {
     ClassDB::bind_method(D_METHOD("content_open", "root"), &JCGameBridge::content_open);
     ClassDB::bind_method(D_METHOD("content_ready"), &JCGameBridge::content_ready);
     ClassDB::bind_method(D_METHOD("content_resolve", "name"), &JCGameBridge::content_resolve);
+    ClassDB::bind_method(D_METHOD("content_resolve_record", "id"),
+                         &JCGameBridge::content_resolve_record);
     ClassDB::bind_method(D_METHOD("content_has", "name"), &JCGameBridge::content_has);
     ClassDB::bind_method(D_METHOD("content_cache_key"), &JCGameBridge::content_cache_key);
     ClassDB::bind_method(D_METHOD("content_info"), &JCGameBridge::content_info);

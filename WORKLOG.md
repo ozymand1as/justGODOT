@@ -2248,3 +2248,32 @@ Legend for provenance of decisions:
   86/86 + smoke + shaders 17/17.
 - NEXT: W3.3 animation state machine (sim side, cursor in checkpoint
   state), W3.4 player + NPC visuals.
+
+### P1 Step 12 — W3.3 animation state machine + W3.4 player/NPC visuals
+- Pure anim_state (src/runtime/anim_state.{hpp,cpp}, in jc_player_controller
+  — consumes JCPlayerState + capsule constants, jc_runtime stays physics-
+  free): JcAnimState 15 states (native label; 3.4 evidence deferred),
+  table-driven jc_anim_next, JcAnimCursor {state, time_in_state, tick}
+  advanced per fixed tick (transitions reset time_in_state).
+- Session phase 9 NO-OP -> WIRED (player cursor; agents/vehicles stay
+  NO-OP for W6/W7); cursor in canonical hash (always fed, stable field
+  order) + snapshot + anim_cursor() accessor; checkpoint rides the hash.
+- Bridge: content_resolve_record(id) (raw pc.tab ids; rico_pc.skl
+  0x1a769b65), snapshot anim sub-dict, spawn bridge gets content service.
+- Spawn bridge: agent-kind spawns prefer skinned characters when template
+  .skl + skinned .rbm resolve (unified handle space; labelled
+  visual/visual_skip fields; C++ spawn-report contract untouched).
+- game_root.gd: build_player_character (Rico probe -> labelled KC_001
+  stand-in), apply_anim_cursor driver (play/advance/seek per tick,
+  deterministic), BoneAttachment3D weapon socket (attach_right bone).
+- Corpus: KC pair cursor drive through states, 30/30 corpus tests.
+- Fixture fixes (prior interrupted run): little-endian fixture writers,
+  AnimationPlayer lookup by type, bone-range param.
+- Tests: +13 C++ (transition rows, seek invariant, reachability, cursor
+  determinism, hash separation, session integration, checkpoint
+  byte-identity, corpus), +9 GDScript, +1 smoke (character on rig).
+- Verification: ctest 888/888 (875 + 13); corpus 30/30; hygiene 0/0
+  (281 files); clang-format clean; Godot headless import + run_tests
+  95/95 + smoke + shaders 17/17.
+- NEXT: W4.4 freefall + parachute, W4.5 water locomotion, then W2.2-2.4
+  terrain/sky/water rendering.

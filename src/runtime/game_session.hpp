@@ -6,6 +6,7 @@
 #include "mission/mission_tokens.hpp"
 #include "mission/world_command_consumer.hpp"
 #include "physics/jc_physics_world.hpp"
+#include "runtime/anim_state.hpp"
 #include "runtime/audio_director.hpp"
 #include "runtime/checkpoint_service.hpp"
 #include "runtime/chunk_streamer.hpp"
@@ -128,7 +129,15 @@ namespace just_godot {
 //       mission_tokens.hpp: the VM emits no teleport yet; the injection
 //       seam inject_world_command exercises the application until it
 //       lands). Deaths/health/tokens: NO-OP seam (owner: W6).
-//   9.  Animation cursors ......... NO-OP seam (owner: W3).
+//   9.  Animation cursors ......... WIRED (W3.3): the session's player
+//       JcAnimCursor advances one fixed tick through
+//       jc_anim_cursor_advance (anim_state.hpp; dt = the fixed 1/120 s
+//       clock), reading the post-step player state + the filtered frame's
+//       action bits. The cursor joins the canonical hash (phase 11) and the
+//       phase-12 snapshot; the Godot driver maps it to clip name + seek
+//       (game_root.gd — the state->clip table is labelled native until the
+//       decoded animation-set evidence lands, decoding-reference 3.4).
+//       Agent/vehicle cursors: NO-OP seam (owner: W6/W7).
 //  10. Checkpoint service ......... WIRED: JCCheckpointService::service_due
 //       at the post-step tick against the session capture record set
 //       (set_checkpoint_capture validates eagerly, so servicing cannot fail
@@ -273,6 +282,7 @@ struct JCGameSnapshot {
     std::uint64_t chunk_live = 0;         // streamer live count (0 when unattached)
     std::uint64_t checkpoints_served = 0; // serviced checkpoint count
     std::uint64_t state_hash = 0;         // canonical session hash of this state
+    JcAnimCursor anim_cursor{};           // phase-9 player animation cursor (W3.3)
 
     // Value equality on all fields.
     friend bool operator==(const JCGameSnapshot &lhs, const JCGameSnapshot &rhs) noexcept {
@@ -284,7 +294,9 @@ struct JCGameSnapshot {
                lhs.objectives_satisfied == rhs.objectives_satisfied &&
                lhs.current_objective_key == rhs.current_objective_key && lhs.actors == rhs.actors &&
                lhs.chunk_live == rhs.chunk_live &&
-               lhs.checkpoints_served == rhs.checkpoints_served && lhs.state_hash == rhs.state_hash;
+               lhs.checkpoints_served == rhs.checkpoints_served &&
+               lhs.state_hash == rhs.state_hash &&
+               jc_anim_cursor_equal(lhs.anim_cursor, rhs.anim_cursor);
     }
 };
 
@@ -302,11 +314,18 @@ struct JCGameSnapshot {
 // spawn realizer hash, world-command consumer hash, command realizer hash,
 // checkpoint service hash, chunk streamer hash, audio director hash,
 // diagnostics hash, physics-attached flag + body count, terrain-attached
-// flag + terrain body handle + terrain plan canonical hash. The Jolt world's
-// INTERNAL state has no public hash API, so it contributes only the
-// attached flag + body count (labelled limit; Jolt determinism is gated by
-// the jc_physics_world tests). Identical input sequences produce identical
-// hashes.
+// flag + terrain body handle + terrain plan canonical hash, and — W3.3 —
+// the player animation cursor (jc_anim_cursor_hash: state byte,
+// time_in_state IEEE-754 bits, tick). The cursor is in the hash so a
+// restored run that reproduces the same play reproduces the same hash; the
+// checkpoint CAPTURE set itself is caller-provided (set_checkpoint_capture —
+// structured JCStateRecordSet records; save_system.hpp owns the record
+// kinds), so the cursor's persistence kind is a save-system follow-up, not
+// a session change (documented on anim_state.hpp).
+// The Jolt world's INTERNAL state has no public hash API, so it
+// contributes only the attached flag + body count (labelled limit; Jolt
+// determinism is gated by the jc_physics_world tests). Identical input
+// sequences produce identical hashes.
 class JCGameSession {
 public:
     // Creates a session: validates the spawn floats, builds the player
@@ -574,6 +593,12 @@ public:
 
     [[nodiscard]] const JCPlayerState &player_state() const noexcept { return player_->state(); }
 
+    // The phase-9 player animation cursor (W3.3): the sim-side state the
+    // Godot driver maps to clip name + seek (game_root.gd; mapping labelled
+    // native — decoding-reference 3.4 deferred). Default-constructed (Idle,
+    // time 0, tick 0) before the first step.
+    [[nodiscard]] const JcAnimCursor &anim_cursor() const noexcept { return anim_cursor_; }
+
     // Replaces the player state wholesale (spawn, restore). Same contract as
     // JCPlayerController::set_state: stored verbatim; a non-finite state is
     // rejected at the next step() with invalid_argument (nothing mutates).
@@ -680,6 +705,12 @@ private:
     // both advance the cursor; an unresolved request is never re-applied
     // later). Session state like the counters above; replay-safe.
     std::size_t last_teleport_entries_ = 0;
+
+    // Phase-9 player animation cursor (W3.3; anim_state.hpp): advanced one
+    // fixed tick per step (post-step player state + the filtered frame's
+    // action bits), hashed in phase 11 and carried on the snapshot. Value
+    // state; replay-safe; no allocation.
+    JcAnimCursor anim_cursor_{};
 
     JCDiagnostics diagnostics_;    // owned
     std::uint64_t state_hash_ = 0; // the most recent step's hash (0 before)

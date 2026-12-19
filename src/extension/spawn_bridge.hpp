@@ -11,6 +11,7 @@
 
 #include <array>
 #include <cstdint>
+#include <map>
 #include <string>
 
 // ---------------------------------------------------------------------------
@@ -87,11 +88,15 @@ struct JcSpawnPlacement {
 // Inputs: result = a spawned JCSpawnResult (skip reasons never reach here).
 JcSpawnPlacement jc_spawn_placement(const JCSpawnResult &result);
 
+class JCGameContent;
+
 } // namespace just_godot
 
 namespace godot {
 
 class Node;
+class Skeleton3D;
+class JCCharacterBridge;
 
 // Godot-facing spawn realization bridge: turns JCSpawnResult/JCSpawnReport
 // data (jc_runtime) into actor scene nodes through the owned JCActorBridge
@@ -105,6 +110,25 @@ class Node;
 // orchestration, not script-bindable. The script-facing surface is the
 // despawn_actor/actor_count passthrough to the owned actor bridge.
 //
+// W3.4 agent visuals (additive): when a content service is attached
+// (set_content), an AGENT-kind spawn whose template's `.skl` resolves
+// (AgentPrototype::skeleton_skl, a name lookup) AND whose resolved `.rbm`
+// carries *Skinned* materials builds a JCCharacterBridge character
+// (Skeleton3D + AnimationPlayer + skinned MeshInstance3D + Skin) instead of
+// the static mesh. Unresolved `.skl` (or a non-skinned `.rbm`) falls back to
+// the existing static path with a labelled skip in the outcome Dictionary
+// ("visual" = "static_mesh", "visual_skip" = reason); the character path
+// reports ("visual" = "character", "visual_label" = the provenance label —
+// the `.as` animation-set decode is deferred, decoding-reference section
+// 3.4, so characters carry NO clips yet). The C++ spawn-report contract
+// (JCSpawnSinkReport) is untouched: this is Godot-side only.
+//
+// Handles: one unified handle space for both paths. Static-mesh handles are
+// the actor bridge's handles translated through a bridge-local map
+// (character spawns do not advance the actor bridge's table, so the spaces
+// would collide); character handles are allocated from the bridge's own
+// monotonic table. Handles still start at 1 and are never reused.
+//
 // MAIN THREAD ONLY: realize_spawn/realize_report/despawn_actor create and
 // delete scene nodes (plan sections 4.3/13.2).
 class JCSpawnBridge : public RefCounted {
@@ -115,9 +139,15 @@ protected:
 
 public:
     // Creates the owned actor bridge (an unparented JCActorBridge; it owns
-    // its unparented nodes per its own contract).
+    // its unparented nodes per its own contract) and character bridge.
     JCSpawnBridge();
     ~JCSpawnBridge() override;
+
+    // W3.4: attaches (or detaches, nullptr) the content service the agent
+    // character path resolves `.skl` names through. Borrowed; must outlive
+    // the bridge. C++ API only (JCGameContent is not a Variant type); the
+    // game bridge calls this after boot/content_open.
+    void set_content(const just_godot::JCGameContent *content) noexcept { content_ = content; }
 
     // Realizes one spawn result into one actor node. Inputs: result = a
     // spawned JCSpawnResult (the mesh carries the resolved `.rbm` entry
@@ -185,6 +215,27 @@ private:
     // The owned actor bridge: handle -> node map + node lifecycle. Created
     // with the bridge, deleted with it; never shared.
     JCActorBridge *actor_bridge_ = nullptr;
+    // The owned character bridge (W3.4): the agent-visuals builder. Same
+    // ownership as the actor bridge.
+    JCCharacterBridge *character_bridge_ = nullptr;
+    // The borrowed content service (nullptr = the agent path stays static).
+    const just_godot::JCGameContent *content_ = nullptr;
+
+    // One realized character node per unified handle (the character path's
+    // parallel to JCActorBridge's map). name/kind mirror the actor bridge's
+    // entry data for despawn reporting symmetry.
+    struct CharacterEntry {
+        Skeleton3D *node = nullptr;
+        String name;
+        String kind;
+    };
+    std::map<int64_t, CharacterEntry> characters_;
+
+    // Unified handle space: static-mesh handles translated (unified ->
+    // actor bridge handle), character handles owned. Monotonic, never
+    // reused, starting at 1.
+    just_godot::JcActorHandleTable unified_handles_;
+    std::map<int64_t, int64_t> actor_handle_by_unified_;
 };
 
 } // namespace godot

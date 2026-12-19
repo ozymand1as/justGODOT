@@ -1,0 +1,98 @@
+extends RefCounted
+
+## W3.3/W3.4 animation-cursor mapping seam (playability plan W3.3; the sim
+## side is src/runtime/anim_state.hpp — the session advances the JcAnimCursor
+## and carries it on the phase-12 snapshot as snapshot["anim"]).
+##
+## This file is the ONE place the cursor maps to clip name + seek:
+##   - STATE_NAMES: the sim's JcAnimState ordinal -> stable name (mirrors
+##     jc_anim_state_name; the Godot side receives both fields, so this is a
+##     cross-check, not the only source).
+##   - STATE_CLIPS: state name -> clip name for the player character.
+##   - STATE_SEEK: state name -> "restart" | "continue" (mirrors
+##     jc_anim_seek_policy_name).
+##
+## Provenance: LABELLED NATIVE. The decoded animation sets (.as, decoding-
+## reference section 3.4) are deferred, so no decoded state->clip table
+## exists; the stand-in clip names are the W3.2-verified shipped ANIM files
+## resolved by name (mhstd / wk_fwd / sprnt_fwd over KC_001.skl + kc_003_lod1.
+## rbm). The 3.4 evidence replaces this table without changing the seam
+## shape (state + time in, clip name + wrapped seek time out).
+##
+## Determinism: pure functions over the snapshot's anim Dictionary — no wall
+## clock, no node access. Two identical cursor streams produce identical
+## clip/seek sequences.
+
+## The JcAnimState ordinals (sim side: enum class JcAnimState : uint8_t).
+const STATE_NAMES: Array[String] = [
+	"idle", "walk", "run", "jump", "fall", "land", "crouch", "aim", "fire",
+	"enter", "exit", "drive", "freefall", "parachute", "dead",
+]
+
+## The native state -> clip table (one place; labelled native until the 3.4
+## evidence lands). A state missing from the table falls back to FALLBACK_CLIP
+## (the stand-in's "everything else" clip); a producer that owns a state (W4.4
+## freefall/parachute, W7 drive) refines its row when the decoded clips land.
+const STATE_CLIPS: Dictionary = {
+	"idle": "mhstd",
+	"walk": "wk_fwd",
+	"run": "sprnt_fwd",
+	"jump": "mhstd",
+	"fall": "mhstd",
+	"land": "mhstd",
+	"crouch": "mhstd",
+	"aim": "mhstd",
+	"fire": "mhstd",
+	"enter": "mhstd",
+	"exit": "mhstd",
+	"drive": "mhstd",
+	"freefall": "mhstd",
+	"parachute": "mhstd",
+	"dead": "mhstd",
+}
+
+## The stand-in's default clip (one row per state above; every state maps).
+const FALLBACK_CLIP: String = "mhstd"
+
+## The seek policies the sim's JcAnimTransition carries (state changed ->
+## restart; same state -> continue). The driver mirrors the sim's decision
+## from the cursor state alone: a state change restarts the clip, a held
+## state keeps playing.
+const SEEK_RESTART: String = "restart"
+const SEEK_CONTINUE: String = "continue"
+
+## The number of sim states (bounds-check for ordinal -> name).
+const STATE_COUNT: int = 15
+
+
+## The stable name of a sim state ordinal; "unknown" out of range (mirrors
+## jc_anim_state_name).
+static func state_name(state: int) -> String:
+	if state < 0 or state >= STATE_COUNT:
+		return "unknown"
+	return STATE_NAMES[state]
+
+
+## The clip a cursor state maps to (STATE_CLIPS with FALLBACK_CLIP; never
+## empty unless the caller's table is broken).
+static func clip_for_state(state_name_value: String) -> String:
+	var clip: Variant = STATE_CLIPS.get(state_name_value, FALLBACK_CLIP)
+	return clip if clip is String and not (clip as String).is_empty() else FALLBACK_CLIP
+
+
+## Wraps a cursor time into a clip's [0, duration) range (the loop policy:
+## linear loop, native — ANIM v2 carries no loop flags, docs section 3.2).
+## duration <= 0 collapses to 0.0 (an unresolvable duration never NaNs).
+static func wrap_time(time_in_state: float, duration: float) -> float:
+	if duration <= 0.0:
+		return 0.0
+	return fmod(maxf(time_in_state, 0.0), duration)
+
+
+## The seek decision for a cursor state vs the previously applied state:
+## restart on a state change, continue on a held state (the sim's
+## jc_anim_next invariant, mirrored; see anim_state.hpp).
+static func seek_for_state(state: int, previous_state: int) -> String:
+	if previous_state < 0 or state != previous_state:
+		return SEEK_RESTART
+	return SEEK_CONTINUE

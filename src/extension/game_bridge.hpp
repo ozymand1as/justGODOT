@@ -457,6 +457,15 @@ public:
     // open).
     bool content_has(const String &name);
 
+    // W3.4: pc.tab record id -> bytes through the opened content service
+    // (the narrow additive record-id lookup of JCGameContent::resolve_record):
+    // raw pc.tab records are opaque ids with NO entry name, so name
+    // resolution cannot reach them (rico_pc.skl = record 0x1a769b65,
+    // decoding-reference section 3.1). An empty PackedByteArray means miss,
+    // not-open or a lookup error — never a crash. Additive: the existing
+    // name-based surface is unchanged.
+    PackedByteArray content_resolve_record(int64_t id);
+
     // The deterministic package cache key in canonical "0x" + 16 hex form
     // ("" while not open).
     String content_cache_key();

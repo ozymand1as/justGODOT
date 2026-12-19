@@ -8,6 +8,8 @@
 #include "archive/archive_reader.hpp"
 #include "core/jc_error.hpp"
 #include "core/provenance.hpp"
+#include "runtime/anim_state.hpp"
+#include "runtime/player_controller.hpp"
 #include <array>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -956,4 +958,94 @@ TEST_CASE("corpus: real skinned character builds when JC_GAME_ROOT is set", "[ch
                          << ", mesh_hash 0x" << built.mesh_hash);
     INFO("mhstd.anim: " << clip.value().tracks.size() << " tracks, duration "
                         << clip.value().duration << " s");
+}
+
+// --- W3.3 opt-in corpus: the animation cursor drives the verified pair -------
+
+TEST_CASE("corpus: the W3.3 animation cursor drives the skinned character through states",
+          "[character][corpus]") {
+    // Opt-in corpus gate: the W3.2-verified pair (KC_001.skl record
+    // 0x35e3e18b + kc_003_lod1.rbm) plus wk_fwd.anim; the sim cursor
+    // (anim_state.hpp) picks the clip positions and jc_character_seek
+    // samples them. Skips itself when JC_GAME_ROOT is unset.
+    const char *root = std::getenv("JC_GAME_ROOT");
+    if (root == nullptr) {
+        INFO("skipped: set JC_GAME_ROOT to an original installation to run this test");
+        return;
+    }
+    std::filesystem::path dir(root);
+    if (std::filesystem::exists(dir / "Archives" / "pc.tab")) {
+        dir /= "Archives";
+    }
+    auto reader = ArchiveReader::open_directory(dir);
+    REQUIRE(reader);
+
+    const auto skl_record = reader.value().find_record(0x35e3e18bu);
+    REQUIRE(skl_record.has_value());
+    auto skl_bytes = reader.value().read_payload(*skl_record);
+    REQUIRE(skl_bytes);
+    const std::vector<SarcMatch> rbm_matches = reader.value().find_entries("kc_003_lod1.rbm");
+    REQUIRE_FALSE(rbm_matches.empty());
+    auto rbm_bytes =
+        reader.value().read_entry(rbm_matches.front().record, rbm_matches.front().name);
+    REQUIRE(rbm_bytes);
+    const std::vector<SarcMatch> anim_matches = reader.value().find_entries("wk_fwd.anim");
+    REQUIRE_FALSE(anim_matches.empty());
+    auto anim_bytes =
+        reader.value().read_entry(anim_matches.front().record, anim_matches.front().name);
+    REQUIRE(anim_bytes);
+
+    auto rig = jc_character_rig(skl_bytes.value());
+    REQUIRE(rig.has_value());
+    auto clip = jc_parse_anim_clip(anim_bytes.value(), "wk_fwd.anim");
+    REQUIRE(clip.has_value());
+
+    // Drive the sim cursor through walk (25 ticks), jump (20), fall (10),
+    // land (25): every state's pose samples on the stand-in rig with the
+    // expected state at each phase boundary.
+    JcAnimCursor cursor;
+    std::size_t sampled = 0;
+    for (std::size_t i = 0; i < 80; ++i) {
+        JCPlayerState player;
+        player.position = {0.0f, 0.9f, 0.0f};
+        player.velocity = {0.0f, 0.0f, 0.0f};
+        player.grounded = true;
+        JcAnimInput input;
+        if (i < 25) {
+            player.velocity = {kJCCapsuleWalkSpeed, 0.0f, 0.0f};
+        } else if (i < 45) {
+            player.grounded = false;
+            player.velocity = {kJCCapsuleWalkSpeed, 7.5f, 0.0f};
+        } else if (i < 55) {
+            player.grounded = false;
+            player.velocity = {0.0f, -5.0f, 0.0f};
+        } else {
+            input.time_in_state = cursor.time_in_state; // the Land one-shot gate
+        }
+        cursor = jc_anim_cursor_advance(cursor, player, input);
+        auto pose = jc_character_seek(rig.value(), clip.value(), cursor.time_in_state);
+        if (!pose.has_value()) {
+            INFO(pose.error().format());
+        }
+        REQUIRE(pose.has_value());
+        // The sampled pose carries the whole stand-in rig (33 bones).
+        CHECK(pose.value().pose.bones.size() == rig.value().bones.size());
+        ++sampled;
+        if (i == 24) {
+            CHECK(cursor.state == JcAnimState::Walk);
+        }
+        if (i == 44) {
+            CHECK(cursor.state == JcAnimState::Jump);
+        }
+        if (i == 54) {
+            CHECK(cursor.state == JcAnimState::Fall);
+        }
+        if (i == 79) {
+            CHECK(cursor.state == JcAnimState::Land);
+        }
+    }
+    CHECK(sampled == 80);
+    CHECK(cursor.tick == 80);
+    INFO("corpus cursor drive: " << sampled << " ticks, final state "
+                                 << jc_anim_state_name(cursor.state));
 }

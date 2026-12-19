@@ -4,6 +4,7 @@ const JCAssetManifest = preload("res://scripts/asset_manifest.gd")
 const JCDebugLog = preload("res://scripts/debug_log.gd")
 const JCInputBridge = preload("res://scripts/input_bridge.gd")
 const JCCameraRig = preload("res://scripts/camera_rig.gd")
+const JCAnimState = preload("res://scripts/anim_state.gd")
 
 ## Composition root for the justGODOT runtime (implementation plan 3.3;
 ## playability plan W0.2/W0.3/W0.5).
@@ -124,6 +125,26 @@ var streaming_bridge: RefCounted = null
 ## (disposition/bridge/config/stats); empty until a mission world built.
 var streaming_report: Dictionary = {}
 
+## W3.4 player visuals: the JCCharacterBridge instance and the character it
+## built on PlayerRig (Skeleton3D owning the AnimationPlayer + skinned
+## MeshInstance3D). Null without the extension / an installation / PlayerRig
+## — every consumer null-checks (headless-safe: the rig keeps the existing
+## empty structure when nothing resolves).
+var character_bridge: RefCounted = null
+var player_character: Skeleton3D = null
+## The W3.4 weapon-attach socket: BoneAttachment3D on the rig's hand bone
+## (attach_right on the shipped/stand-in rigs; see _weapon_socket_bone).
+## The weapon mesh itself attaches in W6.4/W7 — this is the socket seam only.
+var weapon_socket: BoneAttachment3D = null
+## The build/stand-in report of the attached character (provenance labels,
+## resolved source names); empty until a character built.
+var player_character_report: Dictionary = {}
+## The W3.3 animation driver state: the last cursor state the character was
+## posed with (int; -1 = none yet) and the per-state clip table
+## (JCAnimState.STATE_CLIPS, labelled native). Driven from last_snapshot in
+## step_once().
+var _applied_anim_state: int = -1
+
 ## Integer simulation tick. It only advances in step_once(), never in _process.
 var tick: int = 0
 ## Last delta handed to step_once(). Diagnostics only; it never scales the tick.
@@ -200,6 +221,9 @@ func initialize(root_path: String = "") -> void:
 	_resolve_scene_nodes()
 	_create_camera_rig()
 	_load_terrain()
+	# W3.4: the player character on the rig (guarded; a skipped build keeps
+	# the existing empty structure and the run continues).
+	build_player_character()
 
 	tick = 0
 	last_step_dt = 0.0
@@ -236,6 +260,10 @@ func step_once(dt: float) -> void:
 		var result: Dictionary = game_bridge.step_input_dict(frame)
 		if result.get("disposition", "") == "ok":
 			last_snapshot = result.get("snapshot", {})
+		# W3.3/W3.4: pose the player character from the phase-9 cursor
+		# (advance per fixed tick + cursor->clip/seek mapping; presentation
+		# only — never mutates simulation).
+		_drive_player_animation()
 
 
 ## Mouse capture policy (W0.4 frontend): CAPTURED while the session flow is
@@ -325,6 +353,7 @@ func shutdown() -> void:
 	last_snapshot = {}
 	initialized = false
 	_free_mission_world()
+	_free_player_character()
 	game_bridge = null
 	if input_bridge != null:
 		input_bridge.free()
@@ -438,6 +467,222 @@ func _load_terrain() -> void:
 		debug_log.info("terrain attached under World3D (hash %s, water %s)" % [
 			str(plan.get("canonical_hash", 0)), str(plan.get("water_level", 0.0))
 		])
+
+
+## --- W3.3/W3.4: player character on the rig + animation driver -------------
+
+## Builds the player character under PlayerRig through
+## JCCharacterBridge.build_character. Resolution order (guarded on every
+## path; a failure keeps the rig's existing empty structure — headless-safe,
+## never a crash):
+##   1. Rico body hunt: rico_pc.skl (archive record 0x1a769b65 — raw pc.tab
+##      record, NOT name-resolvable) paired with a name-resolvable Rico
+##      skinned .rbm candidate. W3.2's corpus work located no Rico body
+##      reference, so the candidates below are the documented quick probes.
+##   2. Stand-in: the W3.2-verified pair KC_001.skl (record 0x35e3e18b) +
+##      kc_003_lod1.rbm + the shipped locomotion clips (mhstd / wk_fwd /
+##      sprnt_fwd), LABELLED: "player visual stand-in until the Rico body
+##      reference resolves".
+##   3. Weapon socket: BoneAttachment3D on the rig's hand bone
+##      (_weapon_socket_bone) — socket seam only (the weapon attaches in
+##      W6.4/W7).
+## Callers may pass explicit bytes (tests / the smoke): skl_bytes + rbm_bytes
+## + clips override resolution entirely (labelled "explicit bytes").
+func build_player_character(skl_bytes: PackedByteArray = PackedByteArray(),
+		clips: Array = [], rbm_bytes: PackedByteArray = PackedByteArray()) -> Dictionary:
+	player_character_report = {}
+	if player_rig == null:
+		return {"disposition": "skipped", "reason": "no PlayerRig node"}
+	if not ClassDB.class_exists("JCCharacterBridge"):
+		return {"disposition": "skipped", "reason": "JCCharacterBridge not registered"}
+	character_bridge = ClassDB.instantiate("JCCharacterBridge") as RefCounted
+	if character_bridge == null:
+		return {"disposition": "skipped", "reason": "JCCharacterBridge instantiate failed"}
+
+	var resolved_skl := skl_bytes
+	var resolved_clips: Array = clips
+	var resolved_rbm := rbm_bytes
+	var pair_source := "explicit bytes (synthetic/tests)"
+	if resolved_skl.is_empty():
+		# The resolution path needs the content service; without it the build
+		# is a labelled skip (the rig keeps its empty structure).
+		if game_bridge == null or not game_bridge.content_ready():
+			return {"disposition": "skipped", "reason": "no character bytes (no bridge/content)"}
+		var pair := _resolve_player_character_bytes()
+		resolved_skl = pair.get("skl", PackedByteArray())
+		resolved_clips = pair.get("clips", [])
+		resolved_rbm = pair.get("rbm", PackedByteArray())
+		pair_source = str(pair.get("source", ""))
+	if resolved_skl.is_empty():
+		return {"disposition": "skipped", "reason": "no character bytes (no content / no corpus)"}
+
+	var built: Dictionary = character_bridge.build_character(resolved_skl, resolved_clips, resolved_rbm)
+	if built.get("disposition", "") != "ok":
+		var error: Dictionary = built.get("error", {})
+		if debug_log != null:
+			debug_log.warn("player character build rejected: %s" % str(error))
+		return {"disposition": "error", "error": error}
+	var skeleton: Skeleton3D = built.get("skeleton") as Skeleton3D
+	if skeleton == null:
+		return {"disposition": "error", "error": {"reason": "build ok but no skeleton"}}
+	player_character = skeleton
+	skeleton.name = "PlayerCharacter"
+	player_rig.add_child(skeleton)
+	player_character_report = built.get("report", {})
+	player_character_report["resolution"] = (
+		"explicit bytes (synthetic/tests)" if not skl_bytes.is_empty()
+		else str(pair_source)
+	)
+	_weapon_socket_attach()
+	if debug_log != null:
+		debug_log.info("player character attached (%s)" % str(player_character_report.get("resolution", "")))
+	return {"disposition": "ok", "report": player_character_report}
+
+
+## The quick Rico-body probes (W3.4: "if a Rico body .lod/.rbm reference is
+## findable, resolve it; else stand-in"). Name-resolvable candidates only;
+## a miss is the documented stand-in path, not an error.
+const RICO_BODY_CANDIDATES: Array[String] = [
+	"rico_pc_lod1.rbm", "rico_lod1.rbm", "rico_body.rbm", "rico.rbm",
+]
+
+
+## Resolves the player character bytes: Rico pair when a probe hits, else the
+## labelled KC_001.skl + kc_003_lod1.rbm + locomotion clips stand-in. Returns
+## {skl, clips, rbm} (any field empty = unresolved).
+func _resolve_player_character_bytes() -> Dictionary:
+	# Rico probe 1: the rico_pc.skl RECORD (raw pc.tab record id, never
+	# name-resolvable — docs decoding-reference section 3.1).
+	var rico_skl: PackedByteArray = PackedByteArray()
+	if game_bridge.has_method("content_resolve_record"):
+		rico_skl = game_bridge.content_resolve_record(0x1a769b65)
+	if not rico_skl.is_empty():
+		for candidate: String in RICO_BODY_CANDIDATES:
+			var body: PackedByteArray = game_bridge.content_resolve(candidate)
+			if not body.is_empty():
+				return {"skl": rico_skl, "clips": [], "rbm": body,
+					"source": "rico_pc.skl (record 0x1a769b65) + %s" % candidate}
+	# Stand-in: the W3.2-verified pair (KC_001.skl is ALSO a raw pc.tab
+	# record — 0x35e3e18b; the rbm + clips resolve by name).
+	var standin_skl: PackedByteArray = PackedByteArray()
+	if game_bridge.has_method("content_resolve_record"):
+		standin_skl = game_bridge.content_resolve_record(0x35e3e18b)
+	var standin_rbm: PackedByteArray = game_bridge.content_resolve("kc_003_lod1.rbm")
+	if standin_skl.is_empty() or standin_rbm.is_empty():
+		return {}
+	var clips: Array = []
+	for clip_name: String in ["mhstd", "wk_fwd", "sprnt_fwd"]:
+		var clip_bytes: PackedByteArray = game_bridge.content_resolve(clip_name + ".anim")
+		if not clip_bytes.is_empty():
+			clips.append({"name": clip_name, "bytes": clip_bytes})
+	return {"skl": standin_skl, "clips": clips, "rbm": standin_rbm,
+		"source": "player visual stand-in until the Rico body reference resolves "
+		+ "(KC_001.skl record 0x35e3e18b + kc_003_lod1.rbm)"}
+
+
+## The hand bone for the weapon socket: the rig's named attach bone when
+## present (the shipped rigs expose attach_right — Rico slot 21 / stand-in
+## slot 21), else right_wrist, else bone 0 with a labelled native fallback.
+## Provenance: decoded bone names (SKL verbatim); the fallback order is
+## native. W6.4/W7 attach the weapon to this socket.
+const WEAPON_SOCKET_NODE_NAME: String = "WeaponSocket"
+
+
+func _weapon_socket_attach() -> void:
+	if player_character == null:
+		return
+	var bone_name := _weapon_socket_bone(player_character)
+	if bone_name.is_empty():
+		if debug_log != null:
+			debug_log.info("weapon socket skipped: no bone on the player rig")
+		return
+	var socket := BoneAttachment3D.new()
+	socket.name = WEAPON_SOCKET_NODE_NAME
+	player_character.add_child(socket)
+	socket.bone_name = bone_name
+	weapon_socket = socket
+	player_character_report["weapon_socket_bone"] = bone_name
+	player_character_report["weapon_socket_label"] = (
+		"weapon attach socket; the weapon mesh attaches in W6.4/W7"
+	)
+
+
+## The weapon-socket bone name: the first present candidate (attach_right is
+## the shipped weapon attach bone on both the Rico and stand-in rigs), else
+## "" (no socket — never fabricated on a bone-less rig).
+func _weapon_socket_bone(skeleton: Skeleton3D) -> String:
+	for candidate: String in ["attach_right", "right_wrist"]:
+		if skeleton.find_bone(candidate) >= 0:
+			return candidate
+	return ""
+
+
+## Frees the player character + socket (shutdown / re-build). The skeleton
+## owns the AnimationPlayer + skinned mesh (build_character contract), so
+## freeing it frees the whole character.
+func _free_player_character() -> void:
+	weapon_socket = null
+	player_character = null
+	player_character_report = {}
+	_applied_anim_state = -1
+	if character_bridge != null:
+		character_bridge = null
+
+
+## The W3.3 animation driver: reads the snapshot's anim cursor (the sim's
+## JcAnimCursor; snapshot["anim"] = {state, state_name, time_in_state, tick})
+## and hands it to apply_anim_cursor. Presentation only — never mutates
+## simulation. Guarded: without a character or an anim field this is a no-op.
+func _drive_player_animation() -> void:
+	if character_bridge == null or player_character == null:
+		return
+	var anim: Variant = last_snapshot.get("anim", null)
+	if anim is Dictionary:
+		apply_anim_cursor(anim)
+
+
+## Applies one anim-cursor Dictionary ({state, time_in_state, ...} — the
+## snapshot["anim"] shape) to the player character. Contract:
+##   - a state change plays the state's clip (restart),
+##   - the call advances the cached player by FIXED_DT (the W3.2 contract),
+##   - then seeks the playback to the cursor's time wrapped into the clip
+##     duration — the final pose IS the cursor time (deterministic; two
+##     identical runs end at identical playback positions).
+## Labelled native (JCAnimState.STATE_CLIPS) until the 3.4 evidence lands.
+## Public seam (tests + the smoke drive it directly with synthetic cursors);
+## guarded on every path: an unknown clip or a freed character never crashes.
+func apply_anim_cursor(cursor: Dictionary) -> void:
+	if character_bridge == null or player_character == null or cursor.is_empty():
+		return
+	var state: int = int(cursor.get("state", 0))
+	var time_in_state: float = float(cursor.get("time_in_state", 0.0))
+	var clip_name := JCAnimState.clip_for_state(JCAnimState.state_name(state))
+	var seek := JCAnimState.seek_for_state(state, _applied_anim_state)
+	if seek == JCAnimState.SEEK_RESTART:
+		var played: Dictionary = character_bridge.play(clip_name)
+		if played.get("disposition", "") != "ok":
+			return # unknown clip (no clips resolved): keep the pose, never crash
+	var advanced: Dictionary = character_bridge.advance(FIXED_DT)
+	if advanced.get("disposition", "") != "ok":
+		return
+	var duration: float = _clip_duration(clip_name)
+	var seek_result: Dictionary = character_bridge.seek(JCAnimState.wrap_time(time_in_state, duration))
+	if seek_result.get("disposition", "") != "ok":
+		return
+	_applied_anim_state = state
+
+
+## The cached clip duration (the build report's clip_names/clip_durations
+## parallel arrays); 0.0 for an unknown clip (wrap collapses to 0.0 — the
+## seek never NaNs).
+func _clip_duration(clip_name: String) -> float:
+	var names: Variant = player_character_report.get("clip_names", null)
+	var durations: Variant = player_character_report.get("clip_durations", null)
+	if names is PackedStringArray and durations is PackedFloat64Array:
+		var index: int = (names as PackedStringArray).find(clip_name)
+		if index >= 0 and index < (durations as PackedFloat64Array).size():
+			return float((durations as PackedFloat64Array)[index])
+	return 0.0
 
 
 ## Builds the W1.4 mission world for one registered mission and attaches the

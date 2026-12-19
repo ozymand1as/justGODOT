@@ -720,8 +720,22 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
     }
     apply_recorded_teleports();
 
-    // Phase 9: animation cursors and presentation state — NO-OP seam
-    // (owner: W3).
+    // Phase 9 (W3.3): animation cursors and presentation state — the
+    // player's JcAnimCursor advances one fixed tick against the POST-step
+    // player state (grounded flag + velocity are this tick's outcome) and
+    // the filtered frame's action bits (the same filtered frame phase 3
+    // consumed; the input vocabulary never reaches the render side). The
+    // seek policy/clip mapping is the Godot driver's job (game_root.gd,
+    // labelled native — decoding-reference 3.4 deferred). Agent/vehicle
+    // cursors: NO-OP seam (owner: W6/W7 — no agent animation states are
+    // simulated yet). Presentation state itself (the phase-12 snapshot
+    // below) is read-only.
+    if (player_.has_value()) {
+        JcAnimInput anim_input;
+        anim_input.actions = consumed.actions;
+        anim_cursor_ = jc_anim_cursor_advance(anim_cursor_, player_->state(), anim_input,
+                                              static_cast<float>(kJCGameFixedDt));
+    }
 
     // Phase 10: checkpoint request service — service every pending request
     // whose servicing tick is due at the post-step tick, capturing the
@@ -812,6 +826,11 @@ std::uint64_t JCGameSession::compute_state_hash() const noexcept {
     hash = fnv_feed_u8(hash, terrain_.has_value() ? 1u : 0u);
     hash = fnv_feed_u64(hash, terrain_body());
     hash = fnv_feed_u64(hash, terrain_.has_value() ? terrain_->canonical_hash : 0ull);
+    // Animation cursor (W3.3): the phase-9 player cursor's fixed-order
+    // contribution (state byte, time bits, tick). Always fed (the default
+    // cursor hashes too), so the field order never depends on the player
+    // being present.
+    hash = fnv_feed_u64(hash, jc_anim_cursor_hash(anim_cursor_));
     return hash;
 }
 
@@ -845,6 +864,7 @@ JCGameSnapshot JCGameSession::build_snapshot() const {
     snapshot.chunk_live = streamer_ != nullptr ? streamer_->live_count() : 0ull;
     snapshot.checkpoints_served = checkpoint_service_.checkpoints().size();
     snapshot.state_hash = state_hash_;
+    snapshot.anim_cursor = anim_cursor_;
     return snapshot;
 }
 

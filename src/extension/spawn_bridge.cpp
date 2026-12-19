@@ -1,13 +1,22 @@
 #include "extension/spawn_bridge.hpp"
 
 #include "core/jc_error.hpp"
+#include "extension/character_bridge.hpp"
+#include "extension/game_content.hpp"
 #include "runtime/entity_registry.hpp"
 
 #include <godot_cpp/classes/node.hpp>
+#include <godot_cpp/classes/node3d.hpp>
+#include <godot_cpp/classes/object.hpp>
+#include <godot_cpp/classes/skeleton3d.hpp>
 #include <godot_cpp/core/class_db.hpp>
+#include <godot_cpp/core/math.hpp>
 #include <godot_cpp/core/memory.hpp>
 #include <godot_cpp/variant/array.hpp>
+#include <godot_cpp/variant/basis.hpp>
 #include <godot_cpp/variant/string.hpp>
+#include <godot_cpp/variant/transform3d.hpp>
+#include <godot_cpp/variant/vector3.hpp>
 
 #include <cmath>
 #include <cstring>
@@ -133,20 +142,55 @@ void JCSpawnBridge::_bind_methods() {
 }
 
 JCSpawnBridge::JCSpawnBridge() {
-    // The owned actor bridge is created with the spawn bridge and never
-    // shared; it owns its handle -> node map and its unparented nodes.
+    // The owned actor + character bridges are created with the spawn bridge
+    // and never shared; the actor bridge owns its handle -> node map and its
+    // unparented nodes.
     actor_bridge_ = memnew(JCActorBridge);
+    character_bridge_ = memnew(JCCharacterBridge);
 }
 
 JCSpawnBridge::~JCSpawnBridge() {
     // The owned actor bridge deletes the still-unparented nodes it owns
     // (JCActorBridge's ownership contract); parented nodes belong to the
-    // scene tree.
+    // scene tree. The character nodes follow the same contract: unparented
+    // ones are deleted here, parented ones belong to the tree.
     if (actor_bridge_ != nullptr) {
         memdelete(actor_bridge_);
         actor_bridge_ = nullptr;
     }
+    if (character_bridge_ != nullptr) {
+        memdelete(character_bridge_);
+        character_bridge_ = nullptr;
+    }
+    for (auto &entry : characters_) {
+        if (entry.second.node != nullptr) {
+            Node *node = entry.second.node;
+            if (node->get_parent() == nullptr) {
+                memdelete(node);
+            }
+        }
+    }
+    characters_.clear();
+    actor_handle_by_unified_.clear();
 }
+
+namespace {
+
+// Places one character skeleton with the actor bridge's yaw-only placement
+// (source-local Y-up preserved; basis a pure +Y rotation, degrees) plus the
+// provenance metadata the actor bridge stamps on its nodes.
+void place_character(Skeleton3D *node, const just_godot::JcSpawnPlacement &placement,
+                     const String &kind) {
+    const Basis basis(Vector3(0.0, 1.0, 0.0),
+                      Math::deg_to_rad(static_cast<real_t>(placement.yaw_degrees)));
+    node->set_transform(Transform3D(basis, Vector3(static_cast<real_t>(placement.position[0]),
+                                                   static_cast<real_t>(placement.position[1]),
+                                                   static_cast<real_t>(placement.position[2]))));
+    node->set_meta(StringName("actor_kind"), kind);
+    node->set_meta(StringName("provenance"), String("decoded"));
+}
+
+} // namespace
 
 Dictionary JCSpawnBridge::realize_spawn(const just_godot::JCSpawnResult &result, Node *parent,
                                         bool allow_skinned) {
@@ -157,6 +201,11 @@ Dictionary JCSpawnBridge::realize_spawn(const just_godot::JCSpawnResult &result,
     entry["handle"] = static_cast<int64_t>(0);
     entry["node"] = Variant();
     entry["error"] = Dictionary();
+    // W3.4 visuals: "character" when the agent path built a skinned
+    // character, "static_mesh" on the existing path (with the labelled skip
+    // reason when a resolve/build attempt was made and fell back).
+    entry["visual"] = String("static_mesh");
+    entry["visual_label"] = String();
 
     const just_godot::JcSpawnPlacement placement = just_godot::jc_spawn_placement(result);
     fill_result_fields(entry, result, placement);
@@ -168,6 +217,57 @@ Dictionary JCSpawnBridge::realize_spawn(const just_godot::JCSpawnResult &result,
         entry["error"] = make_error_dictionary(
             bridge_error("the spawn result carries no `.rbm` bytes; nothing to spawn"));
         return entry;
+    }
+
+    // W3.4 agent visuals: agent-kind spawns prefer a skinned character when
+    // the template's `.skl` resolves and the `.rbm` is skinned. Unresolved
+    // (or a build failure) falls back to the static path with the labelled
+    // skip — never a placeholder, never a crash. The C++ spawn-report
+    // contract is untouched (Godot-side wiring only).
+    const bool agent_kind = result.kind == just_godot::ActorKind::agent;
+    if (agent_kind && content_ != nullptr && character_bridge_ != nullptr &&
+        result.agent.has_value() && !result.agent->skeleton_skl.empty()) {
+        const std::string &skl_name = result.agent->skeleton_skl;
+        const auto skl_bytes = content_->resolve(skl_name);
+        if (skl_bytes.has_value() && skl_bytes.value().has_value() && !skl_bytes.value()->empty()) {
+            // No clips: the `.as` animation-set decode is deferred
+            // (decoding-reference section 3.4) — the character carries the
+            // AnimationPlayer shell only (labelled in visual_label).
+            const Dictionary built = character_bridge_->build_character(
+                packed_from_bytes(skl_bytes.value().value()), Array(),
+                packed_from_bytes(result.mesh.rbm_bytes));
+            if (static_cast<String>(built.get(StringName("disposition"), Variant())) ==
+                String("ok")) {
+                Skeleton3D *skeleton = Object::cast_to<Skeleton3D>(
+                    static_cast<Object *>(built.get(StringName("skeleton"), Variant())));
+                if (skeleton != nullptr) {
+                    const int64_t unified = unified_handles_.allocate();
+                    CharacterEntry character;
+                    character.node = skeleton;
+                    character.name = string_from_view(placement.actor_name);
+                    character.kind = string_from_view(placement.kind);
+                    skeleton->set_name(string_from_view(placement.actor_name));
+                    place_character(skeleton, placement, character.kind);
+                    if (parent != nullptr) {
+                        parent->add_child(skeleton);
+                    }
+                    characters_.emplace(unified, character);
+                    entry["disposition"] = String("ok");
+                    entry["handle"] = unified;
+                    entry["node"] = skeleton;
+                    entry["visual"] = String("character");
+                    entry["visual_label"] =
+                        String("agent skinned character from the template's resolved .skl + "
+                               ".rbm; no clips: .as animation sets deferred (decoding-reference "
+                               "3.4)");
+                    return entry;
+                }
+            }
+            entry["visual_skip"] =
+                String("skl resolved but build_character failed; static mesh used");
+        } else {
+            entry["visual_skip"] = String("agent .skl unresolved by name; static mesh used");
+        }
     }
 
     const PackedByteArray rbm_bytes = packed_from_bytes(result.mesh.rbm_bytes);
@@ -183,8 +283,14 @@ Dictionary JCSpawnBridge::realize_spawn(const just_godot::JCSpawnResult &result,
         return entry;
     }
 
+    // The unified handle space (see the header): static-mesh handles are the
+    // actor bridge's handles translated, so the two paths never collide.
+    const int64_t actor_handle = static_cast<int64_t>(spawned.get(StringName("handle"), Variant()));
+    const int64_t unified = unified_handles_.allocate();
+    actor_handle_by_unified_.emplace(unified, actor_handle);
+
     entry["disposition"] = String("ok");
-    entry["handle"] = static_cast<int64_t>(spawned.get(StringName("handle"), Variant()));
+    entry["handle"] = unified;
     entry["node"] = spawned.get(StringName("node"), Variant());
     return entry;
 }
@@ -265,11 +371,44 @@ Dictionary JCSpawnBridge::despawn_actor(int64_t handle) {
     if (actor_bridge_ == nullptr) {
         return make_error_dictionary(bridge_error("the spawn bridge has no actor bridge"));
     }
-    return actor_bridge_->despawn_actor(handle);
+    // The unified handle space: character handles first, then the static
+    // path's translated actor handles.
+    const auto character = characters_.find(handle);
+    if (character != characters_.end()) {
+        Dictionary result;
+        result["disposition"] = String("ok");
+        result["error"] = Dictionary();
+        if (character->second.node != nullptr) {
+            Node *node = character->second.node;
+            Node *parent_node = node->get_parent();
+            if (parent_node != nullptr) {
+                parent_node->remove_child(node);
+            }
+            memdelete(node);
+        }
+        characters_.erase(character);
+        unified_handles_.release(handle);
+        return result;
+    }
+    const auto translated = actor_handle_by_unified_.find(handle);
+    if (translated != actor_handle_by_unified_.end()) {
+        Dictionary result = actor_bridge_->despawn_actor(translated->second);
+        if (static_cast<String>(result.get(StringName("disposition"), Variant())) == String("ok")) {
+            actor_handle_by_unified_.erase(translated);
+            unified_handles_.release(handle);
+        }
+        return result;
+    }
+    Dictionary unknown;
+    unknown["disposition"] = String("error");
+    unknown["error"] =
+        make_error_dictionary(bridge_error("no live actor with handle " + std::to_string(handle)));
+    return unknown;
 }
 
 int64_t JCSpawnBridge::actor_count() const {
-    return actor_bridge_ != nullptr ? actor_bridge_->actor_count() : static_cast<int64_t>(0);
+    return (actor_bridge_ != nullptr ? actor_bridge_->actor_count() : static_cast<int64_t>(0)) +
+           static_cast<int64_t>(characters_.size());
 }
 
 } // namespace godot
