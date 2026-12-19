@@ -584,6 +584,31 @@ target_link_libraries(jc_game_tests PRIVATE
 
 catch_discover_tests(jc_game_tests)
 
+# Freefall + parachute flight controller tests (docs/playability-plan.md W4.4):
+# the pure jc_player_controller controller port of the jcause remaster N11.0
+# native flight controller (src/runtime/parachute.hpp). Synthetic
+# heightfields only — no corpus, no Godot, no wall clock, no randomness.
+# Covers the grounded no-op, terminal velocity, auto-deploy altitude + 0.70 s
+# deploy timer, manual one-shot deploy, canopy descent/brake rates, terrain and
+# water landing + the Grounded handoff, the decoded-target guidance law
+# (engages only with a supplied target) vs the unguided control, look-axis
+# scaling, non-finite rejection, dt rules, determinism (identical runs ->
+# identical state + canonical hash) and the flight hash separation. The
+# session integration (begin_flight/phase-3 flight tick/landing handoff) and
+# the opt-in A1M1 corpus drop (start teleport -> `m1_land_point`, landing
+# numbers reported) live in test_player_movement.cpp (jc_game_tests) and skip
+# themselves unless JC_GAME_ROOT is set.
+add_executable(jc_parachute_tests
+    test_parachute.cpp
+)
+jc_enable_warnings(jc_parachute_tests)
+target_link_libraries(jc_parachute_tests PRIVATE
+    jc_game
+    Catch2::Catch2WithMain
+)
+
+catch_discover_tests(jc_parachute_tests)
+
 # Game bridge pure-seam tests (docs/playability-plan.md W0.2/W0.4/W0.5 +
 # W4.2): the input quantization contract, the W0.6 menu-action name mapping,
 # the W0.5 replay packer/unpacker + replay-equality gate (two sessions from

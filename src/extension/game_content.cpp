@@ -231,6 +231,24 @@ JCGameContent::resolve_record(std::uint32_t id) const {
     return JCResult<std::optional<std::vector<std::uint8_t>>>::ok(std::move(payload.value()));
 }
 
+JCResult<std::optional<std::vector<std::uint8_t>>>
+JCGameContent::resolve_sarc_entry(std::uint32_t record_id, std::string_view entry_name) const {
+    // The additive (record id, entry name) lookup (W4.4): find_record the
+    // record, then ArchiveReader::read_entry (first entry-order match). An
+    // absent record is a labelled miss like resolve_record; an absent entry
+    // is a lookup error (out_of_range naming the entry) — read_entry's own
+    // contract, kept verbatim.
+    const std::optional<PcTabRecord> record = reader_->find_record(record_id);
+    if (!record.has_value()) {
+        return JCResult<std::optional<std::vector<std::uint8_t>>>::ok(std::nullopt);
+    }
+    auto payload = reader_->read_entry(*record, entry_name);
+    if (!payload.has_value()) {
+        return JCResult<std::optional<std::vector<std::uint8_t>>>::err(std::move(payload.error()));
+    }
+    return JCResult<std::optional<std::vector<std::uint8_t>>>::ok(std::move(payload.value()));
+}
+
 std::vector<std::string> JCGameContent::blo_inventory() const {
     std::vector<std::string> names;
     for (const PcTabRecord &record : reader_->table().records()) {
@@ -513,6 +531,44 @@ Dictionary JCGameContent::resolve_record(int64_t id) {
     return result;
 }
 
+Dictionary JCGameContent::resolve_sarc_entry(int64_t id, const String &name) {
+    // {disposition: "ok"|"miss"|"error", id, name, size, bytes, error}: the
+    // additive SARC entry lookup (W4.4). "miss" only when the RECORD is
+    // absent; an absent entry is "error" (out_of_range naming the entry),
+    // mirroring read_entry's contract.
+    Dictionary result;
+    result["disposition"] = String("error");
+    result["id"] = id;
+    result["name"] = name;
+    result["size"] = static_cast<int64_t>(0);
+    result["bytes"] = PackedByteArray();
+    result["error"] = Dictionary();
+    if (id < 0) {
+        result["error"] = make_error_dictionary(
+            just_godot::JCError{just_godot::JCErrorCode::invalid_argument, "game_content", 0,
+                                "record id must be non-negative"});
+        return result;
+    }
+    if (content_ == nullptr) {
+        result["error"] = make_error_dictionary(not_open_error());
+        return result;
+    }
+    auto resolved =
+        content_->resolve_sarc_entry(static_cast<std::uint32_t>(id), string_to_view(name));
+    if (!resolved.has_value()) {
+        result["error"] = make_error_dictionary(resolved.error());
+        return result;
+    }
+    if (!resolved.value().has_value()) {
+        result["disposition"] = String("miss");
+        return result;
+    }
+    result["disposition"] = String("ok");
+    result["size"] = static_cast<int64_t>(resolved.value()->size());
+    result["bytes"] = packed_from_bytes(*resolved.value());
+    return result;
+}
+
 Dictionary JCGameContent::blo_inventory() {
     Dictionary result;
     result["disposition"] = String("error");
@@ -563,6 +619,8 @@ void JCGameContent::_bind_methods() {
     ClassDB::bind_method(D_METHOD("resolve_dds", "name"), &JCGameContent::resolve_dds);
     ClassDB::bind_method(D_METHOD("resolve_bin", "name"), &JCGameContent::resolve_bin);
     ClassDB::bind_method(D_METHOD("resolve_record", "id"), &JCGameContent::resolve_record);
+    ClassDB::bind_method(D_METHOD("resolve_sarc_entry", "id", "name"),
+                         &JCGameContent::resolve_sarc_entry);
     ClassDB::bind_method(D_METHOD("blo_inventory"), &JCGameContent::blo_inventory);
     ClassDB::bind_method(D_METHOD("ready"), &JCGameContent::ready);
     ClassDB::bind_method(D_METHOD("cache_key"), &JCGameContent::cache_key);

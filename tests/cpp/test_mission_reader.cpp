@@ -263,6 +263,68 @@ TEST_CASE("mission reader decodes common core fields", "[mission]") {
     REQUIRE(transform.yaw == 0.0f);
 }
 
+TEST_CASE("mission reader decodes CNamedPoint display name and transform", "[mission]") {
+    // A CNamedPoint with a display name and a Matrix4x3: the name is the
+    // kDisplayId text and the position is the Matrix4x3 translation (values
+    // 9..11). Mirrors the shipped m1_land_point shape (docs section 2.8).
+    std::array<float, 12> matrix = spawn_matrix({0.0f, 0.0f, 1.0f}, {100.0f, 50.0f, -200.0f});
+    Bytes bytes;
+    append(bytes, mission_root({
+                      class_field("CNamedPoint"),
+                      HashedField{mission_property::kDisplayId, var_string("m1_land_point")},
+                      HashedField{mission_property::kTransformId, var_matrix4x3(matrix)},
+                  }));
+    // A second CNamedPoint WITHOUT a display name: the name falls back to the
+    // class name. A third WITHOUT a transform: has_transform stays false.
+    append(bytes, mission_root({class_field("CNamedPoint")}));
+    std::array<float, 12> second = spawn_matrix({1.0f, 0.0f, 0.0f}, {5.0f, 6.0f, 7.0f});
+    append(bytes, mission_root({
+                      class_field("CNamedPoint"),
+                      HashedField{mission_property::kDisplayId, var_string("beach_marker")},
+                      HashedField{mission_property::kTransformId, var_matrix4x3(second)},
+                  }));
+
+    auto parsed = jc_parse_mission(span_of(bytes), "named.bl");
+    REQUIRE(parsed);
+    const MissionDefinition &mission = parsed.value();
+
+    REQUIRE(mission.named_points.size() == 3);
+    REQUIRE(mission.objects_of_class("CNamedPoint") == std::vector<std::size_t>{0, 1, 2});
+
+    // Root order is preserved; the census counts the same roots.
+    REQUIRE(mission.class_census.size() == 1);
+    REQUIRE(mission.class_census[0].class_name == "CNamedPoint");
+    REQUIRE(mission.class_census[0].count == 3);
+
+    // First: display name + transform position.
+    const MissionNamedPoint &first = mission.named_points[0];
+    REQUIRE(first.name == "m1_land_point");
+    REQUIRE(first.has_transform);
+    REQUIRE(first.transform.position.x == 100.0f);
+    REQUIRE(first.transform.position.y == 50.0f);
+    REQUIRE(first.transform.position.z == -200.0f);
+
+    // Second: no display name -> the class-name fallback.
+    const MissionNamedPoint &second_point = mission.named_points[1];
+    REQUIRE(second_point.name == "CNamedPoint");
+    REQUIRE_FALSE(second_point.has_transform);
+
+    // Third: display name + transform.
+    const MissionNamedPoint &third = mission.named_points[2];
+    REQUIRE(third.name == "beach_marker");
+    REQUIRE(third.has_transform);
+    REQUIRE(third.transform.position.x == 5.0f);
+    REQUIRE(third.transform.position.y == 6.0f);
+    REQUIRE(third.transform.position.z == 7.0f);
+
+    // find_named_point: exact, case-sensitive, first root-order hit.
+    REQUIRE(mission.find_named_point("m1_land_point") == &mission.named_points[0]);
+    REQUIRE(mission.find_named_point("beach_marker") == &mission.named_points[2]);
+    REQUIRE(mission.find_named_point("CNamedPoint") == &mission.named_points[1]);
+    REQUIRE(mission.find_named_point("M1_LAND_POINT") == nullptr);
+    REQUIRE(mission.find_named_point("nope") == nullptr);
+}
+
 TEST_CASE("mission reader decodes CObjective key and event lists", "[mission]") {
     const Bytes bytes = [] {
         Bytes bytes;
@@ -1034,6 +1096,45 @@ TEST_CASE("corpus: a1m1_mission.bl census when JC_GAME_ROOT is set", "[mission][
     INFO("objective key: " << *objective->objective->objective_key);
     INFO("marker: (" << objective->marker->x << ", " << objective->marker->y << ", "
                      << objective->marker->z << ")");
+
+    // W4.4 CNamedPoint decode (docs section 2.8; decoded provenance). A1M1
+    // ships 20 CNamedPoint roots; the census row counts the same roots and the
+    // typed list carries them in root order. `m1_land_point` is the authored
+    // parachute landing position the original uses to place Rico on the beach
+    // (evidence, not a teleport): (14695.2646, 71.3822, -13800.5420).
+    REQUIRE(census_count("CNamedPoint") == 20U);
+    REQUIRE(mission.named_points.size() == 20U);
+    const MissionNamedPoint *land_point = mission.find_named_point("m1_land_point");
+    REQUIRE(land_point != nullptr);
+    REQUIRE(land_point->name == "m1_land_point");
+    REQUIRE(land_point->has_transform);
+    INFO("m1_land_point: (" << land_point->transform.position.x << ", "
+                            << land_point->transform.position.y << ", "
+                            << land_point->transform.position.z << ")");
+    REQUIRE(land_point->transform.position.x == Catch::Approx(14695.2646f).margin(0.001f));
+    REQUIRE(land_point->transform.position.y == Catch::Approx(71.3822f).margin(0.001f));
+    REQUIRE(land_point->transform.position.z == Catch::Approx(-13800.5420f).margin(0.001f));
+
+    // Every named point decodes a name (the display text or the class-name
+    // fallback) and a transform; the list is deterministic (reparse -> same
+    // root-order names).
+    std::size_t named_with_transform = 0;
+    std::vector<std::string> named_names;
+    for (const MissionNamedPoint &point : mission.named_points) {
+        REQUIRE_FALSE(point.name.empty());
+        if (point.has_transform) {
+            ++named_with_transform;
+        }
+        named_names.push_back(point.name);
+    }
+    INFO("CNamedPoint with transform: " << named_with_transform << "/20");
+    auto reparsed = jc_parse_mission(payload.value(), matches.front().name);
+    REQUIRE(reparsed.has_value());
+    std::vector<std::string> reparsed_names;
+    for (const MissionNamedPoint &point : reparsed.value().named_points) {
+        reparsed_names.push_back(point.name);
+    }
+    REQUIRE(reparsed_names == named_names);
 
     // The objective text lives in the mission CSV (`#D#key#D#,#D#English#D#`
     // rows). A typed CSV reader now exists (mission_csv.cpp, exercised by the

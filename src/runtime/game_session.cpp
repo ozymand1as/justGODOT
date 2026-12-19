@@ -1,4 +1,5 @@
 #include "runtime/game_session.hpp"
+#include "assets/terrain_reader.hpp"
 #include "physics/stable_order.hpp"
 
 #include <algorithm>
@@ -128,6 +129,17 @@ bool player_state_finite(const JCPlayerState &state) noexcept {
         }
     }
     for (float value : state.velocity) {
+        if (!std::isfinite(value)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// True when every component of a 3-float vector is finite (the W4.4 flight
+// input validation: feet position / landing target / water level).
+bool vec3_finite(const std::array<float, 3> &values) noexcept {
+    for (float value : values) {
         if (!std::isfinite(value)) {
             return false;
         }
@@ -529,6 +541,88 @@ JCResult<std::size_t> JCGameSession::inject_world_command(const WorldCommand &co
     return JCResult<std::size_t>::ok(1);
 }
 
+JCResult<JCPlayerState> JCGameSession::begin_flight(const std::array<float, 3> &feet_position,
+                                                    bool auto_deploy) {
+    // W4.4: starts the native freefall/parachute controller from a FEET point
+    // (the create()/apply_teleport convention — the capsule centre lands at
+    // feet.y + the capsule feet offset). The guidance arm is evaluated HERE
+    // (session policy): terrain attached AND the terrain height under the
+    // start below the water level (start-over-water). The target-supplied half
+    // of the gate is checked when the flight world is built. Attach terrain
+    // BEFORE this call for guidance; without terrain the arm stays false.
+    if (!player_.has_value()) {
+        return JCResult<JCPlayerState>::err(
+            session_error(JCErrorCode::invalid_argument, "no player controller"));
+    }
+    if (!vec3_finite(feet_position)) {
+        return JCResult<JCPlayerState>::err(session_error(
+            JCErrorCode::invalid_argument, "flight feet position has a non-finite component"));
+    }
+    const std::array<float, 3> center{feet_position[0], feet_position[1] + player_->feet_offset(),
+                                      feet_position[2]};
+    flight_start_center_ = center;
+    flight_start_over_water_ = false;
+    flight_guided_armed_ = terrain_.has_value();
+    if (flight_guided_armed_ && collision_world_.terrain() != nullptr) {
+        const float water = flight_water_override_ ? flight_water_level_ : terrain_->water_level;
+        const auto ground = jc_terrain_sample_bilinear(*collision_world_.terrain(), center[0],
+                                                       center[2], collision_world_.terrain_slot());
+        flight_start_over_water_ = ground.has_value() && ground.value() < water;
+        flight_guided_armed_ = flight_start_over_water_;
+    }
+    JCPlayerState state = player_->state();
+    flight_.emplace();
+    jc_flight_start_freefall(state, *flight_, center, auto_deploy);
+    player_->set_state(state);
+    return JCResult<JCPlayerState>::ok(player_->state());
+}
+
+JCResult<bool> JCGameSession::set_flight_landing_target(const std::array<float, 3> &target) {
+    // Stores the decoded landing target the guidance law steers toward. The
+    // W5 teleport producer is a separate seam (not implemented here); the
+    // caller supplies the decoded point. Guidance engages only when the arm
+    // flag from begin_flight is set AND this target is present.
+    if (!vec3_finite(target)) {
+        return JCResult<bool>::err(session_error(
+            JCErrorCode::invalid_argument, "flight landing target has a non-finite component"));
+    }
+    flight_landing_target_ = target;
+    return JCResult<bool>::ok(flight_guided_armed_);
+}
+
+JCResult<bool> JCGameSession::set_flight_water(bool has_water, float level) {
+    // Overrides the flight water plane. When never called, the flight water is
+    // the terrain plan's water level when terrain is attached, else no water.
+    if (has_water && !std::isfinite(level)) {
+        return JCResult<bool>::err(
+            session_error(JCErrorCode::invalid_argument, "flight water level is non-finite"));
+    }
+    flight_water_override_ = true;
+    flight_water_has_ = has_water;
+    flight_water_level_ = level;
+    return JCResult<bool>::ok(true);
+}
+
+JcFlightWorld JCGameSession::build_flight_world() const noexcept {
+    // The flight world the phase-3 tick samples through: the session-owned
+    // collision world (terrain), the effective water plane and the decoded
+    // landing target (only when guidance is armed AND a target is stored).
+    JcFlightWorld world;
+    world.collision = &collision_world_;
+    if (flight_water_override_) {
+        world.has_water = flight_water_has_;
+        world.water_level = flight_water_level_;
+    } else if (terrain_.has_value()) {
+        world.has_water = true;
+        world.water_level = terrain_->water_level;
+    }
+    if (flight_guided_armed_ && flight_landing_target_.has_value()) {
+        world.has_landing_target = true;
+        world.landing_target = *flight_landing_target_;
+    }
+    return world;
+}
+
 void JCGameSession::apply_recorded_teleports() {
     // Phase 8 (W4.3): apply the teleport requests the command realizer
     // recorded since the last call. Resolved entries apply through
@@ -680,15 +774,35 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
     }
 
     // Phase 3: player and agent controllers — the player runs the fixed
-    // capsule tick with the filtered frame. Agent controllers: NO-OP seam
-    // (owner: W6/W5).
+    // capsule tick with the filtered frame, OR — while a freefall/parachute
+    // flight is in progress (W4.4) — the native flight controller
+    // (parachute.hpp) steps the same fixed tick over the session's collision
+    // world and writes the player state back. A flight that reached Grounded
+    // is cleared HERE and the on-foot controller resumes on the NEXT tick.
+    // Agent controllers: NO-OP seam (owner: W6/W5).
     if (player_.has_value()) {
-        auto stepped = player_->step(consumed);
-        if (!stepped.has_value()) {
-            // Unreachable after the pre-validation above (the capsule
-            // controller rejects exactly non-finite state); forwarded for
-            // totality — nothing advances on a rejected step.
-            return JCResult<JCGameSnapshot>::err(stepped.error());
+        if (flight_.has_value() && flight_->phase != JcFlightPhase::Grounded) {
+            const JcFlightWorld world = build_flight_world();
+            JCPlayerState state = player_->state();
+            auto stepped = jc_flight_step(state, *flight_, consumed, world, flight_config_,
+                                          static_cast<float>(kJCGameFixedDt));
+            if (!stepped.has_value()) {
+                // Unreachable after the pre-validation above for the player
+                // state; forwarded for totality (a non-finite water/target or
+                // config would reject here too) — nothing advances on a
+                // rejected step.
+                return JCResult<JCGameSnapshot>::err(stepped.error());
+            }
+            player_->set_state(state);
+        } else {
+            flight_.reset();
+            auto stepped = player_->step(consumed);
+            if (!stepped.has_value()) {
+                // Unreachable after the pre-validation above (the capsule
+                // controller rejects exactly non-finite state); forwarded for
+                // totality — nothing advances on a rejected step.
+                return JCResult<JCGameSnapshot>::err(stepped.error());
+            }
         }
     }
 
@@ -733,6 +847,9 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
     if (player_.has_value()) {
         JcAnimInput anim_input;
         anim_input.actions = consumed.actions;
+        // W4.4: the canopy-deployed flag drives the Parachute anim state (the
+        // cursor's priority rule: extra.parachute && !grounded -> Parachute).
+        anim_input.parachute = flight_.has_value() && flight_->canopy_deployed;
         anim_cursor_ = jc_anim_cursor_advance(anim_cursor_, player_->state(), anim_input,
                                               static_cast<float>(kJCGameFixedDt));
     }
@@ -831,6 +948,12 @@ std::uint64_t JCGameSession::compute_state_hash() const noexcept {
     // cursor hashes too), so the field order never depends on the player
     // being present.
     hash = fnv_feed_u64(hash, jc_anim_cursor_hash(anim_cursor_));
+    // Flight (W4.4): the flight-presence flag + the flight state's canonical
+    // hash (jc_flight_state_hash; 0 when no flight). Fed at the END (after the
+    // anim cursor) so the field order is stable for sessions without a flight;
+    // a restored run that reproduces the same flight reproduces the same hash.
+    hash = fnv_feed_u8(hash, flight_.has_value() ? 1u : 0u);
+    hash = fnv_feed_u64(hash, flight_.has_value() ? jc_flight_state_hash(*flight_) : 0ull);
     return hash;
 }
 
@@ -865,6 +988,25 @@ JCGameSnapshot JCGameSession::build_snapshot() const {
     snapshot.checkpoints_served = checkpoint_service_.checkpoints().size();
     snapshot.state_hash = state_hash_;
     snapshot.anim_cursor = anim_cursor_;
+    // Flight (W4.4): the HUD/presentation read-outs the Godot driver maps.
+    // `flight_active` is true only while a flight is in progress (a flight that
+    // reached Grounded reads inactive). The speed is the player's |velocity|
+    // (the flight writes the player state directly); the remaining fields read
+    // the flight state. All zero/false when no flight exists.
+    if (flight_.has_value()) {
+        snapshot.flight_active = flight_->phase != JcFlightPhase::Grounded;
+        snapshot.flight_phase = static_cast<std::uint8_t>(flight_->phase);
+        snapshot.flight_altitude_agl = flight_->altitude_agl;
+        snapshot.flight_deploy_prompt =
+            flight_->phase == JcFlightPhase::Freefall && !flight_->canopy_deployed;
+        snapshot.flight_canopy_open = flight_->canopy_open > 0.0f;
+        snapshot.flight_state_hash = jc_flight_state_hash(*flight_);
+        if (player_.has_value()) {
+            const JCPlayerState &player = player_->state();
+            snapshot.flight_speed =
+                std::hypot(player.velocity[0], std::hypot(player.velocity[1], player.velocity[2]));
+        }
+    }
     return snapshot;
 }
 

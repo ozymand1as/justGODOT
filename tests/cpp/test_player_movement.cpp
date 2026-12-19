@@ -28,6 +28,8 @@
 //   seam: mission_tokens.hpp — the VM emits no teleport yet);
 // - movement + teleport hashes are deterministic across two identical runs.
 
+#include "archive/archive_reader.hpp"
+#include "assets/terrain_reader.hpp"
 #include "runtime/game_session.hpp"
 #include "runtime/world_terrain.hpp"
 
@@ -37,6 +39,8 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <string>
@@ -604,4 +608,304 @@ TEST_CASE("player movement: movement and teleport hashes are deterministic acros
     REQUIRE(std::get<2>(first) == std::get<2>(second));
     REQUIRE(jc_player_state_equal(std::get<3>(first), std::get<3>(second)));
     REQUIRE(hash_player_state(std::get<3>(first)) == hash_player_state(std::get<3>(second)));
+}
+
+// --- W4.4 session flight integration -------------------------------------------
+
+TEST_CASE("player flight: session freefall deploys, glides and lands on terrain near the target",
+          "[flight]") {
+    // Stepped synthetic terrain (the W1.3 grid geometry, samples[z*width+x]):
+    // columns 0..255 (world x < 0) at sample 256 -> 7.0 m, columns 256..511
+    // (x >= 0) at sample 2816 -> 77.0 m. The flight starts over the LOW region
+    // (terrain 7.0 m, below the 70 m water plane -> start-over-water -> the
+    // session guidance arm), and the landing target sits on the HIGH region
+    // (77.0 m above the water), so the guided drop lands on terrain, not water.
+    TerrainHeightfield field;
+    field.samples.assign(kTerrainGridSampleCount, 0);
+    for (std::uint32_t z = 0; z < kTerrainGridHeight; ++z) {
+        for (std::uint32_t x = 0; x < kTerrainGridWidth; ++x) {
+            field.samples[static_cast<std::size_t>(z) * kTerrainGridWidth + x] =
+                (x < 256) ? static_cast<std::uint16_t>(256) : static_cast<std::uint16_t>(2816);
+        }
+    }
+    auto plan = jc_build_terrain_plan(field, {});
+    REQUIRE(plan.has_value());
+    REQUIRE(plan.value().capsule_field.has_value());
+
+    // The whole drop in one deterministic lambda (run twice for the hash gate).
+    const auto run_flight = [&]() {
+        auto session = create_playing_session(byte_ground_height(256));
+        auto body = session->attach_terrain(plan.value());
+        REQUIRE(body.has_value());
+        REQUIRE(session->terrain_attached());
+
+        // Synthetic stand-in for the A1M1 `m1_land_point` shape (the corpus
+        // gate below uses the real decoded point).
+        const std::array<float, 3> target{300.0f, 77.0f, 0.0f};
+        REQUIRE(session->set_flight_landing_target(target).has_value());
+
+        // Start 500 m up over the low region (feet x = -100 < 0).
+        const std::array<float, 3> start_feet{-100.0f, 500.0f, 0.0f};
+        REQUIRE(session->begin_flight(start_feet, true).has_value());
+        REQUIRE(session->flight_active());
+        REQUIRE(session->flight_state()->phase == JcFlightPhase::Freefall);
+
+        const JCInputFrame empty;
+        bool saw_deploying = false;
+        bool saw_gliding = false;
+        bool saw_parachute_anim = false;
+        bool was_active = false;
+        bool landed = false;
+        std::uint64_t landed_tick = 0;
+        for (std::uint64_t tick = 0; tick < 14400; ++tick) {
+            auto stepped = session->step(empty);
+            REQUIRE(stepped.has_value());
+            const JcFlightState *flight = session->flight_state();
+            if (flight != nullptr && flight->canopy_deployed &&
+                session->anim_cursor().state == JcAnimState::Parachute) {
+                saw_parachute_anim = true;
+            }
+            if (flight != nullptr && flight->phase == JcFlightPhase::Deploying) {
+                saw_deploying = true;
+            }
+            if (flight != nullptr && flight->phase == JcFlightPhase::Gliding) {
+                saw_gliding = true;
+            }
+            if (stepped.value().flight_active) {
+                was_active = true;
+            } else if (was_active) {
+                landed = true;
+                landed_tick = stepped.value().tick;
+                break;
+            }
+        }
+        REQUIRE(landed);
+        // The flight state is still present on the Grounded tick (cleared the
+        // next tick); read the landing outcome from it.
+        const JcFlightState &state = *session->flight_state();
+        REQUIRE(state.landed);
+        REQUIRE(state.phase == JcFlightPhase::Grounded);
+        return std::tuple<std::uint64_t, JcFlightState, bool, bool, bool, bool>{
+            landed_tick,          state, saw_deploying, saw_gliding, saw_parachute_anim,
+            state.landed_on_water};
+    };
+
+    const auto first = run_flight();
+    const auto second = run_flight();
+
+    // Terrain landing (the target region is above the water), near the target.
+    const JcFlightState &landed_state = std::get<1>(first);
+    REQUIRE_FALSE(std::get<5>(first)); // landed_on_water == false
+    INFO("landing feet: (" << landed_state.landing_position[0] << ", "
+                           << landed_state.landing_position[1] << ", "
+                           << landed_state.landing_position[2] << ") at tick "
+                           << std::get<0>(first));
+    REQUIRE(landed_state.landing_position[1] == Approx(77.0f).margin(0.5f));
+    const float dx = landed_state.landing_position[0] - 300.0f;
+    const float dz = landed_state.landing_position[2] - 0.0f;
+    const float distance = std::hypot(dx, dz);
+    INFO("landing distance from target: " << distance << " m");
+    REQUIRE(distance < 60.0f);
+
+    // The phase machine ran: freefall -> deploying -> gliding -> grounded, and
+    // the canopy anim state was Parachute during the glide.
+    REQUIRE(std::get<2>(first)); // saw Deploying
+    REQUIRE(std::get<3>(first)); // saw Gliding
+    REQUIRE(std::get<4>(first)); // saw Parachute anim cursor
+
+    // Determinism: identical inputs -> identical tick + canonical hash.
+    REQUIRE(std::get<0>(first) == std::get<0>(second));
+    REQUIRE(jc_flight_state_equal(std::get<1>(first), std::get<1>(second)));
+}
+
+TEST_CASE("player flight: the session hands the grounded flight back to the on-foot controller",
+          "[flight]") {
+    // After the flight reaches Grounded the next tick clears it and the on-foot
+    // capsule controller resumes (the player stays grounded on the surface).
+    const TerrainHeightfield field = make_grid_field(2816); // flat 77.0 m
+    auto plan = jc_build_terrain_plan(field, {});
+    REQUIRE(plan.has_value());
+    auto session = create_playing_session(byte_ground_height(2816));
+    REQUIRE(session->attach_terrain(plan.value()).has_value());
+
+    // Drop onto the high flat terrain (above the 70 m water -> terrain wins).
+    const std::array<float, 3> start_feet{0.0f, 200.0f, 0.0f};
+    REQUIRE(session->begin_flight(start_feet, true).has_value());
+
+    const JCInputFrame empty;
+    bool was_active = false;
+    bool grounded_seen = false;
+    for (std::uint64_t tick = 0; tick < 14400; ++tick) {
+        auto stepped = session->step(empty);
+        REQUIRE(stepped.has_value());
+        if (stepped.value().flight_active) {
+            was_active = true;
+        } else if (was_active) {
+            grounded_seen = true;
+            break;
+        }
+    }
+    REQUIRE(grounded_seen);
+    REQUIRE(session->flight_state() != nullptr); // still present on the Grounded tick
+    REQUIRE_FALSE(session->flight_active());
+
+    // The next tick clears the flight and resumes the on-foot controller.
+    auto stepped = session->step(empty);
+    REQUIRE(stepped.has_value());
+    REQUIRE(session->flight_state() == nullptr);
+    REQUIRE_FALSE(session->flight_active());
+    REQUIRE(session->player_state().grounded);
+    // On-foot movement works again after the handoff.
+    auto moved = session->step(make_frame(0, 127, 0));
+    REQUIRE(moved.has_value());
+    REQUIRE(session->flight_state() == nullptr);
+}
+
+TEST_CASE("player flight: a water-only surface lands the flight on water", "[flight]") {
+    // Flat terrain at 7.0 m with the default 70 m water plane: water is the
+    // higher support, so the drop lands on water (landed_on_water). No target
+    // is supplied, so the guidance law stays inert.
+    const TerrainHeightfield field = make_grid_field(256); // 7.0 m
+    auto plan = jc_build_terrain_plan(field, {});
+    REQUIRE(plan.has_value());
+    auto session = create_playing_session(byte_ground_height(256));
+    REQUIRE(session->attach_terrain(plan.value()).has_value());
+    REQUIRE(plan.value().water_level == Approx(70.0f));
+
+    const std::array<float, 3> start_feet{0.0f, 200.0f, 0.0f};
+    REQUIRE(session->begin_flight(start_feet, true).has_value());
+
+    const JCInputFrame empty;
+    bool was_active = false;
+    bool landed = false;
+    for (std::uint64_t tick = 0; tick < 14400; ++tick) {
+        auto stepped = session->step(empty);
+        REQUIRE(stepped.has_value());
+        if (stepped.value().flight_active) {
+            was_active = true;
+        } else if (was_active) {
+            landed = true;
+            break;
+        }
+    }
+    REQUIRE(landed);
+    const JcFlightState *state = session->flight_state();
+    REQUIRE(state != nullptr);
+    REQUIRE(state->landed_on_water);
+    REQUIRE(state->landing_position[1] == Approx(70.0f).margin(0.5f));
+}
+
+// --- Optional corpus drop (opt-in via JC_GAME_ROOT) ----------------------------
+
+TEST_CASE("corpus: the A1M1 freefall drop lands near m1_land_point "
+          "when JC_GAME_ROOT is set",
+          "[flight][corpus]") {
+    // Opt-in full-corpus gate (docs/implementation-plan.md section 10). The
+    // installation is read-only throughout; nothing is written or committed.
+    // Enabled only when JC_GAME_ROOT is set; it skips itself otherwise.
+    //
+    // Decoded facts (labelled decoded; cited per the W4.4 brief):
+    //  - A1M1 start teleport feet (15920.541, 929.603, -13804.529);
+    //  - `m1_land_point` (14695.2646, 71.3822, -13800.5420), the authored
+    //    parachute landing position (CNamedPoint; decoded by the mission
+    //    reader and gated in test_mission_reader.cpp).
+    // The flight constants are the native N11.0 fits (parachute.hpp); the
+    // reference landing (31-agent run) is t = 54.692 s, ~10.9 m past the
+    // authored point. This gate reports the actual t/distance against it.
+    const char *root = std::getenv("JC_GAME_ROOT");
+    if (root == nullptr) {
+        INFO("skipped: set JC_GAME_ROOT to an original installation to run "
+             "this test");
+        return;
+    }
+    std::filesystem::path dir(root);
+    if (std::filesystem::exists(dir / "Archives" / "pc.tab")) {
+        dir /= "Archives";
+    }
+    auto reader = ArchiveReader::open_directory(dir);
+    REQUIRE(reader.has_value());
+    INFO("game root: " << dir.string());
+
+    // The whole-island terrain plan (record 672811098, section 5.1).
+    const auto plan = jc_build_terrain_plan_from_archive(reader.value(), {});
+    REQUIRE(plan.has_value());
+    REQUIRE(plan.value().capsule_field.has_value());
+    REQUIRE(plan.value().water_level == Approx(kJCTerrainWaterLevelMeters));
+
+    // Decoded start teleport (feet) and landing target (decoded CNamedPoint).
+    const std::array<float, 3> start_feet{15920.541f, 929.603f, -13804.529f};
+    const std::array<float, 3> land_point{14695.2646f, 71.3822f, -13800.5420f};
+
+    auto session = JCGameSession::create(start_feet[0], start_feet[2], start_feet[1]);
+    REQUIRE(session.has_value());
+    JCGameSession *game = session.value().get();
+    REQUIRE(game->transition(JCGameEvent::boot_complete).has_value());
+    REQUIRE(game->transition(JCGameEvent::start_loading).has_value());
+    REQUIRE(game->transition(JCGameEvent::loading_complete).has_value());
+    REQUIRE(game->flow_state() == JCGameFlowState::Playing);
+    REQUIRE(game->attach_terrain(plan.value()).has_value());
+    REQUIRE(game->terrain_attached());
+
+    // Guidance arms: the terrain under the start is below the water plane
+    // (start-over-water), and the decoded landing target is supplied.
+    REQUIRE(game->set_flight_landing_target(land_point).has_value());
+    REQUIRE(game->begin_flight(start_feet, true).has_value());
+    REQUIRE(game->flight_active());
+
+    // Simulate up to 120 s (14400 fixed ticks); the reference lands at 54.692 s.
+    const JCInputFrame empty;
+    bool was_active = false;
+    bool landed = false;
+    std::uint64_t landed_tick = 0;
+    for (std::uint64_t tick = 0; tick < 14400; ++tick) {
+        auto stepped = game->step(empty);
+        REQUIRE(stepped.has_value());
+        if (stepped.value().flight_active) {
+            was_active = true;
+        } else if (was_active) {
+            landed = true;
+            landed_tick = stepped.value().tick;
+            break;
+        }
+    }
+    REQUIRE(landed);
+    const JcFlightState *state = game->flight_state();
+    REQUIRE(state != nullptr);
+    REQUIRE(state->landed);
+
+    // Report the landing outcome. The D1 byte-quantized collision surface
+    // under the authored point samples ~68.4 m, below the 70 m water plane, so
+    // the drop lands on the water at the shore rather than dry terrain — the
+    // same outcome the reference run reproduces (t and distance both match
+    // within byte-quantization noise). Gate on the landing being a support
+    // contact near the authored point; report the water/terrain result.
+    INFO("landing feet: (" << state->landing_position[0] << ", " << state->landing_position[1]
+                           << ", " << state->landing_position[2] << ")");
+    INFO("landing tick: " << landed_tick << " (t = " << (landed_tick / 120.0) << " s)");
+    // Terrain diagnostics: the byte-quantized capsule-field height under the
+    // landing point and the authored point (the flight samples this field).
+    const auto ground_at_landing =
+        jc_terrain_sample_bilinear(*plan.value().capsule_field, state->landing_position[0],
+                                   state->landing_position[2], TerrainSourceSlot::Physics);
+    const auto ground_at_target = jc_terrain_sample_bilinear(
+        *plan.value().capsule_field, land_point[0], land_point[2], TerrainSourceSlot::Physics);
+    INFO("terrain under landing: " << (ground_at_landing.has_value()
+                                           ? std::to_string(ground_at_landing.value())
+                                           : std::string("unsampleable")));
+    INFO("terrain under target:  " << (ground_at_target.has_value()
+                                           ? std::to_string(ground_at_target.value())
+                                           : std::string("unsampleable")));
+    INFO("landed_on_water: " << (state->landed_on_water ? "true" : "false"));
+
+    // Landing gate: within 40 m of the authored point (reference ~10.9 m) and
+    // at a height near the authored altitude (~71.4 m; the water plane at 70 m
+    // or the shore terrain both sit inside the margin).
+    const float dx = state->landing_position[0] - land_point[0];
+    const float dz = state->landing_position[2] - land_point[2];
+    const float xz_distance = std::hypot(dx, dz);
+    INFO("landing distance from m1_land_point (xz): " << xz_distance << " m");
+    REQUIRE(xz_distance < 40.0f);
+    INFO("landing altitude: " << state->landing_position[1] << " m");
+    REQUIRE(state->landing_position[1] == Approx(land_point[1]).margin(5.0f));
+    SUCCEED("A1M1 freefall drop landed near m1_land_point");
 }

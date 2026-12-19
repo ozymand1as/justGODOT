@@ -2277,3 +2277,38 @@ Legend for provenance of decisions:
   95/95 + smoke + shaders 17/17.
 - NEXT: W4.4 freefall + parachute, W4.5 water locomotion, then W2.2-2.4
   terrain/sky/water rendering.
+
+### P1 Step 13 — W4.4 freefall + parachute
+- Pure flight controller src/runtime/parachute.{hpp,cpp} (203+454, in
+  jc_player_controller): port of jcause remaster viewer/parachute; phases
+  Freefall -> Deploying -> Canopy -> Landing -> Ground; fixed-tick 1/120;
+  N11.0-fit native constants (terminal 29, steer 28, auto-deploy 380 AGL,
+  deploy 0.70 s; pre-fit 22/55/18/150 cited in comments); manual deploy =
+  E; guidance law engages only start-over-water (terrain < 70) with native
+  speeds 30/19.5; non-finite dt rejected; pose hash per tick.
+- CNamedPoint decode (mission_reader, additive): display name 0xb8fbd88e +
+  Matrix4x3 0x0acaefb1; A1M1 corpus = 20 points, m1_land_point
+  (14695.2646, 71.3822, -13800.5420) exact.
+- Session: optional flight controller wired into phase 3; landing hands
+  back to on-foot (anim Freefall -> Parachute -> Idle); flight state at
+  hash TAIL (presence u8 + jc_flight_state_hash); HUD flight dict on
+  snapshot; content_resolve_sarc_entry (3684687211 + clip name).
+- Canopy visuals (game_root, guarded): resolve_record(3863906151) RBMDL ->
+  DiffuseAlpha/jc_diffuse path; texture procedural 128x128 checker+seams
+  labelled texture_pixels=procedural (equi_10_parachute_1.dds pixels NOT
+  decoded); HUD panel GLIDING/FREEFALL + [E] prompt; hidden when inactive.
+- Corpus landing vs reference: 54.675 s vs 54.692 s; xz 11.36 m vs ~10.9 m
+  past m1_land_point; lands on shore water y=70 (byte-quantized D1 terrain
+  under landing 68.88 < 70) — physically correct for byte terrain.
+- Deviations: remaster CURRENT N11.0-fit constants used (brief's pre-fit
+  list cited); support = terrain + water only (vehicle OBB tops inert);
+  clip playback deferred to W4.5 (seam labelled, 12 clip names + durations
+  recorded).
+- Tests: +25 C++ (controller 19, named point, session flight 4, SARC),
+  +8 GDScript.
+- Verification: ctest 913/913 (888 + 25); corpus green (913 with JC_GAME_
+  ROOT); hygiene 0/0 (285 files); clang-format clean; Godot headless
+  import + run_tests 103/103 + smoke + shaders 17/17; exported symbols
+  unchanged.
+- NEXT: W4.5 water locomotion (also picks up canopy clip playback), then
+  W2.2-2.4 terrain/sky/water rendering.

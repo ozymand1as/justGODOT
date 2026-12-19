@@ -40,8 +40,10 @@ namespace just_godot {
 // event lists), CDialog (sound, start/finish/stop/abort/action token lists),
 // CTimerObject (listened/fired/start-by-name tokens, delay, repeat),
 // CMusicObject (asset, start, stop/switch), CRelay (in/out/extra enable/extra
-// disable) and CGuiCounterObject (target, add/remove events, complete, reset,
-// enable union). Cyclical, sequencer, teleport, particle, force pulse,
+// disable), CGuiCounterObject (target, add/remove events, complete, reset,
+// enable union) and CNamedPoint (W4.4: display name + Matrix4x3 translation —
+// A1M1's `m1_land_point` parachute landing point). Cyclical, sequencer,
+// teleport, particle, force pulse,
 // day cycle, relation control, action icon, item drop, distance trigger,
 // creation msg, map icon, FMV, group spawner, grenade manager, object spawn
 // point, simple rigid, damageable and every other class — and every field not
@@ -285,6 +287,20 @@ struct MissionCounterFields {
     std::vector<std::string> enable_events;   // 0xC909 4354 + 0x5A71 C04D
 };
 
+// Typed CNamedPoint fields (docs section 2.8; jcause remaster
+// gameplay/mission.hpp MissionNamedPoint + mission.cpp CNamedPoint decode —
+// the same matching rules are mirrored here). A1M1 ships 20 CNamedPoint
+// roots; `m1_land_point` is the authored parachute landing position the
+// original uses to place Rico on the beach (evidence, not a teleport). The
+// shipped object carries the display name (kDisplayId 0xB8FBD88E) and a
+// Matrix4x3 (kTransformId 0x0ACA EFB1); only the translation (values 9..11)
+// is the point position. Provenance: decoded.
+struct MissionNamedPoint {
+    std::string name;             // kDisplayId text; the class name when absent
+    MissionTransform transform{}; // the shipped 0x0ACA EFB1 Matrix4x3 (position = values 9..11)
+    bool has_transform = false;   // false when the Matrix4x3 variant is absent or wrongly typed
+};
+
 // One decoded mission object. Exactly one MissionObject exists per Raw
 // Property root, in root order (`root_index` addresses both
 // MissionDefinition::roots and MissionDefinition::objects). Typed per-class
@@ -320,6 +336,7 @@ struct MissionObject {
     std::optional<MissionMusicFields> music;         // CMusicObject only
     std::optional<MissionRelayFields> relay;         // CRelay only
     std::optional<MissionCounterFields> counter;     // CGuiCounterObject only
+    std::optional<MissionNamedPoint> named_point;    // CNamedPoint only
 };
 
 // One class census row: a class name and the number of roots typed with it.
@@ -338,8 +355,17 @@ struct MissionDefinition {
     std::vector<RawPropertyNode> roots;
     std::vector<MissionObject> objects; // one per root, same order
     std::vector<MissionClassCount> class_census;
+    // Every CNamedPoint in root order (W4.4; A1M1 ships 20). Deterministic:
+    // same bytes -> same order; the census row counts the same roots.
+    std::vector<MissionNamedPoint> named_points;
     std::string source;
     JCProvenance provenance = JCProvenance::decoded;
+
+    // First named point whose name equals `name` (exact, case-sensitive);
+    // nullptr when absent. Names are not guaranteed unique in shipped data
+    // (the same holds for CInterestPoint in the jcause reference), so a
+    // caller must state its tie-break; this returns the FIRST root-order hit.
+    const MissionNamedPoint *find_named_point(std::string_view name) const;
 
     // Indices of objects whose class field equals `class_name`, in root
     // order; empty when the class is absent. Linear scan, deterministic.

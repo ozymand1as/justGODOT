@@ -39,6 +39,22 @@ const JCAnimState = preload("res://scripts/anim_state.gd")
 ## session flow is "playing", VISIBLE otherwise; headless runs skip the write
 ## (the guard keeps CI green — mouse_mode has no headless meaning).
 ##
+## W4.4 parachute presentation: last_snapshot["flight"] (the phase-12 flight
+## read-outs: active/phase/phase_name/altitude_agl/speed/deploy_prompt/
+## canopy_open/state_hash) drives the canopy mesh and the flight HUD label —
+## presentation only, never mutates simulation. The canopy RBMDL resolves from
+## archive record 3863906151 (decoded: 646 verts / 1368 indices, one
+## DiffuseAlpha material); its cloth texture is a deterministic PROCEDURAL
+## pattern — the original equi_10_parachute_1.dds pixels are NOT decoded
+## (labelled texture_pixels=procedural). Clip playback wiring is DEFERRED to
+## W4.5 as a labelled seam: the clip SARC is record 3684687211 (decoded census,
+## variant 2, 286 entries) holding the 12 flight clip names (mhfreefall.anim
+## 2.200 s, freefall_trn_lft/rgt 1.000 s, freefall_pullcord 0.467 s,
+## chute_unfolding 1.767 s, chute_fwd 2.200 s, chute_trn_lft/rgt 1.000 s,
+## chute_brake 1.667 s, land_chute 0.833 s, mhchute 2.200 s, chute_detach
+## 1.400 s); JCGameBridge.content_resolve_sarc_entry resolves them once the
+## playback wiring lands.
+##
 ## Replay (W0.5/W4.1): replay_frames() reads a packed JCInputFrame file (8
 ## bytes per frame, the JCGameBridge layout) into the step_input() Dictionary
 ## shape, and run_replay_file() drives the whole file through the bridge's
@@ -56,6 +72,17 @@ const JCAnimState = preload("res://scripts/anim_state.gd")
 ## Fixed simulation rate from implementation plan 6.1.
 const FIXED_TICKS_PER_SECOND: int = 120
 const FIXED_DT: float = 1.0 / float(FIXED_TICKS_PER_SECOND)
+
+## W4.4 parachute: the canopy RBMDL record id (DECODED: the A1M1 canopy mesh,
+## 646 verts / 1368 indices, one DiffuseAlpha material; docs decoding census).
+## The cloth texture is procedural (the original equi_10_parachute_1.dds pixels
+## are NOT decoded), and the height offset is a native visual choice.
+const CANOPY_RBM_RECORD_ID: int = 3863906151
+const CANOPY_TEXTURE_SIZE: int = 128
+const CANOPY_COLOR := Color(0.82, 0.16, 0.16, 0.92)
+const CANOPY_HEIGHT_OFFSET: float = 3.0  # m above the snapshot player position
+const CANOPY_NODE_NAME: String = "ParachuteCanopy"
+const FLIGHT_HUD_NODE_NAME: String = "FlightHUD"
 
 @export var installation_root: String = ""
 
@@ -145,6 +172,17 @@ var player_character_report: Dictionary = {}
 ## step_once().
 var _applied_anim_state: int = -1
 
+## W4.4 parachute visuals: the canopy MeshInstance3D built from the canopy
+## RBMDL record and the flight HUD label under HudLayer. Null until built —
+## guarded on every path (no extension / no content / no HudLayer keeps the
+## run going). The canopy stays hidden until the snapshot reports it open;
+## _canopy_build_attempted makes the driver's lazy build once-per-run (a
+## failed build is never retried per tick).
+var canopy_instance: MeshInstance3D = null
+var canopy_report: Dictionary = {}
+var flight_hud: Label = null
+var _canopy_build_attempted: bool = false
+
 ## Integer simulation tick. It only advances in step_once(), never in _process.
 var tick: int = 0
 ## Last delta handed to step_once(). Diagnostics only; it never scales the tick.
@@ -199,6 +237,9 @@ func initialize(root_path: String = "") -> void:
 	# bridge detaches its streamer + frees its chunk nodes) before the new
 	# services are created.
 	_stop_streaming()
+	# W4.4: drop any canopy/HUD from a previous run (re-initialize is a fresh
+	# composition; the scene nodes below are re-resolved).
+	_free_flight_visuals()
 	debug_log = JCDebugLog.new()
 	asset_manifest = JCAssetManifest.new()
 
@@ -264,6 +305,9 @@ func step_once(dt: float) -> void:
 		# (advance per fixed tick + cursor->clip/seek mapping; presentation
 		# only — never mutates simulation).
 		_drive_player_animation()
+		# W4.4: drive the canopy + flight HUD from the phase-12 flight
+		# read-outs (presentation only — never mutates simulation).
+		_drive_flight_visuals()
 
 
 ## Mouse capture policy (W0.4 frontend): CAPTURED while the session flow is
@@ -354,6 +398,7 @@ func shutdown() -> void:
 	initialized = false
 	_free_mission_world()
 	_free_player_character()
+	_free_flight_visuals()
 	game_bridge = null
 	if input_bridge != null:
 		input_bridge.free()
@@ -683,6 +728,182 @@ func _clip_duration(clip_name: String) -> float:
 		if index >= 0 and index < (durations as PackedFloat64Array).size():
 			return float((durations as PackedFloat64Array)[index])
 	return 0.0
+
+
+## --- W4.4: parachute canopy + flight HUD -----------------------------------------
+
+## Builds the canopy mesh under World3D (or under this root when World3D is
+## absent — the mission-world attachment pattern). Resolution order (guarded
+## on every path — a failure is a labelled skip/error, never a crash):
+##   1. explicit bytes (tests/the smoke): rbm_bytes verbatim;
+##   2. the canopy RBMDL archive record 3863906151 (DECODED) through the
+##      content service.
+## The mesh builds through JCMeshBridge.build_from_rbm_bytes; every built
+## surface gets the deterministic procedural cloth texture (LABELLED: the
+## original equi_10_parachute_1.dds pixels are NOT decoded). The instance
+## starts hidden — _drive_flight_visuals shows it when the snapshot reports
+## the canopy open. Safe to call again (the previous instance is freed
+## first); the driver only calls it lazily once per run.
+func build_canopy(rbm_bytes: PackedByteArray = PackedByteArray()) -> Dictionary:
+	_free_canopy()
+	if not ClassDB.class_exists("JCMeshBridge"):
+		return {"disposition": "skipped", "reason": "JCMeshBridge not registered"}
+	var resolved: PackedByteArray = rbm_bytes
+	var source := "explicit bytes (synthetic/tests)"
+	if resolved.is_empty():
+		if game_bridge == null or not game_bridge.has_method("content_resolve_record"):
+			return {"disposition": "skipped", "reason": "no canopy bytes (no bridge)"}
+		if not game_bridge.content_ready():
+			return {"disposition": "skipped", "reason": "no canopy bytes (no installation content)"}
+		resolved = game_bridge.content_resolve_record(CANOPY_RBM_RECORD_ID)
+		source = "canopy RBMDL archive record %d (decoded)" % CANOPY_RBM_RECORD_ID
+	if resolved.is_empty():
+		return {"disposition": "skipped", "reason": "canopy record unresolved"}
+	var built: Dictionary = JCMeshBridge.build_from_rbm_bytes(resolved, false)
+	var disposition: String = str(built.get("disposition", ""))
+	if disposition != "ok" and disposition != "partial":
+		return {"disposition": "error", "error": built.get("error", {})}
+	var mesh: Mesh = built.get("mesh") as Mesh
+	if mesh == null:
+		return {"disposition": "error", "error": {"reason": "canopy build ok but no mesh"}}
+	_apply_canopy_texture(mesh)
+	var instance := MeshInstance3D.new()
+	instance.name = CANOPY_NODE_NAME
+	instance.mesh = mesh
+	instance.visible = false
+	var parent: Node = world_3d if world_3d != null else self
+	parent.add_child(instance)
+	canopy_instance = instance
+	canopy_report = {
+		"disposition": "ok",
+		"source": source,
+		"surface_count": int(built.get("surface_count", 0)),
+		"build_disposition": disposition,
+		"texture_provenance": "procedural",
+		"texture_note": "deterministic procedural cloth pattern; the original "
+				+ "equi_10_parachute_1.dds pixels are NOT decoded",
+	}
+	if debug_log != null:
+		debug_log.info("canopy attached (%s)" % source)
+	return canopy_report
+
+
+## Applies the deterministic procedural cloth texture to every built surface.
+## Pure arithmetic (no clock, no RNG): a 4x4 panel checker in the canopy
+## colour with darker seam lines. LABELLED texture_pixels=procedural — the
+## original equi_10_parachute_1.dds pixels are NOT decoded (docs decoding
+## census), so no original-texture claim is made here.
+func _apply_canopy_texture(mesh: Mesh) -> void:
+	var image := Image.create(CANOPY_TEXTURE_SIZE, CANOPY_TEXTURE_SIZE, false,
+			Image.FORMAT_RGBA8)
+	for y: int in range(CANOPY_TEXTURE_SIZE):
+		for x: int in range(CANOPY_TEXTURE_SIZE):
+			image.set_pixel(x, y, _canopy_pixel(x, y))
+	var texture := ImageTexture.create_from_image(image)
+	for index: int in range(mesh.get_surface_count()):
+		var material := mesh.surface_get_material(index) as StandardMaterial3D
+		if material == null:
+			continue
+		material.albedo_texture = texture
+		material.albedo_color = CANOPY_COLOR
+
+
+## One pixel of the procedural canopy pattern: quadrant checker shading with
+## darker seam lines at the panel borders. Deterministic (pure arithmetic;
+## floor() keeps it portable — no fmod dependency).
+func _canopy_pixel(x: int, y: int) -> Color:
+	var span: float = float(CANOPY_TEXTURE_SIZE - 1)
+	var u: float = float(x) / span
+	var v: float = float(y) / span
+	var fu: float = u * 4.0
+	var fv: float = v * 4.0
+	var seam: bool = (fu - floor(fu)) < 0.04 or (fv - floor(fv)) < 0.04
+	var shade: float = 0.72 if (int(u * 4.0) + int(v * 4.0)) % 2 == 0 else 1.0
+	if seam:
+		shade *= 0.55
+	return Color(CANOPY_COLOR.r * shade, CANOPY_COLOR.g * shade,
+			CANOPY_COLOR.b * shade, CANOPY_COLOR.a)
+
+
+## Public seam (tests drive it directly with synthetic dictionaries): renders
+## one snapshot flight Dictionary ({active, phase_name, altitude_agl, speed,
+## deploy_prompt, ...} — the snapshot["flight"] shape) into the HudLayer
+## label. Inactive flight clears the label. Presentation only. Guarded:
+## without a HudLayer node (the bare-root test pattern) this is a no-op.
+func update_flight_hud(flight: Dictionary) -> void:
+	if flight.is_empty():
+		return
+	if not bool(flight.get("active", false)):
+		if flight_hud != null:
+			flight_hud.text = ""
+		return
+	if flight_hud == null:
+		if hud_layer == null:
+			return  # no HUD layer (tests/bare root): guarded no-op
+		flight_hud = Label.new()
+		flight_hud.name = FLIGHT_HUD_NODE_NAME
+		flight_hud.position = Vector2(24.0, 24.0)
+		hud_layer.add_child(flight_hud)
+	var text := "%s  ALT %d M  SPD %d M/S" % [
+		str(flight.get("phase_name", "ground")).to_upper(),
+		int(float(flight.get("altitude_agl", 0.0))),
+		int(float(flight.get("speed", 0.0))),
+	]
+	if bool(flight.get("deploy_prompt", false)):
+		text += "\nDEPLOY PARACHUTE [E]"
+	flight_hud.text = text
+
+
+## W4.4 flight driver: reads last_snapshot["flight"] (render reads only) and
+##   - hides/shows the canopy from flight.canopy_open (the snapshot bool),
+##   - places it CANOPY_HEIGHT_OFFSET above the snapshot player position,
+##   - builds the canopy lazily once (a failed build is never retried per
+##     tick — _canopy_build_attempted),
+##   - refreshes the HUD through update_flight_hud.
+## Guarded: without a flight field (menu runs, pre-first-step runs, no
+## extension) this is a no-op. Called from step_once; never mutates the
+## simulation.
+func _drive_flight_visuals() -> void:
+	var flight: Variant = last_snapshot.get("flight", null)
+	if not (flight is Dictionary):
+		return
+	if not bool(flight.get("active", false)):
+		if canopy_instance != null:
+			canopy_instance.visible = false
+		update_flight_hud(flight)
+		return
+	if canopy_instance == null and not _canopy_build_attempted:
+		_canopy_build_attempted = true
+		build_canopy()
+	if canopy_instance != null and bool(flight.get("canopy_open", false)):
+		canopy_instance.visible = true
+		var player: Dictionary = last_snapshot.get("player", {})
+		var position: Variant = player.get("position", null)
+		if position is Array and position.size() == 3:
+			canopy_instance.global_position = Vector3(
+				float(position[0]),
+				float(position[1]) + CANOPY_HEIGHT_OFFSET,
+				float(position[2]))
+	update_flight_hud(flight)
+
+
+## Frees the canopy instance and the HUD label (shutdown / re-initialize).
+## Node.free() detaches a parented node first, so this is safe whether the
+## canopy rides under World3D or the label under HudLayer.
+func _free_flight_visuals() -> void:
+	_free_canopy()
+	if flight_hud != null:
+		flight_hud.free()
+	flight_hud = null
+
+
+## Frees the canopy instance only (build_canopy rebuilds through it).
+func _free_canopy() -> void:
+	if canopy_instance != null:
+		canopy_instance.free()
+	canopy_instance = null
+	canopy_report = {}
+	_canopy_build_attempted = false
 
 
 ## Builds the W1.4 mission world for one registered mission and attaches the

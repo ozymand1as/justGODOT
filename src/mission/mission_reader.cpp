@@ -23,6 +23,7 @@ constexpr std::string_view kClassTimerObject = "CTimerObject";
 constexpr std::string_view kClassMusicObject = "CMusicObject";
 constexpr std::string_view kClassRelay = "CRelay";
 constexpr std::string_view kClassGuiCounterObject = "CGuiCounterObject";
+constexpr std::string_view kClassNamedPoint = "CNamedPoint";
 
 // Recursive hashed-variant lookup with the Raw Property order: current node
 // first, then named children, then hashed children, each subtree depth-first.
@@ -270,6 +271,26 @@ MissionCounterFields decode_counter(const RawPropertyNode &root) {
     return fields;
 }
 
+// Typed CNamedPoint fields (W4.4; docs section 2.8). Mirrors the jcause
+// remaster's mission.cpp CNamedPoint decode exactly: the display name comes
+// from the common kDisplayId (0xB8FBD88E) string variant and the position is
+// the kTransformId (0x0ACA EFB1) Matrix4x3 translation (values 9..11, via
+// decode_transform); an absent display name falls back to the class name, and
+// a missing/wrongly typed Matrix4x3 leaves has_transform false (the shipped
+// floats stay raw in the retained tree either way).
+MissionNamedPoint decode_named_point(const RawPropertyNode &root, std::string_view class_name) {
+    MissionNamedPoint point;
+    point.name = optional_string(root, mission_property::kDisplayId).value_or(std::string());
+    if (point.name.empty()) {
+        point.name = std::string(class_name);
+    }
+    if (const std::optional<MissionTransform> transform = decode_transform(root)) {
+        point.transform = *transform;
+        point.has_transform = true;
+    }
+    return point;
+}
+
 } // namespace
 
 JCResult<MissionDefinition> jc_parse_mission(std::span<const std::uint8_t> bytes,
@@ -320,6 +341,9 @@ JCResult<MissionDefinition> jc_parse_mission(std::span<const std::uint8_t> bytes
                 object.relay = decode_relay(root);
             } else if (class_name == kClassGuiCounterObject) {
                 object.counter = decode_counter(root);
+            } else if (class_name == kClassNamedPoint) {
+                object.named_point = decode_named_point(root, class_name);
+                definition.named_points.push_back(*object.named_point);
             }
             add_census_entry(definition.class_census, class_name);
         }
@@ -347,6 +371,15 @@ const MissionObject *MissionDefinition::find_objective(std::string_view objectiv
         }
         if (*object.objective->objective_key == objective_key) {
             return &object;
+        }
+    }
+    return nullptr;
+}
+
+const MissionNamedPoint *MissionDefinition::find_named_point(std::string_view name) const {
+    for (const MissionNamedPoint &point : named_points) {
+        if (point.name == name) {
+            return &point;
         }
     }
     return nullptr;

@@ -317,6 +317,47 @@ TEST_CASE("game content: resolve follows record order then entry order, first ma
     }
 }
 
+// --- the additive SARC entry lookup (W4.4) -----------------------------------------
+
+TEST_CASE("game content: resolve_sarc_entry looks up one record's entry by name",
+          "[game_content]") {
+    TempDirGuard guard{make_default_fixture_dir()};
+    auto opened = JCGameContent::open(guard.path);
+    REQUIRE(opened.has_value());
+    const JCGameContent &content = opened.value();
+
+    SECTION("hits carry the entry bytes (the reader's name rules apply)") {
+        // Record 10 stores "Alpha.RBM" = "AAA"; the lookup is per record, so
+        // record 20's duplicate name ("CCC") is NOT reachable from id 10.
+        auto hit = content.resolve_sarc_entry(10, "Alpha.RBM");
+        REQUIRE(hit.has_value());
+        REQUIRE(hit.value().has_value());
+        REQUIRE(std::string(hit.value()->begin(), hit.value()->end()) == "AAA");
+        // Case-insensitive, like the rest of the reader's match rules.
+        auto lowered = content.resolve_sarc_entry(10, "alpha.rbm");
+        REQUIRE(lowered.value().has_value());
+        REQUIRE(*lowered.value() == *hit.value());
+        // The record-scoped duplicate resolves the other record's payload.
+        auto other = content.resolve_sarc_entry(20, "alpha.rbm");
+        REQUIRE(other.value().has_value());
+        REQUIRE(std::string(other.value()->begin(), other.value()->end()) == "CCC");
+    }
+
+    SECTION("an absent record is a labelled miss, an absent entry an error") {
+        auto missing_record = content.resolve_sarc_entry(999999, "Alpha.RBM");
+        REQUIRE(missing_record.has_value());
+        REQUIRE_FALSE(missing_record.value().has_value());
+        // The entry miss keeps read_entry's contract: out_of_range naming
+        // the entry (never a silent miss).
+        auto missing_entry = content.resolve_sarc_entry(10, "no_such_entry_xyz.anim");
+        REQUIRE_FALSE(missing_entry.has_value());
+        REQUIRE(missing_entry.error().code == JCErrorCode::out_of_range);
+        // Record 30 is a non-SARC page: the SARC parse error propagates.
+        auto non_sarc = content.resolve_sarc_entry(30, "anything");
+        REQUIRE_FALSE(non_sarc.has_value());
+    }
+}
+
 // --- typed lookups -----------------------------------------------------------------
 
 TEST_CASE("game content: typed lookups gate on the matching reader", "[game_content]") {
@@ -506,6 +547,21 @@ TEST_CASE("corpus: game content opens the shipped archive when JC_GAME_ROOT is s
     REQUIRE(blo.has_value());
     REQUIRE(blo.value().has_value());
     REQUIRE_FALSE(blo.value()->empty());
+
+    // The W4.4 parachute clip SARC (record 3684687211, decoded census: 286
+    // entries incl. the 12 flight clip names): the additive entry lookup
+    // resolves a known clip by name; an absent entry is the labelled
+    // out_of_range error, an absent record a labelled miss.
+    auto clip = content.value().resolve_sarc_entry(3684687211U, "mhfreefall.anim");
+    REQUIRE(clip.has_value());
+    REQUIRE(clip.value().has_value());
+    REQUIRE_FALSE(clip.value()->empty());
+    auto clip_miss = content.value().resolve_sarc_entry(3684687211U, "no_such_clip_xyz.anim");
+    REQUIRE_FALSE(clip_miss.has_value());
+    REQUIRE(clip_miss.error().code == JCErrorCode::out_of_range);
+    auto record_miss = content.value().resolve_sarc_entry(4294967295U, "mhfreefall.anim");
+    REQUIRE(record_miss.has_value());
+    REQUIRE_FALSE(record_miss.value().has_value());
 
     // Misses are labelled misses; has() agrees with resolve().
     REQUIRE(content.value().has("a1m1_mission.bl"));

@@ -466,6 +466,14 @@ public:
     // name-based surface is unchanged.
     PackedByteArray content_resolve_record(int64_t id);
 
+    // W4.4: pc.tab record id + SARC entry name -> bytes through the opened
+    // content service (JCGameContent::resolve_sarc_entry). An empty
+    // PackedByteArray means miss, not-open or a lookup error — never a crash
+    // (the same convention content_resolve documents). The consumer is the
+    // W4.5 parachute clip playback wiring (the clip SARC record 3684687211).
+    // Additive: the existing surface is unchanged.
+    PackedByteArray content_resolve_sarc_entry(int64_t id, const String &entry_name);
+
     // The deterministic package cache key in canonical "0x" + 16 hex form
     // ("" while not open).
     String content_cache_key();

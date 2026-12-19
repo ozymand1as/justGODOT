@@ -12,6 +12,7 @@
 #include "runtime/chunk_streamer.hpp"
 #include "runtime/diagnostics.hpp"
 #include "runtime/entity_registry.hpp"
+#include "runtime/parachute.hpp"
 #include "runtime/player_controller.hpp"
 #include "runtime/save_system.hpp"
 #include "runtime/spawn_realizer.hpp"
@@ -19,6 +20,7 @@
 #include "runtime/world_command_realizer.hpp"
 #include "runtime/world_terrain.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -284,6 +286,20 @@ struct JCGameSnapshot {
     std::uint64_t state_hash = 0;         // canonical session hash of this state
     JcAnimCursor anim_cursor{};           // phase-9 player animation cursor (W3.3)
 
+    // --- flight (W4.4) ---------------------------------------------------------
+    // The freefall/parachute flight state (parachute.hpp). `flight_active` is
+    // true only while a flight is in progress (a flight that reached Grounded
+    // reads inactive; the on-foot controller resumes the next tick). The
+    // remaining fields are the HUD/presentation read-outs the Godot driver
+    // maps (game_root.gd); `flight_state_hash` is 0 when no flight exists.
+    bool flight_active = false;
+    std::uint8_t flight_phase = 0;       // JcFlightPhase as u8 (0 = Grounded/none)
+    float flight_altitude_agl = 0.0f;    // m above the highest support (HUD ALT)
+    float flight_speed = 0.0f;           // m/s player speed (|velocity|)
+    bool flight_deploy_prompt = false;   // freefall & canopy not yet deployed
+    bool flight_canopy_open = false;     // canopy_open > 0 (canopy visible)
+    std::uint64_t flight_state_hash = 0; // canonical flight hash (0 when none)
+
     // Value equality on all fields.
     friend bool operator==(const JCGameSnapshot &lhs, const JCGameSnapshot &rhs) noexcept {
         return lhs.tick == rhs.tick && lhs.flow == rhs.flow && lhs.substates == rhs.substates &&
@@ -296,7 +312,13 @@ struct JCGameSnapshot {
                lhs.chunk_live == rhs.chunk_live &&
                lhs.checkpoints_served == rhs.checkpoints_served &&
                lhs.state_hash == rhs.state_hash &&
-               jc_anim_cursor_equal(lhs.anim_cursor, rhs.anim_cursor);
+               jc_anim_cursor_equal(lhs.anim_cursor, rhs.anim_cursor) &&
+               lhs.flight_active == rhs.flight_active && lhs.flight_phase == rhs.flight_phase &&
+               lhs.flight_altitude_agl == rhs.flight_altitude_agl &&
+               lhs.flight_speed == rhs.flight_speed &&
+               lhs.flight_deploy_prompt == rhs.flight_deploy_prompt &&
+               lhs.flight_canopy_open == rhs.flight_canopy_open &&
+               lhs.flight_state_hash == rhs.flight_state_hash;
     }
 };
 
@@ -321,7 +343,9 @@ struct JCGameSnapshot {
 // checkpoint CAPTURE set itself is caller-provided (set_checkpoint_capture —
 // structured JCStateRecordSet records; save_system.hpp owns the record
 // kinds), so the cursor's persistence kind is a save-system follow-up, not
-// a session change (documented on anim_state.hpp).
+// a session change (documented on anim_state.hpp). W4.4 appends the flight
+// presence flag + the flight state hash (jc_flight_state_hash; 0 when no
+// flight) at the END, so the field order stays stable without a flight.
 // The Jolt world's INTERNAL state has no public hash API, so it
 // contributes only the attached flag + body count (labelled limit; Jolt
 // determinism is gated by the jc_physics_world tests). Identical input
@@ -479,6 +503,49 @@ public:
     // (invalid_argument): no consumer (before start_mission). Outputs: 1
     // (the command drained exactly once).
     [[nodiscard]] JCResult<std::size_t> inject_world_command(const WorldCommand &command);
+
+    // --- flight (W4.4) ---------------------------------------------------------
+
+    // Begins a freefall from a FEET position (the create()/apply_teleport
+    // convention: the capsule centre lands at feet.y + the capsule feet
+    // offset). Starts the native freefall/parachute controller (parachute.hpp,
+    // the jcause N11.0 port); the session then runs it in phase 3 instead of
+    // the on-foot capsule controller until the flight reaches Grounded.
+    // `auto_deploy` selects the AGL auto-deploy trigger. The guidance arm is
+    // evaluated HERE (session policy): terrain attached AND the terrain height
+    // under the start below the water level (start-over-water); the target-
+    // supplied half is checked when the flight world is built (attach terrain
+    // BEFORE this call for guidance). Errors (invalid_argument): no player
+    // controller, or a non-finite feet component (nothing changes). Outputs:
+    // the applied player state (capsule centre).
+    [[nodiscard]] JCResult<JCPlayerState> begin_flight(const std::array<float, 3> &feet_position,
+                                                       bool auto_deploy = true);
+
+    // Sets the decoded landing target the guidance law steers toward (the
+    // session supplies it; the W5 teleport producer is a separate seam and is
+    // NOT implemented here). Guidance engages only when the arm flag from
+    // begin_flight is set AND this target is present. Errors
+    // (invalid_argument): a non-finite component (nothing changes). Outputs:
+    // whether guidance is armed (the target will engage).
+    [[nodiscard]] JCResult<bool> set_flight_landing_target(const std::array<float, 3> &target);
+
+    // Overrides the flight water plane (has_water=false disables water). When
+    // never called, the flight water is the terrain plan's water level when
+    // terrain is attached, else no water. Errors (invalid_argument): a
+    // non-finite level with water enabled (nothing changes). Outputs: true.
+    [[nodiscard]] JCResult<bool> set_flight_water(bool has_water, float level);
+
+    // True only while a flight is in progress (a flight that reached Grounded
+    // reads inactive; the on-foot controller resumes the next tick).
+    [[nodiscard]] bool flight_active() const noexcept {
+        return flight_.has_value() && flight_->phase != JcFlightPhase::Grounded;
+    }
+
+    // The live flight state (nullptr when no flight exists). Read-only; the
+    // session owns it. Diagnostics/test surface.
+    [[nodiscard]] const JcFlightState *flight_state() const noexcept {
+        return flight_.has_value() ? &*flight_ : nullptr;
+    }
 
     // --- flow (W0.6) ----------------------------------------------------------
 
@@ -647,6 +714,13 @@ private:
     // Builds the phase-12 snapshot from the current state.
     [[nodiscard]] JCGameSnapshot build_snapshot() const;
 
+    // Builds the JcFlightWorld the phase-3 flight tick samples through (W4.4):
+    // the session-owned collision world (terrain), the effective water plane
+    // (explicit override when set, else the terrain plan's water level when
+    // terrain is attached, else no water) and the decoded landing target (only
+    // when the guidance arm from begin_flight is set AND a target is stored).
+    [[nodiscard]] JcFlightWorld build_flight_world() const noexcept;
+
     // Member declaration order matters (destruction is the reverse of
     // declaration, so every borrower outlives its referent):
     //  - collision_world_ precedes player_ (the controller borrows the world);
@@ -711,6 +785,23 @@ private:
     // action bits), hashed in phase 11 and carried on the snapshot. Value
     // state; replay-safe; no allocation.
     JcAnimCursor anim_cursor_{};
+
+    // Flight (W4.4; parachute.hpp): the live flight state (engaged by
+    // begin_flight, stepped in phase 3 until Grounded, then cleared and handed
+    // back to the on-foot controller). The landing target, the water override
+    // and the guidance arm are the session-side policy inputs the flight world
+    // is built from (build_flight_world). `flight_config_` is the native
+    // default config (tests may not override it through the session). Value
+    // state; replay-safe; no allocation beyond the borrowed collision world.
+    std::optional<JcFlightState> flight_;
+    std::optional<std::array<float, 3>> flight_landing_target_;
+    bool flight_water_override_ = false; // an explicit set_flight_water was made
+    bool flight_water_has_ = false;
+    float flight_water_level_ = 0.0f;
+    std::array<float, 3> flight_start_center_{}; // capsule centre at flight start
+    bool flight_start_over_water_ = false;       // terrain under start < water
+    bool flight_guided_armed_ = false;           // terrain attached && start over water
+    JcFlightConfig flight_config_{};             // native defaults
 
     JCDiagnostics diagnostics_;    // owned
     std::uint64_t state_hash_ = 0; // the most recent step's hash (0 before)

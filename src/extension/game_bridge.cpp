@@ -448,12 +448,25 @@ Dictionary snapshot_dictionary(const JCGameSnapshot &snapshot) {
     anim["time_in_state"] = static_cast<double>(snapshot.anim_cursor.time_in_state);
     anim["tick"] = static_cast<int64_t>(snapshot.anim_cursor.tick);
 
+    // W4.4 flight read-outs (the HUD/canopy driver maps these; fixed order).
+    Dictionary flight;
+    flight["active"] = snapshot.flight_active;
+    flight["phase"] = static_cast<int64_t>(snapshot.flight_phase);
+    flight["phase_name"] = string_from_view(just_godot::jc_flight_phase_name(
+        static_cast<just_godot::JcFlightPhase>(snapshot.flight_phase)));
+    flight["altitude_agl"] = static_cast<double>(snapshot.flight_altitude_agl);
+    flight["speed"] = static_cast<double>(snapshot.flight_speed);
+    flight["deploy_prompt"] = snapshot.flight_deploy_prompt;
+    flight["canopy_open"] = snapshot.flight_canopy_open;
+    flight["state_hash"] = static_cast<int64_t>(snapshot.flight_state_hash);
+
     Dictionary result;
     result["tick"] = static_cast<int64_t>(snapshot.tick);
     result["flow"] = string_from_view(just_godot::jc_game_flow_state_name(snapshot.flow));
     result["substates"] = static_cast<int64_t>(snapshot.substates);
     result["player"] = player;
     result["anim"] = anim;
+    result["flight"] = flight;
     result["mission_active"] = snapshot.mission_active;
     result["mission_state_hash"] = static_cast<int64_t>(snapshot.mission_state_hash);
     result["objectives_active"] = static_cast<int64_t>(snapshot.objectives_active);
@@ -1088,6 +1101,20 @@ PackedByteArray JCGameBridge::content_resolve_record(int64_t id) {
     }
     const auto resolved =
         content_->resolve_record(static_cast<std::uint32_t>(static_cast<std::uint64_t>(id)));
+    // Empty covers miss, not-open and a lookup error (the same convention
+    // content_resolve documents).
+    if (!resolved.has_value() || !resolved.value().has_value()) {
+        return PackedByteArray();
+    }
+    return packed_from_bytes(resolved.value().value());
+}
+
+PackedByteArray JCGameBridge::content_resolve_sarc_entry(int64_t id, const String &entry_name) {
+    if (content_ == nullptr || id < 0 || id > 0xffffffffll) {
+        return PackedByteArray();
+    }
+    const auto resolved = content_->resolve_sarc_entry(
+        static_cast<std::uint32_t>(static_cast<std::uint64_t>(id)), string_to_view(entry_name));
     // Empty covers miss, not-open and a lookup error (the same convention
     // content_resolve documents).
     if (!resolved.has_value() || !resolved.value().has_value()) {
@@ -1958,6 +1985,8 @@ void JCGameBridge::_bind_methods() {
     ClassDB::bind_method(D_METHOD("content_resolve", "name"), &JCGameBridge::content_resolve);
     ClassDB::bind_method(D_METHOD("content_resolve_record", "id"),
                          &JCGameBridge::content_resolve_record);
+    ClassDB::bind_method(D_METHOD("content_resolve_sarc_entry", "id", "entry_name"),
+                         &JCGameBridge::content_resolve_sarc_entry);
     ClassDB::bind_method(D_METHOD("content_has", "name"), &JCGameBridge::content_has);
     ClassDB::bind_method(D_METHOD("content_cache_key"), &JCGameBridge::content_cache_key);
     ClassDB::bind_method(D_METHOD("content_info"), &JCGameBridge::content_info);

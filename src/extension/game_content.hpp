@@ -182,6 +182,16 @@ public:
     [[nodiscard]] JCResult<std::optional<std::vector<std::uint8_t>>>
     resolve_record(std::uint32_t id) const;
 
+    // The additive (record id, entry name) SARC lookup (W4.4): find_record
+    // the record, then ArchiveReader::read_entry (first entry-order match;
+    // the reader's case/slash/basename rules apply). Same miss contract as
+    // resolve_record for the RECORD: ok(nullopt) when absent; ok(bytes) on a
+    // hit. An absent ENTRY is a lookup error (out_of_range naming the entry),
+    // like read_entry — not a silent miss. Consumer: the W4.5 parachute clip
+    // playback wiring (the clip SARC record 3684687211).
+    [[nodiscard]] JCResult<std::optional<std::vector<std::uint8_t>>>
+    resolve_sarc_entry(std::uint32_t record_id, std::string_view entry_name) const;
+
     // The ordered `.blo` inventory (W1.4): the name of every `.blo` SARC
     // entry of the installation, in pc.tab record order then entry order
     // (deterministic; the same walk the reference's build_scene_index performs
@@ -327,6 +337,13 @@ public:
     // entry name, so there is no name-based resolve() for them); a negative
     // id is a structured invalid_argument error.
     Dictionary resolve_record(int64_t id);
+
+    // The additive SARC entry lookup (W4.4; the pure class's
+    // resolve_sarc_entry): {disposition: "ok"|"miss"|"error", id, name, size,
+    // bytes, error}. "miss" only when the RECORD is absent; an absent entry
+    // is "error" (out_of_range naming the entry), mirroring the typed
+    // contract. A negative id is a structured invalid_argument error.
+    Dictionary resolve_sarc_entry(int64_t id, const String &name);
 
     // True once open() has succeeded (and stays true across re-opens; a
     // failed re-open keeps the previous installation).

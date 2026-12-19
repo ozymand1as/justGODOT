@@ -525,6 +525,11 @@ add_library(jc_player_controller STATIC
     # it consumes JCPlayerState/JCInputFrame and the decoded capsule constants
     # (jc_capsule_controller), and jc_runtime must stay physics-free.
     src/runtime/anim_state.cpp
+    # W4.4: the freefall/parachute flight controller (parachute.hpp — port of
+    # the jcause remaster N11.0 native controller). Same precedent as
+    # anim_state: physics-consuming sim seam (JCCapsuleCollisionWorld terrain
+    # sampling + capsule constants), jc_runtime stays physics-free.
+    src/runtime/parachute.cpp
 )
 target_include_directories(jc_player_controller PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(jc_player_controller PUBLIC jc_capsule_controller)
