@@ -9,6 +9,8 @@
 #include "mission/sequencer.hpp"
 #include "mission/world_command_consumer.hpp"
 #include "physics/jc_physics_world.hpp"
+#include "physics/route_follow.hpp"
+#include "physics/route_planner.hpp"
 #include "runtime/agent_ai.hpp"
 #include "runtime/anim_state.hpp"
 #include "runtime/audio_director.hpp"
@@ -130,8 +132,10 @@ namespace just_godot {
 //       realization of VM-emitted spawns already ran through the phase-2
 //       sinks; autonomous AI spawn decisions are not wired yet.
 //   5.  Vehicles .................. W7.2 WIRED (seat enter/exit on the F edge,
-//       occupant anchor, seat camera, mounted-gun aim seam); vehicle physics,
-//       driving and route state remain NO-OP seams (owner: W7.3/W7.5).
+//       occupant anchor, seat camera, mounted-gun aim seam); W7.3 WIRED (native
+//       RPM/clutch model + Jolt vehicle); W7.5 WIRED (route autopilot input
+//       independent of the player's seat, retry tiers + recovery ladder,
+//       deterministic trace).
 //   6.  Projectiles/effects ....... NO-OP seam (owner: W6.5). The W6.2 shot
 //       resolution steps a projectile deterministically at fire time (one
 //       bounded path, no persistent projectile entity); the full projectile/
@@ -697,6 +701,86 @@ struct JCVehicleMountState {
     std::uint64_t state_hash() const noexcept;
 };
 
+// W7.5 vehicle route read-out (one block on the phase-12 snapshot): the
+// autopilot state the Godot driver maps (active/completed, waypoint progress,
+// retry and recovery counters, the last drive input and the deterministic
+// trace hash). `state_hash` is the route runtime's canonical hash (also
+// appended to the session hash tail after the mount hash). Inert (all zero)
+// before the first route; after a stop the last trace stays readable.
+struct JCVehicleRouteSnapshot {
+    bool active = false;
+    bool completed = false;
+    SpawnIndex vehicle = kInvalidSpawnIndex;
+    std::size_t waypoint = 0;
+    std::size_t waypoints = 0;
+    std::uint32_t retries = 0;        // reverse retries (stuck recoveries)
+    std::uint32_t recoveries = 0;     // re-plans serviced
+    std::uint32_t waypoint_skips = 0; // skip-tier advances
+    std::uint32_t stuck_count = 0;
+    bool reversing = false;
+    bool recovery_exhausted = false;
+    float recovery_climb = 0.0f;
+    std::array<float, 3> target{}; // current seek point
+    float distance = 0.0f;         // to the route goal
+    float heading_error = 0.0f;
+    float target_speed = 0.0f;
+    JCRouteDriveInput input{};
+    std::uint64_t ticks = 0;
+    std::uint64_t trace_hash = 0;
+    std::uint64_t plan_hash = 0;
+    std::uint8_t plan_retry_tier = 0;
+    std::uint64_t completions = 0;
+    std::uint64_t state_hash = 0;
+
+    friend bool operator==(const JCVehicleRouteSnapshot &lhs,
+                           const JCVehicleRouteSnapshot &rhs) noexcept {
+        return lhs.active == rhs.active && lhs.completed == rhs.completed &&
+               lhs.vehicle == rhs.vehicle && lhs.waypoint == rhs.waypoint &&
+               lhs.waypoints == rhs.waypoints && lhs.retries == rhs.retries &&
+               lhs.recoveries == rhs.recoveries && lhs.waypoint_skips == rhs.waypoint_skips &&
+               lhs.stuck_count == rhs.stuck_count && lhs.reversing == rhs.reversing &&
+               lhs.recovery_exhausted == rhs.recovery_exhausted &&
+               lhs.recovery_climb == rhs.recovery_climb && lhs.target == rhs.target &&
+               lhs.distance == rhs.distance && lhs.heading_error == rhs.heading_error &&
+               lhs.target_speed == rhs.target_speed && lhs.input == rhs.input &&
+               lhs.ticks == rhs.ticks && lhs.trace_hash == rhs.trace_hash &&
+               lhs.plan_hash == rhs.plan_hash && lhs.plan_retry_tier == rhs.plan_retry_tier &&
+               lhs.completions == rhs.completions && lhs.state_hash == rhs.state_hash;
+    }
+};
+
+// W7.5 live route state: the driven vehicle, the planned polyline (the native
+// planner's plan or an explicit waypoint list), the follower state, the goal,
+// the completion token fed to the mission VM when the route arrives, and the
+// re-plan/completion counters. Marked/pure data; hashed at the session hash
+// tail after the mount state.
+struct JCVehicleRouteState {
+    bool active = false;
+    bool completed = false;
+    SpawnIndex vehicle = kInvalidSpawnIndex;
+    std::array<float, 3> goal{};
+    bool has_goal = false;
+    // The VM objective the route was started against (auto-start); the route
+    // stops when the current objective moves on.
+    std::optional<std::size_t> objective_index;
+    // Fed to the mission VM through process_token on completion (empty =
+    // none; the original route-completion rule is undecoded).
+    std::string completion_token;
+    JCRoutePlan plan;
+    JCRouteFollowState follow;
+    JCRouteFollowConfig config;
+    JCRouteDriveInput last_input;
+    std::uint64_t replans = 0;
+    std::uint64_t completions = 0;
+    std::uint64_t started_tick = 0;
+    std::uint64_t completed_tick = 0;
+
+    // Canonical hash in fixed field order (flags, vehicle, goal, plan hash and
+    // retry tier, the follower state hash, the last input, the counters and
+    // ticks). Identical states hash identically; the inert state is stable.
+    std::uint64_t state_hash() const noexcept;
+};
+
 // One read-only session snapshot (W0.1 phase 12; the JCGameStepResult
 // analogue at session level). Rendering interpolates from it; it never
 // mutates simulation. `current_objective_key` is the CObjective key of the
@@ -830,6 +914,11 @@ struct JCGameSnapshot {
     // camera, mounted-gun limits/rates/clip and the canonical mount hash).
     JCVehicleMountSnapshot vehicle;
 
+    // --- W7.5 vehicle route state (tail) -----------------------------------------
+    // The autopilot read-out (waypoint progress, retry/recovery counters, the
+    // last drive input and the deterministic trace hash).
+    JCVehicleRouteSnapshot vehicle_route;
+
     // Value equality on all fields.
     friend bool operator==(const JCGameSnapshot &lhs, const JCGameSnapshot &rhs) noexcept {
         return lhs.tick == rhs.tick && lhs.flow == rhs.flow && lhs.substates == rhs.substates &&
@@ -876,7 +965,8 @@ struct JCGameSnapshot {
                lhs.sequencer_fade_alpha == rhs.sequencer_fade_alpha &&
                lhs.mission_hud == rhs.mission_hud && lhs.combat == rhs.combat &&
                lhs.agents == rhs.agents && lhs.projectiles == rhs.projectiles &&
-               lhs.ragdolls == rhs.ragdolls && lhs.vehicle == rhs.vehicle;
+               lhs.ragdolls == rhs.ragdolls && lhs.vehicle == rhs.vehicle &&
+               lhs.vehicle_route == rhs.vehicle_route;
     }
 };
 
@@ -1211,6 +1301,57 @@ public:
     // The drive readback of one vehicle (the registry record's W7.3 physics
     // state; nullptr for an unknown spawn index). Diagnostics/test surface.
     [[nodiscard]] const JCVehiclePhysicsState *vehicle_physics_state(SpawnIndex vehicle) const;
+
+    // --- vehicle route autopilot (W7.5) -----------------------------------------
+
+    // Starts the route autopilot over an explicit world-space polyline: the
+    // follower (route_follow.hpp) produces the drive input each fixed tick
+    // independently of the player's seat, so the player can man a gunner seat
+    // while the vehicle drives itself. `waypoints` must hold at least two
+    // finite points; the vehicle must be a live registry vehicle. The route
+    // state (waypoint, retries, recovery, trace) replaces any previous route.
+    // Errors: out_of_range (unknown spawn index), invalid_argument (not a
+    // vehicle, fewer than two waypoints, a non-finite point).
+    [[nodiscard]] JCResult<bool>
+    start_vehicle_route(SpawnIndex vehicle, const std::vector<std::array<float, 3>> &waypoints,
+                        std::string completion_token = {});
+
+    // Plans a native route to `goal` with the decoded retry tiers
+    // (jc_plan_vehicle_route_with_retries over the session terrain, the
+    // accepted static boxes and the optional `.rds` road graph) and starts the
+    // autopilot over it. `roads` may be null. Outputs true when a route
+    // started; false is the structured no-route case (the plan is retained on
+    // the route state for diagnostics, nothing is driven). Errors:
+    // out_of_range / invalid_argument as above, plus invalid_argument when no
+    // terrain is attached or the planner rejects the inputs.
+    [[nodiscard]] JCResult<bool> start_vehicle_route_to(SpawnIndex vehicle,
+                                                        const std::array<float, 3> &goal,
+                                                        const RdsFile *roads = nullptr,
+                                                        std::string completion_token = {});
+
+    // Stops the autopilot (the last trace and completion flags stay readable
+    // on the route state). No-op when no route exists.
+    void stop_vehicle_route() noexcept;
+
+    // The live route state (nullptr before the first route). Read-only; the
+    // session owns it. Diagnostics/test surface.
+    [[nodiscard]] const JCVehicleRouteState *vehicle_route() const noexcept {
+        return (vehicle_route_.active || vehicle_route_.completed ||
+                !vehicle_route_.plan.points.empty())
+                   ? &vehicle_route_
+                   : nullptr;
+    }
+
+    // Sets the mission token fed to the VM when a route completes (empty =
+    // none). The original route-completion rule is undecoded; the token is a
+    // caller choice, never invented by the session.
+    void set_vehicle_route_completion_token(std::string token) {
+        vehicle_route_.completion_token = std::move(token);
+    }
+
+    // Attaches the decoded `.rds` road graph the auto-started route plans
+    // over (borrowed; must outlive the session). nullptr detaches.
+    void attach_road_graph(const RdsFile *roads) noexcept { road_graph_ = roads; }
 
     // --- combat (W6.2/W6.3) ------------------------------------------------------
 
@@ -1699,6 +1840,37 @@ private:
     // The stored config or the defaults (inserts the defaults on first use).
     const JCVehicleDriveConfig &drive_config_for(SpawnIndex vehicle);
 
+    // --- W7.5 vehicle route helpers ---------------------------------------------
+    // Steps the active route: follower input from the chassis pose, engine
+    // model + Jolt input, re-plan on a retry request, completion feed. Runs
+    // independently of the player's seat (phase 3c).
+    void step_vehicle_route();
+    // Re-plans the active route from the current pose to the stored goal with
+    // the recovery climb ladder (retry tiers) and resets the follower.
+    void replan_vehicle_route();
+    // Marks the route complete and feeds the configured completion token to
+    // the mission VM through process_token.
+    void complete_vehicle_route();
+    // Starts the native A1M1 autopilot mapping while the player mans a gunner
+    // seat: the current objective marker is the goal (the original
+    // engine-produced enter/exit tokens are the decoded evidence, the mapping
+    // is native). One attempt per objective; a marker at the vehicle is not a
+    // drive.
+    void apply_vehicle_route_autostart(SpawnIndex vehicle);
+    // The follower pose of one vehicle: chassis COM pose/velocity when the
+    // Jolt body exists, the spawn transform otherwise, plus the terrain
+    // ground samples for the slope pacing.
+    [[nodiscard]] JCRouteVehiclePose route_vehicle_pose(SpawnIndex vehicle) const;
+    // The current VM objective's route goal (marker first, then transform
+    // position) and its objective row index; false when none is positioned.
+    [[nodiscard]] bool mission_route_goal(std::array<float, 3> &goal,
+                                          std::size_t &objective_index) const;
+    // The accepted static boxes as planner OBBs (quaternion basis).
+    [[nodiscard]] std::vector<JCRouteObstacle> route_obstacles() const;
+    // Steps the native engine model for one vehicle and feeds the input + axle
+    // force into the attached world (shared by the manual and route paths).
+    void apply_vehicle_drive_input(SpawnIndex vehicle, const JCPhysicsVehicleInput &input);
+
     // --- W6 combat helpers -------------------------------------------------------
     // The trace world assembled from the capsule collision world (terrain +
     // the copied static box descriptions) and the entity registry (live,
@@ -1923,6 +2095,16 @@ private:
     // one exists keeps the W7.2 static mount path (documented bound).
     std::map<SpawnIndex, JCVehicleDriveConfig> vehicle_drive_configs_;
     SpawnIndex vehicle_drive_index_ = kInvalidSpawnIndex;
+
+    // W7.5 vehicle route autopilot: the driven vehicle, the planned polyline,
+    // the follower state and the trace. Independent of the player's seat (the
+    // route drives while the player mans a gunner seat). Hashed at the session
+    // hash tail after the mount state. `road_graph_` is borrowed content.
+    JCVehicleRouteState vehicle_route_;
+    const RdsFile *road_graph_ = nullptr;
+    // The VM objective the auto-start last attempted (one plan attempt per
+    // objective; reset on exit).
+    std::optional<std::size_t> route_autostart_objective_;
 
     // W6 combat (combat.hpp + damageable.hpp): the borrowed weapon table, the
     // player combat state (loadout/ammo/timers/aim/RNG), the player damageable

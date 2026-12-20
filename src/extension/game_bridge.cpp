@@ -644,6 +644,39 @@ Dictionary snapshot_dictionary(const JCGameSnapshot &snapshot) {
         snapshot.vehicle.physics.linear_velocity[2] * snapshot.vehicle.physics.linear_velocity[2]));
     vehicle["state_hash"] = static_cast<int64_t>(snapshot.vehicle.state_hash);
 
+    // W7.5 vehicle route autopilot read-out (tail): the active/completed
+    // flags, waypoint progress, retry/recovery counters, the last drive input
+    // and the deterministic per-tick trace hash. Inert before the first route.
+    Dictionary vehicle_route;
+    vehicle_route["active"] = snapshot.vehicle_route.active;
+    vehicle_route["completed"] = snapshot.vehicle_route.completed;
+    vehicle_route["spawn_index"] = static_cast<int64_t>(snapshot.vehicle_route.vehicle);
+    vehicle_route["waypoint"] = static_cast<int64_t>(snapshot.vehicle_route.waypoint);
+    vehicle_route["waypoints"] = static_cast<int64_t>(snapshot.vehicle_route.waypoints);
+    vehicle_route["retries"] = static_cast<int64_t>(snapshot.vehicle_route.retries);
+    vehicle_route["recoveries"] = static_cast<int64_t>(snapshot.vehicle_route.recoveries);
+    vehicle_route["waypoint_skips"] = static_cast<int64_t>(snapshot.vehicle_route.waypoint_skips);
+    vehicle_route["stuck_count"] = static_cast<int64_t>(snapshot.vehicle_route.stuck_count);
+    vehicle_route["reversing"] = snapshot.vehicle_route.reversing;
+    vehicle_route["recovery_exhausted"] = snapshot.vehicle_route.recovery_exhausted;
+    vehicle_route["recovery_climb"] = static_cast<double>(snapshot.vehicle_route.recovery_climb);
+    vehicle_route["target"] = float_array(snapshot.vehicle_route.target);
+    vehicle_route["distance"] = static_cast<double>(snapshot.vehicle_route.distance);
+    vehicle_route["heading_error"] = static_cast<double>(snapshot.vehicle_route.heading_error);
+    vehicle_route["target_speed"] = static_cast<double>(snapshot.vehicle_route.target_speed);
+    Dictionary vehicle_route_input;
+    vehicle_route_input["throttle"] = static_cast<double>(snapshot.vehicle_route.input.throttle);
+    vehicle_route_input["steering"] = static_cast<double>(snapshot.vehicle_route.input.steering);
+    vehicle_route_input["brake"] = static_cast<double>(snapshot.vehicle_route.input.brake);
+    vehicle_route_input["handbrake"] = snapshot.vehicle_route.input.handbrake;
+    vehicle_route["input"] = vehicle_route_input;
+    vehicle_route["ticks"] = static_cast<int64_t>(snapshot.vehicle_route.ticks);
+    vehicle_route["trace_hash"] = static_cast<int64_t>(snapshot.vehicle_route.trace_hash);
+    vehicle_route["plan_hash"] = static_cast<int64_t>(snapshot.vehicle_route.plan_hash);
+    vehicle_route["plan_retry_tier"] = static_cast<int64_t>(snapshot.vehicle_route.plan_retry_tier);
+    vehicle_route["completions"] = static_cast<int64_t>(snapshot.vehicle_route.completions);
+    vehicle_route["state_hash"] = static_cast<int64_t>(snapshot.vehicle_route.state_hash);
+
     // W5.3/W5.6 command state (tail): transient HUD/status flags (restore =
     // visible/vulnerable/sighted), the HUD subject, the FMV movie queue state
     // (W11 plays it) and the enable_actor application census.
@@ -829,6 +862,7 @@ Dictionary snapshot_dictionary(const JCGameSnapshot &snapshot) {
     result["flight"] = flight;
     result["water"] = water;
     result["vehicle"] = vehicle;
+    result["vehicle_route"] = vehicle_route;
     result["command_state"] = command_state;
     result["sequence"] = sequence;
     result["combat"] = combat;

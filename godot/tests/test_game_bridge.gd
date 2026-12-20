@@ -320,6 +320,32 @@ func test_snapshot_mounted_gun_fields() -> void:
 	expect_eq((vehicle.get("gun_muzzle", []) as Array).size(), 3, "muzzle has three axes")
 
 
+## W7.5: the vehicle route autopilot read-out rides the snapshot under
+## "vehicle_route" with inert defaults before a route exists.
+func test_snapshot_vehicle_route_fields() -> void:
+	var bridge := _bridge_or_skip()
+	if bridge == null:
+		return
+	bridge.boot("")
+	var snap: Dictionary = bridge.snapshot()
+	expect_true(snap.has("vehicle_route"), "snapshot carries the W7.5 route block")
+	var route: Dictionary = snap.get("vehicle_route", {})
+	for key: String in ["active", "completed", "spawn_index", "waypoint", "waypoints",
+			"retries", "recoveries", "waypoint_skips", "stuck_count", "reversing",
+			"recovery_exhausted", "recovery_climb", "target", "distance",
+			"heading_error", "target_speed", "input", "ticks", "trace_hash",
+			"plan_hash", "plan_retry_tier", "completions", "state_hash"]:
+		expect_true(route.has(key), "vehicle_route block carries %s" % key)
+	expect_eq(bool(route.get("active", true)), false, "inert before a route")
+	expect_eq(int(route.get("waypoint", -1)), 0, "waypoint starts at zero")
+	expect_eq(int(route.get("spawn_index", 0)), -1, "no route vehicle")
+	expect_true(route.get("target", null) is Array, "target is a float triple")
+	expect_eq((route.get("target", []) as Array).size(), 3, "target has three axes")
+	var input: Dictionary = route.get("input", {})
+	for key: String in ["throttle", "steering", "brake", "handbrake"]:
+		expect_true(input.has(key), "route input carries %s" % key)
+
+
 ## W5.4: the sequencer read-outs ride the snapshot under "sequence"; before a
 ## mission starts every flag is inert (the presentation driver reads this).
 func test_snapshot_sequence_fields() -> void:

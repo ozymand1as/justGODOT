@@ -1137,6 +1137,11 @@ namespace {
 constexpr std::uint32_t kJCVehicleBrakeAction = kJCInputActionCrouch;
 constexpr std::uint32_t kJCVehicleHandbrakeAction = kJCInputActionJump;
 
+// Minimum distance between the vehicle and the current objective marker for
+// the auto-started route (a marker on the vehicle, e.g. the mount objective,
+// is not a drive). Labelled native policy, not a decoded value.
+constexpr float kJCVehicleRouteMinGoalMeters = 20.0f;
+
 // Rotates one vector by a unit quaternion (x, y, z, w):
 // v' = v + 2w(q x v) + 2 q x (q x v).
 std::array<float, 3> rotate_by_quaternion(const std::array<float, 4> &q,
@@ -1366,6 +1371,15 @@ JCResult<bool> JCGameSession::exit_vehicle_seat() {
     (void)registry_.clear_vehicle_occupant(vehicle_mount_.vehicle);
     jc_mounted_gun_exit(vehicle_mount_.gun);
     ++vehicle_mount_.exits;
+    // W7.5: leaving the seat ends the route the gunner mount started (the
+    // decoded exit token `a1m1_rico_exit_sheldons_car` maps to this stop; the
+    // mapping is native) and re-arms the objective auto-start.
+    if (vehicle_route_.active && vehicle_route_.vehicle == vehicle_mount_.vehicle) {
+        stop_vehicle_route();
+    }
+    if (vehicle_route_.vehicle == vehicle_mount_.vehicle) {
+        route_autostart_objective_.reset();
+    }
 
     JCPlayerState state = player_->state();
     state.position = vehicle_mount_.exit_position;
@@ -1814,21 +1828,29 @@ void JCGameSession::step_vehicle_drive(const JCInputFrame &frame) {
         return;
     }
     const SpawnIndex index = vehicle_mount_.vehicle;
+    if (vehicle_route_.active && vehicle_route_.vehicle == index) {
+        return; // W7.5: the route autopilot owns this vehicle's input
+    }
     if (!ensure_vehicle_drive(index)) {
         return;
     }
-    const std::optional<ActorRecord> record = registry_.lookup(index);
-    if (!record.has_value() || record->vehicle_physics.world_handle == kInvalidVehicleWorldHandle) {
-        return;
-    }
-    const JCVehicleDriveConfig &config = drive_config_for(index);
-    JCVehiclePhysicsState state = record->vehicle_physics;
 
     JCPhysicsVehicleInput input;
     input.throttle = std::clamp(static_cast<float>(frame.move_z) / 127.0f, -1.0f, 1.0f);
     input.steering = std::clamp(static_cast<float>(frame.move_x) / 127.0f, -1.0f, 1.0f);
     input.brake = (frame.actions & kJCVehicleBrakeAction) != 0 ? 1.0f : 0.0f;
     input.handbrake = (frame.actions & kJCVehicleHandbrakeAction) != 0;
+    apply_vehicle_drive_input(index, input);
+}
+
+void JCGameSession::apply_vehicle_drive_input(SpawnIndex index,
+                                              const JCPhysicsVehicleInput &input) {
+    const std::optional<ActorRecord> record = registry_.lookup(index);
+    if (!record.has_value() || record->vehicle_physics.world_handle == kInvalidVehicleWorldHandle) {
+        return;
+    }
+    const JCVehicleDriveConfig &config = drive_config_for(index);
+    JCVehiclePhysicsState state = record->vehicle_physics;
 
     const std::array<float, 3> forward =
         rotate_by_quaternion(state.rotation, std::array<float, 3>{0.0f, 0.0f, 1.0f});
@@ -1856,7 +1878,9 @@ void JCGameSession::step_vehicle_drive(const JCInputFrame &frame) {
     physics_->set_vehicle_engine_output(state.world_handle, output);
     write_engine_state(state, engine);
     (void)registry_.set_vehicle_physics_state(index, state);
-    vehicle_mount_.physics = state;
+    if (vehicle_mount_.mounted && vehicle_mount_.vehicle == index) {
+        vehicle_mount_.physics = state;
+    }
 }
 
 void JCGameSession::sync_vehicle_drive() {
@@ -1893,6 +1917,376 @@ void JCGameSession::refresh_vehicle_mount_physics() {
     const std::optional<ActorRecord> record = registry_.lookup(vehicle_mount_.vehicle);
     if (record.has_value()) {
         vehicle_mount_.physics = record->vehicle_physics;
+    }
+}
+
+// --- W7.5 vehicle route autopilot (route_follow.hpp; docs section 7.13) ------
+
+std::uint64_t JCVehicleRouteState::state_hash() const noexcept {
+    // Fixed field order; floats by IEEE-754 bits through fnv_feed.
+    std::uint64_t hash = kFnvOffsetBasis;
+    hash = fnv_feed_u8(hash, static_cast<std::uint8_t>((active ? 1u : 0u) | (completed ? 2u : 0u) |
+                                                       (has_goal ? 4u : 0u)));
+    hash = fnv_feed_u64(hash, vehicle);
+    hash = fnv_feed_floats(hash, goal);
+    hash = fnv_feed_u64(hash, plan.hash);
+    hash = fnv_feed_u8(hash, plan.retry_tier);
+    hash = fnv_feed_u64(hash, jc_route_follow_state_hash(follow));
+    hash = fnv_feed(hash, &last_input.throttle, sizeof(last_input.throttle));
+    hash = fnv_feed(hash, &last_input.steering, sizeof(last_input.steering));
+    hash = fnv_feed(hash, &last_input.brake, sizeof(last_input.brake));
+    hash = fnv_feed_u8(hash, last_input.handbrake ? 1u : 0u);
+    hash = fnv_feed_u64(hash, replans);
+    hash = fnv_feed_u64(hash, completions);
+    hash = fnv_feed_u64(hash, started_tick);
+    hash = fnv_feed_u64(hash, completed_tick);
+    return hash;
+}
+
+JCResult<bool>
+JCGameSession::start_vehicle_route(SpawnIndex vehicle,
+                                   const std::vector<std::array<float, 3>> &waypoints,
+                                   std::string completion_token) {
+    using Res = JCResult<bool>;
+    const std::optional<ActorRecord> record = registry_.lookup(vehicle);
+    if (!record.has_value()) {
+        return Res::err(session_error(JCErrorCode::out_of_range,
+                                      "spawn index was never registered; no vehicle route"));
+    }
+    if (record->kind != ActorKind::vehicle) {
+        return Res::err(
+            session_error(JCErrorCode::invalid_argument, "the record is not a vehicle"));
+    }
+    if (waypoints.size() < 2) {
+        return Res::err(session_error(JCErrorCode::invalid_argument,
+                                      "a vehicle route needs at least two waypoints"));
+    }
+    for (const std::array<float, 3> &point : waypoints) {
+        for (const float value : point) {
+            if (!std::isfinite(value)) {
+                return Res::err(session_error(JCErrorCode::invalid_argument,
+                                              "vehicle route waypoint is non-finite"));
+            }
+        }
+    }
+    const JCRouteVehiclePose pose = route_vehicle_pose(vehicle);
+    vehicle_route_ = JCVehicleRouteState{};
+    vehicle_route_.vehicle = vehicle;
+    vehicle_route_.goal = waypoints.back();
+    vehicle_route_.has_goal = true;
+    vehicle_route_.completion_token = std::move(completion_token);
+    vehicle_route_.plan.ok = true;
+    vehicle_route_.plan.status = "explicit";
+    vehicle_route_.plan.source = "explicit";
+    vehicle_route_.plan.points = waypoints;
+    vehicle_route_.plan.hash = jc_route_plan_hash(vehicle_route_.plan);
+    jc_route_follow_init(vehicle_route_.follow, vehicle_route_.plan.points, pose,
+                         vehicle_route_.config);
+    vehicle_route_.active = vehicle_route_.follow.active;
+    vehicle_route_.started_tick = tick_;
+    return Res::ok(vehicle_route_.active);
+}
+
+JCResult<bool> JCGameSession::start_vehicle_route_to(SpawnIndex vehicle,
+                                                     const std::array<float, 3> &goal,
+                                                     const RdsFile *roads,
+                                                     std::string completion_token) {
+    using Res = JCResult<bool>;
+    const std::optional<ActorRecord> record = registry_.lookup(vehicle);
+    if (!record.has_value()) {
+        return Res::err(session_error(JCErrorCode::out_of_range,
+                                      "spawn index was never registered; no vehicle route"));
+    }
+    if (record->kind != ActorKind::vehicle) {
+        return Res::err(
+            session_error(JCErrorCode::invalid_argument, "the record is not a vehicle"));
+    }
+    for (const float value : goal) {
+        if (!std::isfinite(value)) {
+            return Res::err(
+                session_error(JCErrorCode::invalid_argument, "vehicle route goal is non-finite"));
+        }
+    }
+    const TerrainHeightfield *terrain = collision_world_.terrain();
+    if (terrain == nullptr) {
+        return Res::err(session_error(JCErrorCode::invalid_argument,
+                                      "no terrain attached; cannot plan a vehicle route"));
+    }
+    const JCRouteVehiclePose pose = route_vehicle_pose(vehicle);
+    const std::vector<JCRouteObstacle> obstacles = route_obstacles();
+    const JCRoutePlannerConfig config{};
+    const JCRouteRetryPolicy policy{};
+    JCResult<JCRoutePlan> planned =
+        jc_plan_vehicle_route_with_retries(*terrain, collision_world_.terrain_slot(), pose.position,
+                                           goal, obstacles, roads, config, policy);
+    if (!planned.has_value()) {
+        return Res::err(std::move(planned.error()));
+    }
+    vehicle_route_ = JCVehicleRouteState{};
+    vehicle_route_.vehicle = vehicle;
+    vehicle_route_.goal = goal;
+    vehicle_route_.has_goal = true;
+    vehicle_route_.completion_token = std::move(completion_token);
+    vehicle_route_.started_tick = tick_;
+    vehicle_route_.plan = std::move(planned.value());
+    if (!vehicle_route_.plan.ok) {
+        // Structured no-route: retain the plan for diagnostics, drive nothing.
+        return Res::ok(false);
+    }
+    jc_route_follow_init(vehicle_route_.follow, vehicle_route_.plan.points, pose,
+                         vehicle_route_.config);
+    vehicle_route_.active = vehicle_route_.follow.active;
+    return Res::ok(vehicle_route_.active);
+}
+
+void JCGameSession::stop_vehicle_route() noexcept {
+    vehicle_route_.active = false;
+    vehicle_route_.follow.replan_requested = false;
+    vehicle_route_.follow.reversing = false;
+    vehicle_route_.follow.reverse_remaining = 0.0f;
+}
+
+void JCGameSession::complete_vehicle_route() {
+    ++vehicle_route_.completions;
+    vehicle_route_.completed = true;
+    vehicle_route_.completed_tick = tick_;
+    vehicle_route_.active = false;
+    const std::string token = vehicle_route_.completion_token;
+    if (!token.empty() && mission_.has_value()) {
+        MissionToken mission_token;
+        mission_token.text = token;
+        mission_token.origin = "vehicle_route";
+        mission_token.tick = tick_;
+        // Errors are impossible with an active mission (process_token's only
+        // error path); the token feed never fails the step.
+        (void)process_token(mission_token);
+    }
+}
+
+JCRouteVehiclePose JCGameSession::route_vehicle_pose(SpawnIndex vehicle) const {
+    JCRouteVehiclePose pose;
+    const std::optional<ActorRecord> record = registry_.lookup(vehicle);
+    if (!record.has_value()) {
+        return pose;
+    }
+    if (record->vehicle_physics.active) {
+        const JCVehiclePhysicsState &state = record->vehicle_physics;
+        pose.position = state.position;
+        const std::array<float, 3> forward =
+            rotate_by_quaternion(state.rotation, std::array<float, 3>{0.0f, 0.0f, 1.0f});
+        pose.yaw = std::atan2(forward[0], forward[2]);
+        pose.forward_speed = forward[0] * state.linear_velocity[0] +
+                             forward[1] * state.linear_velocity[1] +
+                             forward[2] * state.linear_velocity[2];
+    } else if (record->transform.authored) {
+        const auto config = vehicle_drive_configs_.find(vehicle);
+        const float lift =
+            config != vehicle_drive_configs_.end() ? config->second.chassis_lift : 1.0f;
+        pose.position = {record->transform.values[9], record->transform.values[10] + lift,
+                         record->transform.values[11]};
+        pose.yaw = std::atan2(record->transform.values[0], record->transform.values[2]);
+    }
+    const TerrainHeightfield *terrain = collision_world_.terrain();
+    if (terrain != nullptr) {
+        const TerrainSourceSlot slot = collision_world_.terrain_slot();
+        const JCResult<float> now =
+            jc_terrain_sample_bilinear(*terrain, pose.position[0], pose.position[2], slot);
+        const float ahead_x = pose.position[0] + std::sin(pose.yaw) * 12.0f;
+        const float ahead_z = pose.position[2] + std::cos(pose.yaw) * 12.0f;
+        const JCResult<float> ahead = jc_terrain_sample_bilinear(*terrain, ahead_x, ahead_z, slot);
+        if (now.has_value() && ahead.has_value()) {
+            pose.has_ground = true;
+            pose.ground_now = now.value();
+            pose.ground_ahead = ahead.value();
+        }
+    }
+    return pose;
+}
+
+bool JCGameSession::mission_route_goal(std::array<float, 3> &goal,
+                                       std::size_t &objective_index) const {
+    if (!mission_.has_value()) {
+        return false;
+    }
+    const std::optional<std::size_t> current = mission_->current_objective();
+    if (!current.has_value()) {
+        return false;
+    }
+    const std::vector<MissionObjectiveState> &rows = mission_->objectives();
+    if (current.value() >= rows.size()) {
+        return false;
+    }
+    const std::size_t object_index = rows[current.value()].object_index;
+    const std::vector<MissionObject> &objects = mission_->definition().objects;
+    if (object_index >= objects.size()) {
+        return false;
+    }
+    const MissionObject &object = objects[object_index];
+    std::optional<MissionVec3> position;
+    if (object.marker.has_value()) {
+        position = object.marker;
+    } else if (object.transform.has_value()) {
+        position = object.transform->position;
+    }
+    if (!position.has_value()) {
+        return false;
+    }
+    goal = {position->x, position->y, position->z};
+    objective_index = current.value();
+    return true;
+}
+
+std::vector<JCRouteObstacle> JCGameSession::route_obstacles() const {
+    std::vector<JCRouteObstacle> obstacles;
+    obstacles.reserve(combat_static_boxes_.size());
+    for (const JCStaticBoxDesc &box : combat_static_boxes_) {
+        bool finite = true;
+        for (const float value : box.center) {
+            finite = finite && std::isfinite(value);
+        }
+        for (const float value : box.half_extents) {
+            finite = finite && std::isfinite(value);
+        }
+        for (const float value : box.rotation) {
+            finite = finite && std::isfinite(value);
+        }
+        if (!finite) {
+            continue;
+        }
+        JCRouteObstacle obstacle;
+        obstacle.center = box.center;
+        obstacle.axis[0] =
+            rotate_by_quaternion(box.rotation, std::array<float, 3>{1.0f, 0.0f, 0.0f});
+        obstacle.axis[1] =
+            rotate_by_quaternion(box.rotation, std::array<float, 3>{0.0f, 1.0f, 0.0f});
+        obstacle.axis[2] =
+            rotate_by_quaternion(box.rotation, std::array<float, 3>{0.0f, 0.0f, 1.0f});
+        obstacle.half = box.half_extents;
+        obstacle.flat_top = false;
+        obstacle.top_y = box.center[1] + box.half_extents[1];
+        for (std::size_t component = 0; component < 3; ++component) {
+            float extent = 0.0f;
+            for (std::size_t axis = 0; axis < 3; ++axis) {
+                extent += std::abs(obstacle.axis[axis][component]) * obstacle.half[axis];
+            }
+            obstacle.bounds_min[component] = obstacle.center[component] - extent;
+            obstacle.bounds_max[component] = obstacle.center[component] + extent;
+        }
+        obstacles.push_back(obstacle);
+    }
+    return obstacles;
+}
+
+void JCGameSession::replan_vehicle_route() {
+    if (!vehicle_route_.active || !vehicle_route_.has_goal) {
+        stop_vehicle_route();
+        return;
+    }
+    const TerrainHeightfield *terrain = collision_world_.terrain();
+    if (terrain == nullptr) {
+        stop_vehicle_route();
+        return;
+    }
+    const SpawnIndex vehicle = vehicle_route_.vehicle;
+    const JCRouteVehiclePose pose = route_vehicle_pose(vehicle);
+    const std::vector<JCRouteObstacle> obstacles = route_obstacles();
+    JCRoutePlannerConfig config{};
+    config.max_climb = vehicle_route_.follow.recovery_climb;
+    config.max_descent = vehicle_route_.follow.recovery_climb;
+    const JCRouteRetryPolicy policy{};
+    JCResult<JCRoutePlan> planned = jc_plan_vehicle_route_with_retries(
+        *terrain, collision_world_.terrain_slot(), pose.position, vehicle_route_.goal, obstacles,
+        road_graph_, config, policy);
+    ++vehicle_route_.replans;
+    if (!planned.has_value() || !planned.value().ok) {
+        // The recovery ladder's last climb did not produce a route: stop.
+        stop_vehicle_route();
+        return;
+    }
+    vehicle_route_.plan = std::move(planned.value());
+    jc_route_follow_replan(vehicle_route_.follow, vehicle_route_.plan.points, pose);
+}
+
+void JCGameSession::step_vehicle_route() {
+    if (vehicle_route_.active) {
+        // The VM moved past the objective that started the route: stop (the
+        // mission boundary owns route lifetime; the auto-start below may
+        // immediately follow the new objective).
+        if (vehicle_route_.objective_index.has_value() && mission_.has_value()) {
+            const std::optional<std::size_t> current = mission_->current_objective();
+            if (!current.has_value() || current.value() != vehicle_route_.objective_index.value()) {
+                stop_vehicle_route();
+            }
+        }
+    }
+    if (vehicle_route_.active) {
+        const SpawnIndex vehicle = vehicle_route_.vehicle;
+        if (!ensure_vehicle_drive(vehicle)) {
+            return; // no physics world, or another vehicle owns the single slot
+        }
+        const JCRouteVehiclePose pose = route_vehicle_pose(vehicle);
+        const JCRouteFollowOutput output =
+            jc_route_follow_step(vehicle_route_.follow, vehicle_route_.plan.points, pose,
+                                 static_cast<float>(kJCGameFixedDt), vehicle_route_.config);
+        JCPhysicsVehicleInput input;
+        input.throttle = output.input.throttle;
+        input.steering = output.input.steering;
+        input.brake = output.input.brake;
+        input.handbrake = output.input.handbrake;
+        vehicle_route_.last_input = output.input;
+        apply_vehicle_drive_input(vehicle, input);
+        if (output.replan_requested) {
+            replan_vehicle_route();
+        }
+        if (output.completed) {
+            complete_vehicle_route();
+        }
+        return;
+    }
+    // Route-start mapping (labelled native): while the player mans a gunner
+    // seat, follow the current VM objective marker once per objective. The
+    // original engine produces the MG enter token and the native planner
+    // drives; no decoded route-start token exists in the A1M1 stream (docs
+    // section 7.13).
+    if (!vehicle_mount_.mounted || vehicle_mount_.seat_data.kind != JcVehicleSeatKind::Gunner) {
+        return;
+    }
+    std::array<float, 3> goal{};
+    std::size_t objective_index = 0;
+    if (!mission_route_goal(goal, objective_index)) {
+        return;
+    }
+    if (route_autostart_objective_.has_value() &&
+        route_autostart_objective_.value() == objective_index) {
+        return; // already attempted for this objective
+    }
+    route_autostart_objective_ = objective_index;
+    apply_vehicle_route_autostart(vehicle_mount_.vehicle);
+}
+
+void JCGameSession::apply_vehicle_route_autostart(SpawnIndex vehicle) {
+    if (vehicle_route_.active || physics_ == nullptr || !mission_.has_value()) {
+        return;
+    }
+    if (collision_world_.terrain() == nullptr) {
+        return;
+    }
+    std::array<float, 3> goal{};
+    std::size_t objective_index = 0;
+    if (!mission_route_goal(goal, objective_index)) {
+        return;
+    }
+    // A marker at the vehicle (e.g. the mount objective) is not a drive.
+    const JCRouteVehiclePose pose = route_vehicle_pose(vehicle);
+    const float dx = goal[0] - pose.position[0];
+    const float dz = goal[2] - pose.position[2];
+    if (std::sqrt(dx * dx + dz * dz) < kJCVehicleRouteMinGoalMeters) {
+        return;
+    }
+    const JCResult<bool> started =
+        start_vehicle_route_to(vehicle, goal, road_graph_, vehicle_route_.completion_token);
+    if (started.has_value() && started.value()) {
+        vehicle_route_.objective_index = objective_index;
     }
 }
 
@@ -3251,6 +3645,12 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
         }
     }
 
+    // Phase 3c (W7.5): the vehicle route autopilot steps independently of the
+    // player's seat: while a route is active the follower produces the drive
+    // input for its vehicle (the gunner seat keeps the player on the gun). The
+    // Jolt readback after the physics step closes the loop.
+    step_vehicle_route();
+
     // Phase 3b (W6): fall damage from the completed capsule motion, then the
     // player combat tick over the same filtered frame and post-step state.
     // A dead player stops firing (death presentation/ragdoll is W6.6).
@@ -3521,6 +3921,10 @@ std::uint64_t JCGameSession::compute_state_hash() const noexcept {
     // on the previous tick's held bit), so a mount/exit sequence reproduces
     // exactly.
     hash = fnv_feed_u64(hash, vehicle_mount_.state_hash());
+    // W7.5 vehicle route autopilot: the route runtime's canonical hash, always
+    // appended after the mount state (the documented tail). Inert before the
+    // first route; the trace hash makes a route replay bit-identical.
+    hash = fnv_feed_u64(hash, vehicle_route_.state_hash());
     return hash;
 }
 
@@ -3646,6 +4050,38 @@ JCGameSnapshot JCGameSession::build_snapshot() const {
         snapshot.vehicle.gunner_pelvis_height = vehicle_mount_.seat_data.pelvis_local[1];
         snapshot.vehicle.physics = vehicle_mount_.physics;
     }
+    // W7.5 vehicle route autopilot: the presentation read-out (waypoint
+    // progress, retry/recovery counters, the last drive input and the
+    // deterministic trace hash). Inert fields before the first route.
+    const JCVehicleRouteState &route = vehicle_route_;
+    JCVehicleRouteSnapshot &route_snapshot = snapshot.vehicle_route;
+    route_snapshot.active = route.active;
+    route_snapshot.completed = route.completed;
+    route_snapshot.vehicle = route.vehicle;
+    route_snapshot.waypoint = route.follow.waypoint;
+    route_snapshot.waypoints = route.plan.points.size();
+    route_snapshot.retries = route.follow.retries;
+    route_snapshot.recoveries = static_cast<std::uint32_t>(route.replans);
+    route_snapshot.waypoint_skips = route.follow.waypoint_skips;
+    route_snapshot.stuck_count = route.follow.stuck_count;
+    route_snapshot.reversing = route.follow.reversing;
+    route_snapshot.recovery_exhausted = route.follow.recovery_exhausted;
+    route_snapshot.recovery_climb = route.follow.recovery_climb;
+    if (route.follow.waypoint < route.plan.points.size()) {
+        route_snapshot.target = route.plan.points[route.follow.waypoint];
+    } else if (!route.plan.points.empty()) {
+        route_snapshot.target = route.plan.points.back();
+    }
+    route_snapshot.distance = route.follow.goal_distance;
+    route_snapshot.heading_error = route.follow.heading_error;
+    route_snapshot.target_speed = route.follow.target_speed;
+    route_snapshot.input = route.last_input;
+    route_snapshot.ticks = route.follow.ticks;
+    route_snapshot.trace_hash = route.follow.trace_hash;
+    route_snapshot.plan_hash = route.plan.hash;
+    route_snapshot.plan_retry_tier = route.plan.retry_tier;
+    route_snapshot.completions = route.completions;
+    route_snapshot.state_hash = route.state_hash();
     // W5.3/W5.6 command state: the realizer's transient flags and presentation
     // labels, the deferred movie queue (-> W11 FMV) and the enable_actor
     // requests already applied to the registry.

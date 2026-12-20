@@ -482,6 +482,25 @@ target_link_libraries(jc_mounted_gun_tests PRIVATE
 )
 
 catch_discover_tests(jc_mounted_gun_tests)
+# W7.5 vehicle route follow tests (docs/playability-plan.md W7.5): the pure
+# deterministic autopilot (waypoint seek, steering sign, speed tiers, slope
+# caps, stuck detection + reverse retry, skip tiers, the decoded recovery climb
+# ladder and the per-tick trace hash) and the session wiring (route start/stop,
+# autopilot input while the player mans the gunner seat, planned route
+# determinism, the objective auto-start and the completion token feed). The
+# A1M1 road-route corpus trace is an opt-in TEST_CASE that skips itself when
+# JC_GAME_ROOT is unset.
+add_executable(jc_vehicle_route_tests
+    test_vehicle_route.cpp
+)
+jc_enable_warnings(jc_vehicle_route_tests)
+target_link_libraries(jc_vehicle_route_tests PRIVATE
+    jc_game
+    jc_archive
+    Catch2::Catch2WithMain
+)
+
+catch_discover_tests(jc_vehicle_route_tests)
 # Save system tests (docs/next-steps.md step 11, SAVES + CHECKPOINTS M12):
 # the versioned native save/checkpoint format + capture/serialize/validate/
 # restore seam (src/runtime/save_system.hpp). Synthetic record sets only —

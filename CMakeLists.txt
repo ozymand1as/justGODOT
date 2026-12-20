@@ -478,6 +478,10 @@ jc_enable_warnings(jc_terrain_collision)
 # ground sampling and the RdsFile road graph.
 add_library(jc_route_planner STATIC
     src/physics/route_planner.cpp
+    # W7.5: the deterministic autopilot that follows a planned polyline
+    # (waypoint seek, speed tiers, stuck/reverse retries, skip tiers and the
+    # decoded recovery climb ladder).
+    src/physics/route_follow.cpp
 )
 target_include_directories(jc_route_planner PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(jc_route_planner PUBLIC jc_core jc_assets)
@@ -601,7 +605,7 @@ add_library(jc_game STATIC
     src/runtime/agent_ai.cpp
 )
 target_include_directories(jc_game PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(jc_game PUBLIC jc_core jc_mission jc_runtime jc_player_controller jc_physics_world jc_terrain_collision jc_fmv)
+target_link_libraries(jc_game PUBLIC jc_core jc_mission jc_runtime jc_player_controller jc_physics_world jc_terrain_collision jc_fmv jc_route_planner)
 jc_enable_warnings(jc_game)
 
 # Thin GDExtension wrapper compiled against the pinned godot-cpp bindings.

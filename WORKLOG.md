@@ -3086,3 +3086,44 @@ Legend for provenance of decisions:
   217/217 + smoke + shaders 17/17; exported symbols unchanged.
 - NEXT: W7.5 vehicle route follow (autopilot sheldons_car along the
   native route to roadblock/safehouse while the player mans the gun).
+
+### P4 Step 35 — W7.5 vehicle route follow (P4 exit)
+- Pure follower src/physics/route_follow.{hpp,cpp} (198+300): pose in ->
+  drive input out. Waypoint seek 8 m arrival / 6 m loop skip; steering
+  +error*1.6 forward / -error*1.2 reverse (+1 = right, native); speed
+  tiers 17/9/4 m/s by heading error; DOC 7.13 slope caps 0.60 -> 5 m/s,
+  0.38 -> 7 m/s, native descent -0.90 -> 11 m/s; near-goal speed
+  max(3, d*0.35) within 45 m; brake 0.8 above target+2.
+- Stuck/retry: 2.5 m anchor, 2 s, |v| < 1.5 -> 1.1 s reverse (extends
+  while |heading error| > 0.35, DOC); reverse end retry 2 -> skip one
+  waypoint, retry 4 -> snap to nearest later waypoint. Recovery ladder
+  jc_route_recovery_climb(stucks): 0.9 -> 0.6 at four stucks; beyond the
+  4 re-plan budget -> 1.35 fallback + recovery_exhausted + replan_requested.
+- Session (phase 3c, seat-independent): start_vehicle_route (explicit
+  polyline), start_vehicle_route_to (planner + retry tiers + .rds graph +
+  static OBBs), stop, vehicle_route(), completion-token setter, road-graph
+  attach. Auto-start while manning the gunner seat once per VM objective
+  (marker goal, >= 20 m); objective change stops/re-starts; exit stops
+  and re-arms; completion stops and feeds the token through process_token.
+  Manual driver input yields to an active route.
+- A1M1 plan (corpus): sheldons_car spawn (14634.82, 71.42, -13774.64) ->
+  3_a roadblock marker (12063.88, 116.09, -13709.89) = 217 points,
+  4335.5 m (road 4298.4, offroad 37.1), retry tier 0, source road.
+- Trace hash: FNV-1a per fixed tick over tick/waypoint/flags/pose/yaw/
+  speed bits/inputs/heading error/target speed/retries/skips/stucks/
+  recovery climb; state hash separate canonical; session hash appends
+  route state after the mount hash (tail only).
+- Deviations (labelled): route auto-start policy native (no decoded
+  route-start token; VM objective marker is the goal, one attempt per
+  objective, 20 m min); completion token caller-configured (original
+  rule undecoded; in A1M1 the roadblock trigger still fires from the
+  player position sampled by the VM while riding); slope caps decoded
+  5/7 vs reference drive loop 9/13; single Jolt vehicle slot; corpus
+  follow uses a labelled kinematic model, not Jolt.
+- Tests: +13 C++ (1154 -> 1167), +1 GDScript (217 -> 218).
+- Verification: ctest 1167/1167; corpus green; hygiene 0/0 (360 files);
+  clang-format clean; Godot headless import + run_tests 218/218 + smoke
+  + shaders 17/17; exported symbols unchanged.
+- MILESTONE P4 COMPLETE (vehicle enters/drives, mounted gun, route to
+  roadblock; frontend user-run).
+- NEXT: P5 water (W8.1 buoyancy integration first).
