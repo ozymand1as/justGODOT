@@ -198,6 +198,11 @@ var music_player: AudioStreamPlayer = null
 var sfx_player: AudioStreamPlayer = null
 var dialogue_player: AudioStreamPlayer = null
 
+## W10: the 3D listener synced to the camera basis (created under the camera on
+## first use) and the one-time audio-attach guard.
+var audio_listener: AudioListener3D = null
+var audio_attached: bool = false
+
 ## The phase-12 interpolation snapshot (Dictionary) of the most recent bridge
 ## step; empty until the first successful step. RENDERING READS THIS ONLY —
 ## simulation state is never mutated from it (W0.5).
@@ -347,6 +352,8 @@ func _process(delta: float) -> void:
 	# (the override wins while a sequence is active). Presentation only.
 	apply_sequencer_presentation(last_snapshot)
 	_streaming_frame()
+	# W10: listener sync + director event flush (presentation only).
+	_audio_frame()
 
 
 ## W1.5 streaming frame: feeds the player cell (the LOD distance-band input)
@@ -366,9 +373,51 @@ func _streaming_frame() -> void:
 	streaming_bridge.drain_pending()
 
 
+## W10 audio frame: attaches the bridge's player roots once (the Audio node for
+## 2D buses, World3D for the 3D pool), syncs the listener to the camera basis
+## and flushes the director's events into the players. Presentation only: it
+## never mutates simulation state; guarded so a run without the extension, the
+## scene nodes or an installation keeps going.
+func _audio_frame() -> void:
+	if game_bridge == null or not game_bridge.has_method("audio_attach"):
+		return
+	if not audio_attached:
+		var attached: Dictionary = game_bridge.audio_attach(audio_node, world_3d)
+		audio_attached = attached.get("disposition", "") == "ok"
+		if not audio_attached:
+			return
+	if camera != null and camera.is_inside_tree():
+		if audio_listener == null or not is_instance_valid(audio_listener):
+			audio_listener = AudioListener3D.new()
+			audio_listener.name = "AudioListener"
+			camera.add_child(audio_listener)
+			audio_listener.make_current()
+		audio_listener.global_transform = camera.global_transform
+		if game_bridge.has_method("audio_set_listener"):
+			game_bridge.audio_set_listener(camera.global_transform)
+	if game_bridge.has_method("audio_poll"):
+		game_bridge.audio_poll()
+
+
+## Drops the W10 audio binding: stops the previous bridge's voices when it still
+## exists, frees the listener node and clears the attach guard. The players the
+## old bridge created under the scene nodes die with the scene nodes' owner (the
+## new bridge re-binds them by name).
+func _teardown_audio() -> void:
+	if game_bridge != null and game_bridge.has_method("audio_stop_all"):
+		game_bridge.audio_stop_all()
+	if audio_listener != null and is_instance_valid(audio_listener):
+		audio_listener.queue_free()
+	audio_listener = null
+	audio_attached = false
+
+
 ## Builds the M0 services plus the game bridge and the scene-node references.
 ## Safe to call again; it resets the tick to zero.
 func initialize(root_path: String = "") -> void:
+	# W10: stop any audio from a previous run (voices, queued players) and drop
+	# the synced listener before the new bridge is created.
+	_teardown_audio()
 	# W1.5: stop any streaming stack from a previous initialize() (the old
 	# bridge detaches its streamer + frees its chunk nodes) before the new
 	# services are created.

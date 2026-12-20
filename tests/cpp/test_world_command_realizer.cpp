@@ -72,17 +72,34 @@ public:
     }
 
     [[nodiscard]] JCResult<JCSoundDescriptor> resolve(std::string_view name) override {
-        // Name resolution is not exercised by the seam (resolution is by bank
-        // slot); every name misses, pinning that no name-key request leaks in.
-        JCError error;
-        error.code = JCErrorCode::out_of_range;
-        error.source = "synthetic";
-        error.reason = "no synthetic sound named '" + std::string(name) + "'";
-        return JCResult<JCSoundDescriptor>::err(std::move(error));
+        // Name resolution is only exercised by the W10.4 name-mapping test:
+        // named_ is empty unless add_name registered one, so every other test
+        // still pins that no name-key request leaks in.
+        const auto it = named_.find(std::string(name));
+        if (it == named_.end()) {
+            JCError error;
+            error.code = JCErrorCode::out_of_range;
+            error.source = "synthetic";
+            error.reason = "no synthetic sound named '" + std::string(name) + "'";
+            return JCResult<JCSoundDescriptor>::err(std::move(error));
+        }
+        return JCResult<JCSoundDescriptor>::ok(it->second);
+    }
+
+    // W10.4: a name-resolvable sound (no bank slot needed).
+    void add_name(std::string name, std::uint64_t duration_ticks) {
+        JCSoundDescriptor sound;
+        sound.name = name;
+        sound.channels = 1;
+        sound.rate = 12000;
+        sound.frames = duration_ticks * 100;
+        sound.provenance = JCProvenance::native;
+        named_.emplace(std::move(name), std::move(sound));
     }
 
 private:
     std::map<std::pair<std::uint32_t, std::uint32_t>, JCSoundDescriptor> slots_;
+    std::map<std::string, JCSoundDescriptor> named_;
 };
 
 // --- command / mapping builders ---------------------------------------------------
@@ -225,6 +242,49 @@ TEST_CASE("an unmapped play_audio subject is a labelled unmapped entry; the dire
     // The effect is retained (consumer list + call log): nothing is dropped.
     REQUIRE(consumer.counts().audio == 1);
     REQUIRE(realizer.report().calls.size() == 1);
+}
+
+TEST_CASE("a name-resolved mapping (W10.4) plays by .sob name without a bank slot",
+          "[world_command_realizer][audio][name]") {
+    SyntheticProvider provider;
+    provider.add_name("mission_sheldon_m01_39", 240);
+    provider.add_name("MUSIC_ACTION_HIGH_01", 480);
+    JCAudioDirector director(provider);
+    JCWorldCommandRealizer realizer(director);
+
+    JCWorldCommandAudioMapping line;
+    line.sound = "mission_sheldon_m01_39";
+    line.resolve_by_name = true; // key A: no bank slot authored
+    line.bus = JCAudioBus::dialogue;
+    REQUIRE(realizer.register_audio_mapping(line));
+    JCWorldCommandAudioMapping music;
+    music.sound = "MUSIC_ACTION_HIGH_01";
+    music.resolve_by_name = true;
+    music.bus = JCAudioBus::sfx; // start_music forces the Music bus anyway
+    REQUIRE(realizer.register_audio_mapping(music));
+
+    JCWorldCommandConsumer consumer(realizer.sinks());
+    consumer.consume(make_command(WorldCommandKind::play_audio, "mission_sheldon_m01_39", 10, 1));
+    REQUIRE(realizer.report().audio.size() == 1);
+    const JCWorldCommandAudioEntry &entry = realizer.report().audio[0];
+    REQUIRE(entry.status == JCWorldCommandAudioStatus::played);
+    REQUIRE(entry.request.has_value());
+    REQUIRE(entry.request->name == "mission_sheldon_m01_39");
+    REQUIRE(entry.request->bank_slot == kJcNoBankSlot);
+    REQUIRE(entry.request->bus == JCAudioBus::dialogue);
+    REQUIRE(director.voice_count() == 1);
+    REQUIRE(director.voices()[0].sound_name == "mission_sheldon_m01_39");
+    REQUIRE(director.voices()[0].duration_ticks == 240);
+
+    consumer.consume(make_command(WorldCommandKind::start_music, "MUSIC_ACTION_HIGH_01", 20, 2));
+    REQUIRE(realizer.report().music.size() == 1);
+    const JCWorldCommandMusicEntry &started = realizer.report().music[0];
+    REQUIRE(started.status == JCWorldCommandMusicStatus::started);
+    REQUIRE(started.request.has_value());
+    REQUIRE(started.request->name == "MUSIC_ACTION_HIGH_01");
+    REQUIRE(started.request->bank_slot == kJcNoBankSlot);
+    REQUIRE(started.request->bus == JCAudioBus::music);
+    REQUIRE(director.voice_count() == 2);
 }
 
 TEST_CASE("a mapping whose slot the provider cannot resolve is a propagated error",

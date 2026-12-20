@@ -6,14 +6,19 @@
 #include "runtime/player_controller.hpp"
 #include "runtime/spawn_sink.hpp"
 
+#include <godot_cpp/classes/audio_stream_player.hpp>
+#include <godot_cpp/classes/audio_stream_player3d.hpp>
+#include <godot_cpp/classes/audio_stream_wav.hpp>
 #include <godot_cpp/classes/ref_counted.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
+#include <godot_cpp/variant/transform3d.hpp>
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <optional>
 #include <span>
@@ -615,6 +620,87 @@ public:
     // JCSpawnBridge::despawn_actor(handle) passthrough stands).
     Dictionary build_mission_world(const String &mission_id);
 
+    // --- W10 audio (docs/playability-plan.md W10.1-W10.4) -----------------------
+    //
+    // Landed: bank -> AudioStreamWAV (W10.1), director bus routing + per-frame
+    // event flush with the dialogue FIFO / music switch (W10.2), listener sync
+    // and the decoded attenuation -> Godot parameter mapping (W10.3), and
+    // name-resolved mission dialog/music mappings registered at mission start
+    // (W10.4). Documented seams: the decoded rolloff has no Godot parameter
+    // (only min/max map); 3D emitter positions come from the caller (mission
+    // commands carry none); weapon/explosion cues wait for the W6 combat
+    // producers and vehicle/water cues for W7/W8 (no command-stream producer
+    // yet); `.sab` slot-index streaming from the archive is the remaining
+    // content seam (`.sob` files load automatically, `.sab` banks explicitly).
+
+    // Loads one shipped audio bank into the bridge's library by content name
+    // (a `.sab` CSW2 sample bank or a `.sob` CTF2 sound-object file). Banks
+    // must be loaded before the first audio_play/audio_poll/start_mission:
+    // the library is then locked (its spans back the director's provider).
+    // Returns {disposition: "ok"|"miss"|"error", kind: "sab"|"sob"|"",
+    // label, bytes, sab_banks, sob_files, samples, objects, playable_objects,
+    // error}. A content miss is a structured "miss"; a parse failure passes
+    // its JCError through.
+    Dictionary audio_load_bank(const String &name);
+
+    // Loads every `.sob` sound-object entry of the opened installation
+    // (walking the archive's SARC entry tables; `.sob` files are small). This
+    // makes `.sob` names resolvable without knowing file names. `.sab`
+    // sample banks stay explicit (a full bank can be hundreds of MB; the
+    // slot-index streaming path is the documented W10 seam).
+    // Returns {disposition, loaded, skipped, error}.
+    Dictionary audio_load_sobs();
+
+    // Injects raw bank bytes (synthetic fixtures in tests/packaging). Same
+    // parse and same lock rules as audio_load_bank; `label` only names the
+    // source in the census. Returns the audio_load_bank shape.
+    Dictionary audio_inject_bank(const String &label, const PackedByteArray &bytes);
+
+    // The loaded-library census: {locked, sab_banks, sob_files, samples,
+    // bytes, objects, playable_objects, slots, names}.
+    Dictionary audio_bank_census();
+
+    // Binds the scene nodes the audio bridge parents players under: the 2D
+    // Audio node (reuses its Sfx/Music/Dialogue children when present) and
+    // the 3D world root (the AudioStreamPlayer3D pool). One binding per
+    // bridge lifetime; both may be null (playback then configures streams
+    // only, which keeps headless tests device-free).
+    Dictionary audio_attach(Node *audio_root, Node *world_root);
+
+    // Plays one request through the AudioDirector (the single audio seam).
+    // request keys: name (String) OR bank_slot (int) + sample_index (int);
+    // bus ("sfx"|"music"|"dialogue"|"master"), priority (int), loop (bool),
+    // dimension ("world_3d"|"ui_2d"), attenuation {min, max, rolloff},
+    // position (Vector3, world_3d voices only). Returns
+    // {disposition: "ok"|"miss"|"error", voice_id, sound_name, bus,
+    // dimension, rate, channels, frames, duration_ticks, stream, player,
+    // error}. "miss" is an out_of_range resolution failure (never a crash).
+    Dictionary audio_play(const Dictionary &request);
+
+    // Flushes AudioDirector events emitted since the previous call into the
+    // Godot players: starts streams for voice_started, retires players on
+    // completion/reclaim/stop, and pulls each bus's FIFO queue (dialogue
+    // queue; music is replace-in-place). Called once per rendered frame by
+    // game_root.gd. Returns {disposition, started, retired, queued, skipped,
+    // lost, active_2d, active_3d, queued_total}.
+    Dictionary audio_poll();
+
+    // Stops every active voice through the director (stop_voice per voice in
+    // voice-id order), flushes the resulting events and clears the queues.
+    Dictionary audio_stop_all();
+
+    // Stores the listener transform (game_root.gd syncs it from the camera
+    // basis every frame). 3D voices without an authored position use the
+    // listener position; the returned Dictionary reports the position.
+    Dictionary audio_set_listener(const Transform3D &transform);
+
+    // The audio state for tests/UI: {director: {tick, voices, play_count,
+    // completed_count, reclaimed_count, stopped_count, events_emitted,
+    // state_hash}, cache: {size, hits, misses}, streams, players:
+    // {two_d, three_d, music}, queues: {two_d, three_d}, event_cursor,
+    // listener: {x, y, z}, mappings_registered}.
+    Dictionary audio_state();
+
     // --- W1.6 spawn orchestration -------------------------------------------------
 
     // Realizes the session's not-yet-realized spawn outcomes into actor
@@ -818,6 +904,31 @@ private:
     // methods (the reason names the missing surface and its owner).
     Dictionary not_wired_result(const char *operation) const;
 
+    // --- W10 audio helpers -------------------------------------------------------
+    // Creates the bank provider, director and clip cache once (idempotent),
+    // attaches the director to the session when one exists and locks the
+    // bank library. Called by start_mission and every audio entry point.
+    void ensure_audio();
+    // Appends one parsed bank/sob payload to the library. Returns the census
+    // Dictionary shape audio_load_bank documents. Rejects when locked or full.
+    Dictionary add_audio_bank_bytes(const std::string &label, std::span<const std::uint8_t> bytes);
+    // Registers one name-resolved audio mapping for every playable `.sob`
+    // object (deterministic file then object order; first name wins). Runs at
+    // start_mission: the realizer exists only after the session started.
+    std::size_t register_mission_audio_mappings();
+    // The shared AudioStreamWAV for one voice's (bank_slot, sample_index),
+    // built through the clip cache; null when the source is not bank-backed
+    // or its bank is not loaded.
+    Ref<AudioStreamWAV> stream_for_voice(const just_godot::JCAudioVoice &voice);
+    // Starts (or queues) one director voice on the Godot players. Returns
+    // {started: bool, queued: bool, skipped: bool}.
+    Dictionary start_voice_playback(const just_godot::JCAudioVoice &voice);
+    // Stops the player carrying `voice_id` (if any) and pulls the next live
+    // queued voice for that bus/pool.
+    void retire_voice(std::uint64_t voice_id);
+    // Pulls queued voices whose predecessor retired: 2D per bus, 3D pool.
+    void pump_audio_queues();
+
     // The shared W1.3 terrain load behind load_terrain_global() and
     // load_terrain_for_rect(): `rect` is nullptr for the whole island, else
     // an already-validated terrain rect (the callers validate the explicit
@@ -839,16 +950,53 @@ private:
     // the session (which borrows the content's resolver) is destroyed first.
     std::unique_ptr<just_godot::JCGameContent> content_;
 
-    // W5.6: the command-realizer audio director the session borrows. The
+    // W5.6/W10.1: the command-realizer audio director the session borrows. The
     // bridge owns it so the W5.3/W5.6 command sinks (HUD/status/movie/
     // teleport/checkpoint/enable_actor and audio routing) exist in the Godot
-    // path, not only in C++ tests. The provider is a labelled silent seam
-    // until W10 wires the shipped banks; requests still route through the
-    // director and the realizer records unmapped/error entries, never
-    // dropping a command. Declared provider-then-director BEFORE session_:
-    // destruction is session_, content_, director, provider.
-    std::unique_ptr<just_godot::JCSoundProvider> audio_provider_;
+    // path, not only in C++ tests. Since W10 the provider is the real
+    // bank-backed adapter over the loaded CSW2/CTF2 library (empty until
+    // banks load: every lookup is then a structured miss, so the director
+    // routes and the realizer records unmapped/error entries instead of any
+    // command being dropped). Declared provider-then-director BEFORE
+    // session_: destruction is session_, content_, director, provider.
+    std::unique_ptr<just_godot::JCBankSoundProvider> audio_provider_;
     std::unique_ptr<just_godot::JCAudioDirector> audio_director_;
+
+    // W10.1: the loaded bank library. Payloads own the bytes; the parsed
+    // records alias them (SabBank::bytes), so payloads are never reallocated
+    // in place (std::vector move keeps each inner buffer address). The two
+    // parsed vectors are reserved up front (512 banks / 256 sob files, above
+    // the shipped 416/219 census) so a push_back never moves an element the
+    // provider's span points at. `audio_locked_` freezes the library once the
+    // provider exists.
+    std::vector<std::vector<std::uint8_t>> audio_sab_bytes_;
+    std::vector<std::vector<std::uint8_t>> audio_sob_bytes_;
+    std::vector<just_godot::SabBank> audio_sabs_;
+    std::vector<just_godot::SobFile> audio_sobs_;
+    bool audio_locked_ = false;
+
+    // W10.1: PCM clip cache (deterministic, slot-keyed) and the Godot stream
+    // cache (AudioStreamWAV per canonical clip key, shared by every player).
+    std::unique_ptr<just_godot::JCAudioClipCache> audio_clips_;
+    std::map<std::string, Ref<AudioStreamWAV>> audio_streams_;
+
+    // W10.2 playback state: the 2D player per bus (0..3), its active voice and
+    // FIFO queue, and the 3D pool (slot -> voice). Players are created under
+    // the attached scene nodes; an unattached bridge keeps the streams only.
+    Node *audio_2d_root_ = nullptr;
+    Node *audio_3d_root_ = nullptr;
+    std::map<int, AudioStreamPlayer *> audio_2d_players_;
+    std::map<int, std::uint64_t> audio_2d_active_;
+    std::map<int, std::deque<std::uint64_t>> audio_2d_queue_;
+    std::vector<AudioStreamPlayer3D *> audio_3d_players_;
+    std::vector<std::uint64_t> audio_3d_active_;
+    std::deque<std::uint64_t> audio_3d_queue_;
+    // Per-voice world position supplied by audio_play (absent: the listener
+    // position is used, so the native attenuation is unity).
+    std::map<std::uint64_t, Vector3> audio_voice_positions_;
+    std::uint64_t audio_event_cursor_ = 0;
+    Transform3D audio_listener_;
+    std::uint64_t audio_mappings_registered_ = 0;
 
     // The W1.5 chunk streaming adapter (created by start_streaming(); null
     // while no stack is active): owns the production JcChunkStreamer +

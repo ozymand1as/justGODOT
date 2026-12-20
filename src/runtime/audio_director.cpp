@@ -304,6 +304,8 @@ JCResult<JCSoundDescriptor> JCBankSoundProvider::resolve(std::uint32_t bank_slot
     // stored loop point is the bank's own loop signal.
     sound.loops = sab.loop_start != 0 || sab.loop_end != 0;
     sound.attenuation = std::nullopt; // banks carry no 3D block
+    sound.bank_slot = bank_slot;
+    sound.sample_index = sample_index;
     sound.provenance = matched.value().second->provenance;
     return JCResult<JCSoundDescriptor>::ok(std::move(sound));
 }
@@ -335,6 +337,8 @@ JCResult<JCSoundDescriptor> JCBankSoundProvider::resolve(std::string_view name) 
             sound.rate = sab.rate;
             sound.frames = sab.frame_count();
             sound.loops = item.loop_flag != 0;
+            sound.bank_slot = item.bank_slot;
+            sound.sample_index = item.sample_index;
             if (object.three_d.has_value()) {
                 JCAudioAttenuation attenuation;
                 attenuation.min_distance = object.three_d->min_distance;
@@ -351,6 +355,164 @@ JCResult<JCSoundDescriptor> JCBankSoundProvider::resolve(std::string_view name) 
     error.source = "CTF2";
     error.reason = "no sound object named '" + std::string(name) + "'";
     return JCResult<JCSoundDescriptor>::err(std::move(error));
+}
+
+JCResult<std::span<const std::uint8_t>> JCBankSoundProvider::pcm(std::uint32_t bank_slot,
+                                                                 std::uint32_t sample_index) {
+    JCResult<std::pair<const SabDescriptor *, const SabBank *>> matched =
+        bank_descriptor_for(banks_, bank_slot, sample_index);
+    if (!matched) {
+        return JCResult<std::span<const std::uint8_t>>::err(std::move(matched.error()));
+    }
+    const SabBank &bank = *matched.value().second;
+    // The matched bank is the same bank the descriptor resolution picked, so
+    // the descriptor index is sample_index by construction.
+    const std::span<const std::uint8_t> payload = bank.payload(sample_index);
+    if (payload.size() != matched.value().first->data_bytes) {
+        JCError error;
+        error.code = JCErrorCode::malformed;
+        error.source = "CSW2";
+        error.reason = "sample " + std::to_string(sample_index) + " of slot " +
+                       std::to_string(bank_slot) +
+                       " has a payload span shorter than its descriptor";
+        return JCResult<std::span<const std::uint8_t>>::err(std::move(error));
+    }
+    return JCResult<std::span<const std::uint8_t>>::ok(payload);
+}
+
+// --- PCM clips and the clip cache (W10.1) ---------------------------------------------
+
+std::uint64_t JCAudioClip::pcm_hash() const noexcept {
+    std::uint64_t hash = kFnvOffsetBasis;
+    for (const std::uint8_t byte : pcm) {
+        mix_byte(hash, byte);
+    }
+    return hash;
+}
+
+std::string JCAudioClipCache::key_for(const JCSoundDescriptor &sound) {
+    if (sound.bank_slot != kJcNoBankSlot) {
+        return "slot:" + std::to_string(sound.bank_slot) + ":" + std::to_string(sound.sample_index);
+    }
+    return "name:" + sound.name;
+}
+
+namespace {
+
+JCError clip_error(JCErrorCode code, std::string reason) {
+    JCError error;
+    error.code = code;
+    error.source = "audio_clip";
+    error.reason = std::move(reason);
+    return error;
+}
+
+} // namespace
+
+JCResult<JCAudioClip> jc_build_audio_clip(JCSoundProvider &provider, JCAudioPcmSource &pcm_source,
+                                          const JCAudioPlayRequest &request) {
+    const bool name_set = !request.name.empty();
+    const bool slot_set = request.bank_slot != kJcNoBankSlot;
+    if (name_set == slot_set) {
+        return JCResult<JCAudioClip>::err(clip_error(
+            JCErrorCode::invalid_argument,
+            name_set ? "play request sets both a name and a bank slot; exactly one key required"
+                     : "play request sets neither a name nor a bank slot"));
+    }
+
+    JCResult<JCSoundDescriptor> resolved =
+        name_set ? provider.resolve(std::string_view(request.name))
+                 : provider.resolve(request.bank_slot, request.sample_index);
+    if (!resolved) {
+        return JCResult<JCAudioClip>::err(std::move(resolved.error()));
+    }
+    const JCSoundDescriptor &sound = resolved.value();
+    if (sound.rate == 0) {
+        return JCResult<JCAudioClip>::err(clip_error(
+            JCErrorCode::malformed, "sound '" + sound.name + "' has a zero sample rate"));
+    }
+    if (sound.channels != 1 && sound.channels != 2) {
+        return JCResult<JCAudioClip>::err(
+            clip_error(JCErrorCode::unsupported,
+                       "sound '" + sound.name + "' has " + std::to_string(sound.channels) +
+                           " channels; the stream bridge supports mono/stereo only"));
+    }
+    if (sound.bank_slot == kJcNoBankSlot) {
+        return JCResult<JCAudioClip>::err(
+            clip_error(JCErrorCode::out_of_range,
+                       "sound '" + sound.name + "' carries no bank reference; no PCM source key"));
+    }
+
+    JCResult<std::span<const std::uint8_t>> payload =
+        pcm_source.pcm(sound.bank_slot, sound.sample_index);
+    if (!payload) {
+        return JCResult<JCAudioClip>::err(std::move(payload.error()));
+    }
+    const std::span<const std::uint8_t> bytes = payload.value();
+    const std::uint64_t frame_bytes = 2ull * sound.channels;
+    if (bytes.size() % frame_bytes != 0) {
+        return JCResult<JCAudioClip>::err(
+            clip_error(JCErrorCode::malformed, "sound '" + sound.name + "' payload size " +
+                                                   std::to_string(bytes.size()) +
+                                                   " is not a whole number of S16LE frames"));
+    }
+    const std::uint64_t frames = bytes.size() / frame_bytes;
+    if (frames != sound.frames) {
+        return JCResult<JCAudioClip>::err(clip_error(
+            JCErrorCode::malformed, "sound '" + sound.name + "' descriptor frames " +
+                                        std::to_string(sound.frames) +
+                                        " disagree with payload frames " + std::to_string(frames)));
+    }
+
+    JCAudioClip clip;
+    clip.name = sound.name;
+    clip.channels = sound.channels;
+    clip.rate = sound.rate;
+    clip.frames = frames;
+    clip.loops = request.loop || sound.loops;
+    clip.pcm.assign(bytes.begin(), bytes.end());
+    clip.provenance = sound.provenance;
+    return JCResult<JCAudioClip>::ok(std::move(clip));
+}
+
+JCResult<const JCAudioClip *> JCAudioClipCache::get(JCSoundProvider &provider,
+                                                    JCAudioPcmSource &pcm_source,
+                                                    const JCAudioPlayRequest &request) {
+    const bool name_set = !request.name.empty();
+    const bool slot_set = request.bank_slot != kJcNoBankSlot;
+    if (name_set == slot_set) {
+        ++misses_;
+        return JCResult<const JCAudioClip *>::err(clip_error(
+            JCErrorCode::invalid_argument,
+            name_set ? "play request sets both a name and a bank slot; exactly one key required"
+                     : "play request sets neither a name nor a bank slot"));
+    }
+    JCResult<JCSoundDescriptor> resolved =
+        name_set ? provider.resolve(std::string_view(request.name))
+                 : provider.resolve(request.bank_slot, request.sample_index);
+    if (!resolved) {
+        ++misses_;
+        return JCResult<const JCAudioClip *>::err(std::move(resolved.error()));
+    }
+    const std::string key = key_for(resolved.value());
+    const auto existing = clips_.find(key);
+    if (existing != clips_.end()) {
+        ++hits_;
+        return JCResult<const JCAudioClip *>::ok(&existing->second);
+    }
+    JCResult<JCAudioClip> built = jc_build_audio_clip(provider, pcm_source, request);
+    if (!built) {
+        ++misses_;
+        return JCResult<const JCAudioClip *>::err(std::move(built.error()));
+    }
+    ++misses_;
+    const auto inserted = clips_.emplace(key, std::move(built.value()));
+    return JCResult<const JCAudioClip *>::ok(&inserted.first->second);
+}
+
+const JCAudioClip *JCAudioClipCache::find(std::string_view key) const noexcept {
+    const auto it = clips_.find(std::string(key));
+    return it == clips_.end() ? nullptr : &it->second;
 }
 
 // --- the director ---------------------------------------------------------------------
@@ -478,6 +640,8 @@ JCAudioVoice JCAudioDirector::allocate_voice(const JCAudioPlayRequest &request,
     voice.rate = sound.rate;
     voice.frames = sound.frames;
     voice.duration_ticks = duration_ticks;
+    voice.bank_slot = sound.bank_slot;
+    voice.sample_index = sound.sample_index;
     voices_.push_back(voice);
     next_voice_id_++;
     play_count_++;
@@ -702,6 +866,8 @@ std::uint64_t JCAudioDirector::state_hash() const noexcept {
                 mix_u32(hash, voice.rate);
                 mix_u64(hash, voice.frames);
                 mix_u64(hash, voice.duration_ticks);
+                mix_u32(hash, voice.bank_slot);
+                mix_u32(hash, voice.sample_index);
                 mix_float_bits(hash, voice.attenuation.min_distance);
                 mix_float_bits(hash, voice.attenuation.max_distance);
                 mix_float_bits(hash, voice.attenuation.rolloff);

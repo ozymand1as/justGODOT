@@ -2668,3 +2668,41 @@ Legend for provenance of decisions:
   import + run_tests 156/156 + smoke + shaders 17/17.
 - NEXT: W10 audio playback, W11.1 FMV, W11.3 loading/transition, W11.6
   save/load/checkpoint, then P3 combat.
+
+### P2 Step 24 — W10 audio playback
+- W10.1: JCSoundDescriptor carries resolved bank_slot/sample_index;
+  JCBankSoundProvider implements JCAudioPcmSource::pcm over SabBank
+  payload. New JCAudioClip (name, channels, rate, frames, loops, S16LE,
+  provenance, pcm_hash FNV-1a) + JCAudioClipCache (std::map, stable node
+  pointers, hit/miss counters, failures never cached). Godot:
+  JCGameBridge audio_load_bank/load_sobs/inject_bank/bank_census/attach/
+  play/poll/stop_all/set_listener/state; silent provider deleted;
+  AudioStreamWAV (FORMAT_16_BITS, mix rate, stereo, forward loop)
+  cached per clip key; 2D players per bus + 16-slot AudioStreamPlayer3D
+  pool; buses Master/SFX/Music/Dialogue; all playback through the
+  director.
+- W10.2: audio_poll flushes director events by sequence cursor
+  (voice_started -> start/queue; completed/stopped/reclaimed -> retire +
+  pull). Music replaces in place; dialogue + 2D SFX FIFO; 3D pool then
+  FIFO. Priority/reclaim = director's documented native policy.
+- W10.3: AudioListener3D under the camera synced to its transform.
+  Attenuation mapping native (min -> unit_size, max -> max_distance,
+  inverse distance); decoded rolloff has no Godot parameter (reported,
+  not invented).
+- W10.4: opt-in name-resolved mapping (key A = .sob name); every unique
+  playable .sob object maps at mission start; native routing heuristic
+  until the .sob category flag is decoded (mission_* -> Dialogue,
+  MUSIC_* -> Music, else SFX).
+- Corpus: DLG_ENG_M01.sab, 22050 Hz mono, 92,991 frames / 185,982 bytes,
+  PCM FNV-1a 0x7eb07c0bab04181c stable across rebuilds.
+- Seams: .sab loads explicitly (archive has no ranged entry reads; shipped
+  .sab totals 2.3 GB) — slot-index streaming remains; 3D emitter
+  positions are caller input (mission commands carry none); weapon/
+  explosion cues wait for W6, vehicle/water for W7/W8; CTF2 sequence
+  objects (type 8/9) not scheduled.
+- Tests: +5 C++ (1025 -> 1030), +10 GDScript (156 -> 166).
+- Verification: ctest 1030/1030; corpus green; hygiene 0/0 (315 files);
+  clang-format clean; Godot headless import + run_tests 166/166 + smoke
+  + shaders 17/17; exported symbols unchanged.
+- NEXT: W11.1 FMV, W11.3 loading/transition, W11.6 save/load/checkpoint
+  (basic) -> P2 exit; then P3 combat (W6).

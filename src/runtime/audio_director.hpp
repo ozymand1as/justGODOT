@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -199,6 +200,14 @@ struct JCSoundDescriptor {
     // (type & 1); nullopt otherwise. Request overrides win over this value,
     // which wins over the 10/100/1 default (jc_audio_resolve_route).
     std::optional<JCAudioAttenuation> attenuation;
+    // Resolved source reference (W10.1): the bank slot and sample index this
+    // sound resolved to, or kJcNoBankSlot when the provider is not
+    // bank-backed (synthetic test injections). The PCM clip builder fetches
+    // payload bytes through this key, and the director copies it onto the
+    // voice row so the engine-side stream bridge can rebuild the clip from an
+    // event without re-resolving the original request.
+    std::uint32_t bank_slot = kJcNoBankSlot;
+    std::uint32_t sample_index = 0;
     // Evidence label: decoded for bank-backed resolution (shipped bytes
     // establish the layout); synthetic providers label their own injections.
     JCProvenance provenance = JCProvenance::decoded;
@@ -227,6 +236,25 @@ public:
     [[nodiscard]] virtual JCResult<JCSoundDescriptor> resolve(std::string_view name) = 0;
 };
 
+// PCM payload source (W10.1): the second half of sound resolution. A
+// descriptor carries format metadata; the actual S16LE bytes live in the bank
+// payload and are fetched through this seam on demand (the bank reader
+// deliberately does not decode PCM). JCBankSoundProvider implements it over
+// parsed CSW2 banks; tests inject synthetic payloads. Implementations must be
+// deterministic and total (a missing sample is a JCError, never a crash), and
+// the returned span must stay valid as long as the source's backing bytes.
+class JCAudioPcmSource {
+public:
+    virtual ~JCAudioPcmSource() = default;
+
+    // S16LE PCM for one bank slot + sample index: mono contiguous, stereo
+    // sample-interleaved (docs/decoding-reference.md section 9). Errors
+    // (out_of_range): no bank carries the slot, or the sample index is out
+    // of range for the matched bank.
+    [[nodiscard]] virtual JCResult<std::span<const std::uint8_t>>
+    pcm(std::uint32_t bank_slot, std::uint32_t sample_index) = 0;
+};
+
 // Bank-backed provider: resolves against parsed CSW2 `.sab` banks and CTF2
 // `.sob` files (assets/audio_bank_reader.hpp; decoded provenance).
 //
@@ -239,7 +267,7 @@ public:
 // language policy lands. Name resolution picks the first object, in
 // (file, object) input order, whose name matches, and uses its FIRST sound
 // item (multi-item objects keep their remaining items undirected here).
-class JCBankSoundProvider final : public JCSoundProvider {
+class JCBankSoundProvider final : public JCSoundProvider, public JCAudioPcmSource {
 public:
     // Both spans are views: the banks/files (and the byte payloads the
     // SabBanks alias) must outlive the provider.
@@ -258,6 +286,12 @@ public:
     // and the object's 3D block attenuation when present. Errors:
     // out_of_range for an unknown name or an unresolvable referenced slot.
     [[nodiscard]] JCResult<JCSoundDescriptor> resolve(std::string_view name) override;
+
+    // S16LE payload of one descriptor, aliasing the source bank bytes
+    // (SabBank::payload). Errors: out_of_range for a missing slot or an
+    // out-of-range sample index (the same candidate rule as resolve).
+    [[nodiscard]] JCResult<std::span<const std::uint8_t>> pcm(std::uint32_t bank_slot,
+                                                              std::uint32_t sample_index) override;
 
 private:
     std::span<const SabBank> banks_;
@@ -351,6 +385,11 @@ struct JCAudioVoice {
     std::uint32_t rate = 0;
     std::uint64_t frames = 0;
     std::uint64_t duration_ticks = 0;
+    // Resolved source reference copied from the descriptor (W10.1):
+    // kJcNoBankSlot when the provider was not bank-backed. The engine-side
+    // stream bridge rebuilds the PCM clip from this key.
+    std::uint32_t bank_slot = kJcNoBankSlot;
+    std::uint32_t sample_index = 0;
 };
 
 // Value equality on all fields; used by the determinism tests (identical
@@ -362,7 +401,8 @@ inline bool operator==(const JCAudioVoice &lhs, const JCAudioVoice &rhs) {
            lhs.priority == rhs.priority && lhs.start_tick == rhs.start_tick &&
            lhs.end_tick == rhs.end_tick && lhs.loops == rhs.loops && lhs.channels == rhs.channels &&
            lhs.rate == rhs.rate && lhs.frames == rhs.frames &&
-           lhs.duration_ticks == rhs.duration_ticks;
+           lhs.duration_ticks == rhs.duration_ticks && lhs.bank_slot == rhs.bank_slot &&
+           lhs.sample_index == rhs.sample_index;
 }
 
 // --- Events ----------------------------------------------------------------------
@@ -454,6 +494,71 @@ struct JCAudioCueChain {
     // Sound B: played at trigger_tick + wait_ticks with this request
     // verbatim (start_tick = the deadline, even on an overshooting advance).
     JCAudioPlayRequest second;
+};
+
+// --- PCM clips and the deterministic clip cache (W10.1) ---------------------------
+
+// One resolved PCM clip: the S16LE bytes an engine stream (the Godot
+// AudioStreamWAV bridge) is built from, plus the format fields the stream
+// needs. Frames are whole sample frames; pcm.size() == frames * 2 * channels.
+// Provenance: decoded when the bytes come from a parsed shipped bank;
+// synthetic injections label themselves.
+struct JCAudioClip {
+    std::string name; // the descriptor name (sob name or "sab:<slot>:<sample>")
+    std::uint32_t channels = 1;
+    std::uint32_t rate = 0;
+    std::uint64_t frames = 0;
+    bool loops = false;
+    std::vector<std::uint8_t> pcm; // S16LE, mono contiguous / stereo interleaved
+    JCProvenance provenance = JCProvenance::decoded;
+
+    [[nodiscard]] std::uint64_t data_bytes() const noexcept { return pcm.size(); }
+    // Canonical FNV-1a 64-bit hash of the PCM bytes (same helper family as the
+    // director's state hash): identical requests against identical banks give
+    // identical hashes, and the hash addresses the bytes a stream carries.
+    [[nodiscard]] std::uint64_t pcm_hash() const noexcept;
+};
+
+// Builds one clip from a play request: resolves the descriptor through
+// `provider`, then fetches the S16LE payload through `pcm_source` (both must
+// outlive the call; the clip owns a copy of the bytes).
+// Errors (invalid_argument): an invalid resolution key (both/neither set), or
+// a malformed descriptor (zero rate, channel count outside 1..2, or a
+// descriptor frame count that disagrees with the payload size). Propagates
+// the provider's and the PCM source's errors unchanged (out_of_range for a
+// missing sound/sample, which is the structured miss callers report).
+[[nodiscard]] JCResult<JCAudioClip> jc_build_audio_clip(JCSoundProvider &provider,
+                                                        JCAudioPcmSource &pcm_source,
+                                                        const JCAudioPlayRequest &request);
+
+// Deterministic clip cache: one entry per resolved source, keyed by
+// "slot:<bank_slot>:<sample_index>" when the provider resolved a bank
+// reference, else "name:<sound name>" (the canonical key format is
+// key_for()). Entries live in a std::map (ordered iteration, stable nodes):
+// returned pointers stay valid for the cache's lifetime, and identical
+// requests against identical provider state return the identical clip bytes.
+// Failed requests are never cached, so a later retry re-resolves.
+class JCAudioClipCache {
+public:
+    // Resolves `request`, then returns the cached clip or builds and stores
+    // it. Counts one hit or one miss per call (failures count as misses).
+    [[nodiscard]] JCResult<const JCAudioClip *>
+    get(JCSoundProvider &provider, JCAudioPcmSource &pcm_source, const JCAudioPlayRequest &request);
+
+    std::size_t size() const noexcept { return clips_.size(); }
+    std::uint64_t hits() const noexcept { return hits_; }
+    std::uint64_t misses() const noexcept { return misses_; }
+
+    // Cached clip by canonical key, or nullptr.
+    [[nodiscard]] const JCAudioClip *find(std::string_view key) const noexcept;
+
+    // Canonical cache key for one resolved descriptor.
+    [[nodiscard]] static std::string key_for(const JCSoundDescriptor &sound);
+
+private:
+    std::map<std::string, JCAudioClip> clips_; // ordered; stable node addresses
+    std::uint64_t hits_ = 0;
+    std::uint64_t misses_ = 0;
 };
 
 // --- The director -------------------------------------------------------------------

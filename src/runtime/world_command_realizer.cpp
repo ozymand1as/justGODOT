@@ -331,11 +331,11 @@ JCWorldCommandRealizer::register_audio_mapping(JCWorldCommandAudioMapping mappin
         return JCResult<std::size_t>::err(
             invalid_argument_error("audio mapping carries an empty sound name"));
     }
-    if (mapping.bank_slot == kJcNoBankSlot) {
+    if (!mapping.resolve_by_name && mapping.bank_slot == kJcNoBankSlot) {
         return JCResult<std::size_t>::err(invalid_argument_error(
             "audio mapping for '" + mapping.sound +
             "' carries no bank slot: resolution is by bank slot, never filename "
-            "(decoding-reference section 9)"));
+            "(decoding-reference section 9); set resolve_by_name for a name key"));
     }
     for (std::size_t i = 0; i < audio_mappings_.size(); ++i) {
         if (audio_mappings_[i].sound == mapping.sound) {
@@ -475,11 +475,19 @@ bool JCWorldCommandRealizer::director_holds_voice(std::uint64_t voice_id) const 
 JCAudioPlayRequest JCWorldCommandRealizer::build_request(const JCWorldCommandAudioMapping &mapping,
                                                          JCAudioBus bus) const {
     JCAudioPlayRequest request;
-    // Resolution key A stays empty: the key is exactly B (bank slot + sample
-    // index — resolution is by bank slot, never filename).
-    request.name.clear();
-    request.bank_slot = mapping.bank_slot;
-    request.sample_index = mapping.sample_index;
+    if (mapping.resolve_by_name) {
+        // W10.4: key A, the `.sob` object name. The provider resolves it to its
+        // first sound item (carrying the 3D block and loop flag).
+        request.name = mapping.sound;
+        request.bank_slot = kJcNoBankSlot;
+        request.sample_index = 0;
+    } else {
+        // Resolution key A stays empty: the key is exactly B (bank slot +
+        // sample index — resolution is by bank slot, never filename).
+        request.name.clear();
+        request.bank_slot = mapping.bank_slot;
+        request.sample_index = mapping.sample_index;
+    }
     request.bus = bus;
     request.priority = mapping.priority;
     request.loop = mapping.loop;

@@ -13,9 +13,14 @@
 #include "mission/mission_world_map.hpp"
 #include "runtime/world_terrain.hpp"
 
+#include <godot_cpp/classes/audio_server.hpp>
+#include <godot_cpp/classes/audio_stream_player.hpp>
+#include <godot_cpp/classes/audio_stream_player3d.hpp>
+#include <godot_cpp/classes/audio_stream_wav.hpp>
 #include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/classes/image_texture.hpp>
 #include <godot_cpp/classes/mesh_instance3d.hpp>
+#include <godot_cpp/classes/node.hpp>
 #include <godot_cpp/classes/node3d.hpp>
 #include <godot_cpp/classes/object.hpp>
 #include <godot_cpp/variant/array.hpp>
@@ -31,40 +36,11 @@
 #include <utility>
 
 // ---------------------------------------------------------------------------
-// W5.6 bridge-owned audio provider: a labelled silent seam. The Godot path
-// needs a JCAudioDirector for the session's command realizer to exist (HUD,
-// status, movie, teleport, checkpoint and enable_actor sinks plus audio
-// routing). W10 wires the shipped `.sab`/`.sob` banks; until then every
-// lookup is a structured miss, so the director routes and the realizer records
-// unmapped/error entries instead of any command being dropped.
+// W10 audio: the bank-backed sound library and the Godot player bridge live on
+// JCGameBridge (game_bridge.hpp). The silent provider of W5.6 is gone: an empty
+// bank library still yields structured misses, so the director routes and the
+// realizer records unmapped/error entries instead of dropping a command.
 // ---------------------------------------------------------------------------
-namespace {
-
-class SilentSoundProvider final : public just_godot::JCSoundProvider {
-public:
-    [[nodiscard]] just_godot::JCResult<just_godot::JCSoundDescriptor>
-    resolve(std::uint32_t bank_slot, std::uint32_t sample_index) override {
-        return miss("slot " + std::to_string(bank_slot) + " sample " +
-                    std::to_string(sample_index));
-    }
-
-    [[nodiscard]] just_godot::JCResult<just_godot::JCSoundDescriptor>
-    resolve(std::string_view name) override {
-        return miss("name '" + std::string(name) + "'");
-    }
-
-private:
-    static just_godot::JCResult<just_godot::JCSoundDescriptor> miss(std::string what) {
-        just_godot::JCError error;
-        error.code = just_godot::JCErrorCode::out_of_range;
-        error.source = "game_bridge_audio";
-        error.offset = 0;
-        error.reason = "no audio content wired yet (W10): " + std::move(what);
-        return just_godot::JCResult<just_godot::JCSoundDescriptor>::err(std::move(error));
-    }
-};
-
-} // namespace
 
 // ---------------------------------------------------------------------------
 // Pure seam: the W0.4 quantization, the W0.6 menu-action mapping and the W0.5
@@ -972,7 +948,14 @@ Dictionary skip_entry(const char *what, const std::string &name, const std::stri
 
 } // namespace
 
-JCGameBridge::JCGameBridge() = default;
+JCGameBridge::JCGameBridge() {
+    // Fixed reserves above the shipped census (416 .sab / 219 .sob, docs
+    // section 9): the bank provider holds spans over these vectors, so no
+    // element may ever move after it exists. Inner payload buffers are stable
+    // across outer reallocation, hence only the parsed vectors need reserves.
+    audio_sabs_.reserve(512);
+    audio_sobs_.reserve(256);
+}
 
 JCGameBridge::~JCGameBridge() {
     // Defensive detach: the session (still alive during the destructor body;
@@ -1000,12 +983,10 @@ Dictionary JCGameBridge::boot(const String &install_root) {
         return with_error(result, created.error());
     }
     session_ = std::move(created.value());
-    // W5.6: own the audio director the session borrows so the command realizer
-    // (and every non-spawn command sink) exists in the Godot path. The silent
-    // provider is a labelled W10 seam: routing works, sound resolution misses.
-    audio_provider_ = std::make_unique<SilentSoundProvider>();
-    audio_director_ = std::make_unique<just_godot::JCAudioDirector>(*audio_provider_);
-    session_->attach_audio_director(audio_director_.get());
+    // W10: the audio director is created on first use (ensure_audio), not at
+    // boot: banks load into the library before the provider's spans exist.
+    // start_mission attaches it before the session builds its command
+    // realizer, so the W5.6 routing contract is unchanged.
     Dictionary result = flow_result(session_.get());
     result["install_root"] = install_root;
     // W1.1: when the root resolves, open the archive content service and
@@ -1081,10 +1062,17 @@ Dictionary JCGameBridge::start_mission(const String &mission_id) {
     // W5.4: register the mission's .seq timelines before the session starts
     // (the sequencer may start on the first mission tick).
     const std::size_t sequences = register_mission_sequences(parsed.value());
+    // W10: the audio director must exist before start_mission builds the
+    // command realizer; banks loaded until now are locked into it.
+    ensure_audio();
     auto started = session_->start_mission(std::move(parsed.value()));
     if (!started.has_value()) {
         return with_error(result, started.error());
     }
+    // W10.4: expose every loaded `.sob` object as a name-resolved mapping so
+    // the mission's play_audio/start_music subjects resolve through the bank
+    // library (no bank slot has to be authored for a mission).
+    audio_mappings_registered_ = register_mission_audio_mappings();
     // W1.6: the new mission built a new spawn sink — the realized-entry
     // count restarts (realize_pending_spawns realizes the fresh report).
     realized_spawn_entries_ = 0;
@@ -1105,10 +1093,12 @@ Dictionary JCGameBridge::start_mission_bytes(const PackedByteArray &payload) {
     }
     // W5.4: register the mission's .seq timelines before the session starts.
     const std::size_t sequences = register_mission_sequences(parsed.value());
+    ensure_audio();
     auto started = session_->start_mission(std::move(parsed.value()));
     if (!started.has_value()) {
         return with_error(result, started.error());
     }
+    audio_mappings_registered_ = register_mission_audio_mappings();
     // W1.6: the new mission built a new spawn sink — see start_mission.
     realized_spawn_entries_ = 0;
     result["flow"] = string_from_view(just_godot::jc_game_flow_state_name(started.value()));
@@ -2272,6 +2262,893 @@ Dictionary JCGameBridge::hud_art() {
     return jc_hud_art_report(content_.get());
 }
 
+// --- W10 audio: bank library, stream construction and player bridge --------------
+
+namespace {
+
+// The Godot bus names of the director's four bus channels (plan section 8.1:
+// Master root plus SFX/Music/Dialogue).
+const char *jc_audio_bus_text(just_godot::JCAudioBus bus) {
+    switch (bus) {
+    case just_godot::JCAudioBus::master:
+        return "Master";
+    case just_godot::JCAudioBus::sfx:
+        return "SFX";
+    case just_godot::JCAudioBus::music:
+        return "Music";
+    case just_godot::JCAudioBus::dialogue:
+        return "Dialogue";
+    }
+    return "Master";
+}
+
+// 2D player node names per bus; the main.tscn Audio node already carries
+// Sfx/Music/Dialogue children, reused when present.
+const char *jc_audio_player_name(just_godot::JCAudioBus bus) {
+    switch (bus) {
+    case just_godot::JCAudioBus::master:
+        return "Master";
+    case just_godot::JCAudioBus::sfx:
+        return "Sfx";
+    case just_godot::JCAudioBus::music:
+        return "Music";
+    case just_godot::JCAudioBus::dialogue:
+        return "Dialogue";
+    }
+    return "Master";
+}
+
+just_godot::JCAudioBus jc_audio_bus_from_text(std::string_view text) {
+    if (text == "music") {
+        return just_godot::JCAudioBus::music;
+    }
+    if (text == "dialogue") {
+        return just_godot::JCAudioBus::dialogue;
+    }
+    if (text == "master") {
+        return just_godot::JCAudioBus::master;
+    }
+    return just_godot::JCAudioBus::sfx;
+}
+
+const just_godot::JCAudioVoice *find_voice(const just_godot::JCAudioDirector &director,
+                                           std::uint64_t voice_id) {
+    for (const just_godot::JCAudioVoice &voice : director.voices()) {
+        if (voice.voice_id == voice_id) {
+            return &voice;
+        }
+    }
+    return nullptr;
+}
+
+bool ends_with_case_insensitive(std::string_view text, std::string_view suffix) {
+    if (text.size() < suffix.size()) {
+        return false;
+    }
+    text.remove_prefix(text.size() - suffix.size());
+    for (std::size_t i = 0; i < suffix.size(); ++i) {
+        char a = text[i];
+        char b = suffix[i];
+        if (a >= 'A' && a <= 'Z') {
+            a = static_cast<char>(a - 'A' + 'a');
+        }
+        if (b >= 'A' && b <= 'Z') {
+            b = static_cast<char>(b - 'A' + 'a');
+        }
+        if (a != b) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+void JCGameBridge::ensure_audio() {
+    if (audio_director_ != nullptr) {
+        return;
+    }
+    // The library is frozen here: the provider's spans point at audio_sabs_/
+    // audio_sobs_ (reserved in the constructor, so no later push_back moves
+    // an element the span covers). Empty spans are valid: every lookup is a
+    // structured miss until banks load.
+    audio_provider_ = std::make_unique<just_godot::JCBankSoundProvider>(audio_sabs_, audio_sobs_);
+    audio_director_ = std::make_unique<just_godot::JCAudioDirector>(*audio_provider_);
+    audio_clips_ = std::make_unique<just_godot::JCAudioClipCache>();
+    audio_locked_ = true;
+    if (session_ != nullptr) {
+        session_->attach_audio_director(audio_director_.get());
+    }
+}
+
+Dictionary JCGameBridge::audio_bank_census() {
+    Dictionary result;
+    std::size_t samples = 0;
+    std::size_t bytes = 0;
+    for (const just_godot::SabBank &bank : audio_sabs_) {
+        samples += bank.descriptors.size();
+        bytes += bank.bytes.size();
+    }
+    std::size_t objects = 0;
+    std::size_t playable = 0;
+    std::size_t sob_bytes = 0;
+    std::map<std::uint32_t, std::size_t> slots;
+    for (const just_godot::SobFile &sob : audio_sobs_) {
+        objects += sob.objects.size();
+        for (const just_godot::SobObject &object : sob.objects) {
+            if (!object.is_playable()) {
+                continue;
+            }
+            ++playable;
+            for (const just_godot::SobSoundItem &item : object.sounds) {
+                slots[item.bank_slot] += 1;
+            }
+        }
+        for (const std::string &name : sob.names) {
+            sob_bytes += name.size();
+        }
+    }
+    for (const just_godot::SabBank &bank : audio_sabs_) {
+        slots[bank.header.bank_slot] += 1;
+    }
+    result["locked"] = audio_locked_;
+    result["sab_banks"] = static_cast<int64_t>(audio_sabs_.size());
+    result["sob_files"] = static_cast<int64_t>(audio_sobs_.size());
+    result["samples"] = static_cast<int64_t>(samples);
+    result["bytes"] = static_cast<int64_t>(bytes);
+    result["sob_name_bytes"] = static_cast<int64_t>(sob_bytes);
+    result["objects"] = static_cast<int64_t>(objects);
+    result["playable_objects"] = static_cast<int64_t>(playable);
+    result["slots"] = static_cast<int64_t>(slots.size());
+    return result;
+}
+
+Dictionary JCGameBridge::add_audio_bank_bytes(const std::string &label,
+                                              std::span<const std::uint8_t> bytes) {
+    Dictionary result;
+    result["disposition"] = String("error");
+    result["kind"] = String();
+    result["label"] = string_from_view(label);
+    result["bytes"] = static_cast<int64_t>(bytes.size());
+    result["sab_banks"] = static_cast<int64_t>(audio_sabs_.size());
+    result["sob_files"] = static_cast<int64_t>(audio_sobs_.size());
+    result["samples"] = static_cast<int64_t>(0);
+    result["objects"] = static_cast<int64_t>(0);
+    result["playable_objects"] = static_cast<int64_t>(0);
+    if (audio_locked_) {
+        return with_error(result, bridge_error("audio: the bank library is locked (the audio "
+                                               "director already exists; load banks before "
+                                               "start_mission or audio_play)"));
+    }
+    if (bytes.size() < 4) {
+        return with_error(result, bridge_error("audio: '" + label + "' is shorter than a magic"));
+    }
+    const bool is_sab = std::memcmp(bytes.data(), "CSW2", 4) == 0;
+    const bool is_sob = std::memcmp(bytes.data(), "CTF2", 4) == 0;
+    if (!is_sab && !is_sob) {
+        return with_error(result, bridge_error("audio: '" + label + "' is neither CSW2 nor CTF2"));
+    }
+    if (is_sab) {
+        if (audio_sabs_.size() >= 512) {
+            return with_error(result, bridge_error("audio: the .sab library is full (512 banks)"));
+        }
+        audio_sab_bytes_.emplace_back(bytes.begin(), bytes.end());
+        just_godot::JCResult<just_godot::SabBank> parsed =
+            just_godot::jc_parse_sab_bank(audio_sab_bytes_.back(), label);
+        if (!parsed.has_value()) {
+            audio_sab_bytes_.pop_back(); // 1:1 payload <-> parsed record
+            return with_error(result, parsed.error());
+        }
+        audio_sabs_.push_back(std::move(parsed.value()));
+        result["kind"] = String("sab");
+        result["samples"] = static_cast<int64_t>(audio_sabs_.back().descriptors.size());
+        result["bank_slot"] = static_cast<int64_t>(audio_sabs_.back().header.bank_slot);
+    } else {
+        if (audio_sobs_.size() >= 256) {
+            return with_error(result, bridge_error("audio: the .sob library is full (256 files)"));
+        }
+        audio_sob_bytes_.emplace_back(bytes.begin(), bytes.end());
+        just_godot::JCResult<just_godot::SobFile> parsed =
+            just_godot::jc_parse_sob_file(audio_sob_bytes_.back(), label);
+        if (!parsed.has_value()) {
+            audio_sob_bytes_.pop_back();
+            return with_error(result, parsed.error());
+        }
+        audio_sobs_.push_back(std::move(parsed.value()));
+        result["kind"] = String("sob");
+        std::size_t playable = 0;
+        for (const just_godot::SobObject &object : audio_sobs_.back().objects) {
+            if (object.is_playable()) {
+                ++playable;
+            }
+        }
+        result["objects"] = static_cast<int64_t>(audio_sobs_.back().objects.size());
+        result["playable_objects"] = static_cast<int64_t>(playable);
+    }
+    result["disposition"] = String("ok");
+    result["sab_banks"] = static_cast<int64_t>(audio_sabs_.size());
+    result["sob_files"] = static_cast<int64_t>(audio_sobs_.size());
+    return result;
+}
+
+Dictionary JCGameBridge::audio_load_bank(const String &name) {
+    Dictionary result;
+    result["disposition"] = String("error");
+    if (content_ == nullptr) {
+        return with_error(result, bridge_error("audio_load_bank: no content service is open"));
+    }
+    const std::string label = string_to_view(name);
+    auto resolved = content_->resolve(label);
+    if (!resolved.has_value()) {
+        return with_error(result, resolved.error());
+    }
+    if (!resolved.value().has_value()) {
+        result["disposition"] = String("miss");
+        result["label"] = name;
+        result["error"] = Dictionary();
+        return result;
+    }
+    return add_audio_bank_bytes(label, *resolved.value());
+}
+
+Dictionary JCGameBridge::audio_load_sobs() {
+    Dictionary result;
+    result["disposition"] = String("error");
+    result["loaded"] = static_cast<int64_t>(0);
+    result["skipped"] = static_cast<int64_t>(0);
+    if (content_ == nullptr) {
+        return with_error(result, bridge_error("audio_load_sobs: no content service is open"));
+    }
+    const std::shared_ptr<just_godot::ArchiveReader> reader = content_->archive_reader();
+    if (reader == nullptr) {
+        return with_error(result, bridge_error("audio_load_sobs: the archive reader is gone"));
+    }
+    std::int64_t loaded = 0;
+    std::int64_t skipped = 0;
+    // Deterministic walk: pc.tab record order, then SARC entry order.
+    for (const just_godot::PcTabRecord &record : reader->table().records()) {
+        auto entries = reader->list_sarc(record);
+        if (!entries.has_value()) {
+            continue; // non-SARC or unreadable record: skipped like the .blo inventory
+        }
+        for (const just_godot::SarcEntry &entry : entries.value()) {
+            if (!ends_with_case_insensitive(entry.name, ".sob")) {
+                continue;
+            }
+            auto bytes = reader->read_entry(record, entry.name);
+            if (!bytes.has_value()) {
+                ++skipped;
+                continue;
+            }
+            Dictionary added = add_audio_bank_bytes(entry.name, bytes.value());
+            if (static_cast<String>(added.get(StringName("disposition"), Variant())) ==
+                String("ok")) {
+                ++loaded;
+            } else {
+                ++skipped;
+            }
+        }
+    }
+    result["disposition"] = String("ok");
+    result["loaded"] = loaded;
+    result["skipped"] = skipped;
+    result["error"] = Dictionary();
+    return result;
+}
+
+Dictionary JCGameBridge::audio_inject_bank(const String &label, const PackedByteArray &bytes) {
+    return add_audio_bank_bytes(string_to_view(label), byte_span(bytes));
+}
+
+Dictionary JCGameBridge::audio_attach(Node *audio_root, Node *world_root) {
+    Dictionary result;
+    result["disposition"] = String("ok");
+    result["two_d"] = static_cast<int64_t>(0);
+    result["three_d"] = static_cast<int64_t>(0);
+    if (audio_2d_root_ != nullptr || audio_3d_root_ != nullptr) {
+        if (audio_root != audio_2d_root_ || world_root != audio_3d_root_) {
+            return with_error(result, bridge_error("audio_attach: already attached to other "
+                                                   "nodes (one binding per bridge lifetime)"));
+        }
+        result["two_d"] = static_cast<int64_t>(audio_2d_players_.size());
+        result["three_d"] = static_cast<int64_t>(audio_3d_players_.size());
+        return result;
+    }
+    audio_2d_root_ = audio_root;
+    audio_3d_root_ = world_root;
+    // The four bus channels (Master root plus SFX/Music/Dialogue). The
+    // AudioServer owns them; adding a missing bus is the documented Godot
+    // mapping of the director's bus enum.
+    if (audio_2d_root_ != nullptr) {
+        AudioServer *server = AudioServer::get_singleton();
+        for (const just_godot::JCAudioBus bus :
+             {just_godot::JCAudioBus::master, just_godot::JCAudioBus::sfx,
+              just_godot::JCAudioBus::music, just_godot::JCAudioBus::dialogue}) {
+            const StringName bus_name(jc_audio_bus_text(bus));
+            if (server->get_bus_index(bus_name) >= 0) {
+                continue;
+            }
+            server->add_bus();
+            const int index = server->get_bus_count() - 1;
+            server->set_bus_name(index, bus_name);
+        }
+    }
+    // 2D players: reuse the scene's Sfx/Music/Dialogue children when they are
+    // AudioStreamPlayers, create the rest (Master) on demand.
+    for (const just_godot::JCAudioBus bus :
+         {just_godot::JCAudioBus::master, just_godot::JCAudioBus::sfx,
+          just_godot::JCAudioBus::music, just_godot::JCAudioBus::dialogue}) {
+        if (audio_2d_root_ == nullptr) {
+            break;
+        }
+        Node *candidate = audio_2d_root_->get_node_or_null(NodePath(jc_audio_player_name(bus)));
+        AudioStreamPlayer *player = Object::cast_to<AudioStreamPlayer>(candidate);
+        if (player == nullptr) {
+            player = memnew(AudioStreamPlayer);
+            player->set_name(jc_audio_player_name(bus));
+            audio_2d_root_->add_child(player);
+        }
+        player->set_bus(StringName(jc_audio_bus_text(bus)));
+        audio_2d_players_[static_cast<int>(bus)] = player;
+    }
+    // 3D pool: bounded (16) AudioStreamPlayer3D nodes under the world root.
+    if (audio_3d_root_ != nullptr) {
+        for (int index = 0; index < 16; ++index) {
+            auto *player = memnew(AudioStreamPlayer3D);
+            player->set_name(String("JCAudio3D") + String::num_int64(index));
+            audio_3d_root_->add_child(player);
+            audio_3d_players_.push_back(player);
+            audio_3d_active_.push_back(0);
+        }
+    }
+    result["two_d"] = static_cast<int64_t>(audio_2d_players_.size());
+    result["three_d"] = static_cast<int64_t>(audio_3d_players_.size());
+    return result;
+}
+
+Ref<AudioStreamWAV> JCGameBridge::stream_for_voice(const just_godot::JCAudioVoice &voice) {
+    if (audio_clips_ == nullptr || audio_provider_ == nullptr ||
+        voice.bank_slot == just_godot::kJcNoBankSlot) {
+        return {};
+    }
+    const std::string key =
+        "slot:" + std::to_string(voice.bank_slot) + ":" + std::to_string(voice.sample_index);
+    just_godot::JCAudioPlayRequest request;
+    request.bank_slot = voice.bank_slot;
+    request.sample_index = voice.sample_index;
+    // Always go through the clip cache (it owns the hit/miss accounting and
+    // the PCM copy); the stream map below is the outer Godot-resource cache.
+    just_godot::JCResult<const just_godot::JCAudioClip *> clip =
+        audio_clips_->get(*audio_provider_, *audio_provider_, request);
+    if (!clip.has_value()) {
+        return {};
+    }
+    const auto cached = audio_streams_.find(key);
+    if (cached != audio_streams_.end()) {
+        return cached->second;
+    }
+    Ref<AudioStreamWAV> stream;
+    stream.instantiate();
+    stream->set_format(AudioStreamWAV::FORMAT_16_BITS);
+    stream->set_mix_rate(static_cast<int32_t>(clip.value()->rate));
+    stream->set_stereo(clip.value()->channels == 2);
+    PackedByteArray data;
+    data.resize(static_cast<int64_t>(clip.value()->pcm.size()));
+    if (!clip.value()->pcm.empty()) {
+        std::memcpy(data.ptrw(), clip.value()->pcm.data(), clip.value()->pcm.size());
+    }
+    stream->set_data(data);
+    if (voice.loops) {
+        // The shipped banks store no loop points (docs section 9): the whole
+        // sample loops, the documented native loop range until decoded.
+        stream->set_loop_mode(AudioStreamWAV::LOOP_FORWARD);
+        stream->set_loop_begin(0);
+        stream->set_loop_end(static_cast<int32_t>(clip.value()->frames));
+    }
+    audio_streams_.emplace(key, stream);
+    return stream;
+}
+
+Dictionary JCGameBridge::start_voice_playback(const just_godot::JCAudioVoice &voice) {
+    Dictionary outcome;
+    outcome["started"] = false;
+    outcome["queued"] = false;
+    outcome["skipped"] = false;
+    if (voice.dimension == just_godot::JCAudioDimension::ui_2d) {
+        const int bus = static_cast<int>(voice.bus);
+        const auto player = audio_2d_players_.find(bus);
+        if (player == audio_2d_players_.end() || player->second == nullptr) {
+            outcome["skipped"] = true;
+            return outcome;
+        }
+        const auto active = audio_2d_active_.find(bus);
+        if (active != audio_2d_active_.end()) {
+            if (voice.bus == just_godot::JCAudioBus::music) {
+                // Music start/switch replaces the current track (the W5.6
+                // realizer rule: never layer two music voices).
+                retire_voice(active->second);
+            } else {
+                // Dialogue (and 2D SFX) queue FIFO behind the active voice.
+                audio_2d_queue_[bus].push_back(voice.voice_id);
+                outcome["queued"] = true;
+                return outcome;
+            }
+        }
+        const Ref<AudioStreamWAV> stream = stream_for_voice(voice);
+        if (!stream.is_valid()) {
+            outcome["skipped"] = true;
+            return outcome;
+        }
+        AudioStreamPlayer *target = player->second;
+        target->set_stream(stream);
+        target->set_bus(StringName(jc_audio_bus_text(voice.bus)));
+        if (target->is_inside_tree()) {
+            target->play();
+        }
+        audio_2d_active_[bus] = voice.voice_id;
+        outcome["started"] = true;
+        return outcome;
+    }
+    // world_3d: take a free pool slot, else queue FIFO. Without an attached
+    // world root there is no pool: the voice is a labelled skip, never an
+    // unbounded queue.
+    if (audio_3d_active_.empty()) {
+        outcome["skipped"] = true;
+        return outcome;
+    }
+    int slot = -1;
+    for (std::size_t index = 0; index < audio_3d_active_.size(); ++index) {
+        if (audio_3d_active_[index] == 0) {
+            slot = static_cast<int>(index);
+            break;
+        }
+    }
+    if (slot < 0) {
+        audio_3d_queue_.push_back(voice.voice_id);
+        outcome["queued"] = true;
+        return outcome;
+    }
+    const Ref<AudioStreamWAV> stream = stream_for_voice(voice);
+    if (!stream.is_valid()) {
+        outcome["skipped"] = true;
+        return outcome;
+    }
+    AudioStreamPlayer3D *player = audio_3d_players_[static_cast<std::size_t>(slot)];
+    player->set_stream(stream);
+    player->set_bus(StringName(jc_audio_bus_text(voice.bus)));
+    // Decoded attenuation record -> Godot parameters (native mapping,
+    // documented): min distance -> unit size, max distance -> max distance,
+    // inverse-distance model. The decoded rolloff has no Godot parameter and
+    // stays unmapped (reported, never invented).
+    player->set_unit_size(voice.attenuation.min_distance);
+    player->set_max_distance(voice.attenuation.max_distance);
+    player->set_attenuation_model(AudioStreamPlayer3D::ATTENUATION_INVERSE_DISTANCE);
+    const auto position = audio_voice_positions_.find(voice.voice_id);
+    player->set_position(position != audio_voice_positions_.end() ? position->second
+                                                                  : audio_listener_.get_origin());
+    if (player->is_inside_tree()) {
+        player->play();
+    }
+    audio_3d_active_[static_cast<std::size_t>(slot)] = voice.voice_id;
+    outcome["started"] = true;
+    return outcome;
+}
+
+void JCGameBridge::retire_voice(std::uint64_t voice_id) {
+    if (voice_id == 0) {
+        return;
+    }
+    bool retired = false;
+    for (auto &entry : audio_2d_active_) {
+        if (entry.second != voice_id) {
+            continue;
+        }
+        const auto player = audio_2d_players_.find(entry.first);
+        if (player != audio_2d_players_.end() && player->second != nullptr) {
+            player->second->stop();
+            player->second->set_stream(Ref<AudioStreamWAV>());
+        }
+        entry.second = 0;
+        retired = true;
+        break;
+    }
+    for (std::size_t index = 0; index < audio_3d_active_.size(); ++index) {
+        if (audio_3d_active_[index] != voice_id) {
+            continue;
+        }
+        audio_3d_players_[index]->stop();
+        audio_3d_players_[index]->set_stream(Ref<AudioStreamWAV>());
+        audio_3d_active_[index] = 0;
+        retired = true;
+        break;
+    }
+    audio_voice_positions_.erase(voice_id);
+    if (retired) {
+        pump_audio_queues();
+    }
+}
+
+void JCGameBridge::pump_audio_queues() {
+    if (audio_director_ == nullptr) {
+        return;
+    }
+    // 2D: per bus, start queued voices while one is not active.
+    for (auto &entry : audio_2d_queue_) {
+        std::deque<std::uint64_t> &queue = entry.second;
+        while (!queue.empty()) {
+            const auto active = audio_2d_active_.find(entry.first);
+            if (active != audio_2d_active_.end() && active->second != 0) {
+                break;
+            }
+            const std::uint64_t voice_id = queue.front();
+            queue.pop_front();
+            const just_godot::JCAudioVoice *voice = find_voice(*audio_director_, voice_id);
+            if (voice == nullptr) {
+                continue; // retired while queued: drop, never play stale
+            }
+            start_voice_playback(*voice);
+        }
+    }
+    // 3D: start queued voices while a pool slot is free.
+    while (!audio_3d_queue_.empty()) {
+        bool free_slot = false;
+        for (const std::uint64_t active : audio_3d_active_) {
+            if (active == 0) {
+                free_slot = true;
+                break;
+            }
+        }
+        if (!free_slot) {
+            break;
+        }
+        const std::uint64_t voice_id = audio_3d_queue_.front();
+        audio_3d_queue_.pop_front();
+        const just_godot::JCAudioVoice *voice = find_voice(*audio_director_, voice_id);
+        if (voice == nullptr) {
+            continue;
+        }
+        start_voice_playback(*voice);
+    }
+}
+
+Dictionary JCGameBridge::audio_play(const Dictionary &request) {
+    ensure_audio();
+    Dictionary result;
+    result["disposition"] = String("error");
+    result["voice_id"] = static_cast<int64_t>(0);
+    result["sound_name"] = String();
+    result["bus"] = String();
+    result["dimension"] = String();
+    result["rate"] = static_cast<int64_t>(0);
+    result["channels"] = static_cast<int64_t>(0);
+    result["frames"] = static_cast<int64_t>(0);
+    result["duration_ticks"] = static_cast<int64_t>(0);
+    result["stream"] = Variant();
+    result["player"] = Variant();
+
+    just_godot::JCAudioPlayRequest play;
+    const Variant name_value = request.get(StringName("name"), Variant());
+    if (name_value.get_type() == Variant::STRING) {
+        play.name = string_to_view(static_cast<String>(name_value));
+    }
+    const Variant slot_value = request.get(StringName("bank_slot"), Variant());
+    if (slot_value.get_type() == Variant::INT) {
+        const int64_t slot = static_cast<int64_t>(slot_value);
+        if (slot >= 0 && slot <= 0xffffffffll) {
+            play.bank_slot = static_cast<std::uint32_t>(slot);
+        }
+    }
+    const Variant sample_value = request.get(StringName("sample_index"), Variant());
+    if (sample_value.get_type() == Variant::INT && static_cast<int64_t>(sample_value) >= 0) {
+        play.sample_index = static_cast<std::uint32_t>(static_cast<int64_t>(sample_value));
+    }
+    const Variant bus_value = request.get(StringName("bus"), Variant());
+    if (bus_value.get_type() == Variant::STRING) {
+        play.bus = jc_audio_bus_from_text(string_to_view(static_cast<String>(bus_value)));
+    }
+    const Variant priority_value = request.get(StringName("priority"), Variant());
+    if (priority_value.get_type() == Variant::INT) {
+        play.priority = static_cast<int>(static_cast<int64_t>(priority_value));
+    }
+    const Variant loop_value = request.get(StringName("loop"), Variant());
+    if (loop_value.get_type() == Variant::BOOL) {
+        play.loop = static_cast<bool>(loop_value);
+    }
+    const Variant dimension_value = request.get(StringName("dimension"), Variant());
+    if (dimension_value.get_type() == Variant::STRING) {
+        const std::string text = string_to_view(static_cast<String>(dimension_value));
+        play.dimension = text == "ui_2d" ? just_godot::JCAudioDimension::ui_2d
+                                         : just_godot::JCAudioDimension::world_3d;
+    }
+    const Variant attenuation_value = request.get(StringName("attenuation"), Variant());
+    if (attenuation_value.get_type() == Variant::DICTIONARY) {
+        const Dictionary attenuation = static_cast<Dictionary>(attenuation_value);
+        just_godot::JCAudioAttenuation values;
+        values.min_distance = static_cast<float>(dict_number_field(attenuation, "min"));
+        values.max_distance = static_cast<float>(dict_number_field(attenuation, "max"));
+        values.rolloff = static_cast<float>(dict_number_field(attenuation, "rolloff"));
+        play.attenuation = values;
+    }
+    const Variant position_value = request.get(StringName("position"), Variant());
+    if (position_value.get_type() == Variant::VECTOR3) {
+        // Stored only after the play succeeds (the voice id is the key).
+    }
+
+    const just_godot::JCResult<just_godot::JCAudioVoice> played = audio_director_->play(play);
+    if (!played.has_value()) {
+        result["disposition"] =
+            String(played.error().code == just_godot::JCErrorCode::out_of_range ? "miss" : "error");
+        result["error"] = make_error_dictionary(played.error());
+        return result;
+    }
+    const just_godot::JCAudioVoice &voice = played.value();
+    if (position_value.get_type() == Variant::VECTOR3) {
+        audio_voice_positions_[voice.voice_id] = static_cast<Vector3>(position_value);
+    }
+    result["disposition"] = String("ok");
+    result["voice_id"] = static_cast<int64_t>(voice.voice_id);
+    result["sound_name"] = string_from_view(voice.sound_name);
+    result["bus"] = String(jc_audio_bus_text(voice.bus));
+    result["dimension"] = String(just_godot::jc_audio_dimension_name(voice.dimension));
+    result["rate"] = static_cast<int64_t>(voice.rate);
+    result["channels"] = static_cast<int64_t>(voice.channels);
+    result["frames"] = static_cast<int64_t>(voice.frames);
+    result["duration_ticks"] = static_cast<int64_t>(voice.duration_ticks);
+    result["error"] = Dictionary();
+    // Flush this play's events (and any queued behind them) immediately so the
+    // returned player is the live one. The stream is read back from the
+    // assigned player, so the clip cache sees exactly one lookup per started
+    // voice.
+    audio_poll();
+    bool assigned = false;
+    for (const auto &entry : audio_2d_active_) {
+        if (entry.second == voice.voice_id) {
+            const auto player = audio_2d_players_.find(entry.first);
+            if (player != audio_2d_players_.end() && player->second != nullptr) {
+                result["player"] = player->second;
+                result["stream"] = player->second->get_stream();
+                assigned = true;
+            }
+        }
+    }
+    for (std::size_t index = 0; index < audio_3d_active_.size(); ++index) {
+        if (audio_3d_active_[index] == voice.voice_id) {
+            result["player"] = audio_3d_players_[index];
+            result["stream"] = audio_3d_players_[index]->get_stream();
+            assigned = true;
+        }
+    }
+    if (!assigned) {
+        // No player (no roots attached, or the voice queued): still expose the
+        // shared stream the voice would play; this is the one clip-cache
+        // lookup for this voice.
+        const Ref<AudioStreamWAV> stream = stream_for_voice(voice);
+        if (stream.is_valid()) {
+            result["stream"] = stream;
+        }
+    }
+    return result;
+}
+
+Dictionary JCGameBridge::audio_poll() {
+    ensure_audio();
+    Dictionary result;
+    result["disposition"] = String("ok");
+    std::int64_t started = 0;
+    std::int64_t retired = 0;
+    std::int64_t queued = 0;
+    std::int64_t skipped = 0;
+    std::int64_t lost = 0;
+    const std::vector<just_godot::JCAudioEvent> &log = audio_director_->event_log();
+    const std::uint64_t emitted = audio_director_->events_emitted();
+    if (!log.empty() && log.front().sequence > audio_event_cursor_) {
+        // The retained window compacted past our cursor: events were lost.
+        // Stop every player so stale voices cannot keep sounding, then start
+        // over from the retained window.
+        lost = static_cast<int64_t>(log.front().sequence - audio_event_cursor_);
+        for (auto &entry : audio_2d_active_) {
+            const auto player = audio_2d_players_.find(entry.first);
+            if (player != audio_2d_players_.end() && player->second != nullptr) {
+                player->second->stop();
+                player->second->set_stream(Ref<AudioStreamWAV>());
+            }
+            entry.second = 0;
+        }
+        for (std::size_t index = 0; index < audio_3d_active_.size(); ++index) {
+            audio_3d_players_[index]->stop();
+            audio_3d_players_[index]->set_stream(Ref<AudioStreamWAV>());
+            audio_3d_active_[index] = 0;
+        }
+        audio_event_cursor_ = log.front().sequence;
+    }
+    for (const just_godot::JCAudioEvent &event : log) {
+        if (event.sequence < audio_event_cursor_) {
+            continue;
+        }
+        switch (event.kind) {
+        case just_godot::JCAudioEventKind::voice_started: {
+            const just_godot::JCAudioVoice *voice = find_voice(*audio_director_, event.voice_id);
+            if (voice == nullptr) {
+                ++skipped;
+                break;
+            }
+            const Dictionary outcome = start_voice_playback(*voice);
+            if (static_cast<bool>(outcome.get(StringName("started"), Variant()))) {
+                ++started;
+            } else if (static_cast<bool>(outcome.get(StringName("queued"), Variant()))) {
+                ++queued;
+            } else {
+                ++skipped;
+            }
+            break;
+        }
+        case just_godot::JCAudioEventKind::voice_completed:
+        case just_godot::JCAudioEventKind::voice_reclaimed:
+        case just_godot::JCAudioEventKind::voice_stopped:
+            retire_voice(event.voice_id);
+            ++retired;
+            break;
+        default:
+            break; // cue events carry no player state
+        }
+        audio_event_cursor_ = event.sequence + 1;
+    }
+    if (audio_event_cursor_ < emitted) {
+        audio_event_cursor_ = emitted;
+    }
+    result["started"] = started;
+    result["retired"] = retired;
+    result["queued"] = queued;
+    result["skipped"] = skipped;
+    result["lost"] = lost;
+    std::int64_t active_2d = 0;
+    for (const auto &entry : audio_2d_active_) {
+        if (entry.second != 0) {
+            ++active_2d;
+        }
+    }
+    std::int64_t active_3d = 0;
+    for (const std::uint64_t active : audio_3d_active_) {
+        if (active != 0) {
+            ++active_3d;
+        }
+    }
+    std::int64_t queued_total = static_cast<int64_t>(audio_3d_queue_.size());
+    for (const auto &entry : audio_2d_queue_) {
+        queued_total += static_cast<int64_t>(entry.second.size());
+    }
+    result["active_2d"] = active_2d;
+    result["active_3d"] = active_3d;
+    result["queued_total"] = queued_total;
+    return result;
+}
+
+Dictionary JCGameBridge::audio_stop_all() {
+    ensure_audio();
+    Dictionary result;
+    result["disposition"] = String("ok");
+    std::int64_t stopped = 0;
+    std::vector<std::uint64_t> ids;
+    ids.reserve(audio_director_->voices().size());
+    for (const just_godot::JCAudioVoice &voice : audio_director_->voices()) {
+        ids.push_back(voice.voice_id);
+    }
+    for (const std::uint64_t id : ids) {
+        if (!audio_director_->stop_voice(id).empty()) {
+            ++stopped;
+        }
+    }
+    for (auto &entry : audio_2d_queue_) {
+        entry.second.clear();
+    }
+    audio_3d_queue_.clear();
+    audio_poll();
+    result["stopped"] = stopped;
+    return result;
+}
+
+Dictionary JCGameBridge::audio_set_listener(const Transform3D &transform) {
+    audio_listener_ = transform;
+    Dictionary result;
+    const Vector3 origin = transform.get_origin();
+    result["x"] = origin.x;
+    result["y"] = origin.y;
+    result["z"] = origin.z;
+    return result;
+}
+
+Dictionary JCGameBridge::audio_state() {
+    ensure_audio();
+    Dictionary result;
+    Dictionary director;
+    director["tick"] = static_cast<int64_t>(audio_director_->tick());
+    director["voices"] = static_cast<int64_t>(audio_director_->voice_count());
+    director["play_count"] = static_cast<int64_t>(audio_director_->play_count());
+    director["completed_count"] = static_cast<int64_t>(audio_director_->completed_count());
+    director["reclaimed_count"] = static_cast<int64_t>(audio_director_->reclaimed_count());
+    director["stopped_count"] = static_cast<int64_t>(audio_director_->stopped_count());
+    director["events_emitted"] = static_cast<int64_t>(audio_director_->events_emitted());
+    director["state_hash"] = static_cast<int64_t>(audio_director_->state_hash());
+    result["director"] = director;
+    Dictionary cache;
+    cache["size"] = static_cast<int64_t>(audio_clips_->size());
+    cache["hits"] = static_cast<int64_t>(audio_clips_->hits());
+    cache["misses"] = static_cast<int64_t>(audio_clips_->misses());
+    result["cache"] = cache;
+    result["streams"] = static_cast<int64_t>(audio_streams_.size());
+    Dictionary players;
+    players["two_d"] = static_cast<int64_t>(audio_2d_players_.size());
+    players["three_d"] = static_cast<int64_t>(audio_3d_players_.size());
+    std::int64_t music_active = 0;
+    const auto music = audio_2d_active_.find(static_cast<int>(just_godot::JCAudioBus::music));
+    if (music != audio_2d_active_.end() && music->second != 0) {
+        music_active = 1;
+    }
+    players["music"] = music_active;
+    result["players"] = players;
+    Dictionary queues;
+    std::int64_t two_d = 0;
+    for (const auto &entry : audio_2d_queue_) {
+        two_d += static_cast<int64_t>(entry.second.size());
+    }
+    queues["two_d"] = two_d;
+    queues["three_d"] = static_cast<int64_t>(audio_3d_queue_.size());
+    result["queues"] = queues;
+    result["event_cursor"] = static_cast<int64_t>(audio_event_cursor_);
+    Dictionary listener;
+    const Vector3 origin = audio_listener_.get_origin();
+    listener["x"] = origin.x;
+    listener["y"] = origin.y;
+    listener["z"] = origin.z;
+    result["listener"] = listener;
+    result["mappings_registered"] = static_cast<int64_t>(audio_mappings_registered_);
+    return result;
+}
+
+std::size_t JCGameBridge::register_mission_audio_mappings() {
+    if (session_ == nullptr || audio_sobs_.empty()) {
+        return 0;
+    }
+    std::size_t registered = 0;
+    // First name wins across files (the provider's own first-match rule).
+    std::map<std::string, bool> seen;
+    for (const just_godot::SobFile &sob : audio_sobs_) {
+        for (std::size_t index = 0; index < sob.objects.size(); ++index) {
+            if (index >= sob.names.size()) {
+                continue;
+            }
+            const just_godot::SobObject &object = sob.objects[index];
+            const std::string &name = sob.names[index];
+            if (name.empty() || !object.is_playable() || object.sounds.empty()) {
+                continue;
+            }
+            if (seen.contains(name)) {
+                continue;
+            }
+            seen[name] = true;
+            just_godot::JCWorldCommandAudioMapping mapping;
+            mapping.sound = name;
+            mapping.resolve_by_name = true; // key A: the .sob object name
+            // Native routing heuristic until the .sob category flag is
+            // decoded: mission_* lines are dialogue, MUSIC_* assets are music
+            // (start_music forces the Music bus anyway), everything else SFX.
+            if (name.rfind("mission_", 0) == 0) {
+                mapping.bus = just_godot::JCAudioBus::dialogue;
+            } else if (name.rfind("MUSIC_", 0) == 0) {
+                mapping.bus = just_godot::JCAudioBus::music;
+            } else {
+                mapping.bus = just_godot::JCAudioBus::sfx;
+            }
+            const just_godot::JCResult<std::size_t> added =
+                session_->register_audio_mapping(mapping);
+            if (added.has_value()) {
+                ++registered;
+            }
+        }
+    }
+    return registered;
+}
+
 void JCGameBridge::_bind_methods() {
     ClassDB::bind_method(D_METHOD("boot", "install_root"), &JCGameBridge::boot);
     ClassDB::bind_method(D_METHOD("register_mission", "mission_id", "payload"),
@@ -2338,6 +3215,20 @@ void JCGameBridge::_bind_methods() {
                                 &JCGameBridge::water_render_report);
     ClassDB::bind_method(D_METHOD("hud_plan"), &JCGameBridge::hud_plan);
     ClassDB::bind_method(D_METHOD("hud_art"), &JCGameBridge::hud_art);
+    // W10 audio.
+    ClassDB::bind_method(D_METHOD("audio_load_bank", "name"), &JCGameBridge::audio_load_bank);
+    ClassDB::bind_method(D_METHOD("audio_load_sobs"), &JCGameBridge::audio_load_sobs);
+    ClassDB::bind_method(D_METHOD("audio_inject_bank", "label", "bytes"),
+                         &JCGameBridge::audio_inject_bank);
+    ClassDB::bind_method(D_METHOD("audio_bank_census"), &JCGameBridge::audio_bank_census);
+    ClassDB::bind_method(D_METHOD("audio_attach", "audio_root", "world_root"),
+                         &JCGameBridge::audio_attach);
+    ClassDB::bind_method(D_METHOD("audio_play", "request"), &JCGameBridge::audio_play);
+    ClassDB::bind_method(D_METHOD("audio_poll"), &JCGameBridge::audio_poll);
+    ClassDB::bind_method(D_METHOD("audio_stop_all"), &JCGameBridge::audio_stop_all);
+    ClassDB::bind_method(D_METHOD("audio_set_listener", "transform"),
+                         &JCGameBridge::audio_set_listener);
+    ClassDB::bind_method(D_METHOD("audio_state"), &JCGameBridge::audio_state);
 }
 
 } // namespace godot

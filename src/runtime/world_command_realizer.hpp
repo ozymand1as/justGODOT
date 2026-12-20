@@ -156,10 +156,12 @@ inline bool operator==(const JCWorldCommandSinkCall &lhs, const JCWorldCommandSi
 
 // One audio mapping table entry: how a play_audio / start_music subject
 // (the `.sob` sound-object name / Sfx asset name) routes through the
-// JCAudioDirector. Resolution is by BANK SLOT, never filename
+// JCAudioDirector. Resolution is by BANK SLOT by default, never filename
 // (decoding-reference section 9): `bank_slot` + `sample_index` form the
-// request's resolution key B and are mandatory (a mapping without a bank
-// slot is rejected). `bus` is the routed bus for play_audio effects; for
+// request's resolution key B and are mandatory. W10.4 adds the opt-in
+// name-resolution mode (`resolve_by_name`): the subject itself is key A, so a
+// mission needs no authored slot table when the sound provider can resolve
+// `.sob` names. `bus` is the routed bus for play_audio effects; for
 // start_music the Music bus is forced regardless of this field (the music
 // family rule). `priority` and `loop` ride on the request (the director's
 // bounded allocation + loop semantics). `volume` and `fade_seconds` are
@@ -168,8 +170,14 @@ inline bool operator==(const JCWorldCommandSinkCall &lhs, const JCWorldCommandSi
 // behavior until decoded: immediate start/stop at full request level).
 struct JCWorldCommandAudioMapping {
     std::string sound;                       // exact subject name; non-empty; unique in the table
-    std::uint32_t bank_slot = kJcNoBankSlot; // required (resolution key B)
+    std::uint32_t bank_slot = kJcNoBankSlot; // key B (required unless resolve_by_name)
     std::uint32_t sample_index = 0;
+    // W10.4: resolve the subject BY NAME (key A, the `.sob` object name) instead
+    // of by bank slot. The bank slot/sample fields are then ignored, and the
+    // sound provider resolves the name to its object (carrying the 3D block,
+    // loop flag and sample reference). Default false keeps the W5.6 contract:
+    // resolution is by bank slot, never filename.
+    bool resolve_by_name = false;
     JCAudioBus bus = JCAudioBus::sfx;
     int priority = 0;          // native label until decoded (carried on the request)
     bool loop = false;         // carried on the request (forces a looped voice)
@@ -182,9 +190,9 @@ struct JCWorldCommandAudioMapping {
 inline bool operator==(const JCWorldCommandAudioMapping &lhs,
                        const JCWorldCommandAudioMapping &rhs) {
     return lhs.sound == rhs.sound && lhs.bank_slot == rhs.bank_slot &&
-           lhs.sample_index == rhs.sample_index && lhs.bus == rhs.bus &&
-           lhs.priority == rhs.priority && lhs.loop == rhs.loop && lhs.volume == rhs.volume &&
-           lhs.fade_seconds == rhs.fade_seconds;
+           lhs.sample_index == rhs.sample_index && lhs.resolve_by_name == rhs.resolve_by_name &&
+           lhs.bus == rhs.bus && lhs.priority == rhs.priority && lhs.loop == rhs.loop &&
+           lhs.volume == rhs.volume && lhs.fade_seconds == rhs.fade_seconds;
 }
 
 // Outcome family of one play_audio realization.

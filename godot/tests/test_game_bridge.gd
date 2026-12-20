@@ -14,6 +14,35 @@ const MISSION_CLASS_ID := 4019264788            # 0xEF91 1D14 (class)
 const MISSION_OBJECTIVE_KEY_ID := 2804470155    # 0xA728 D18B
 
 
+## Minimal CSW2 bank for the W10 mission-audio mapping test: one mono
+## descriptor at `slot` with `data_bytes` of deterministic payload.
+func _audio_sab(slot: int, rate: int, data_bytes: int) -> PackedByteArray:
+	var alignment := 32
+	var blocks: int = maxi(1, int(ceil(float(data_bytes) / float(alignment))))
+	var bytes := PackedByteArray()
+	bytes.append_array("CSW2".to_ascii_buffer())
+	for value in [0x02000010, 1, alignment, blocks, slot, 1, 1, rate, data_bytes, 0, 0, 0]:
+		_put_u32(bytes, value)
+	for i in blocks * alignment:
+		bytes.append((i * 5 + 1) & 0xFF if i < data_bytes else 0)
+	return bytes
+
+
+## Minimal CTF2 file: one plain sound object named `sob_name` referencing
+## `slot`/`sample` (the W10.4 name-resolution fixture).
+func _audio_sob(sob_name: String, slot: int, sample: int) -> PackedByteArray:
+	var bytes := PackedByteArray()
+	bytes.append_array("CTF2".to_ascii_buffer())
+	for value in [0x02000101, 1, 9, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0]:
+		_put_u32(bytes, value)
+	for value in [0, slot, sample, 0, 0, 0, 0]:
+		_put_u32(bytes, value)
+	_put_u32(bytes, 0)
+	_put_u32(bytes, sob_name.length())
+	bytes.append_array(sob_name.to_ascii_buffer())
+	return bytes
+
+
 func _bridge_or_skip() -> RefCounted:
 	if not ClassDB.class_exists("JCGameBridge"):
 		return null
@@ -200,6 +229,29 @@ func test_mission_start_paths() -> void:
 	expect_eq(from_bytes.get("flow", ""), "loading", "bytes start moves to loading")
 	var bad_bytes: Dictionary = bytes_bridge.start_mission_bytes(PackedByteArray([0xFF]))
 	expect_eq(bad_bytes.get("disposition", ""), "error", "malformed bytes are rejected")
+
+
+func test_mission_audio_mappings_register_from_loaded_sobs() -> void:
+	var bridge := _bridge_or_skip()
+	if bridge == null:
+		return
+	# W10.4: loaded `.sob` objects become name-resolved mappings at mission
+	# start, so a mission's play_audio/start_music subjects need no slot table.
+	expect_eq(bridge.audio_inject_bank("t.sab", _audio_sab(3, 22050, 64)).get("disposition", ""),
+		"ok", "synthetic .sab injects")
+	expect_eq(bridge.audio_inject_bank("t.sob", _audio_sob("mission_sheldon_m01_39", 3, 0))
+		.get("disposition", ""), "ok", "synthetic .sob injects")
+	bridge.boot("")
+	bridge.menu_action("boot_complete")
+	bridge.register_mission("test", _synthetic_mission_bytes())
+	expect_eq(bridge.start_mission("test").get("disposition", ""), "ok", "mission starts")
+	var state: Dictionary = bridge.audio_state()
+	expect_eq(int(state.get("mappings_registered", 0)), 1,
+		"one playable sob object registered as a name mapping")
+	bridge.menu_action("loading_complete")
+	var played: Dictionary = bridge.audio_play({"name": "mission_sheldon_m01_39"})
+	expect_eq(played.get("disposition", ""), "ok", "the mission sound resolves by name")
+	expect_eq(played.get("sound_name", ""), "mission_sheldon_m01_39", "the sob name is kept")
 
 
 func test_menu_actions() -> void:

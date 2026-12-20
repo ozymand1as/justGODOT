@@ -19,8 +19,13 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <span>
@@ -1103,4 +1108,271 @@ TEST_CASE("bank-backed provider resolves parsed CSW2/CTF2 fixtures", "[audio][di
         REQUIRE(completion != nullptr);
         REQUIRE(completion->tick == 60);
     }
+}
+
+// --- W10.1: PCM clips and the deterministic clip cache -------------------------------
+
+TEST_CASE("PCM clip building carries bank bytes, format and loop", "[audio][director][clip]") {
+    const Bytes sab_bytes =
+        make_sab({SabDescSpec{1, 22050, 22050}, SabDescSpec{2, 22050, 8820}}, 240);
+    const Bytes sob_bytes =
+        make_sob({SobObjectSpec{0, 0, 0, 0, 0, 240, 0}}, {"mission_sheldon_m01_39"});
+    JCResult<SabBank> sab = jc_parse_sab_bank(sab_bytes, "synthetic.sab");
+    REQUIRE(sab);
+    JCResult<SobFile> sob = jc_parse_sob_file(sob_bytes, "synthetic.sob");
+    REQUIRE(sob);
+    const std::vector<SabBank> banks{sab.value()};
+    const std::vector<SobFile> sobs{sob.value()};
+    JCBankSoundProvider provider(banks, sobs);
+
+    SECTION("slot clip: S16LE bytes verbatim, format from the descriptor") {
+        JCResult<JCAudioClip> clip = jc_build_audio_clip(provider, provider, by_slot(240, 0));
+        REQUIRE(clip);
+        REQUIRE(clip.value().name == "sab:240:0");
+        REQUIRE(clip.value().channels == 1);
+        REQUIRE(clip.value().rate == 22050);
+        REQUIRE(clip.value().frames == 11025);
+        REQUIRE_FALSE(clip.value().loops);
+        REQUIRE(clip.value().data_bytes() == 22050);
+        REQUIRE(jc_provenance_is_decoded(clip.value().provenance));
+
+        JCResult<std::span<const std::uint8_t>> payload = provider.pcm(240, 0);
+        REQUIRE(payload);
+        REQUIRE(payload.value().size() == clip.value().pcm.size());
+        REQUIRE(std::memcmp(payload.value().data(), clip.value().pcm.data(),
+                            payload.value().size()) == 0);
+
+        // Deterministic: same request, same bytes, same hash.
+        JCResult<JCAudioClip> again = jc_build_audio_clip(provider, provider, by_slot(240, 0));
+        REQUIRE(again);
+        REQUIRE(again.value().pcm_hash() == clip.value().pcm_hash());
+        // Different sample -> different bytes/hash.
+        JCResult<JCAudioClip> stereo = jc_build_audio_clip(provider, provider, by_slot(240, 1));
+        REQUIRE(stereo);
+        REQUIRE(stereo.value().channels == 2);
+        REQUIRE(stereo.value().frames == 2205);
+        REQUIRE(stereo.value().pcm_hash() != clip.value().pcm_hash());
+    }
+
+    SECTION("name clip resolves through the sob item to the same bank sample") {
+        JCAudioPlayRequest request = by_name("mission_sheldon_m01_39");
+        JCResult<JCAudioClip> clip = jc_build_audio_clip(provider, provider, request);
+        REQUIRE(clip);
+        REQUIRE(clip.value().name == "mission_sheldon_m01_39");
+        JCResult<JCAudioClip> slot_clip = jc_build_audio_clip(provider, provider, by_slot(240, 0));
+        REQUIRE(slot_clip);
+        REQUIRE(clip.value().pcm_hash() == slot_clip.value().pcm_hash());
+        REQUIRE(clip.value().frames == slot_clip.value().frames);
+    }
+
+    SECTION("request.loop forces a looping clip; missing sources are structured errors") {
+        JCAudioPlayRequest looped = by_slot(240, 0);
+        looped.loop = true;
+        JCResult<JCAudioClip> clip = jc_build_audio_clip(provider, provider, looped);
+        REQUIRE(clip);
+        REQUIRE(clip.value().loops);
+
+        JCResult<JCAudioClip> missing = jc_build_audio_clip(provider, provider, by_slot(999, 0));
+        REQUIRE_FALSE(missing);
+        REQUIRE(missing.error().code == JCErrorCode::out_of_range);
+        REQUIRE(missing.error().source == "CSW2");
+
+        JCResult<JCAudioClip> no_key =
+            jc_build_audio_clip(provider, provider, JCAudioPlayRequest{});
+        REQUIRE_FALSE(no_key);
+        REQUIRE(no_key.error().code == JCErrorCode::invalid_argument);
+    }
+}
+
+TEST_CASE("clip cache is deterministic: one entry per source, counted hits",
+          "[audio][director][clip]") {
+    const Bytes sab_bytes =
+        make_sab({SabDescSpec{1, 22050, 22050}, SabDescSpec{1, 16000, 3200}}, 240);
+    const Bytes sob_bytes = make_sob({SobObjectSpec{0, 0, 0, 0, 0, 240, 0}}, {"radio_line"});
+    JCResult<SabBank> sab = jc_parse_sab_bank(sab_bytes, "synthetic.sab");
+    REQUIRE(sab);
+    JCResult<SobFile> sob = jc_parse_sob_file(sob_bytes, "synthetic.sob");
+    REQUIRE(sob);
+    const std::vector<SabBank> banks{sab.value()};
+    const std::vector<SobFile> sobs{sob.value()};
+    JCBankSoundProvider provider(banks, sobs);
+    JCAudioClipCache cache;
+
+    JCResult<const JCAudioClip *> first = cache.get(provider, provider, by_slot(240, 0));
+    REQUIRE(first);
+    REQUIRE(cache.size() == 1);
+    REQUIRE(cache.misses() == 1);
+    REQUIRE(cache.hits() == 0);
+
+    // Same source again, by slot: cache hit, same pointer and bytes.
+    JCResult<const JCAudioClip *> second = cache.get(provider, provider, by_slot(240, 0));
+    REQUIRE(second);
+    REQUIRE(second.value() == first.value());
+    REQUIRE(cache.hits() == 1);
+    REQUIRE(cache.size() == 1);
+
+    // Same source through the sob name: the resolved key is the slot key.
+    JCResult<const JCAudioClip *> by_name_clip =
+        cache.get(provider, provider, by_name("radio_line"));
+    REQUIRE(by_name_clip);
+    REQUIRE(by_name_clip.value() == first.value());
+    REQUIRE(cache.hits() == 2);
+
+    // Different sample -> a second entry.
+    JCResult<const JCAudioClip *> other = cache.get(provider, provider, by_slot(240, 1));
+    REQUIRE(other);
+    REQUIRE(other.value() != first.value());
+    REQUIRE(cache.size() == 2);
+
+    // Failure is never cached: the entry count stays, misses keep counting.
+    JCResult<const JCAudioClip *> missing = cache.get(provider, provider, by_slot(999, 0));
+    REQUIRE_FALSE(missing);
+    REQUIRE(missing.error().code == JCErrorCode::out_of_range);
+    REQUIRE(cache.size() == 2);
+    REQUIRE(cache.misses() == 3);
+
+    // Canonical addressing: the key is a pure function of the resolved sound.
+    JCResult<JCSoundDescriptor> sound = provider.resolve(240, 0);
+    REQUIRE(sound);
+    const std::string key = JCAudioClipCache::key_for(sound.value());
+    REQUIRE(key == "slot:240:0");
+    REQUIRE(cache.find(key) == first.value());
+    REQUIRE(cache.find("slot:240:9") == nullptr);
+
+    // Ordered iteration is stable across identical sequences: a second cache
+    // fed the same requests in the same order holds the identical entries.
+    JCAudioClipCache replay;
+    REQUIRE(replay.get(provider, provider, by_slot(240, 0)));
+    REQUIRE(replay.get(provider, provider, by_slot(240, 1)));
+    REQUIRE(replay.size() == cache.size());
+    REQUIRE(replay.find("slot:240:0")->pcm_hash() == cache.find("slot:240:0")->pcm_hash());
+}
+
+TEST_CASE("voice rows carry the resolved bank reference", "[audio][director][clip]") {
+    const Bytes sab_bytes = make_sab({SabDescSpec{1, 22050, 22050}}, 240);
+    JCResult<SabBank> sab = jc_parse_sab_bank(sab_bytes, "synthetic.sab");
+    REQUIRE(sab);
+    const std::vector<SabBank> banks{sab.value()};
+    const std::vector<SobFile> sobs{};
+    JCBankSoundProvider provider(banks, sobs);
+    JCAudioDirector director(provider);
+
+    JCResult<JCAudioVoice> voice = director.play(by_slot(240, 0));
+    REQUIRE(voice);
+    REQUIRE(voice.value().bank_slot == 240);
+    REQUIRE(voice.value().sample_index == 0);
+
+    // A synthetic provider without bank references keeps the sentinel.
+    SyntheticProvider synthetic;
+    synthetic.add("beep", 10);
+    JCAudioDirector synthetic_director(synthetic);
+    JCResult<JCAudioVoice> synthetic_voice = synthetic_director.play(by_name("beep"));
+    REQUIRE(synthetic_voice);
+    REQUIRE(synthetic_voice.value().bank_slot == kJcNoBankSlot);
+}
+
+// --- W10.1 corpus gate (opt-in via JC_GAME_ROOT) -------------------------------------
+// Reads only the 24-byte CSW2 header + descriptor table of each `.sab` until a
+// bank carrying slot 240 sample 22 (the A1M1 Sheldon line, docs section 8.2:
+// 92,991 frames) is found, then loads exactly that one bank and builds the
+// clip. Read-only; commits nothing.
+
+TEST_CASE("corpus: an A1M1 bank slot resolves to decodable PCM when JC_GAME_ROOT is set",
+          "[audio][clip][corpus]") {
+    const char *root = std::getenv("JC_GAME_ROOT");
+    if (root == nullptr) {
+        INFO("skipped: set JC_GAME_ROOT to an original installation to run this test");
+        return;
+    }
+    std::filesystem::path sfx;
+    for (const char *candidate : {"game/PC/Sfx", "PC/Sfx", "Sfx"}) {
+        const std::filesystem::path probe = std::filesystem::path(root) / candidate;
+        if (std::filesystem::is_directory(probe)) {
+            sfx = probe;
+            break;
+        }
+    }
+    if (sfx.empty()) {
+        INFO("skipped: no PC/Sfx directory under " << root);
+        return;
+    }
+    std::vector<std::filesystem::path> sab_paths;
+    for (const auto &entry : std::filesystem::recursive_directory_iterator(
+             sfx, std::filesystem::directory_options::skip_permission_denied)) {
+        if (!entry.is_regular_file()) {
+            continue;
+        }
+        std::string extension = entry.path().extension().string();
+        for (char &c : extension) {
+            if (c >= 'A' && c <= 'Z') {
+                c = static_cast<char>(c - 'A' + 'a');
+            }
+        }
+        if (extension == ".sab") {
+            sab_paths.push_back(entry.path());
+        }
+    }
+    std::sort(sab_paths.begin(), sab_paths.end());
+
+    // Find the first bank carrying slot 240 sample 22 by reading only the
+    // header and the one descriptor.
+    std::filesystem::path matched;
+    for (const std::filesystem::path &path : sab_paths) {
+        std::ifstream file(path, std::ios::binary);
+        if (!file) {
+            continue;
+        }
+        std::uint8_t header[24] = {};
+        file.read(reinterpret_cast<char *>(header), sizeof(header));
+        if (file.gcount() != static_cast<std::streamsize>(sizeof(header)) ||
+            std::memcmp(header, "CSW2", 4) != 0) {
+            continue;
+        }
+        const auto read_u32 = [](const std::uint8_t *p) {
+            return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
+                   (static_cast<std::uint32_t>(p[2]) << 16) |
+                   (static_cast<std::uint32_t>(p[3]) << 24);
+        };
+        const std::uint32_t sample_count = read_u32(header + 8);
+        const std::uint32_t bank_slot = read_u32(header + 20);
+        if (bank_slot != 240 || sample_count <= 22) {
+            continue;
+        }
+        file.seekg(24 + 28 * 22);
+        std::uint8_t descriptor[28] = {};
+        file.read(reinterpret_cast<char *>(descriptor), sizeof(descriptor));
+        if (file.gcount() == static_cast<std::streamsize>(sizeof(descriptor))) {
+            matched = path;
+            break;
+        }
+    }
+    if (matched.empty()) {
+        INFO("skipped: no .sab under " << sfx << " carries slot 240 sample 22");
+        return;
+    }
+
+    std::ifstream file(matched, std::ios::binary);
+    REQUIRE(file);
+    const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(file)),
+                                          std::istreambuf_iterator<char>());
+    JCResult<SabBank> sab = jc_parse_sab_bank(bytes, matched.string());
+    REQUIRE(sab);
+    const std::vector<SabBank> banks{sab.value()};
+    const std::vector<SobFile> sobs{};
+    JCBankSoundProvider provider(banks, sobs);
+
+    JCResult<JCAudioClip> clip = jc_build_audio_clip(provider, provider, by_slot(240, 22));
+    REQUIRE(clip);
+    INFO("bank: " << matched << " rate: " << clip.value().rate << " frames: " << clip.value().frames
+                  << " bytes: " << clip.value().data_bytes() << " hash: 0x" << std::hex
+                  << clip.value().pcm_hash());
+    // The decoded A1M1 reference line: 92,991 frames at 22,050 Hz.
+    REQUIRE(clip.value().rate == 22050);
+    REQUIRE(clip.value().frames == 92991);
+    REQUIRE(clip.value().channels == 1);
+    REQUIRE(clip.value().data_bytes() == 185982);
+    // Deterministic across builds from the same bytes.
+    JCResult<JCAudioClip> again = jc_build_audio_clip(provider, provider, by_slot(240, 22));
+    REQUIRE(again);
+    REQUIRE(again.value().pcm_hash() == clip.value().pcm_hash());
 }
