@@ -24,6 +24,25 @@ constexpr std::string_view kClassMusicObject = "CMusicObject";
 constexpr std::string_view kClassRelay = "CRelay";
 constexpr std::string_view kClassGuiCounterObject = "CGuiCounterObject";
 constexpr std::string_view kClassNamedPoint = "CNamedPoint";
+constexpr std::string_view kClassObjectSpawnPoint = "CObjectSpawnPoint";
+constexpr std::string_view kClassTeleport = "CTeleport";
+constexpr std::string_view kClassMovie = "CGuiFMVObject";
+constexpr std::string_view kClassSequencer = "CSequencerObject";
+constexpr std::string_view kClassCyclical = "CCyclical";
+constexpr std::string_view kClassActionIcon = "CActionIcon";
+constexpr std::string_view kClassDistanceTrigger = "CDistanceTrigger";
+constexpr std::string_view kClassSimpleRigid = "CSimpleRigidObject";
+constexpr std::string_view kClassDamageable = "CDamageableObject";
+constexpr std::string_view kClassDayCycle = "CDayCycle";
+constexpr std::string_view kClassForcePulse = "CForcePulse";
+constexpr std::string_view kClassRelationControl = "CRelationControl";
+constexpr std::string_view kClassFactionRelationSetter = "CFactionRelationSetter";
+constexpr std::string_view kClassGroupSpawner = "CGroupSpawner";
+constexpr std::string_view kClassGrenadeManager = "CGrenadeManager";
+constexpr std::string_view kClassCreationMsg = "CCreationMsg";
+constexpr std::string_view kClassMapIcon = "CGuiMapIcon";
+constexpr std::string_view kClassItemDropHandler = "CItemDropHandler";
+constexpr std::string_view kClassParticle = "CParticleObject";
 
 // Recursive hashed-variant lookup with the Raw Property order: current node
 // first, then named children, then hashed children, each subtree depth-first.
@@ -271,6 +290,114 @@ MissionCounterFields decode_counter(const RawPropertyNode &root) {
     return fields;
 }
 
+// W5.3 per-class VM decodes. Each reads only the ids documented in
+// mission_reader.hpp for its class; absent or wrongly typed variants stay raw
+// in the retained tree (never coerced).
+
+// Int flag at `id` (nonzero = true); `fallback` when absent or not an Int32.
+bool int_flag(const RawPropertyNode &root, std::uint32_t id, bool fallback) {
+    const std::optional<std::int32_t> value = optional_int32(root, id);
+    return value.has_value() ? *value != 0 : fallback;
+}
+
+// Union of several token lists in id order, de-duplicated (first-seen order).
+std::vector<std::string> token_union(const RawPropertyNode &root,
+                                     std::initializer_list<std::uint32_t> ids) {
+    std::vector<std::string> tokens;
+    for (const std::uint32_t id : ids) {
+        append_unique(tokens, token_list(root, id));
+    }
+    return tokens;
+}
+
+MissionTeleportFields decode_teleport(const RawPropertyNode &root) {
+    MissionTeleportFields fields;
+    fields.event_tokens = token_list(root, mission_property::kTeleportEventsId);
+    fields.enabled = int_flag(root, mission_property::kTriggerStartEnabledId, true);
+    if (const std::optional<MissionTransform> transform = decode_transform(root)) {
+        fields.has_transform = true;
+        fields.position = transform->position;
+    }
+    return fields;
+}
+
+MissionMovieFields decode_movie(const RawPropertyNode &root) {
+    MissionMovieFields fields;
+    fields.play_tokens = token_list(root, mission_property::kMoviePlayId);
+    fields.stop_tokens = token_list(root, mission_property::kMovieStopId);
+    fields.start_event_tokens = token_list(root, mission_property::kMovieStartEventsId);
+    fields.end_event_tokens = token_list(root, mission_property::kMovieEndEventsId);
+    fields.skip_event_tokens = token_list(root, mission_property::kMovieSkipEventId);
+    fields.starts_enabled = int_flag(root, mission_property::kTriggerStartEnabledId, true);
+    return fields;
+}
+
+MissionSequencerFields decode_sequencer(const RawPropertyNode &root) {
+    MissionSequencerFields fields;
+    fields.start_tokens = token_list(root, mission_property::kSequencerStartId);
+    fields.start_event_tokens = token_list(root, mission_property::kSequencerEventsId);
+    fields.end_event_tokens = token_list(root, mission_property::kSequencerEndEventsId);
+    fields.sequence_file = optional_string(root, mission_property::kSequencerFileId);
+    return fields;
+}
+
+MissionCyclicalFields decode_cyclical(const RawPropertyNode &root) {
+    MissionCyclicalFields fields;
+    for (const std::uint32_t id : mission_property::kCyclicalEntryIds) {
+        std::vector<std::string> entry = token_list(root, id);
+        if (!entry.empty()) {
+            fields.entries.push_back(std::move(entry));
+        }
+    }
+    fields.next_tokens = token_list(root, mission_property::kCyclicalNextId);
+    fields.stop_tokens = token_list(root, mission_property::kCyclicalStopId);
+    fields.starts_enabled = int_flag(root, mission_property::kTriggerStartEnabledId, false);
+    fields.start_index = optional_int32(root, mission_property::kCyclicalIndexId).value_or(0);
+    fields.loop_flag = optional_int32(root, mission_property::kCyclicalFlagId).value_or(0);
+    return fields;
+}
+
+MissionActionIconFields decode_action_icon(const RawPropertyNode &root) {
+    MissionActionIconFields fields;
+    fields.show_tokens = token_union(
+        root, {mission_property::kActionIconShowId, mission_property::kActionIconShowAltId});
+    fields.hide_tokens = token_list(root, mission_property::kActionIconHideId);
+    fields.action_token = optional_string(root, mission_property::kActionIconTokenId);
+    return fields;
+}
+
+MissionDistanceTriggerFields decode_distance_trigger(const RawPropertyNode &root) {
+    MissionDistanceTriggerFields fields;
+    fields.enable_tokens = token_list(root, mission_property::kDistanceEnableId);
+    fields.disable_tokens = token_list(root, mission_property::kDistanceDisableId);
+    fields.action_tokens = token_list(root, mission_property::kDistanceActionId);
+    fields.linked_object = optional_string(root, mission_property::kDistanceLinkedObjectId);
+    if (const std::optional<std::int32_t> enabled =
+            optional_int32(root, mission_property::kTriggerStartEnabledId)) {
+        fields.starts_enabled = *enabled != 0;
+    }
+    return fields;
+}
+
+MissionActorVisibilityFields decode_actor_visibility(const RawPropertyNode &root) {
+    MissionActorVisibilityFields fields;
+    fields.hide_tokens = token_list(root, mission_property::kActorHideEventsId);
+    fields.visibility_tokens = token_list(root, mission_property::kActorVisibilityEventsId);
+    return fields;
+}
+
+MissionEventListFields decode_event_union(const RawPropertyNode &root,
+                                          std::initializer_list<std::uint32_t> ids) {
+    return MissionEventListFields{token_union(root, ids)};
+}
+
+MissionRelationFields decode_relation(const RawPropertyNode &root, std::uint32_t start_id) {
+    MissionRelationFields fields;
+    fields.start_tokens = token_list(root, start_id);
+    fields.assure_tokens = token_list(root, mission_property::kRelationAssureId);
+    return fields;
+}
+
 // Typed CNamedPoint fields (W4.4; docs section 2.8). Mirrors the jcause
 // remaster's mission.cpp CNamedPoint decode exactly: the display name comes
 // from the common kDisplayId (0xB8FBD88E) string variant and the position is
@@ -344,6 +471,48 @@ JCResult<MissionDefinition> jc_parse_mission(std::span<const std::uint8_t> bytes
             } else if (class_name == kClassNamedPoint) {
                 object.named_point = decode_named_point(root, class_name);
                 definition.named_points.push_back(*object.named_point);
+            } else if (class_name == kClassObjectSpawnPoint) {
+                object.spawn = decode_spawn(root); // same decoded ids as agent/vehicle
+            } else if (class_name == kClassTeleport) {
+                object.teleport = decode_teleport(root);
+            } else if (class_name == kClassMovie) {
+                object.movie = decode_movie(root);
+            } else if (class_name == kClassSequencer) {
+                object.sequencer = decode_sequencer(root);
+            } else if (class_name == kClassCyclical) {
+                object.cyclical = decode_cyclical(root);
+            } else if (class_name == kClassActionIcon) {
+                object.action_icon = decode_action_icon(root);
+            } else if (class_name == kClassDistanceTrigger) {
+                object.distance_trigger = decode_distance_trigger(root);
+            } else if (class_name == kClassSimpleRigid || class_name == kClassDamageable) {
+                object.actor_visibility = decode_actor_visibility(root);
+            } else if (class_name == kClassDayCycle) {
+                object.day_cycle = decode_event_union(root, {mission_property::kDayCycleEventId});
+            } else if (class_name == kClassForcePulse) {
+                object.force_pulse =
+                    decode_event_union(root, {mission_property::kForcePulseEventId});
+            } else if (class_name == kClassRelationControl) {
+                object.relation_control = decode_relation(root, mission_property::kRelationStartId);
+            } else if (class_name == kClassFactionRelationSetter) {
+                object.faction_relation_setter =
+                    decode_relation(root, mission_property::kFactionRelationStartId);
+            } else if (class_name == kClassGroupSpawner) {
+                object.group_spawner =
+                    decode_event_union(root, {mission_property::kGroupSpawnerEventId});
+            } else if (class_name == kClassGrenadeManager) {
+                object.grenade_manager =
+                    decode_event_union(root, {mission_property::kGrenadeEnableId,
+                                              mission_property::kGrenadeDisableId});
+            } else if (class_name == kClassCreationMsg) {
+                object.creation_msg =
+                    decode_event_union(root, {mission_property::kCreationMsgFireId});
+            } else if (class_name == kClassMapIcon) {
+                object.map_icon = decode_event_union(root, {mission_property::kMapIconEventId});
+            } else if (class_name == kClassItemDropHandler) {
+                object.item_drop = decode_event_union(root, {mission_property::kTriggerEnableId});
+            } else if (class_name == kClassParticle) {
+                object.particle = decode_event_union(root, {mission_property::kParticleEventId});
             }
             add_census_entry(definition.class_census, class_name);
         }

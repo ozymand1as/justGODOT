@@ -65,6 +65,7 @@ add_executable(jc_mission_tests
     test_mission_csv.cpp
     test_mission_runtime.cpp
     test_mission_support.cpp
+    test_mission_vm_handlers.cpp
     test_mission_world_map.cpp
 )
 jc_enable_warnings(jc_mission_tests)

@@ -24,6 +24,15 @@ namespace just_godot {
 // pin down — relay extra enable/disable targeting, counter arming, objective
 // `next` advance, trigger fire token order — are documented native
 // interpretations, each covered by a test in tests/cpp/test_mission_runtime.cpp.
+// W5.3 adds more labelled native readings, each tested in
+// tests/cpp/test_mission_vm_handlers.cpp: dialog stop/abort reuse the finished
+// transition, movie stop/skip ends a playing movie, cyclical wrap follows the
+// authored loop flag, spawn destroy/killed disable the actor, actor visibility
+// tokens map to enable_actor, and the global HUD/status table asserts on/off.
+// Class rows without a decoded runtime effect (day cycle, force pulse,
+// relation control, group spawner, grenade manager, creation msg, map icon,
+// item drop, particle) are recognized and recorded, never invented into an
+// effect.
 //
 // Guarantees:
 //  - Deterministic (plan 9.3): no wall clock, no randomness, no hidden
@@ -50,24 +59,43 @@ namespace just_godot {
 //  - triggers: enable (enable_tokens), disable (relay extra_disable or the
 //    relay-fires rule below), fire via volume/inside test (sample_triggers).
 //  - timers: delay/fire on listen_tokens; repeat is decoded but treated
-//    ONE-SHOT (8.2/8.3); start_by_name is deferred to the unhandled report.
+//    ONE-SHOT (8.2/8.3); start_by_name_tokens start the timer like a listen
+//    token (the command field the runtime listens to, jcause N3.4).
 //  - relays: one-shot in -> out rule; extra_enable/extra_disable toggle
 //    triggers whose enable_tokens name the listed event (native
 //    interpretation, documented on process()).
 //  - counters: count (add/remove), complete (target reached or complete
 //    events), reset, enable (arming; native: counters start disarmed).
-//  - dialogs: start/finish; stop/abort/action tokens are decoded but
-//    deferred — they appear in the unhandled report with system "dialog".
+//  - dialogs: start/finish; stop/abort end an active dialog (native: same
+//    finished transition as finish, idempotent); action is recognized and
+//    recorded with no runtime effect (8.2 decodes it, no verified path).
 //  - music: start/stop/switch by asset (stop clears only when the token text
 //    names the active asset, 8.2).
-//  - spawn cues: agent/vehicle spawn points emit spawn_* WorldCommands;
+//  - spawn cues: agent/vehicle/object spawn points emit spawn_* WorldCommands;
 //    present spawns (empty spawn_trigger_tokens, 2.8) fire in start_level(),
-//    deferred spawns fire when their trigger event arrives. CObjectSpawnPoint
-//    carries no decoded fields yet, so object-spawn cues stay deferred.
+//    deferred spawns fire when their trigger event arrives. The spawned event
+//    list is queued when the actor spawns; destroy/killed tokens mark the
+//    actor's lifecycle state and emit enable_actor(false) (native reading).
+//  - teleports (CTeleport): an event fires the decoded position once per
+//    object (enabled flag honoured; jcause N10.5 start_teleport_token).
+//  - movies (CGuiFMVObject): play queues queue_movie and its start events;
+//    stop/skip ends it, queues queue_movie(enabled=false) and its end events.
+//  - sequencers (CSequencerObject): the start command records the started
+//    state; the timeline runtime is W5.4 (documented disposition).
+//  - cyclicals (CCyclical): the advance token fires entries[cursor] and
+//    advances (wrap when loop_flag nonzero, stop at the end otherwise); the
+//    stop list disables it. Native reading of jcause N9.11.
+//  - class token rows (action icon, distance trigger, day cycle, force pulse,
+//    relation control, group spawner, grenade manager, creation msg, map
+//    icon, item drop, particle, actor visibility): recognized and recorded in
+//    per-object class state; commands only where a WorldCommandKind exists
+//    (action icon show/hide -> show_hud; actor visibility -> enable_actor).
+//  - global state tokens (8.3): show_hud/hide_hud, invulnerable_rico/
+//    vulnerable_rico, ai_blind_all/ai_unblind_all, memorysave/
+//    delayedmemorysave (capture_checkpoint; the delay is not modelled).
 //
-// Deferred to the unhandled report (8.3): cyclical, sequencer, teleport,
-// movie and checkpoint-request behavior, timer start-by-name, dialog
-// stop/abort/action, and any token whose decoded fields do not exist yet.
+// Deferred to the unhandled report (8.3): only tokens no decoded list matches
+// (token.unmatched.unknown). Every category the reader exposes is handled.
 
 // Fixed mission clock (plan 6.1): dt = 1/120 s. Timer delay seconds convert
 // to ticks as llround(seconds * kMissionTicksPerSecond), clamped at zero.
@@ -135,9 +163,12 @@ struct MissionDialogState {
 
 struct MissionSpawnState {
     std::size_t object_index = 0;
-    WorldCommandKind kind = WorldCommandKind::spawn_agent; // agent or vehicle
+    WorldCommandKind kind = WorldCommandKind::spawn_agent; // agent, vehicle or object
     bool deferred = false;                                 // spawn_trigger_tokens nonempty (2.8)
-    bool spawned = false; // spawn command emitted (present or deferred)
+    bool spawned = false;              // spawn command emitted (present or deferred)
+    bool spawned_events_fired = false; // 0x53D9223D list queued once at spawn
+    bool destroyed = false;            // 0x3E760696 lifecycle token arrived (native)
+    bool killed = false;               // 0x606AD651 lifecycle token arrived (native)
 };
 
 // Spawned-actor bookkeeping: one row per emitted spawn command, in emission
@@ -151,10 +182,61 @@ struct MissionSpawnedActor {
     std::uint64_t tick = 0;
 };
 
+// One CTeleport row (W5.3; jcause N10.5). `fired` is one-shot per object:
+// a repeated event is handled and never re-applied (8.3 idempotence).
+struct MissionTeleportState {
+    std::size_t object_index = 0;
+    bool fired = false;
+};
+
+// One CGuiFMVObject row (W5.3). `playing` tracks the movie state; `play_count`
+// counts accepted play requests (diagnostics, hashed).
+struct MissionMovieState {
+    std::size_t object_index = 0;
+    bool playing = false;
+    std::uint64_t play_count = 0;
+};
+
+// One CSequencerObject row (W5.3 disposition). The `.seq` timeline runtime is
+// W5.4; this row records only that the decoded start command arrived.
+struct MissionSequencerState {
+    std::size_t object_index = 0;
+    bool started = false;
+};
+
+// One CCyclical row (W5.3; jcause N9.11). `cursor` indexes entries(); it
+// starts at (start_index mod entries.size()) on first advance. `fired` counts
+// fired entries.
+struct MissionCyclicalState {
+    std::size_t object_index = 0;
+    bool enabled = false;
+    std::size_t cursor = 0;
+    std::uint64_t fired = 0;
+};
+
+// One generic class-token row (W5.3): classes whose decoded token lists have a
+// documented inert disposition or a narrow command mapping. `accepted` counts
+// every recognized token (idempotent repeats included), `last_text` keeps the
+// last token verbatim (never truncated).
+struct MissionClassTokenState {
+    std::size_t object_index = 0;
+    std::uint64_t accepted = 0;
+    std::string last_text;
+};
+
+// Global transient VM flags (W5.3; docs 8.3: not saved, restore starts
+// visible/vulnerable/sighted). `hud_visible` true = HUD shown,
+// `rico_invulnerable` true = invulnerable, `ai_blind` true = AI blinded.
+struct MissionGlobalState {
+    bool hud_visible = true;
+    bool rico_invulnerable = false;
+    bool ai_blind = false;
+};
+
 // One retained unhandled token (plan 6.3: retained in full, never truncated).
-// `system` attributes the token when a deferred decoded list names it
-// ("dialog" for stop/abort/action, "timer" for start-by-name); otherwise
-// "unknown".
+// `system` attributes the token when a decoded list names it; after W5.3 every
+// decoded category is handled, so shipped tokens read "unknown" (the field
+// stays for forward attribution by later steps).
 struct MissionUnhandledToken {
     MissionToken token; // verbatim and complete
     std::string system = "unknown";
@@ -246,6 +328,31 @@ public:
     //    the active asset (8.2), emitting stop_music; otherwise no effect.
     //  - spawn trigger: a deferred spawn point that has not spawned emits its
     //    spawn_* command and records the actor; re-trigger is idempotent.
+    //  - spawn lifecycle (W5.3): a spawn point's spawned_tokens are queued
+    //    once when its actor spawns; a destroy/killed token marks the row and
+    //    emits enable_actor(false) (native reading: lifecycle disables the
+    //    actor in the registry).
+    //  - teleport (W5.3): an event fires the decoded CTeleport position once
+    //    per object (enabled flag honoured; repeated events are idempotent).
+    //  - movie (W5.3): play queues queue_movie(enabled=true) plus start event
+    //    tokens; stop/skip while playing queues queue_movie(enabled=false)
+    //    plus end event tokens. Repeats are idempotent.
+    //  - sequencer (W5.3 disposition): the start command sets started; the
+    //    `.seq` timeline runtime is W5.4.
+    //  - cyclical (W5.3): the advance token fires the current entry and moves
+    //    the cursor (wrap when loop_flag != 0, stop at the end otherwise);
+    //    the stop list disables it. Native reading of jcause N9.11.
+    //  - class token rows (W5.3): action-icon show/hide emit show_hud with the
+    //    authored action token; actor visibility tokens emit enable_actor;
+    //    every other class list is recognized and recorded in
+    //    MissionClassTokenState (documented inert disposition, never
+    //    invented into an effect).
+    //  - global state tokens (W5.3, docs 8.3): show_hud/hide_hud toggle HUD
+    //    visibility, invulnerable_rico/vulnerable_rico toggle invulnerability,
+    //    ai_blind_all/ai_unblind_all toggle AI blindness (each emits the
+    //    matching WorldCommand only on a state change) and memorysave/
+    //    delayedmemorysave emit capture_checkpoint (the delay is not
+    //    modelled; every request emits).
     //
     // Produced mission events (relay out, timer fire, trigger fire, counter
     // complete events) chain through the pending queue, drained FIFO after
@@ -277,6 +384,14 @@ public:
     const std::vector<MissionDialogState> &dialogs() const noexcept { return dialogs_; }
     const std::vector<MissionSpawnState> &spawns() const noexcept { return spawns_; }
     const std::vector<MissionSpawnedActor> &spawned_actors() const noexcept { return spawned_; }
+    const std::vector<MissionTeleportState> &teleports() const noexcept { return teleports_; }
+    const std::vector<MissionMovieState> &movies() const noexcept { return movies_; }
+    const std::vector<MissionSequencerState> &sequencers() const noexcept { return sequencers_; }
+    const std::vector<MissionCyclicalState> &cyclicals() const noexcept { return cyclicals_; }
+    const std::vector<MissionClassTokenState> &class_tokens() const noexcept {
+        return class_tokens_;
+    }
+    const MissionGlobalState &globals() const noexcept { return globals_; }
 
     // Index into objectives() of the current objective — the most recently
     // added objective that is still active; nullopt when none is active.
@@ -301,16 +416,19 @@ public:
     // Canonical 64-bit FNV-1a hash over the whole mission state in fixed
     // field order: clock and emission counters, objectives, triggers,
     // timers, relays, counters, dialogs, music, spawns, spawned-actor
-    // bookkeeping, pending queue and unhandled report. Strings are hashed
-    // whole (length-prefixed, never truncated). Two identical input sequences
-    // produce identical hashes; no hash-container iteration order feeds it.
+    // bookkeeping, pending queue, unhandled report, then the W5.3 tail
+    // sections (teleports, movies, sequencers, cyclicals, class tokens,
+    // globals). Strings are hashed whole (length-prefixed, never truncated).
+    // Two identical input sequences produce identical hashes; no
+    // hash-container iteration order feeds it.
     std::uint64_t state_hash() const noexcept;
 
     // Per-subsystem canonical hashes (same encoding, one section each), for
     // diagnosing the first divergent subsystem (plan 9.3). Section names are
     // stable: clock, objectives, triggers, timers, relays, counters,
-    // dialogs, music, spawns, spawned, pending, unhandled. Returned in that
-    // fixed order.
+    // dialogs, music, spawns, spawned, pending, unhandled, teleports,
+    // movies, sequencers, cyclicals, class_tokens, globals. Returned in that
+    // fixed order (the W5.3 sections are appended at the tail).
     std::vector<std::pair<std::string, std::uint64_t>> subsystem_hashes() const;
 
 private:
@@ -326,6 +444,13 @@ private:
         dialog,
         music,
         spawn,
+        // W5.3 systems, appended so the original broadcast order is unchanged.
+        teleport,
+        movie,
+        sequencer,
+        cyclical,
+        class_token,
+        global,
     };
 
     struct TokenMatch {
@@ -334,10 +459,10 @@ private:
     };
 
     // Decoded token lists, built once in the constructor. `handled_` drives
-    // process(); `deferred_` only attributes unhandled tokens to a system.
-    // Both are std::map (ordered), so iteration never depends on hash order.
+    // process(); after W5.3 every decoded category is handled, so a token
+    // that matches nothing here is the unknown retention path. std::map
+    // (ordered): iteration never depends on hash order.
     std::map<std::string, std::vector<TokenMatch>> handled_;
-    std::map<std::string, std::vector<TokenMatch>> deferred_;
 
     void index_object_lists(const MissionObject &object);
     void index_trigger_lists(const MissionObject &object);
@@ -347,6 +472,12 @@ private:
     void index_dialog_lists(const MissionObject &object);
     void index_music_lists(const MissionObject &object);
     void index_spawn_lists(const MissionObject &object);
+    void index_teleport_lists(const MissionObject &object);
+    void index_movie_lists(const MissionObject &object);
+    void index_sequencer_lists(const MissionObject &object);
+    void index_cyclical_lists(const MissionObject &object);
+    void index_class_lists(const MissionObject &object);
+    void index_global_lists();
 
     // Applies one token (external or synthesized) to all matching listeners.
     // Returns true when at least one handled list matched.
@@ -361,6 +492,12 @@ private:
     bool apply_dialog(const MissionToken &token, std::size_t object_index);
     bool apply_music(const MissionToken &token, std::size_t object_index);
     bool apply_spawn_trigger(const MissionToken &token, std::size_t object_index);
+    bool apply_teleport(const MissionToken &token, std::size_t object_index);
+    bool apply_movie(const MissionToken &token, std::size_t object_index);
+    bool apply_sequencer(const MissionToken &token, std::size_t object_index);
+    bool apply_cyclical(const MissionToken &token, std::size_t object_index);
+    bool apply_class_token(const MissionToken &token, std::size_t object_index);
+    bool apply_global(const MissionToken &token, std::size_t object_index);
 
     void fire_timer(std::size_t timer_index);
     void fire_trigger(std::size_t trigger_index);
@@ -368,7 +505,8 @@ private:
     void record_unhandled(const MissionToken &token);
     void drain_pending();
     void queue_token(std::string_view text, const std::string &origin);
-    void emit(WorldCommandKind kind, std::string_view subject, std::uint64_t source);
+    void emit(WorldCommandKind kind, std::string_view subject, std::uint64_t source,
+              bool enabled = true, const MissionVec3 *position = nullptr);
 
     // Row lookup: object root index -> row index in the per-class state
     // vectors (built in the constructor; objectives are indexed on add).
@@ -384,6 +522,11 @@ private:
     std::map<std::size_t, std::size_t> counter_rows_;
     std::map<std::size_t, std::size_t> dialog_rows_;
     std::map<std::size_t, std::size_t> spawn_rows_;
+    std::map<std::size_t, std::size_t> teleport_rows_;
+    std::map<std::size_t, std::size_t> movie_rows_;
+    std::map<std::size_t, std::size_t> sequencer_rows_;
+    std::map<std::size_t, std::size_t> cyclical_rows_;
+    std::map<std::size_t, std::size_t> class_token_rows_;
 
     const MissionDefinition &definition_;
     std::uint64_t tick_ = 0;
@@ -398,10 +541,16 @@ private:
     std::vector<MissionDialogState> dialogs_;
     std::vector<MissionSpawnState> spawns_;
     std::vector<MissionSpawnedActor> spawned_;
+    std::vector<MissionTeleportState> teleports_;
+    std::vector<MissionMovieState> movies_;
+    std::vector<MissionSequencerState> sequencers_;
+    std::vector<MissionCyclicalState> cyclicals_;
+    std::vector<MissionClassTokenState> class_tokens_;
 
     std::optional<std::size_t> current_objective_;
     std::optional<std::size_t> last_completed_;
     std::optional<std::pair<std::size_t, std::string>> music_;
+    MissionGlobalState globals_;
 
     std::deque<MissionToken> pending_; // FIFO, drained by process/advance
     MissionUnhandledReport unhandled_;

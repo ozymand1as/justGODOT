@@ -24,6 +24,10 @@ namespace just_godot {
 // a strictly increasing runtime-internal counter; external callers may keep
 // their own counter for diagnostics. `tick` is the fixed-clock tick at
 // emission (plan 6.1: 120 Hz integer clock).
+//
+// W5.3: the VM now matches every decoded token list the mission reader
+// exposes (handled_) instead of only the original core systems; a token no
+// list matches is still the retention path (MissionUnhandledReport).
 struct MissionToken {
     std::string text;
     std::string origin;
@@ -38,14 +42,15 @@ inline bool operator==(const MissionToken &lhs, const MissionToken &rhs) {
 }
 
 // Side-effect kinds (plan 6.3). This enum is the extensible command set. The
-// current VM emits only spawn_agent, spawn_vehicle, play_audio, start_music
-// and stop_music; spawn_object, enable_actor, show_hud, set_invulnerability,
-// set_blindness, teleport, queue_movie and capture_checkpoint are defined per
-// plan 6.3 but not yet emitted, because their producers are deferred: object
-// spawn points carry no decoded fields yet (docs section 2.8), and the
-// HUD/teleport/movie/checkpoint token categories are not implemented in this
-// seam (docs section 8.3). Adding a kind is the extension point; the runtime
-// never invents one silently.
+// VM emits every kind below: spawn_agent/spawn_vehicle/spawn_object from
+// decoded spawn points, play_audio from CDialog start, start_music/
+// stop_music from CMusicObject, teleport from CTeleport, queue_movie from
+// CGuiFMVObject, capture_checkpoint from decoded checkpoint request tokens,
+// show_hud / set_invulnerability / set_blindness from the decoded global
+// state tokens (show_hud/hide_hud, invulnerable_rico/vulnerable_rico,
+// ai_blind_all/ai_unblind_all) and enable_actor from actor show/hide and
+// spawn destroy/killed lifecycle tokens. Adding a kind is the extension
+// point; the runtime never invents one silently.
 enum class WorldCommandKind : std::uint8_t {
     spawn_agent,
     spawn_vehicle,
@@ -96,6 +101,12 @@ inline const char *jc_world_command_kind_name(WorldCommandKind kind) noexcept {
     return "unknown";
 }
 
+// Sentinel `WorldCommand::source_object` for commands produced by a globally
+// authored token with no owning MissionObject (the W5.3 global state table:
+// show_hud/hide_hud, invulnerable_rico/vulnerable_rico, ai_blind_all/
+// ai_unblind_all, memorysave). Every other producer sets the root index.
+inline constexpr std::uint64_t kJcNoSourceObject = ~std::uint64_t{0};
+
 // One typed side effect (plan 6.3): the only output MissionRuntime produces.
 // Commands are emitted in a stable order and carry a strictly increasing
 // runtime-global `sequence` so consumers can replay or diagnose them.
@@ -104,23 +115,49 @@ inline const char *jc_world_command_kind_name(WorldCommandKind kind) noexcept {
 //  - spawn_agent / spawn_vehicle: `subject` is the `.ee` template reference
 //    verbatim (empty when the spawn point carries none); `source_object` is
 //    the producing MissionObject root index.
+//  - spawn_object: as above (CObjectSpawnPoint shares the spawn field ids) and
+//    `has_position`/`position_*` carry the spawn transform translation when
+//    the object ships one.
 //  - play_audio: `subject` is the `.sob` sound-object name of a CDialog.
 //  - start_music / stop_music: `subject` is the Sfx asset name.
-//  - kinds not yet emitted (see WorldCommandKind): payload is undefined
-//    until their producers land; do not read it.
+//  - teleport: `subject` is the matching CTeleport event token; `has_position`
+//    is true and `position_*` is the decoded CTeleport Matrix4x3 translation
+//    (docs N10.5). A CTeleport without a transform never emits.
+//  - queue_movie: `subject` is the movie identifier (the matched play/stop
+//    command token); `enabled` true queues playback, false requests a stop
+//    (stop/skip token while playing).
+//  - capture_checkpoint: `subject` is the request token verbatim (memorysave
+//    family); the tick is the request moment.
+//  - show_hud / set_invulnerability / set_blindness / enable_actor:
+//    `subject` names the matched token or actor; `enabled` is the asserted
+//    on/off state (hide_hud -> false, vulnerable_rico -> false,
+//    ai_unblind_all -> false).
+//  - default-constructed payload fields are the neutral values (no position,
+//    enabled true); value equality covers all of them.
 struct WorldCommand {
     WorldCommandKind kind = WorldCommandKind::spawn_agent;
     std::uint64_t tick = 0;
     std::uint64_t sequence = 0;
     std::string subject;
     std::uint64_t source_object = 0; // MissionObject::root_index of the producer
+
+    // Additive structured payload (W5.3). Interpreted per kind (see above);
+    // neutral defaults keep every pre-W5.3 command byte-identical in meaning.
+    bool has_position = false;
+    float position_x = 0.0f;
+    float position_y = 0.0f;
+    float position_z = 0.0f;
+    bool enabled = true;
 };
 
 // Value equality on all fields; the runtime never emits two commands with the
 // same sequence within one run.
 inline bool operator==(const WorldCommand &lhs, const WorldCommand &rhs) {
     return lhs.kind == rhs.kind && lhs.tick == rhs.tick && lhs.sequence == rhs.sequence &&
-           lhs.subject == rhs.subject && lhs.source_object == rhs.source_object;
+           lhs.subject == rhs.subject && lhs.source_object == rhs.source_object &&
+           lhs.has_position == rhs.has_position && lhs.position_x == rhs.position_x &&
+           lhs.position_y == rhs.position_y && lhs.position_z == rhs.position_z &&
+           lhs.enabled == rhs.enabled;
 }
 
 } // namespace just_godot

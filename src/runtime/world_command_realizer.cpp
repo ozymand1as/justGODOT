@@ -215,6 +215,7 @@ std::uint64_t JCWorldCommandRealizationReport::state_hash() const noexcept {
         mix_text(hash, entry.effect.subject);
         mix_u64(hash, entry.effect.tick);
         mix_u64(hash, entry.effect.sequence);
+        mix_bool(hash, entry.effect.enabled);
         mix_bool(hash, entry.hud_visible_after);
     }
 
@@ -235,6 +236,10 @@ std::uint64_t JCWorldCommandRealizationReport::state_hash() const noexcept {
         mix_text(hash, entry.effect.subject);
         mix_u64(hash, entry.effect.tick);
         mix_u64(hash, entry.effect.sequence);
+        mix_bool(hash, entry.effect.has_position);
+        mix_f32(hash, entry.effect.position_x);
+        mix_f32(hash, entry.effect.position_y);
+        mix_f32(hash, entry.effect.position_z);
         mix_bool(hash, entry.point.has_value());
         if (entry.point.has_value()) {
             mix_f32(hash, entry.point->x);
@@ -248,6 +253,7 @@ std::uint64_t JCWorldCommandRealizationReport::state_hash() const noexcept {
     for (const JCCheckpointEffect &effect : checkpoints) {
         mix_u64(hash, effect.tick);
         mix_u64(hash, effect.sequence);
+        mix_text(hash, effect.subject);
     }
 
     // Movie queue records.
@@ -256,6 +262,7 @@ std::uint64_t JCWorldCommandRealizationReport::state_hash() const noexcept {
         mix_text(hash, effect.subject);
         mix_u64(hash, effect.tick);
         mix_u64(hash, effect.sequence);
+        mix_bool(hash, effect.enabled);
     }
 
     // enable_actor request records.
@@ -264,6 +271,7 @@ std::uint64_t JCWorldCommandRealizationReport::state_hash() const noexcept {
         mix_text(hash, effect.subject);
         mix_u64(hash, effect.tick);
         mix_u64(hash, effect.sequence);
+        mix_bool(hash, effect.enabled);
     }
 
     return hash;
@@ -559,10 +567,10 @@ void JCWorldCommandRealizer::on_hud(const JCHudEffect &effect) {
     call.tick = effect.tick;
     report_.calls.push_back(call);
 
-    // show_hud asserts the HUD visible. The subject (the HUD message
-    // identifier) is recorded verbatim for the deferred HUD root; a hide_hud
-    // kind does not exist yet — set_hud_visible() is the future toggle.
-    flags_.hud_visible = true;
+    // The effect asserts the HUD state (W5.3: show_hud true, hide_hud false).
+    // The subject (the HUD message/action identifier) is recorded verbatim for
+    // the deferred HUD root.
+    flags_.hud_visible = effect.enabled;
     JCWorldCommandHudEntry entry;
     entry.effect = effect;
     entry.hud_visible_after = flags_.hud_visible;
@@ -576,13 +584,19 @@ void JCWorldCommandRealizer::on_teleport(const JCTeleportEffect &effect) {
     call.tick = effect.tick;
     report_.calls.push_back(call);
 
-    // Record the request; carry a position only when an injected teleport
-    // point matches the subject (the command payload is undefined until its
-    // producer lands — never fabricated).
+    // Resolve the position: the command's own decoded payload wins (W5.3
+    // CTeleport); otherwise an injected teleport point matching the subject
+    // (the pre-W5.3 configuration seam). Never fabricated.
     JCWorldCommandTeleportEntry entry;
     entry.effect = effect;
-    const JCWorldCommandTeleportPoint *point = find_teleport_point(effect.subject);
-    if (point != nullptr) {
+    if (effect.has_position) {
+        JCWorldCommandTeleportPoint point;
+        point.subject = effect.subject;
+        point.x = effect.position_x;
+        point.y = effect.position_y;
+        point.z = effect.position_z;
+        entry.point = point;
+    } else if (const JCWorldCommandTeleportPoint *point = find_teleport_point(effect.subject)) {
         entry.point = *point;
     }
     report_.teleport.push_back(std::move(entry));

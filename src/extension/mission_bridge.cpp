@@ -4,6 +4,7 @@
 
 #include <godot_cpp/variant/char_string.hpp>
 #include <godot_cpp/variant/string.hpp>
+#include <godot_cpp/variant/vector3.hpp>
 
 #include <span>
 #include <string>
@@ -104,8 +105,9 @@ std::string string_from_godot(const String &value) {
     return data != nullptr ? std::string(data) : std::string();
 }
 
-// One WorldCommand as a Dictionary with exactly the five mission_tokens.hpp
-// fields: kind (stable lowercase name), tick, sequence, subject, source_object.
+// One WorldCommand as a Dictionary with the mission_tokens.hpp fields: kind
+// (stable lowercase name), tick, sequence, subject, source_object and the W5.3
+// additive payload (has_position, position as Vector3, enabled).
 Dictionary world_command_to_dict(const WorldCommand &command) {
     Dictionary dict;
     dict["kind"] = string_from_view(jc_world_command_kind_name(command.kind));
@@ -113,6 +115,9 @@ Dictionary world_command_to_dict(const WorldCommand &command) {
     dict["sequence"] = static_cast<int64_t>(command.sequence);
     dict["subject"] = string_from_view(command.subject);
     dict["source_object"] = static_cast<int64_t>(command.source_object);
+    dict["has_position"] = command.has_position;
+    dict["position"] = Vector3(command.position_x, command.position_y, command.position_z);
+    dict["enabled"] = command.enabled;
     return dict;
 }
 

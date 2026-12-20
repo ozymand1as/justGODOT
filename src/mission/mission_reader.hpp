@@ -35,21 +35,21 @@ namespace just_godot {
 // Typed scope (this step). Only the well-documented A1M1 classes are decoded
 // beyond the common fields: CObjective (objective key plus add/complete/force/
 // next event lists), CTrigger (enable list, start-enabled flag, action/event
-// token lists), the spawn points CAgentSpawnPoint/CVehicleSpawnPoint
-// (transform, `.ee` template, spawn trigger, roads, spawned/destroy/killed
-// event lists), CDialog (sound, start/finish/stop/abort/action token lists),
-// CTimerObject (listened/fired/start-by-name tokens, delay, repeat),
-// CMusicObject (asset, start, stop/switch), CRelay (in/out/extra enable/extra
-// disable), CGuiCounterObject (target, add/remove events, complete, reset,
-// enable union) and CNamedPoint (W4.4: display name + Matrix4x3 translation —
-// A1M1's `m1_land_point` parachute landing point). Cyclical, sequencer,
-// teleport, particle, force pulse,
-// day cycle, relation control, action icon, item drop, distance trigger,
-// creation msg, map icon, FMV, group spawner, grenade manager, object spawn
-// point, simple rigid, damageable and every other class — and every field not
-// listed above — keep their objects raw: their fields stay in the retained
-// root tree and are never guessed into typed members (docs/
-// implementation-plan.md section 13.1).
+// token lists), the spawn points CAgentSpawnPoint/CVehicleSpawnPoint/
+// CObjectSpawnPoint (transform, `.ee` template, spawn trigger, roads,
+// spawned/destroy/killed event lists), CDialog (sound, start/finish/stop/
+// abort/action token lists), CTimerObject (listened/fired/start-by-name
+// tokens, delay, repeat), CMusicObject (asset, start, stop/switch), CRelay
+// (in/out/extra enable/extra disable), CGuiCounterObject (target, add/remove
+// events, complete, reset, enable union), CNamedPoint (W4.4: display name +
+// Matrix4x3 translation), CTeleport (W5.3: event list, enabled flag, position),
+// CGuiFMVObject (play/stop/skip and start/end event lists), CSequencerObject,
+// CCyclical, CActionIcon, CDistanceTrigger, CDayCycle, CForcePulse,
+// CRelationControl, CFactionRelationSetter, CGroupSpawner, CGrenadeManager,
+// CCreationMsg, CGuiMapIcon, CItemDropHandler, CParticleObject, CDamageableObject
+// and CSimpleRigidObject (W5.3 token/state lists). Every field not listed above
+// keeps its objects raw: fields stay in the retained root tree and are never
+// guessed into typed members (docs/implementation-plan.md section 13.1).
 //
 // Common fields. The section 8.1 core ids are decoded for every object when
 // the hashed variant is present with the documented variant type:
@@ -154,6 +154,76 @@ inline constexpr std::uint32_t kCounterCompleteBId = 0xCD4EC2FAu; // complete ev
 inline constexpr std::uint32_t kCounterResetId = 0x6F33B1D4u;     // reset events
 inline constexpr std::uint32_t kCounterEnableBId =
     0x5A71C04Du; // enable union (b); (a) is kTriggerEnableId
+
+// W5.3 per-class VM fields (docs section 8.2.1/8.3; ids evidenced by the
+// shipped A1M1 objects and the jcause remaster decoders N2.6/N9.11/N9.12/
+// N10.19). Every id below is read only from the class named in its comment;
+// a wrongly typed variant stays raw in the retained tree.
+//
+// CTeleport (N2.6/N10.5): event list 0x52A130EB; enabled reuses the trigger
+// start-enabled flag 0xEE2CC81D; the transform is the common 0x0ACAEFB1.
+inline constexpr std::uint32_t kTeleportEventsId = 0x52A130EBu;
+// CGuiFMVObject (N2.6): play 0xA21112EE, stop 0x334CECAC, start events
+// 0x10CD1D6B, end events 0x235549F0, skip/stop event 0x884ED8BB, starts-enabled
+// 0xEE2CC81D.
+inline constexpr std::uint32_t kMoviePlayId = 0xA21112EEu;
+inline constexpr std::uint32_t kMovieStopId = 0x334CECACu;
+inline constexpr std::uint32_t kMovieStartEventsId = 0x10CD1D6Bu;
+inline constexpr std::uint32_t kMovieEndEventsId = 0x235549F0u;
+inline constexpr std::uint32_t kMovieSkipEventId = 0x884ED8BBu;
+// CSequencerObject (N2.6/N9.12): start command 0xFF09AF02, events fired when
+// the sequence ends 0xD8EA41E0, another event list 0xC0974A84, authored
+// `.seq` file 0xEA402ACF.
+inline constexpr std::uint32_t kSequencerStartId = 0xFF09AF02u;
+inline constexpr std::uint32_t kSequencerEndEventsId = 0xD8EA41E0u;
+inline constexpr std::uint32_t kSequencerEventsId = 0xC0974A84u;
+inline constexpr std::uint32_t kSequencerFileId = 0xEA402ACFu;
+// CCyclical (N9.11): advance/next event 0xDB9E820F, authored start index
+// 0x525A07D4 (i32), loop flag 0xB1937830 (i32), stop/disable list 0xCD4EC2FA
+// (the common event id), starts-enabled 0xEE2CC81D and the six entry slots in
+// their evidenced fixed order.
+inline constexpr std::uint32_t kCyclicalNextId = 0xDB9E820Fu;
+inline constexpr std::uint32_t kCyclicalIndexId = 0x525A07D4u;
+inline constexpr std::uint32_t kCyclicalFlagId = 0xB1937830u;
+inline constexpr std::uint32_t kCyclicalStopId = 0xCD4EC2FAu; // the common event id
+inline constexpr std::uint32_t kCyclicalEntryIds[6] = {
+    0xA183A371u, 0xFD737A22u, 0x24E90E44u, 0x9C1AD7C3u, 0xFACC4D2Bu, 0xB0631E3Bu,
+};
+// CActionIcon (N10.19): show 0x39E82511 (alt 0x46C35D75), hide 0x884ED8BB,
+// action token 0xDDC426CA.
+inline constexpr std::uint32_t kActionIconShowId = 0x39E82511u;
+inline constexpr std::uint32_t kActionIconShowAltId = 0x46C35D75u;
+inline constexpr std::uint32_t kActionIconHideId = 0x884ED8BBu;
+inline constexpr std::uint32_t kActionIconTokenId = 0xDDC426CAu;
+// CDistanceTrigger: enable 0x39E82511, disable 0x884ED8BB, action 0x3C6FD3B1,
+// linked object 0xC3A589BC, starts-enabled 0xEE2CC81D (distance sampling is
+// W5.2's trigger work; this seam handles the token lists).
+inline constexpr std::uint32_t kDistanceEnableId = 0x39E82511u;
+inline constexpr std::uint32_t kDistanceDisableId = 0x884ED8BBu;
+inline constexpr std::uint32_t kDistanceActionId = 0x3C6FD3B1u;
+inline constexpr std::uint32_t kDistanceLinkedObjectId = 0xC3A589BCu;
+// CDamageableObject / CSimpleRigidObject actor visibility lists (native
+// interpretation, W5.3): hide 0x0DE66400, visibility 0x96190716.
+inline constexpr std::uint32_t kActorHideEventsId = 0x0DE66400u;
+inline constexpr std::uint32_t kActorVisibilityEventsId = 0x96190716u;
+// CDayCycle event 0x5FAC4D4E; CForcePulse event 0xA2B6588C.
+inline constexpr std::uint32_t kDayCycleEventId = 0x5FAC4D4Eu;
+inline constexpr std::uint32_t kForcePulseEventId = 0xA2B6588Cu;
+// CRelationControl start 0x13754E38, assure 0xD188B594; CFactionRelationSetter
+// start 0x0DFA1F55.
+inline constexpr std::uint32_t kRelationStartId = 0x13754E38u;
+inline constexpr std::uint32_t kRelationAssureId = 0xD188B594u;
+inline constexpr std::uint32_t kFactionRelationStartId = 0x0DFA1F55u;
+// CGroupSpawner event 0x0A109E9A; CGrenadeManager enable 0x4BB13F7F /
+// disable 0xC4FD1D2E; CCreationMsg fire list 0xA1290A9B; CGuiMapIcon event
+// 0x884ED8BB; CItemDropHandler enable 0xC9094354 (the generic enable id).
+inline constexpr std::uint32_t kGroupSpawnerEventId = 0x0A109E9Au;
+inline constexpr std::uint32_t kGrenadeEnableId = 0x4BB13F7Fu;
+inline constexpr std::uint32_t kGrenadeDisableId = 0xC4FD1D2Eu;
+inline constexpr std::uint32_t kCreationMsgFireId = 0xA1290A9Bu;
+inline constexpr std::uint32_t kMapIconEventId = 0x884ED8BBu;
+// CParticleObject event 0x9F65015D.
+inline constexpr std::uint32_t kParticleEventId = 0x9F65015Du;
 
 } // namespace mission_property
 
@@ -287,6 +357,100 @@ struct MissionCounterFields {
     std::vector<std::string> enable_events;   // 0xC909 4354 + 0x5A71 C04D
 };
 
+// Typed CTeleport fields (W5.3; docs section 8.2.1/8.3, jcause N2.6/N10.5).
+// `event_tokens` is the 0x52A130EB list: a matching event fires the teleport
+// once (idempotent, jcause start_teleport_token). `enabled` is the authored
+// 0xEE2CC81D flag (default true, like jcause). `position` is the common
+// Matrix4x3 translation when the object ships one; without a transform the
+// teleport can never fire (no position to move to).
+struct MissionTeleportFields {
+    std::vector<std::string> event_tokens; // 0x52A1 30EB
+    bool enabled = true;                   // 0xEE2C C81D != 0
+    bool has_transform = false;            // common 0x0ACA EFB1 present and Matrix4x3
+    MissionVec3 position{};                // transform translation (values 9..11)
+};
+
+// Typed CGuiFMVObject fields (W5.3; docs section 8.2.1/8.3, jcause N2.6).
+// play 0xA21112EE queues the movie, stop 0x334CECAC / skip 0x884ED8BB end it;
+// start 0x10CD1D6B / end 0x235549F0 event lists are produced when the movie
+// starts/ends. `starts_enabled` is the authored 0xEE2CC81D flag.
+struct MissionMovieFields {
+    std::vector<std::string> play_tokens;        // 0xA211 12EE
+    std::vector<std::string> stop_tokens;        // 0x334C ECAC
+    std::vector<std::string> start_event_tokens; // 0x10CD 1D6B
+    std::vector<std::string> end_event_tokens;   // 0x2355 49F0
+    std::vector<std::string> skip_event_tokens;  // 0x884E D8BB
+    bool starts_enabled = true;                  // 0xEE2C C81D
+};
+
+// Typed CSequencerObject fields (W5.3 disposition; docs section 8.3, jcause
+// N2.6/N9.12). The `.seq` timeline runtime is W5.4; this VM records the start
+// command and keeps the authored lists so the sequencer step can consume
+// them. `start_tokens` is the 0xFF09AF02 command split into tokens.
+struct MissionSequencerFields {
+    std::vector<std::string> start_tokens;       // 0xFF09 AF02
+    std::vector<std::string> start_event_tokens; // 0xC097 4A84
+    std::vector<std::string> end_event_tokens;   // 0xD8EA 41E0
+    std::optional<std::string> sequence_file;    // 0xEA40 2ACF
+};
+
+// Typed CCyclical fields (W5.3; docs section 8.3, jcause N9.11). An event
+// cycler: the 0xDB9E820F advance token fires entries[cursor] and advances;
+// 0xCD4EC2FA disables it. `loop_flag` (0xB1937830) selects wrap (nonzero) or
+// stop at the end (native reading of jcause's documented opt-in semantics).
+struct MissionCyclicalFields {
+    std::vector<std::vector<std::string>> entries; // six slots, authored order
+    std::vector<std::string> next_tokens;          // 0xDB9E 820F
+    std::vector<std::string> stop_tokens;          // 0xCD4E C2FA
+    bool starts_enabled = false;                   // 0xEE2C C81D
+    std::int32_t start_index = 0;                  // 0x525A 07D4 (i32)
+    std::int32_t loop_flag = 0;                    // 0xB193 7830 (i32)
+};
+
+// Typed CActionIcon fields (W5.3; docs section 8.2.1/8.3, jcause N10.19).
+// show tokens 0x39E82511 + 0x46C35D75, hide 0x884ED8BB, action 0xDDC426CA.
+struct MissionActionIconFields {
+    std::vector<std::string> show_tokens;    // 0x39E8 2511 + 0x46C3 5D75
+    std::vector<std::string> hide_tokens;    // 0x884E D8BB
+    std::optional<std::string> action_token; // 0xDDC4 26CA
+};
+
+// Typed CDistanceTrigger fields (W5.3 token handling; docs section 8.3).
+// enable 0x39E82511, disable 0x884ED8BB, action 0x3C6FD3B1, linked object
+// 0xC3A589BC, starts-enabled 0xEE2CC81D. Distance sampling is W5.2's trigger
+// work; this VM handles the decoded token lists.
+struct MissionDistanceTriggerFields {
+    std::vector<std::string> enable_tokens;   // 0x39E8 2511
+    std::vector<std::string> disable_tokens;  // 0x884E D8BB
+    std::vector<std::string> action_tokens;   // 0x3C6F D3B1
+    std::optional<std::string> linked_object; // 0xC3A5 89BC
+    std::optional<bool> starts_enabled;       // 0xEE2C C81D
+};
+
+// Actor visibility token lists on CDamageableObject / CSimpleRigidObject
+// (W5.3 native interpretation: hide -> enable_actor false, visibility ->
+// enable_actor true; a token in both lists is treated as hide).
+struct MissionActorVisibilityFields {
+    std::vector<std::string> hide_tokens;       // 0x0DE6 6400
+    std::vector<std::string> visibility_tokens; // 0x9619 0716
+};
+
+// A decoded event list for classes whose VM meaning is a documented inert
+// disposition in this seam (W5.3): the tokens are recognized and recorded,
+// never invented into a runtime effect. `tokens` is the union of the class's
+// decoded event lists in id order, de-duplicated.
+struct MissionEventListFields {
+    std::vector<std::string> tokens;
+};
+
+// Typed relation-control token lists (CRelationControl / CFactionRelationSetter;
+// W5.3 inert disposition until the W6 faction model). `start_tokens` are the
+// 0x13754E38 / 0x0DFA1F55 lists, `assure_tokens` the 0xD188B594 list.
+struct MissionRelationFields {
+    std::vector<std::string> start_tokens;
+    std::vector<std::string> assure_tokens;
+};
+
 // Typed CNamedPoint fields (docs section 2.8; jcause remaster
 // gameplay/mission.hpp MissionNamedPoint + mission.cpp CNamedPoint decode —
 // the same matching rules are mirrored here). A1M1 ships 20 CNamedPoint
@@ -337,6 +501,26 @@ struct MissionObject {
     std::optional<MissionRelayFields> relay;         // CRelay only
     std::optional<MissionCounterFields> counter;     // CGuiCounterObject only
     std::optional<MissionNamedPoint> named_point;    // CNamedPoint only
+
+    // W5.3 per-class VM fields (each comment names the owning class).
+    std::optional<MissionTeleportFields> teleport;                // CTeleport
+    std::optional<MissionMovieFields> movie;                      // CGuiFMVObject
+    std::optional<MissionSequencerFields> sequencer;              // CSequencerObject
+    std::optional<MissionCyclicalFields> cyclical;                // CCyclical
+    std::optional<MissionActionIconFields> action_icon;           // CActionIcon
+    std::optional<MissionDistanceTriggerFields> distance_trigger; // CDistanceTrigger
+    std::optional<MissionActorVisibilityFields> actor_visibility; // CDamageableObject /
+                                                                  // CSimpleRigidObject
+    std::optional<MissionEventListFields> day_cycle;              // CDayCycle
+    std::optional<MissionEventListFields> force_pulse;            // CForcePulse
+    std::optional<MissionEventListFields> group_spawner;          // CGroupSpawner
+    std::optional<MissionEventListFields> grenade_manager;        // CGrenadeManager
+    std::optional<MissionEventListFields> creation_msg;           // CCreationMsg
+    std::optional<MissionEventListFields> map_icon;               // CGuiMapIcon
+    std::optional<MissionEventListFields> item_drop;              // CItemDropHandler
+    std::optional<MissionEventListFields> particle;               // CParticleObject
+    std::optional<MissionRelationFields> relation_control;        // CRelationControl
+    std::optional<MissionRelationFields> faction_relation_setter; // CFactionRelationSetter
 };
 
 // One class census row: a class name and the number of roots typed with it.

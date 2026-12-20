@@ -777,6 +777,29 @@ TEST_CASE("game session: checkpoint requests service at the right tick") {
     REQUIRE(session->checkpoint_service().pending_count() == 0);
 }
 
+TEST_CASE("game session: a VM checkpoint request token reaches the checkpoint service") {
+    // W5.3 end to end: the VM's memorysave token emits capture_checkpoint,
+    // the session drains it through the consumer, bridges it in phase 8 and
+    // services it in phase 10.
+    JCInMemoryAssetResolver resolver = make_resolver();
+    auto session = create_playing_session(make_spawn_definition(), &resolver);
+    REQUIRE(session->set_checkpoint_capture(make_capture()).has_value());
+
+    MissionToken token;
+    token.text = "memorysave";
+    const auto drained = session->process_token(token);
+    REQUIRE(drained.has_value());
+    REQUIRE(drained.value() == 1); // one capture_checkpoint command
+
+    const auto stepped = session->step(pattern_frame(0));
+    REQUIRE(stepped.has_value());
+    const JCServicedCheckpoint *served = session->checkpoint_service().find_checkpoint(1);
+    REQUIRE(served != nullptr);
+    REQUIRE(served->kind == JCCheckpointRequestKind::immediate);
+    // The transient flags surface through the phase-12 snapshot too.
+    REQUIRE(stepped.value().hud_visible);
+}
+
 // --- W0.7 diagnostics -------------------------------------------------------------------------
 
 TEST_CASE("game session: diagnostics counters are deterministic and monotone") {

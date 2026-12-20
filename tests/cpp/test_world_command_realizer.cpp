@@ -488,6 +488,14 @@ TEST_CASE("show_hud and the status flags toggle transient runtime state with res
     REQUIRE(realizer.report().hud[0].effect.subject == "mission_brief"); // message id retained
     REQUIRE(realizer.report().hud[0].hud_visible_after);
 
+    // W5.3: the payload's enabled flag asserts the state; a hide command
+    // (hide_hud producer) clears visibility.
+    WorldCommand hide = make_command(WorldCommandKind::show_hud, "", 45, 44);
+    hide.enabled = false;
+    consumer.consume(hide);
+    REQUIRE_FALSE(realizer.flags().hud_visible);
+    REQUIRE_FALSE(realizer.report().hud[1].hud_visible_after);
+
     // set_invulnerability: invulnerable_rico — the player becomes
     // invulnerable (vulnerable flag clears); the AI flag is untouched.
     consumer.consume(make_command(WorldCommandKind::set_invulnerability, "", 50, 5));
@@ -520,7 +528,7 @@ TEST_CASE("show_hud and the status flags toggle transient runtime state with res
     REQUIRE(realizer.flags().ai_sighted);
     REQUIRE(realizer.report().state_hash() == report_hash); // report unchanged
     REQUIRE(realizer.state_hash() != realizer_hash);        // flags changed
-    REQUIRE(consumer.counts().consumed == 3);               // consumer untouched
+    REQUIRE(consumer.counts().consumed == 4);               // consumer untouched
 }
 
 // --- teleport / checkpoint / movie / enable_actor records -------------------------------
@@ -564,6 +572,22 @@ TEST_CASE("teleport records the request and the resolved position; the latest wi
     REQUIRE(realizer.report().teleport[1].effect.subject == "unknown_gate");
     REQUIRE_FALSE(realizer.report().teleport[1].point.has_value());
     REQUIRE_FALSE(realizer.latest_teleport_destination().has_value());
+
+    // W5.3: a command carrying its own decoded position (the CTeleport
+    // producer) resolves without any registered point.
+    WorldCommand carried = make_command(WorldCommandKind::teleport, "tp_roadblock", 75, 9);
+    carried.has_position = true;
+    carried.position_x = -3.0f;
+    carried.position_y = 8.5f;
+    carried.position_z = 11.25f;
+    consumer.consume(carried);
+    REQUIRE(realizer.report().teleport.size() == 3);
+    REQUIRE(realizer.report().teleport[2].point.has_value());
+    REQUIRE(realizer.report().teleport[2].point->subject == "tp_roadblock");
+    REQUIRE(realizer.report().teleport[2].point->x == -3.0f);
+    REQUIRE(realizer.report().teleport[2].point->y == 8.5f);
+    REQUIRE(realizer.report().teleport[2].point->z == 11.25f);
+    REQUIRE(realizer.latest_teleport_destination().has_value());
 }
 
 TEST_CASE("checkpoint requests are recorded with their tick, in order",

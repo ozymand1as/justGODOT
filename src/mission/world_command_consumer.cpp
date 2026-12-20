@@ -1,5 +1,6 @@
 #include "mission/world_command_consumer.hpp"
 
+#include <cstring>
 #include <utility>
 
 namespace just_godot {
@@ -39,6 +40,13 @@ void mix_u64(std::uint64_t &hash, std::uint64_t value) noexcept {
 
 void mix_bool(std::uint64_t &hash, bool value) noexcept {
     mix_byte(hash, value ? 1 : 0);
+}
+
+// Floats by IEEE-754 bit pattern (deterministic for identical inputs).
+void mix_f32(std::uint64_t &hash, float value) noexcept {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    mix_u32(hash, bits);
 }
 
 // Length-prefixed and complete: strings are never truncated in the hash.
@@ -83,6 +91,10 @@ void JCWorldCommandConsumer::consume(const WorldCommand &command) {
         effect.source_object = command.source_object;
         effect.tick = command.tick;
         effect.sequence = command.sequence;
+        effect.has_position = command.has_position;
+        effect.position_x = command.position_x;
+        effect.position_y = command.position_y;
+        effect.position_z = command.position_z;
         spawns_.push_back(effect);
         if (sinks_.on_spawn) {
             sinks_.on_spawn(effect);
@@ -119,6 +131,7 @@ void JCWorldCommandConsumer::consume(const WorldCommand &command) {
         effect.subject = command.subject;
         effect.tick = command.tick;
         effect.sequence = command.sequence;
+        effect.enabled = command.enabled;
         hud_.push_back(effect);
         if (sinks_.on_hud) {
             sinks_.on_hud(effect);
@@ -130,6 +143,10 @@ void JCWorldCommandConsumer::consume(const WorldCommand &command) {
         effect.subject = command.subject;
         effect.tick = command.tick;
         effect.sequence = command.sequence;
+        effect.has_position = command.has_position;
+        effect.position_x = command.position_x;
+        effect.position_y = command.position_y;
+        effect.position_z = command.position_z;
         teleport_.push_back(effect);
         if (sinks_.on_teleport) {
             sinks_.on_teleport(effect);
@@ -140,6 +157,7 @@ void JCWorldCommandConsumer::consume(const WorldCommand &command) {
         JCCheckpointEffect effect;
         effect.tick = command.tick;
         effect.sequence = command.sequence;
+        effect.subject = command.subject;
         checkpoints_.push_back(effect);
         if (sinks_.on_checkpoint) {
             sinks_.on_checkpoint(effect);
@@ -151,6 +169,7 @@ void JCWorldCommandConsumer::consume(const WorldCommand &command) {
         effect.subject = command.subject;
         effect.tick = command.tick;
         effect.sequence = command.sequence;
+        effect.enabled = command.enabled;
         movies_.push_back(effect);
         if (sinks_.on_movie) {
             sinks_.on_movie(effect);
@@ -159,14 +178,13 @@ void JCWorldCommandConsumer::consume(const WorldCommand &command) {
     }
     case WorldCommandKind::set_invulnerability:
     case WorldCommandKind::set_blindness: {
-        // The command kinds assert the state; WorldCommand carries no payload
-        // flag yet (mission_tokens.hpp: payload undefined until producers
-        // land), so `enabled` is true (header contract).
+        // The command carries the asserted state (W5.3): on/off variants are
+        // the same kind with `enabled` false.
         JCStatusEffect effect;
         effect.effect = command.kind == WorldCommandKind::set_invulnerability
                             ? JCStatusEffectKind::invulnerability
                             : JCStatusEffectKind::blindness;
-        effect.enabled = true;
+        effect.enabled = command.enabled;
         effect.tick = command.tick;
         effect.sequence = command.sequence;
         status_.push_back(effect);
@@ -180,6 +198,7 @@ void JCWorldCommandConsumer::consume(const WorldCommand &command) {
         effect.subject = command.subject;
         effect.tick = command.tick;
         effect.sequence = command.sequence;
+        effect.enabled = command.enabled;
         enable_actor_.push_back(effect);
         if (sinks_.on_enable_actor) {
             sinks_.on_enable_actor(effect);
@@ -232,6 +251,10 @@ void JCWorldCommandConsumer::hash_section_into(std::size_t section, std::uint64_
             mix_u64(hash, effect.source_object);
             mix_u64(hash, effect.tick);
             mix_u64(hash, effect.sequence);
+            mix_bool(hash, effect.has_position);
+            mix_f32(hash, effect.position_x);
+            mix_f32(hash, effect.position_y);
+            mix_f32(hash, effect.position_z);
         }
         break;
     }
@@ -260,6 +283,7 @@ void JCWorldCommandConsumer::hash_section_into(std::size_t section, std::uint64_
             mix_text(hash, effect.subject);
             mix_u64(hash, effect.tick);
             mix_u64(hash, effect.sequence);
+            mix_bool(hash, effect.enabled);
         }
         break;
     }
@@ -269,6 +293,10 @@ void JCWorldCommandConsumer::hash_section_into(std::size_t section, std::uint64_
             mix_text(hash, effect.subject);
             mix_u64(hash, effect.tick);
             mix_u64(hash, effect.sequence);
+            mix_bool(hash, effect.has_position);
+            mix_f32(hash, effect.position_x);
+            mix_f32(hash, effect.position_y);
+            mix_f32(hash, effect.position_z);
         }
         break;
     }
@@ -277,6 +305,7 @@ void JCWorldCommandConsumer::hash_section_into(std::size_t section, std::uint64_
         for (const JCCheckpointEffect &effect : checkpoints_) {
             mix_u64(hash, effect.tick);
             mix_u64(hash, effect.sequence);
+            mix_text(hash, effect.subject);
         }
         break;
     }
@@ -286,6 +315,7 @@ void JCWorldCommandConsumer::hash_section_into(std::size_t section, std::uint64_
             mix_text(hash, effect.subject);
             mix_u64(hash, effect.tick);
             mix_u64(hash, effect.sequence);
+            mix_bool(hash, effect.enabled);
         }
         break;
     }
@@ -305,6 +335,7 @@ void JCWorldCommandConsumer::hash_section_into(std::size_t section, std::uint64_
             mix_text(hash, effect.subject);
             mix_u64(hash, effect.tick);
             mix_u64(hash, effect.sequence);
+            mix_bool(hash, effect.enabled);
         }
         break;
     }

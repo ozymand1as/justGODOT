@@ -77,12 +77,12 @@ namespace just_godot {
 //  - Actual audio playback and the Godot AudioStreamPlayer3D/AudioStreamPlayer
 //    + bus layer: the director exposes the routing decision as data (bus id,
 //    3D/2D, attenuation); this seam never opens a device or a mixer.
-//  - The hide_hud / vulnerable_rico / ai_unblind_all command kinds: not in
-//    the current WorldCommandKind set (mission_tokens.hpp lists the emitted
-//    and defined kinds only). The transient flags expose set_hud_visible()
-//    and restore_transient_flags() for those future producers; the status
-//    mapping already interprets enabled=false (the off variants) so an off
-//    kind lands without a change here.
+//  - The on/off variants of the HUD/status commands: the WorldCommandKind set
+//    is unchanged (mission_tokens.hpp); W5.3 expresses hide_hud /
+//    vulnerable_rico / ai_unblind_all as the same kind with `enabled=false`.
+//    The transient flags expose set_hud_visible() and
+//    restore_transient_flags() too; the status mapping interprets enabled=false
+//    (the off variants) without a new kind.
 //  - enable_actor realization: requests are recorded and exposed; wiring them
 //    to the registry/actor bridge is later work. Nothing is dropped: the
 //    consumer keeps the effect in its own list regardless.
@@ -323,10 +323,9 @@ inline bool operator==(const JCTransientRuntimeFlags &lhs, const JCTransientRunt
 }
 
 // One collected show_hud realization: the effect verbatim plus the flag state
-// after applying it. show_hud ASSERTS the HUD visible (the subject is the HUD
-// message identifier — recorded verbatim for the deferred HUD root; it does
-// not alter the flag). A hide_hud kind does not exist yet (mission_tokens.hpp);
-// set_hud_visible() is the toggle for the future producer.
+// after applying it. W5.3: the effect's `enabled` asserts the HUD state
+// (show_hud true, hide_hud false); the subject is the HUD message/action
+// identifier, recorded verbatim for the deferred HUD root.
 struct JCWorldCommandHudEntry {
     JCHudEffect effect;            // verbatim (subject = HUD message identifier)
     bool hud_visible_after = true; // flags_.hud_visible after the invocation
@@ -376,8 +375,9 @@ inline bool operator==(const JCWorldCommandTeleportPoint &lhs,
 }
 
 // One collected teleport realization: the effect verbatim plus the resolved
-// position when a registered teleport point matches the subject (nullopt
-// otherwise — the request is still recorded, never dropped).
+// position: the command's own decoded payload when it carries one (W5.3
+// CTeleport), else a registered teleport point matching the subject, else
+// nullopt (the request is still recorded, never dropped).
 struct JCWorldCommandTeleportEntry {
     JCTeleportEffect effect; // verbatim (subject, tick, sequence)
     std::optional<JCWorldCommandTeleportPoint> point;

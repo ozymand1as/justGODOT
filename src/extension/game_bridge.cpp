@@ -477,6 +477,16 @@ Dictionary snapshot_dictionary(const JCGameSnapshot &snapshot) {
     water["submerged"] = snapshot.water_submerged;
     water["state_hash"] = static_cast<int64_t>(snapshot.water_state_hash);
 
+    // W5.3 command state (tail): transient HUD/status flags (restore =
+    // visible/vulnerable/sighted) plus the deferred movie and enable-actor
+    // queues the later FMV/registry steps consume.
+    Dictionary command_state;
+    command_state["hud_visible"] = snapshot.hud_visible;
+    command_state["rico_vulnerable"] = snapshot.rico_vulnerable;
+    command_state["ai_sighted"] = snapshot.ai_sighted;
+    command_state["movie_queue"] = static_cast<int64_t>(snapshot.movie_queue);
+    command_state["enable_actor_requests"] = static_cast<int64_t>(snapshot.enable_actor_requests);
+
     Dictionary result;
     result["tick"] = static_cast<int64_t>(snapshot.tick);
     result["flow"] = string_from_view(just_godot::jc_game_flow_state_name(snapshot.flow));
@@ -485,6 +495,7 @@ Dictionary snapshot_dictionary(const JCGameSnapshot &snapshot) {
     result["anim"] = anim;
     result["flight"] = flight;
     result["water"] = water;
+    result["command_state"] = command_state;
     result["mission_active"] = snapshot.mission_active;
     result["mission_state_hash"] = static_cast<int64_t>(snapshot.mission_state_hash);
     result["objectives_active"] = static_cast<int64_t>(snapshot.objectives_active);

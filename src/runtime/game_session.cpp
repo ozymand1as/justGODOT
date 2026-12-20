@@ -690,7 +690,22 @@ void JCGameSession::apply_recorded_teleports() {
     const std::vector<JCWorldCommandTeleportEntry> &entries = command_realizer_->report().teleport;
     for (std::size_t i = last_teleport_entries_; i < entries.size(); ++i) {
         if (entries[i].point.has_value()) {
-            (void)apply_teleport(*entries[i].point);
+            const JCWorldCommandTeleportPoint &point = *entries[i].point;
+            (void)apply_teleport(point);
+            // W5.3 native airborne-teleport policy: a destination clearly
+            // above the attached terrain starts a freefall/parachute flight
+            // (the A1M1 start teleport is 929 m over the beach). The
+            // clearance threshold is native, not decoded; without terrain no
+            // flight is started (the height cannot be judged).
+            if (!flight_active() && collision_world_.terrain() != nullptr) {
+                const auto ground = jc_terrain_sample_bilinear(
+                    *collision_world_.terrain(), point.x, point.z, collision_world_.terrain_slot());
+                if (ground.has_value() &&
+                    point.y - ground.value() > kJcTeleportFlightClearanceMeters) {
+                    const std::array<float, 3> feet{point.x, point.y, point.z};
+                    (void)begin_flight(feet, true);
+                }
+            }
         }
     }
     last_teleport_entries_ = entries.size();
@@ -1042,6 +1057,10 @@ std::uint64_t JCGameSession::compute_state_hash() const noexcept {
     // the same water engagement reproduces the same hash.
     hash = fnv_feed_u8(hash, water_.has_value() ? 1u : 0u);
     hash = fnv_feed_u64(hash, water_.has_value() ? jc_water_state_hash(*water_) : 0ull);
+    // W5.3 adds no new INDEPENDENT session state: the mission VM state feeds
+    // mission_->state_hash(), and the HUD/status flags, movie queue and
+    // enable_actor requests flow through the consumer/realizer hashes above.
+    // The tail order therefore stays: flight, water.
     return hash;
 }
 
@@ -1109,6 +1128,17 @@ JCGameSnapshot JCGameSession::build_snapshot() const {
         snapshot.water_depth = water_->depth;
         snapshot.water_submerged = water_->submerged;
         snapshot.water_state_hash = jc_water_state_hash(*water_);
+    }
+    // W5.3 command state: the realizer's transient flags and the deferred
+    // queues (movie -> W11, enable_actor -> entity registry wiring).
+    if (command_realizer_.has_value()) {
+        snapshot.hud_visible = command_realizer_->flags().hud_visible;
+        snapshot.rico_vulnerable = command_realizer_->flags().rico_vulnerable;
+        snapshot.ai_sighted = command_realizer_->flags().ai_sighted;
+    }
+    if (consumer_.has_value()) {
+        snapshot.movie_queue = consumer_->movies().size();
+        snapshot.enable_actor_requests = consumer_->enable_actor().size();
     }
     return snapshot;
 }

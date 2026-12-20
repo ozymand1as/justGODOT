@@ -122,6 +122,31 @@ MissionDefinition make_minimal_definition() {
     return definition;
 }
 
+// A mission with one CTeleport at (0, 100, 0) fired by `tp_air`: the W5.3
+// teleport producer for the airborne-flight policy test.
+MissionDefinition make_air_teleport_definition() {
+    MissionDefinition definition;
+    MissionObject object;
+    object.root_index = 0;
+    object.class_name = "CTeleport";
+    object.display = "Start (Teleport)";
+    MissionTransform transform;
+    transform.values[0] = 1.0f;
+    transform.values[4] = 1.0f;
+    transform.values[8] = 1.0f;
+    transform.values[10] = 100.0f;
+    transform.position = MissionVec3{0.0f, 100.0f, 0.0f};
+    object.transform = transform;
+    MissionTeleportFields fields;
+    fields.event_tokens = {"tp_air"};
+    fields.has_transform = true;
+    fields.position = MissionVec3{0.0f, 100.0f, 0.0f};
+    object.teleport = std::move(fields);
+    definition.objects.push_back(std::move(object));
+    definition.source = "synthetic.bl";
+    return definition;
+}
+
 // The synthetic sound provider (the test_game_session.cpp pattern): every
 // resolution misses — no voice ever plays in these tests.
 class NullProvider final : public JCSoundProvider {
@@ -576,6 +601,46 @@ TEST_CASE("player movement: phase 8 applies injected teleport commands end to en
     REQUIRE(second.value().player.position[2] == Approx(before.position[2]).epsilon(1e-4f));
     REQUIRE(session->world_commands()->counts().teleport == 2);
     REQUIRE(session->world_commands()->teleport()[1].subject == "unknown");
+}
+
+TEST_CASE("player movement: an airborne VM teleport starts a flight") {
+    // W5.3: the CTeleport producer emits command.teleport with the decoded
+    // position; phase 8 applies it and, when the destination is clearly above
+    // the attached terrain, starts a freefall/parachute flight (labelled
+    // native policy, kJcTeleportFlightClearanceMeters).
+    NullProvider provider;
+    JCAudioDirector director(provider);
+    auto session = create_session();
+    REQUIRE(session->transition(JCGameEvent::boot_complete).has_value());
+
+    const TerrainHeightfield field = make_grid_field(0x0100); // ground 7 m
+    auto plan = jc_build_terrain_plan(field, {});
+    REQUIRE(plan.has_value());
+    REQUIRE(session->attach_terrain(plan.value()).has_value());
+
+    session->attach_audio_director(&director);
+    REQUIRE(session->start_mission(make_air_teleport_definition()).has_value());
+    REQUIRE(session->transition(JCGameEvent::loading_complete).has_value());
+    REQUIRE_FALSE(session->flight_active());
+
+    MissionToken token;
+    token.text = "tp_air";
+    REQUIRE(session->process_token(token).has_value());
+    // The teleport is recorded but not applied until the next step's phase 8.
+    REQUIRE_FALSE(session->flight_active());
+
+    auto stepped = session->step(make_frame(0));
+    REQUIRE(stepped.has_value());
+    REQUIRE(session->flight_active());
+    REQUIRE(session->flight_state() != nullptr);
+
+    // The next step runs the flight controller, not the on-foot capsule path;
+    // the altitude is computed by the flight tick.
+    auto second = session->step(make_frame(0));
+    REQUIRE(second.has_value());
+    REQUIRE(session->flight_active());
+    REQUIRE(session->flight_state()->phase != JcFlightPhase::Grounded);
+    REQUIRE(session->flight_state()->altitude_agl > 10.0f);
 }
 
 TEST_CASE("player movement: movement and teleport hashes are deterministic across runs") {

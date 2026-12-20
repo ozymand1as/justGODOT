@@ -161,10 +161,13 @@ MissionToken make_token(std::string_view text) {
     return token;
 }
 
-// The five command kinds MissionRuntime emits today (mission_tokens.hpp /
-// mission_runtime.hpp); every other kind is producer-deferred.
-const std::set<std::string> kEmittedCommandKinds = {"spawn_agent", "spawn_vehicle", "play_audio",
-                                                    "start_music", "stop_music"};
+// Every WorldCommandKind MissionRuntime emits after W5.3 (mission_tokens.hpp /
+// mission_runtime.hpp): no kind is producer-deferred anymore.
+const std::set<std::string> kEmittedCommandKinds = {
+    "spawn_agent",        "spawn_vehicle",       "spawn_object",  "enable_actor", "play_audio",
+    "show_hud",           "set_invulnerability", "set_blindness", "teleport",     "queue_movie",
+    "capture_checkpoint", "start_music",         "stop_music",
+};
 
 bool row_is_command(std::string_view token_class) {
     return token_class.rfind("command.", 0) == 0;
@@ -206,6 +209,27 @@ TEST_CASE("coverage: every token class is handled or named-unhandled",
             return row.disposition == MissionTokenDisposition::handled && row.system == system;
         }));
     }
+}
+
+TEST_CASE("coverage: the unhandled ceiling is the single unknown retention row",
+          "[mission][support][coverage]") {
+    // W5.3 monotone ceiling: every decoded category is handled; only the
+    // token.unmatched.unknown catch-all stays named-unhandled (it is the
+    // retention path, counted, never dropped).
+    const JCResult<MissionTokenCoverageAudit> audited = jc_audit_token_coverage();
+    REQUIRE(audited.has_value());
+    const MissionTokenCoverageAudit &audit = audited.value();
+    REQUIRE(audit.unhandled_named_count == 1U);
+    REQUIRE(audit.unhandled_unnamed_count == 0U);
+    REQUIRE(audit.handled_count == audit.rows.size() - 1);
+    std::size_t unhandled_rows = 0;
+    for (const MissionTokenCoverageRow &row : audit.rows) {
+        if (row.disposition == MissionTokenDisposition::unhandled_named) {
+            ++unhandled_rows;
+            REQUIRE(row.token_class == "token.unmatched.unknown");
+        }
+    }
+    REQUIRE(unhandled_rows == 1U);
 }
 
 TEST_CASE("coverage: every WorldCommandKind has exactly one command row",

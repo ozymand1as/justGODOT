@@ -65,36 +65,44 @@ const std::array<MissionTokenCoverageRow, 63> kBaseRows = {
                             "emitted by MissionRuntime from CVehicleSpawnPoint cues (present in "
                             "start_level, deferred on trigger event); the consumer records a "
                             "JCSpawnEffect"},
-    MissionTokenCoverageRow{"command.spawn_object", kUnhandled, "world_command",
-                            "producer deferred: CObjectSpawnPoint carries no "
-                            "decoded fields yet (docs 2.8/8.3); the consumer "
-                            "keeps the JCSpawnEffect shape"},
-    MissionTokenCoverageRow{"command.enable_actor", kUnhandled, "world_command",
-                            "producer deferred: no decoded actor-enable token "
-                            "fields in this seam (docs 8.3); the consumer "
-                            "keeps the JCEnableActorEffect shape"},
+    MissionTokenCoverageRow{"command.spawn_object", kHandled, "world_command",
+                            "emitted by MissionRuntime from CObjectSpawnPoint cues (the same "
+                            "spawn ids 0x8EB5AFF2/0x6D9A2C64 as agents/vehicles; present in "
+                            "start_level, deferred on trigger event) with the decoded transform "
+                            "position; the consumer records a JCSpawnEffect"},
+    MissionTokenCoverageRow{"command.enable_actor", kHandled, "world_command",
+                            "emitted by actor visibility tokens (CDamageableObject/"
+                            "CSimpleRigidObject 0x96190716 show -> true, 0x0DE66400 hide -> "
+                            "false) and by spawn destroy/killed lifecycle tokens "
+                            "(0x3E760696/0x606AD651 -> false) (W5.3, native interpretation); "
+                            "the consumer records a JCEnableActorEffect"},
     MissionTokenCoverageRow{"command.play_audio", kHandled, "world_command",
                             "emitted from CDialog start (sound asset 0xA2731689); the consumer "
                             "records a JCAudioEffect"},
-    MissionTokenCoverageRow{"command.show_hud", kUnhandled, "world_command",
-                            "HUD token category not implemented in this seam "
-                            "(docs 8.3); the consumer keeps the JCHudEffect "
-                            "shape"},
-    MissionTokenCoverageRow{"command.set_invulnerability", kUnhandled, "world_command",
-                            "transient runtime flag; producer deferred (docs "
-                            "8.3); the consumer keeps the JCStatusEffect shape"},
-    MissionTokenCoverageRow{"command.set_blindness", kUnhandled, "world_command",
-                            "transient runtime flag; producer deferred (docs "
-                            "8.3); the consumer keeps the JCStatusEffect shape"},
-    MissionTokenCoverageRow{"command.teleport", kUnhandled, "world_command",
-                            "teleport behavior deferred (docs 8.3); the "
-                            "consumer keeps the JCTeleportEffect shape"},
-    MissionTokenCoverageRow{"command.queue_movie", kUnhandled, "world_command",
-                            "movie/FMV behavior deferred (docs 8.3/5.12); the "
-                            "consumer keeps the JCMovieEffect shape"},
-    MissionTokenCoverageRow{"command.capture_checkpoint", kUnhandled, "world_command",
-                            "checkpoint save codec deferred (docs 8.3); the "
-                            "consumer keeps the JCCheckpointEffect shape"},
+    MissionTokenCoverageRow{"command.show_hud", kHandled, "world_command",
+                            "emitted by the global show_hud/hide_hud tokens and by CActionIcon "
+                            "show 0x39E82511/0x46C35D75 / hide 0x884ED8BB (W5.3); `enabled` "
+                            "carries show/hide; the consumer records a JCHudEffect"},
+    MissionTokenCoverageRow{"command.set_invulnerability", kHandled, "world_command",
+                            "emitted by the decoded global invulnerable_rico / "
+                            "vulnerable_rico tokens (docs 8.3, W5.3); `enabled` carries the "
+                            "asserted state; the consumer records a JCStatusEffect"},
+    MissionTokenCoverageRow{"command.set_blindness", kHandled, "world_command",
+                            "emitted by the decoded global ai_blind_all / ai_unblind_all "
+                            "tokens (docs 8.3, W5.3); `enabled` carries the asserted state; "
+                            "the consumer records a JCStatusEffect"},
+    MissionTokenCoverageRow{"command.teleport", kHandled, "world_command",
+                            "emitted by CTeleport 0x52A130EB events (once per object, enabled "
+                            "0xEE2CC81D honoured) with the 0x0ACAEFB1 translation (W5.3; jcause "
+                            "N10.5); the consumer records a JCTeleportEffect"},
+    MissionTokenCoverageRow{"command.queue_movie", kHandled, "world_command",
+                            "emitted by CGuiFMVObject play 0xA21112EE (enabled) and stop "
+                            "0x334CECAC / skip 0x884ED8BB (disabled) (W5.3); the consumer "
+                            "records a JCMovieEffect"},
+    MissionTokenCoverageRow{"command.capture_checkpoint", kHandled, "world_command",
+                            "emitted by the global memorysave / delayedmemorysave tokens "
+                            "(W5.3; the decoded delay is not modelled); the consumer records a "
+                            "JCCheckpointEffect"},
     MissionTokenCoverageRow{"command.start_music", kHandled, "world_command",
                             "emitted from CMusicObject start (asset 0xA2731689); the consumer "
                             "records a JCMusicEffect"},
@@ -170,93 +178,95 @@ const std::array<MissionTokenCoverageRow, 63> kBaseRows = {
     MissionTokenCoverageRow{"token.spawn.deferred", kHandled, "spawn",
                             "spawn_trigger_tokens 0x6D9A2C64: a deferred "
                             "point emits spawn_* when the event arrives"},
-    // --- deferred-list rows (decoded, attributed in the unhandled report) ----
-    MissionTokenCoverageRow{"token.timer.start_by_name", kUnhandled, "timer",
-                            "start_by_name_tokens 0xFF09AF02 decoded, "
-                            "deferred; reported under system 'timer' (docs "
-                            "8.2/8.3)"},
-    MissionTokenCoverageRow{"token.dialog.stop", kUnhandled, "dialog",
-                            "stop_tokens 0xE6D85C43 decoded, deferred; "
-                            "reported under system 'dialog' (docs 8.2/8.3)"},
-    MissionTokenCoverageRow{"token.dialog.abort", kUnhandled, "dialog",
-                            "abort_tokens 0x60470680 decoded, deferred; "
-                            "reported under system 'dialog' (docs 8.2/8.3)"},
-    MissionTokenCoverageRow{"token.dialog.action", kUnhandled, "dialog",
-                            "action_tokens 0xE9B2E8B7 decoded, deferred; "
-                            "reported under system 'dialog' (docs 8.2/8.3)"},
-    MissionTokenCoverageRow{"token.spawn.spawned", kUnhandled, "spawn",
-                            "spawned_tokens 0x53D9223D decoded, not matched; "
-                            "actor lifecycle deferred (docs 2.8/8.3)"},
-    MissionTokenCoverageRow{"token.spawn.destroyed", kUnhandled, "spawn",
-                            "destroy_tokens 0x3E760696 decoded, not matched; "
-                            "actor lifecycle deferred (docs 2.8/8.3)"},
-    MissionTokenCoverageRow{"token.spawn.killed", kUnhandled, "spawn",
-                            "killed_tokens 0x606AD651 decoded, not matched; "
-                            "actor lifecycle deferred (docs 2.8/8.3)"},
-    // --- class-level deferrals (classes the reader keeps raw, docs 8.1/8.3) ---
-    MissionTokenCoverageRow{"token.class.cyclical", kUnhandled, "unknown",
-                            "CCyclical stop/advance behavior not decoded in "
-                            "this seam; its tokens stay unhandled (docs "
-                            "8.2.1/8.3)"},
-    MissionTokenCoverageRow{"token.class.sequencer", kUnhandled, "unknown",
-                            "CSequencerObject sequence actions/camera/fade "
-                            "not decoded in this seam; tokens stay unhandled "
-                            "(docs 8.3)"},
-    MissionTokenCoverageRow{"token.class.teleport", kUnhandled, "unknown",
-                            "CTeleport event/position behavior deferred; "
-                            "tokens stay unhandled (docs 8.3)"},
-    MissionTokenCoverageRow{"token.class.movie", kUnhandled, "unknown",
-                            "CGuiFMVObject / FMV behavior deferred; tokens "
-                            "stay unhandled (docs 8.3/5.12)"},
-    MissionTokenCoverageRow{"token.class.checkpoint_request", kUnhandled, "unknown",
-                            "checkpoint-request behavior deferred; tokens "
-                            "stay unhandled (docs 8.3)"},
-    MissionTokenCoverageRow{"token.class.force_pulse", kUnhandled, "unknown",
-                            "CForcePulse class not decoded in this seam; "
-                            "tokens stay unhandled (docs 8.1/8.3)"},
-    MissionTokenCoverageRow{"token.class.day_cycle", kUnhandled, "unknown",
-                            "CDayCycle class not decoded in this seam; tokens "
-                            "stay unhandled (docs 8.3)"},
-    MissionTokenCoverageRow{"token.class.relation_control", kUnhandled, "unknown",
-                            "CRelationControl / CFactionRelationSetter not "
-                            "decoded; tokens stay unhandled (docs 8.3)"},
-    MissionTokenCoverageRow{"token.class.action_icon", kUnhandled, "unknown",
-                            "CActionIcon show token 0x39E82511 / 0x46C35D75 "
-                            "class not decoded; tokens stay unhandled (docs "
-                            "8.2.1/8.3)"},
-    MissionTokenCoverageRow{"token.class.item_drop", kUnhandled, "unknown",
-                            "CItemDropHandler class not decoded in this seam; "
-                            "tokens stay unhandled (docs 8.3)"},
-    MissionTokenCoverageRow{"token.class.distance_trigger", kUnhandled, "unknown",
-                            "CDistanceTrigger class not decoded in this seam; "
-                            "tokens stay unhandled (docs 8.3)"},
-    MissionTokenCoverageRow{"token.class.creation_msg", kUnhandled, "unknown",
-                            "CCreationMsg class not decoded in this seam; "
-                            "tokens stay unhandled (docs 8.3)"},
-    MissionTokenCoverageRow{"token.class.map_icon", kUnhandled, "unknown",
-                            "CGuiMapIcon class not decoded in this seam; "
-                            "tokens stay unhandled (docs 8.3)"},
-    MissionTokenCoverageRow{"token.class.group_spawner", kUnhandled, "unknown",
-                            "CGroupSpawner spawn cues deferred; tokens stay "
-                            "unhandled (docs 8.3)"},
-    MissionTokenCoverageRow{"token.class.grenade_manager", kUnhandled, "unknown",
-                            "CGrenadeManager class not decoded in this seam; "
-                            "tokens stay unhandled (docs 8.3)"},
-    MissionTokenCoverageRow{"token.class.simple_rigid", kUnhandled, "unknown",
-                            "CSimpleRigidObject class not decoded in this "
-                            "seam; tokens stay unhandled (docs 8.3)"},
-    MissionTokenCoverageRow{"token.class.damageable", kUnhandled, "unknown",
-                            "CDamageableObject class not decoded in this "
-                            "seam; tokens stay unhandled (docs 8.3)"},
-    MissionTokenCoverageRow{"token.class.particle", kUnhandled, "unknown",
-                            "CParticleObject class not decoded in this seam; "
-                            "tokens stay unhandled (docs 8.3)"},
-    MissionTokenCoverageRow{"token.class.sound_game", kUnhandled, "unknown",
-                            "CSoundGameObject class not decoded in this seam; "
-                            "tokens stay unhandled (docs 8.3)"},
-    MissionTokenCoverageRow{"token.class.object_spawn_point", kUnhandled, "unknown",
-                            "CObjectSpawnPoint carries no decoded fields yet; "
-                            "object-spawn cues stay deferred (docs 2.8/8.3)"},
+    // --- W5.3 rows (formerly deferred; now handled by the VM) ----------------
+    MissionTokenCoverageRow{"token.timer.start_by_name", kHandled, "timer",
+                            "start_by_name_tokens 0xFF09AF02 start the timer like "
+                            "a listen token (jcause N3.4; one-shot idempotent)"},
+    MissionTokenCoverageRow{"token.dialog.stop", kHandled, "dialog",
+                            "stop_tokens 0xE6D85C43 end an active dialog "
+                            "(native: same finished transition as finish)"},
+    MissionTokenCoverageRow{"token.dialog.abort", kHandled, "dialog",
+                            "abort_tokens 0x60470680 end an active dialog "
+                            "(native: same finished transition as finish)"},
+    MissionTokenCoverageRow{"token.dialog.action", kHandled, "dialog",
+                            "action_tokens 0xE9B2E8B7 recognized and recorded; "
+                            "no verified runtime effect (docs 8.2)"},
+    MissionTokenCoverageRow{"token.spawn.spawned", kHandled, "spawn",
+                            "spawned_tokens 0x53D9223D queue once when the actor "
+                            "spawns; a returned copy is acknowledged (idempotent)"},
+    MissionTokenCoverageRow{"token.spawn.destroyed", kHandled, "spawn",
+                            "destroy_tokens 0x3E760696 mark the row and emit "
+                            "enable_actor(false) (native lifecycle reading)"},
+    MissionTokenCoverageRow{"token.spawn.killed", kHandled, "spawn",
+                            "killed_tokens 0x606AD651 mark the row and emit "
+                            "enable_actor(false) (native lifecycle reading)"},
+    // --- class-level rows (every class the reader exposes is handled) --------
+    MissionTokenCoverageRow{"token.class.cyclical", kHandled, "unknown",
+                            "CCyclical 0xDB9E820F advance fires entries[cursor] "
+                            "and advances; 0xCD4EC2FA stops; 0xB1937830 loop flag "
+                            "(native reading of jcause N9.11)"},
+    MissionTokenCoverageRow{"token.class.sequencer", kHandled, "unknown",
+                            "CSequencerObject start 0xFF09AF02 records started; "
+                            "the .seq timeline (actions/camera/fade) is W5.4"},
+    MissionTokenCoverageRow{"token.class.teleport", kHandled, "unknown",
+                            "CTeleport 0x52A130EB -> command.teleport with the "
+                            "decoded position (W5.3)"},
+    MissionTokenCoverageRow{"token.class.movie", kHandled, "unknown",
+                            "CGuiFMVObject play/stop/skip -> command.queue_movie "
+                            "(W5.3); FMV playback is W11"},
+    MissionTokenCoverageRow{"token.class.checkpoint_request", kHandled, "unknown",
+                            "checkpoint request tokens (memorysave family) -> "
+                            "command.capture_checkpoint (W5.3); save codec W11.6"},
+    MissionTokenCoverageRow{"token.class.force_pulse", kHandled, "unknown",
+                            "CForcePulse event token recognized and recorded; the "
+                            "physics force is W6 (documented inert disposition)"},
+    MissionTokenCoverageRow{"token.class.day_cycle", kHandled, "unknown",
+                            "CDayCycle event token recognized and recorded; the "
+                            "day-cycle presentation is a later step (inert)"},
+    MissionTokenCoverageRow{"token.class.relation_control", kHandled, "unknown",
+                            "CRelationControl / CFactionRelationSetter tokens "
+                            "recognized and recorded; the faction model is W6"},
+    MissionTokenCoverageRow{"token.class.action_icon", kHandled, "unknown",
+                            "CActionIcon show 0x39E82511 / 0x46C35D75 and hide "
+                            "0x884ED8BB -> command.show_hud (W5.3); action "
+                            "0xDDC426CA recorded"},
+    MissionTokenCoverageRow{"token.class.item_drop", kHandled, "unknown",
+                            "CItemDropHandler enable list recognized and "
+                            "recorded; item pickup is W6 (inert disposition)"},
+    MissionTokenCoverageRow{"token.class.distance_trigger", kHandled, "unknown",
+                            "CDistanceTrigger enable/disable/action tokens "
+                            "recognized and recorded; distance sampling is W5.2"},
+    MissionTokenCoverageRow{"token.class.creation_msg", kHandled, "unknown",
+                            "CCreationMsg fire list recognized and recorded; "
+                            "guest-chain behavior is a later step (inert)"},
+    MissionTokenCoverageRow{"token.class.map_icon", kHandled, "unknown",
+                            "CGuiMapIcon event list recognized and recorded; the "
+                            "map icon presentation is a later step (inert)"},
+    MissionTokenCoverageRow{"token.class.group_spawner", kHandled, "unknown",
+                            "CGroupSpawner event token recognized and recorded; "
+                            "the ambient spawn plan is W1.6 (inert)"},
+    MissionTokenCoverageRow{"token.class.grenade_manager", kHandled, "unknown",
+                            "CGrenadeManager enable/disable tokens recognized and "
+                            "recorded; grenade gameplay is W6 (inert)"},
+    MissionTokenCoverageRow{"token.class.simple_rigid", kHandled, "unknown",
+                            "CSimpleRigidObject visibility tokens -> "
+                            "command.enable_actor (W5.3 native interpretation); "
+                            "rigid-body physics is W6"},
+    MissionTokenCoverageRow{"token.class.damageable", kHandled, "unknown",
+                            "CDamageableObject visibility tokens -> "
+                            "command.enable_actor (W5.3 native interpretation); "
+                            "damage/health is W6"},
+    MissionTokenCoverageRow{"token.class.particle", kHandled, "unknown",
+                            "CParticleObject event token recognized and recorded; "
+                            "particle presentation is W9 (inert)"},
+    MissionTokenCoverageRow{"token.class.sound_game", kHandled, "unknown",
+                            "CSoundGameObject: no decoded token list in the "
+                            "shipped A1M1 object; class row handled as a "
+                            "documented inert disposition"},
+    MissionTokenCoverageRow{"token.class.object_spawn_point", kHandled, "unknown",
+                            "CObjectSpawnPoint shares the spawn ids "
+                            "0x8EB5AFF2/0x6D9A2C64 -> command.spawn_object "
+                            "(W5.3)"},
     MissionTokenCoverageRow{"token.unmatched.unknown", kUnhandled, "unknown",
                             "catch-all: a token no decoded list matches is "
                             "retained IN FULL and attributed to system "

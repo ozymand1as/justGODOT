@@ -84,6 +84,11 @@ struct JCSpawnEffect {
     std::uint64_t source_object = 0;
     std::uint64_t tick = 0;
     std::uint64_t sequence = 0;
+    // W5.3 additive payload: object-spawn transform translation when present.
+    bool has_position = false;
+    float position_x = 0.0f;
+    float position_y = 0.0f;
+    float position_z = 0.0f;
 };
 
 // Value equality on all fields; used by tests and deterministic replay checks
@@ -91,7 +96,9 @@ struct JCSpawnEffect {
 inline bool operator==(const JCSpawnEffect &lhs, const JCSpawnEffect &rhs) {
     return lhs.spawn_kind == rhs.spawn_kind && lhs.subject == rhs.subject &&
            lhs.source_object == rhs.source_object && lhs.tick == rhs.tick &&
-           lhs.sequence == rhs.sequence;
+           lhs.sequence == rhs.sequence && lhs.has_position == rhs.has_position &&
+           lhs.position_x == rhs.position_x && lhs.position_y == rhs.position_y &&
+           lhs.position_z == rhs.position_z;
 }
 
 // One consumed play_audio command: `subject` is the `.sob` sound-object name
@@ -130,53 +137,65 @@ inline bool operator==(const JCMusicEffect &lhs, const JCMusicEffect &rhs) {
            lhs.sequence == rhs.sequence;
 }
 
-// One consumed show_hud command: `subject` carries the HUD message identifier
-// (the HUD token category is not yet emitted by the VM; the payload
-// interpretation follows mission_tokens.hpp when its producer lands).
+// One consumed show_hud command: `subject` carries the HUD message or action
+// icon identifier; `enabled` is the asserted visibility (W5.3: hide_hud and a
+// hidden action icon carry false).
 struct JCHudEffect {
     std::string subject;
     std::uint64_t tick = 0;
     std::uint64_t sequence = 0;
+    bool enabled = true;
 };
 
 inline bool operator==(const JCHudEffect &lhs, const JCHudEffect &rhs) {
-    return lhs.subject == rhs.subject && lhs.tick == rhs.tick && lhs.sequence == rhs.sequence;
+    return lhs.subject == rhs.subject && lhs.tick == rhs.tick && lhs.sequence == rhs.sequence &&
+           lhs.enabled == rhs.enabled;
 }
 
-// One consumed teleport command (plan 6.3; producer deferred — the payload
-// interpretation follows mission_tokens.hpp when it lands).
+// One consumed teleport command (plan 6.3). W5.3: the CTeleport producer sets
+// the decoded position; `has_position` is false only for commands from other
+// or future producers.
 struct JCTeleportEffect {
     std::string subject;
     std::uint64_t tick = 0;
     std::uint64_t sequence = 0;
+    bool has_position = false;
+    float position_x = 0.0f;
+    float position_y = 0.0f;
+    float position_z = 0.0f;
 };
 
 inline bool operator==(const JCTeleportEffect &lhs, const JCTeleportEffect &rhs) {
-    return lhs.subject == rhs.subject && lhs.tick == rhs.tick && lhs.sequence == rhs.sequence;
+    return lhs.subject == rhs.subject && lhs.tick == rhs.tick && lhs.sequence == rhs.sequence &&
+           lhs.has_position == rhs.has_position && lhs.position_x == rhs.position_x &&
+           lhs.position_y == rhs.position_y && lhs.position_z == rhs.position_z;
 }
 
-// One consumed capture_checkpoint command: checkpoint requests carry no
-// subject in the current command shape; the tick is the captured moment
-// (plan 6.3; the checkpoint save codec is deferred).
+// One consumed capture_checkpoint command: `subject` is the request token
+// verbatim (W5.3: memorysave/delayedmemorysave); the tick is the captured
+// moment (plan 6.3; the checkpoint save codec is deferred).
 struct JCCheckpointEffect {
     std::uint64_t tick = 0;
     std::uint64_t sequence = 0;
+    std::string subject;
 };
 
 inline bool operator==(const JCCheckpointEffect &lhs, const JCCheckpointEffect &rhs) {
-    return lhs.tick == rhs.tick && lhs.sequence == rhs.sequence;
+    return lhs.tick == rhs.tick && lhs.sequence == rhs.sequence && lhs.subject == rhs.subject;
 }
 
-// One consumed queue_movie command: `subject` is the movie identifier
-// (plan 6.3 / decoding-reference 8.2; producer deferred).
+// One consumed queue_movie command: `subject` is the movie identifier;
+// `enabled` true queues playback, false requests a stop (W5.3).
 struct JCMovieEffect {
     std::string subject;
     std::uint64_t tick = 0;
     std::uint64_t sequence = 0;
+    bool enabled = true;
 };
 
 inline bool operator==(const JCMovieEffect &lhs, const JCMovieEffect &rhs) {
-    return lhs.subject == rhs.subject && lhs.tick == rhs.tick && lhs.sequence == rhs.sequence;
+    return lhs.subject == rhs.subject && lhs.tick == rhs.tick && lhs.sequence == rhs.sequence &&
+           lhs.enabled == rhs.enabled;
 }
 
 // Which status the set_invulnerability / set_blindness command concerns.
@@ -185,12 +204,10 @@ enum class JCStatusEffectKind : std::uint8_t {
     blindness,
 };
 
-// One consumed set_invulnerability / set_blindness command. `enabled` is
-// true: these command kinds ASSERT the state, and WorldCommand carries no
-// payload flag yet (mission_tokens.hpp: the payload of not-yet-emitted kinds
-// is undefined until their producers land — the consumer never reads
-// undefined payload). A future off variant or payload flag extends the
-// mapping here; the field exists so the realization seam has a stable shape.
+// One consumed set_invulnerability / set_blindness command. `enabled` is the
+// state the command asserts (W5.3: the payload flag; invulnerable_rico ->
+// true, vulnerable_rico -> false, ai_blind_all -> true, ai_unblind_all ->
+// false).
 struct JCStatusEffect {
     JCStatusEffectKind effect = JCStatusEffectKind::invulnerability;
     bool enabled = true;
@@ -203,16 +220,19 @@ inline bool operator==(const JCStatusEffect &lhs, const JCStatusEffect &rhs) {
            lhs.sequence == rhs.sequence;
 }
 
-// One consumed enable_actor command: `subject` names the actor to enable
-// (plan 6.3; producer deferred).
+// One consumed enable_actor command: `subject` names the actor and `enabled`
+// is the asserted state (W5.3: spawn destroy/killed -> false, actor
+// visibility show -> true / hide -> false).
 struct JCEnableActorEffect {
     std::string subject;
     std::uint64_t tick = 0;
     std::uint64_t sequence = 0;
+    bool enabled = true;
 };
 
 inline bool operator==(const JCEnableActorEffect &lhs, const JCEnableActorEffect &rhs) {
-    return lhs.subject == rhs.subject && lhs.tick == rhs.tick && lhs.sequence == rhs.sequence;
+    return lhs.subject == rhs.subject && lhs.tick == rhs.tick && lhs.sequence == rhs.sequence &&
+           lhs.enabled == rhs.enabled;
 }
 
 // Optional realization callbacks, one per effect family — the seam the Godot

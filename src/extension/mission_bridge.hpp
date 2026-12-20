@@ -127,9 +127,12 @@ namespace godot {
 //
 // Field mapping (faithful to mission_tokens.hpp; no invented fields):
 //
-// - A WorldCommand Dictionary carries exactly {kind: String, tick: int,
-//   sequence: int, subject: String, source_object: int}. `kind` is the
-//   runtime's stable lowercase name (jc_world_command_kind_name).
+// - A WorldCommand Dictionary carries {kind: String, tick: int,
+//   sequence: int, subject: String, source_object: int, has_position: bool,
+//   position: Vector3, enabled: bool}. `kind` is the runtime's stable
+//   lowercase name (jc_world_command_kind_name); the payload fields are the
+//   W5.3 additive payload (mission_tokens.hpp), neutral (false, zero, true)
+//   when the kind does not use them.
 // - A MissionToken input Dictionary carries {text: String, origin: String,
 //   sequence: int, tick: int}. Missing or wrongly typed keys read as ""/0;
 //   negative sequence/tick clamp to 0 (the VM fields are unsigned).

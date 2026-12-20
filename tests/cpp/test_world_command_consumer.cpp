@@ -441,3 +441,60 @@ TEST_CASE("batch consume_all equals repeated single consume") {
     JCWorldCommandConsumer fresh;
     REQUIRE(empty_batch.state_hash() == fresh.state_hash());
 }
+
+TEST_CASE("W5.3 payload fields flow into the typed effects") {
+    JCWorldCommandConsumer consumer;
+
+    WorldCommand teleport = make_command(WorldCommandKind::teleport, 7, 1, "tp_road");
+    teleport.has_position = true;
+    teleport.position_x = 1.5f;
+    teleport.position_y = -2.0f;
+    teleport.position_z = 3.25f;
+    WorldCommand hud = make_command(WorldCommandKind::show_hud, 7, 2, "icon_a");
+    hud.enabled = false;
+    WorldCommand status = make_command(WorldCommandKind::set_invulnerability, 7, 3);
+    status.enabled = false;
+    WorldCommand movie = make_command(WorldCommandKind::queue_movie, 7, 4, "a1m1_intro");
+    movie.enabled = false;
+    WorldCommand checkpoint =
+        make_command(WorldCommandKind::capture_checkpoint, 7, 5, "memorysave");
+    WorldCommand actor = make_command(WorldCommandKind::enable_actor, 7, 6, "barrel.ee");
+    actor.enabled = false;
+    WorldCommand object_spawn = make_command(WorldCommandKind::spawn_object, 7, 7, "barrel.ee");
+    object_spawn.has_position = true;
+    object_spawn.position_x = 9.0f;
+
+    for (const WorldCommand &command :
+         {teleport, hud, status, movie, checkpoint, actor, object_spawn}) {
+        consumer.consume(command);
+    }
+
+    REQUIRE(consumer.teleport().size() == 1);
+    REQUIRE(consumer.teleport()[0].has_position);
+    REQUIRE(consumer.teleport()[0].position_x == 1.5f);
+    REQUIRE(consumer.teleport()[0].position_y == -2.0f);
+    REQUIRE(consumer.teleport()[0].position_z == 3.25f);
+    REQUIRE_FALSE(consumer.hud()[0].enabled);
+    REQUIRE_FALSE(consumer.status_effects()[0].enabled);
+    REQUIRE_FALSE(consumer.movies()[0].enabled);
+    REQUIRE(consumer.checkpoints()[0].subject == "memorysave");
+    REQUIRE_FALSE(consumer.enable_actor()[0].enabled);
+    REQUIRE(consumer.spawns()[0].has_position);
+    REQUIRE(consumer.spawns()[0].position_x == 9.0f);
+
+    // The payload participates in the canonical hash: changing one field
+    // changes it, and equal sequences stay equal.
+    JCWorldCommandConsumer same;
+    for (const WorldCommand &command :
+         {teleport, hud, status, movie, checkpoint, actor, object_spawn}) {
+        same.consume(command);
+    }
+    REQUIRE(same.state_hash() == consumer.state_hash());
+    JCWorldCommandConsumer changed;
+    WorldCommand different = teleport;
+    different.position_z = 4.0f;
+    changed.consume(different);
+    JCWorldCommandConsumer base;
+    base.consume(teleport);
+    REQUIRE(changed.state_hash() != base.state_hash());
+}

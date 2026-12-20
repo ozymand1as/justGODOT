@@ -311,7 +311,9 @@ class JCSpawnBridge;
 //   Dictionary (below) on success.
 // - snapshot(): {tick: int, flow: String, substates: int, player:
 //   {position: [x, y, z], velocity: [x, y, z], grounded, stepped_up,
-//   snapped_down, blocked}, mission_active: bool, mission_state_hash: int,
+//   snapped_down, blocked}, anim: {...}, flight: {...}, water: {...},
+//   command_state: {hud_visible, rico_vulnerable, ai_sighted, movie_queue,
+//   enable_actor_requests}, mission_active: bool, mission_state_hash: int,
 //   objectives_active: int, objectives_satisfied: int,
 //   current_objective_key: String, actors: int, chunk_live: int,
 //   checkpoints_served: int, state_hash: int} — the JCGameSnapshot fields as

@@ -2416,3 +2416,41 @@ Legend for provenance of decisions:
   jumps/lands/camera).
 - NEXT: P2 — W5 mission VM wiring (tokens/commands/seams/teleport
   producer), W9.1-9.3 objectives, W10 HUD, W11.1/11.3/11.6.
+
+### P2 Step 17 — W5.3 remaining VM handlers
+- MissionRuntime: teleport (CTeleport event -> command with decoded
+  position, one-shot, enabled honoured; A1M1 Start fires exact N10.5
+  coords 15920.541, 929.603, -13804.529), queue_movie (play enabled /
+  stop-skip disabled), capture_checkpoint (memorysave/delayedmemorysave),
+  spawn_object (CObjectSpawnPoint shares spawn ids; position payload),
+  enable_actor (visibility, native), show_hud + action icons,
+  set_invulnerability/set_blindness globals, timer.start_by_name, dialog
+  stop/abort (native: same finished transition) + action (inert,
+  recorded), spawn.spawned (queued once) / destroyed / killed (row flag +
+  enable_actor(false)), token.class.cyclical (cursor advance, loop wrap,
+  stop disables), sequencer (start recorded; .seq = W5.4), distance
+  trigger (recorded; sampling W5.2), simple_rigid/damageable visibility,
+  inert class rows recorded in MissionClassTokenState. token.unmatched.
+  unknown stays the retention path.
+- WorldCommand payload extended additively (structured fields per kind,
+  equality + serialisation stable); consumer/realizer/session apply
+  teleport -> apply_teleport + flight, HUD state, flags, checkpoint,
+  movie queue; session hash sections 12 -> 18 (documented order).
+- Coverage audit: 63 rows 27 handled / 36 named-unhandled -> 62 handled /
+  1 named-unhandled (only token.unmatched.unknown); unnamed 0 -> 0.
+- A1M1 corpus: this repo's reproducible authored-surface walk pre-W5.3
+  probe 313 unhandled -> 154 (all system "unknown"; the plan's 45 route
+  figure is not reproducible from this repo). Corpus asserts <= 154,
+  one system, identical command stream + VM hash across two runs.
+- Deviations: enable_actor requests exposed in snapshot but not yet
+  applied to EntityRegistry (registry has no enable state; W5.6 owns it);
+  spawn_object reaches spawn path but JCSpawnRealizer skips object
+  prototypes (object decode outside W5.3); movie/cyclical/teleport repeat
+  rules native readings where jcause has no runtime rule; sound_game has
+  no decoded token list (documentation-level disposition).
+- Tests: +19 C++ (964 -> 983), +4 GDScript (123 -> 127).
+- Verification: ctest 983/983; corpus green; hygiene 0/0 (299 files);
+  clang-format clean; Godot headless import + run_tests 127/127 + smoke
+  + shaders 17/17; exported symbols unchanged.
+- NEXT: W5.4 sequencer runtime, W5.1/W5.2 session loop + trigger decodes,
+  W5.5 objectives/flow, W5.6 side effects.

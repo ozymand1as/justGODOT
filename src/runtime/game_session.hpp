@@ -232,6 +232,15 @@ inline constexpr std::uint32_t kJCGameAllInputActions =
     kJCInputActionAim | kJCInputActionEnterExit | kJCInputActionUse | kJCInputActionReload |
     kJCInputActionPause;
 
+// W5.3 native teleport-to-flight policy: after a VM teleport is applied in
+// phase 8, the session starts a freefall/parachute flight when the destination
+// is clearly airborne over the attached terrain (feet more than this many
+// meters above the sampled ground). The A1M1 start teleport (929 m over the
+// beach) is the motivating decoded record; the clearance itself is a NATIVE
+// threshold, not a decoded fact. No terrain attached => never starts a flight
+// (the height cannot be judged), so ground teleports stay plain moves.
+inline constexpr float kJcTeleportFlightClearanceMeters = 50.0f;
+
 // The allowed-inputs table (W0.6): which JCInputFrame actions are consumed
 // in which state. Labelled native policy:
 //  - Playing with NO blocking sub-state: every known action bit is allowed
@@ -329,6 +338,17 @@ struct JCGameSnapshot {
     bool water_submerged = false;       // feet strictly below the water plane
     std::uint64_t water_state_hash = 0; // canonical water hash (0 when none)
 
+    // --- W5.3 command state (tail) ----------------------------------------------
+    // Transient flags the command realizer owns (restore = visible/vulnerable/
+    // sighted; never saved) plus the deferred queues later steps consume:
+    // movie_queue for W11 FMV playback, enable_actor_requests for the entity
+    // registry wiring. Defaults are the documented restore state.
+    bool hud_visible = true;
+    bool rico_vulnerable = true;
+    bool ai_sighted = true;
+    std::size_t movie_queue = 0;
+    std::size_t enable_actor_requests = 0;
+
     // Value equality on all fields.
     friend bool operator==(const JCGameSnapshot &lhs, const JCGameSnapshot &rhs) noexcept {
         return lhs.tick == rhs.tick && lhs.flow == rhs.flow && lhs.substates == rhs.substates &&
@@ -352,7 +372,10 @@ struct JCGameSnapshot {
                lhs.flight_state_hash == rhs.flight_state_hash &&
                lhs.water_active == rhs.water_active && lhs.water_state == rhs.water_state &&
                lhs.water_depth == rhs.water_depth && lhs.water_submerged == rhs.water_submerged &&
-               lhs.water_state_hash == rhs.water_state_hash;
+               lhs.water_state_hash == rhs.water_state_hash && lhs.hud_visible == rhs.hud_visible &&
+               lhs.rico_vulnerable == rhs.rico_vulnerable && lhs.ai_sighted == rhs.ai_sighted &&
+               lhs.movie_queue == rhs.movie_queue &&
+               lhs.enable_actor_requests == rhs.enable_actor_requests;
     }
 };
 
@@ -763,9 +786,12 @@ private:
     // last call (phase 8, W4.3): every entry with a resolved position goes
     // through apply_teleport in recorded order (last wins); unresolved
     // entries (no registered point for the subject) stay recorded, never
-    // dropped. Cannot fail: register_teleport_point validated every
-    // coordinate's finiteness, and apply_teleport's only rejection is a
-    // non-finite component. No-op without a command realizer.
+    // dropped. W5.3: after applying, a destination clearly airborne over the
+    // attached terrain starts a freefall/parachute flight
+    // (kJcTeleportFlightClearanceMeters, native policy). Cannot fail:
+    // register_teleport_point validated every coordinate's finiteness, and
+    // apply_teleport's only rejection is a non-finite component. No-op
+    // without a command realizer.
     void apply_recorded_teleports();
 
     // The canonical session hash (fixed field order; see the class comment).

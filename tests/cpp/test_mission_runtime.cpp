@@ -8,12 +8,17 @@
 
 #include "mission/mission_runtime.hpp"
 
+#include "archive/archive_reader.hpp"
 #include "mission/mission_reader.hpp"
 
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -655,12 +660,12 @@ TEST_CASE("counter counts, completes, resets and arms", "[mission][runtime]") {
     REQUIRE(runtime.unhandled_report().tokens.empty());
 }
 
-TEST_CASE("dialog start and finish; stop/abort/action stay unhandled", "[mission][runtime]") {
+TEST_CASE("dialog start, finish, stop, abort and action", "[mission][runtime]") {
     const MissionDefinition definition = make_definition({
         make_dialog(0, "sob_line", {"d_start"}, {"d_finish"}, {"d_stop"}, {"d_abort"},
                     {"d_action"}),
         make_dialog(1, std::nullopt, {"d2_start"}, {"d2_finish"}), // no sound asset
-        make_dialog(2, "sob_idle", {"d3_start"}, {"d3_finish"}),
+        make_dialog(2, "sob_idle", {"d3_start"}, {"d3_finish"}, {}, {"d3_abort"}),
     });
     MissionRuntime runtime(definition);
 
@@ -678,35 +683,40 @@ TEST_CASE("dialog start and finish; stop/abort/action stay unhandled", "[mission
     REQUIRE(runtime.process(make_token("d_start")).empty());
     REQUIRE(runtime.dialogs()[0].started_tick == 0);
 
-    // finish transitions once.
-    runtime.process(make_token("d_finish"));
+    // action is recognized with no runtime effect: the dialog stays active.
+    runtime.process(make_token("d_action"));
+    REQUIRE(runtime.dialogs()[0].status == MissionDialogStatus::active);
+    REQUIRE(runtime.unhandled_report().tokens.empty());
+
+    // stop ends an active dialog (native: same finished transition as finish).
+    runtime.process(make_token("d_stop"));
     REQUIRE(runtime.dialogs()[0].status == MissionDialogStatus::finished);
     REQUIRE(runtime.dialogs()[0].finished_tick == 10);
+
+    // finish/abort on an already finished dialog are handled-rejected.
     runtime.advance(10);
     runtime.process(make_token("d_finish"));
+    runtime.process(make_token("d_abort"));
     REQUIRE(runtime.dialogs()[0].finished_tick == 10);
+    REQUIRE(runtime.unhandled_report().tokens.empty());
 
     // finish on an idle dialog is handled-rejected.
     runtime.process(make_token("d3_finish"));
     REQUIRE(runtime.dialogs()[2].status == MissionDialogStatus::idle);
     REQUIRE(runtime.unhandled_report().tokens.empty());
 
-    // A dialog without a sound asset still activates, with no command.
+    // abort ends an ACTIVE dialog too (native: same transition as stop).
+    runtime.process(make_token("d3_start"));
+    REQUIRE(runtime.dialogs()[2].status == MissionDialogStatus::active);
+    runtime.process(make_token("d3_abort"));
+    REQUIRE(runtime.dialogs()[2].status == MissionDialogStatus::finished);
+
+    // A dialog without a sound asset still activates, with no command, and
+    // finishes normally.
     REQUIRE(runtime.process(make_token("d2_start")).empty());
     REQUIRE(runtime.dialogs()[1].status == MissionDialogStatus::active);
-
-    // Deferred dialog tokens: retained in full, counted by system "dialog".
-    runtime.process(make_token("d_stop"));
-    runtime.process(make_token("d_abort"));
-    runtime.process(make_token("d_action"));
-    const MissionUnhandledReport &report = runtime.unhandled_report();
-    REQUIRE(report.tokens.size() == 3);
-    REQUIRE(report.tokens[0].token.text == "d_stop");
-    REQUIRE(report.tokens[1].token.text == "d_abort");
-    REQUIRE(report.tokens[2].token.text == "d_action");
-    REQUIRE(report.tokens[0].system == "dialog");
-    REQUIRE(report.counts_by_system.size() == 1);
-    REQUIRE(report.counts_by_system.at("dialog") == 3);
+    runtime.process(make_token("d2_finish"));
+    REQUIRE(runtime.dialogs()[1].status == MissionDialogStatus::finished);
 }
 
 TEST_CASE("music start, switch and stop by asset", "[mission][runtime]") {
@@ -794,9 +804,8 @@ TEST_CASE("unhandled tokens are retained in full and counted by system", "[missi
     const MissionDefinition definition = make_definition({
         make_objective(0, "OBJ_U", {"handled_u"}),
         make_timer(1, {}, {}, std::nullopt, std::nullopt, {"start_by_name_u"}),
-        // d_start_u is both a handled start token and a deferred stop token:
-        // handled wins, the token is never reported.
-        make_dialog(2, "sob_u", {"d_start_u"}, {}, {"d_stop_u", "d_start_u"}),
+        // d_start_u is the handled start token; d_stop_u the handled stop.
+        make_dialog(2, "sob_u", {"d_start_u"}, {}, {"d_stop_u"}),
         make_relay(3, {"relay_in_u"}, {"nowhere_u"}),
     });
     MissionRuntime runtime(definition);
@@ -805,8 +814,7 @@ TEST_CASE("unhandled tokens are retained in full and counted by system", "[missi
     runtime.process(make_token("handled_u"));
     REQUIRE(runtime.unhandled_report().tokens.empty());
 
-    // ...even when the same token also sits in a deferred list (handled wins
-    // over deferred attribution).
+    // ...even when the same token sits in several handled lists.
     const std::vector<WorldCommand> dialog_started = runtime.process(make_token("d_start_u"));
     REQUIRE(dialog_started.size() == 1);
     REQUIRE(dialog_started[0].kind == WorldCommandKind::play_audio);
@@ -820,26 +828,23 @@ TEST_CASE("unhandled tokens are retained in full and counted by system", "[missi
     REQUIRE(runtime.unhandled_report().tokens[0].token.text.size() == 5000);
     REQUIRE(runtime.unhandled_report().tokens[0].system == "unknown");
 
-    // Deferred decoded lists attribute the system: timer start-by-name.
+    // start-by-name starts the timer (handled like a listen token).
     runtime.process(make_token("start_by_name_u"));
-    // Dialog stop token attributes "dialog".
+    REQUIRE(runtime.timers()[0].started);
+    // stop finishes the active dialog (handled).
     runtime.process(make_token("d_stop_u"));
+    REQUIRE(runtime.dialogs()[0].status == MissionDialogStatus::finished);
     // Synthesized tokens that match nothing are reported too, with their origin.
     runtime.process(make_token("relay_in_u"));
 
     const MissionUnhandledReport &report = runtime.unhandled_report();
-    REQUIRE(report.tokens.size() == 4);
-    REQUIRE(report.tokens[1].token.text == "start_by_name_u");
-    REQUIRE(report.tokens[1].system == "timer");
-    REQUIRE(report.tokens[2].token.text == "d_stop_u");
-    REQUIRE(report.tokens[2].system == "dialog");
-    REQUIRE(report.tokens[3].token.text == "nowhere_u"); // relay out to nowhere
-    REQUIRE(report.tokens[3].system == "unknown");
-    REQUIRE(report.tokens[3].token.origin == "Relay3"); // producer display name
+    REQUIRE(report.tokens.size() == 2);
+    REQUIRE(report.tokens[0].token.text == long_text);
+    REQUIRE(report.tokens[1].token.text == "nowhere_u"); // relay out to nowhere
+    REQUIRE(report.tokens[1].system == "unknown");
+    REQUIRE(report.tokens[1].token.origin == "Relay3"); // producer display name
     REQUIRE(report.counts_by_system.at("unknown") == 2);
-    REQUIRE(report.counts_by_system.at("timer") == 1);
-    REQUIRE(report.counts_by_system.at("dialog") == 1);
-    REQUIRE(report.counts_by_system.size() == 3);
+    REQUIRE(report.counts_by_system.size() == 1);
 }
 
 TEST_CASE("idempotence: satisfied lists are handled, never re-applied", "[mission][runtime]") {
@@ -1016,12 +1021,14 @@ TEST_CASE("state_hash is stable and diagnosable per subsystem", "[mission][runti
     REQUIRE(fresh.state_hash() == other.state_hash());
     REQUIRE(fresh.subsystem_hashes() == other.subsystem_hashes());
 
-    // Section names are stable and ordered.
+    // Section names are stable and ordered (W5.3 sections appended at the
+    // tail: teleports, movies, sequencers, cyclicals, class_tokens, globals).
     const auto sections = fresh.subsystem_hashes();
-    static constexpr const char *kExpected[] = {"clock",  "objectives", "triggers", "timers",
-                                                "relays", "counters",   "dialogs",  "music",
-                                                "spawns", "spawned",    "pending",  "unhandled"};
-    REQUIRE(sections.size() == 12);
+    static constexpr const char *kExpected[] = {
+        "clock",     "objectives", "triggers",   "timers",    "relays",       "counters",
+        "dialogs",   "music",      "spawns",     "spawned",   "pending",      "unhandled",
+        "teleports", "movies",     "sequencers", "cyclicals", "class_tokens", "globals"};
+    REQUIRE(sections.size() == 18);
     for (std::size_t index = 0; index < sections.size(); ++index) {
         REQUIRE(sections[index].first == kExpected[index]);
     }
@@ -1043,4 +1050,219 @@ TEST_CASE("state_hash is stable and diagnosable per subsystem", "[mission][runti
     }
     REQUIRE(differing == 2);
     REQUIRE(runtime.state_hash() != fresh.state_hash());
+}
+
+// --- Optional corpus check (opt-in via JC_GAME_ROOT) --------------------------
+//
+// W5.3: drives the real A1M1 mission through start_level + a deterministic
+// authored-token-surface walk (every token list the mission reader exposes, in
+// root order and fixed field order) + 600 fixed ticks. This is a VM surface
+// measurement, not a played route: the M0 route figure (45) came from a
+// different scripted playthrough. The gate is the ceiling below plus full
+// determinism across two identical runs.
+
+TEST_CASE("corpus: A1M1 VM token surface when JC_GAME_ROOT is set", "[mission][runtime][corpus]") {
+    const char *root = std::getenv("JC_GAME_ROOT");
+    if (root == nullptr) {
+        INFO("skipped: set JC_GAME_ROOT to an original installation to run "
+             "this test");
+        return;
+    }
+    std::filesystem::path dir(root);
+    if (std::filesystem::exists(dir / "Archives" / "pc.tab")) {
+        dir /= "Archives";
+    }
+    auto reader = ArchiveReader::open_directory(dir);
+    REQUIRE(reader);
+    const std::vector<SarcMatch> matches = reader.value().find_entries("a1m1_mission.bl");
+    REQUIRE_FALSE(matches.empty());
+    auto payload = reader.value().read_entry(matches.front().record, matches.front().name);
+    REQUIRE(payload);
+    auto parsed = jc_parse_mission(payload.value(), matches.front().name);
+    REQUIRE(parsed.has_value());
+    const MissionDefinition &definition = parsed.value();
+
+    struct SurfaceRun {
+        std::vector<WorldCommand> log;
+        std::uint64_t state_hash = 0;
+        std::size_t unhandled = 0;
+        std::map<std::string, std::size_t> unhandled_systems;
+        bool operator==(const SurfaceRun &other) const {
+            return log == other.log && state_hash == other.state_hash;
+        }
+    };
+
+    auto run = [&definition]() {
+        SurfaceRun result;
+        MissionRuntime runtime(definition);
+        std::uint64_t sequence = 0;
+        auto append = [&result](const std::vector<WorldCommand> &commands) {
+            result.log.insert(result.log.end(), commands.begin(), commands.end());
+        };
+        auto feed = [&](const std::string &text) {
+            MissionToken token;
+            token.text = text;
+            token.origin = "corpus";
+            token.sequence = sequence++;
+            token.tick = runtime.tick();
+            append(runtime.process(token));
+        };
+        auto feed_list = [&](const std::vector<std::string> &list) {
+            for (const std::string &text : list) {
+                feed(text);
+            }
+        };
+
+        append(runtime.start_level());
+        for (const MissionObject &object : definition.objects) {
+            if (object.objective.has_value()) {
+                feed_list(object.objective->add_tokens);
+                feed_list(object.objective->complete_tokens);
+                feed_list(object.objective->force_tokens);
+                feed_list(object.objective->next_tokens);
+            }
+            if (object.trigger.has_value()) {
+                feed_list(object.trigger->enable_tokens);
+                feed_list(object.trigger->action_tokens);
+                feed_list(object.trigger->event_tokens);
+            }
+            if (object.spawn.has_value()) {
+                feed_list(object.spawn->spawn_trigger_tokens);
+                feed_list(object.spawn->spawned_tokens);
+                feed_list(object.spawn->destroy_tokens);
+                feed_list(object.spawn->killed_tokens);
+            }
+            if (object.dialog.has_value()) {
+                feed_list(object.dialog->start_tokens);
+                feed_list(object.dialog->finish_tokens);
+                feed_list(object.dialog->stop_tokens);
+                feed_list(object.dialog->abort_tokens);
+                feed_list(object.dialog->action_tokens);
+            }
+            if (object.timer.has_value()) {
+                feed_list(object.timer->listen_tokens);
+                feed_list(object.timer->fire_tokens);
+                feed_list(object.timer->start_by_name_tokens);
+            }
+            if (object.music.has_value()) {
+                feed_list(object.music->start_tokens);
+                feed_list(object.music->stop_switch_tokens);
+            }
+            if (object.relay.has_value()) {
+                feed_list(object.relay->in_tokens);
+                feed_list(object.relay->out_tokens);
+                feed_list(object.relay->extra_enable_tokens);
+                feed_list(object.relay->extra_disable_tokens);
+            }
+            if (object.counter.has_value()) {
+                feed_list(object.counter->enable_events);
+                feed_list(object.counter->add_events);
+                feed_list(object.counter->remove_events);
+                feed_list(object.counter->complete_events);
+                feed_list(object.counter->reset_events);
+            }
+            if (object.teleport.has_value()) {
+                feed_list(object.teleport->event_tokens);
+            }
+            if (object.movie.has_value()) {
+                feed_list(object.movie->play_tokens);
+                feed_list(object.movie->stop_tokens);
+                feed_list(object.movie->skip_event_tokens);
+            }
+            if (object.sequencer.has_value()) {
+                feed_list(object.sequencer->start_tokens);
+            }
+            if (object.cyclical.has_value()) {
+                feed_list(object.cyclical->next_tokens);
+                feed_list(object.cyclical->stop_tokens);
+            }
+            if (object.action_icon.has_value()) {
+                feed_list(object.action_icon->show_tokens);
+                feed_list(object.action_icon->hide_tokens);
+                if (object.action_icon->action_token.has_value()) {
+                    feed(*object.action_icon->action_token);
+                }
+            }
+            if (object.distance_trigger.has_value()) {
+                feed_list(object.distance_trigger->enable_tokens);
+                feed_list(object.distance_trigger->disable_tokens);
+                feed_list(object.distance_trigger->action_tokens);
+            }
+            if (object.actor_visibility.has_value()) {
+                feed_list(object.actor_visibility->hide_tokens);
+                feed_list(object.actor_visibility->visibility_tokens);
+            }
+            auto feed_events = [&feed_list](const std::optional<MissionEventListFields> &fields) {
+                if (fields.has_value()) {
+                    feed_list(fields->tokens);
+                }
+            };
+            feed_events(object.day_cycle);
+            feed_events(object.force_pulse);
+            feed_events(object.group_spawner);
+            feed_events(object.grenade_manager);
+            feed_events(object.creation_msg);
+            feed_events(object.map_icon);
+            feed_events(object.item_drop);
+            feed_events(object.particle);
+            auto feed_relation = [&feed_list](const std::optional<MissionRelationFields> &fields) {
+                if (fields.has_value()) {
+                    feed_list(fields->start_tokens);
+                    feed_list(fields->assure_tokens);
+                }
+            };
+            feed_relation(object.relation_control);
+            feed_relation(object.faction_relation_setter);
+        }
+        for (int tick = 0; tick < 600; ++tick) {
+            append(runtime.advance(1));
+        }
+        result.state_hash = runtime.state_hash();
+        result.unhandled = runtime.unhandled_report().tokens.size();
+        result.unhandled_systems = runtime.unhandled_report().counts_by_system;
+        return result;
+    };
+
+    const SurfaceRun first = run();
+    const SurfaceRun second = run();
+    // Determinism: identical authored surface -> identical command stream and
+    // identical canonical VM hash.
+    REQUIRE(first == second);
+
+    // The A1M1 ceiling after W5.3: only the unknown retention path remains
+    // (154 for this authored-surface walk; before W5.3 the same narrower walk
+    // over the then-exposed lists reported 313, dominated by deferred
+    // dialog/timer/cyclical/teleport/spawn tokens). Monotone: never raise.
+    constexpr std::size_t kA1M1UnhandledCeiling = 154;
+    INFO("A1M1 unhandled: " << first.unhandled);
+    REQUIRE(first.unhandled <= kA1M1UnhandledCeiling);
+    REQUIRE(first.unhandled_systems.size() == 1);
+    REQUIRE(first.unhandled_systems.at("unknown") == first.unhandled);
+
+    // Spawn kinds: the object spawn point is a first-class VM spawn.
+    bool saw_agent = false;
+    bool saw_vehicle = false;
+    bool saw_object = false;
+    bool saw_start_teleport = false;
+    for (const WorldCommand &command : first.log) {
+        if (command.kind == WorldCommandKind::spawn_agent) {
+            saw_agent = true;
+        } else if (command.kind == WorldCommandKind::spawn_vehicle) {
+            saw_vehicle = true;
+        } else if (command.kind == WorldCommandKind::spawn_object) {
+            saw_object = true;
+        } else if (command.kind == WorldCommandKind::teleport &&
+                   command.subject == "a1m1_start_teleport") {
+            saw_start_teleport = true;
+            // N10.5 decoded start teleport position.
+            REQUIRE(command.has_position);
+            REQUIRE(command.position_x == Catch::Approx(15920.541f).epsilon(1e-4));
+            REQUIRE(command.position_y == Catch::Approx(929.603f).epsilon(1e-4));
+            REQUIRE(command.position_z == Catch::Approx(-13804.529f).epsilon(1e-4));
+        }
+    }
+    REQUIRE(saw_agent);
+    REQUIRE(saw_vehicle);
+    REQUIRE(saw_object);
+    REQUIRE(saw_start_teleport);
 }

@@ -17,6 +17,47 @@ constexpr std::string_view kClassTimerObject = "CTimerObject";
 constexpr std::string_view kClassMusicObject = "CMusicObject";
 constexpr std::string_view kClassRelay = "CRelay";
 constexpr std::string_view kClassGuiCounterObject = "CGuiCounterObject";
+constexpr std::string_view kClassObjectSpawnPoint = "CObjectSpawnPoint";
+constexpr std::string_view kClassTeleport = "CTeleport";
+constexpr std::string_view kClassMovie = "CGuiFMVObject";
+constexpr std::string_view kClassSequencer = "CSequencerObject";
+constexpr std::string_view kClassCyclical = "CCyclical";
+constexpr std::string_view kClassActionIcon = "CActionIcon";
+constexpr std::string_view kClassDistanceTrigger = "CDistanceTrigger";
+constexpr std::string_view kClassSimpleRigid = "CSimpleRigidObject";
+constexpr std::string_view kClassDamageable = "CDamageableObject";
+constexpr std::string_view kClassDayCycle = "CDayCycle";
+constexpr std::string_view kClassForcePulse = "CForcePulse";
+constexpr std::string_view kClassRelationControl = "CRelationControl";
+constexpr std::string_view kClassFactionRelationSetter = "CFactionRelationSetter";
+constexpr std::string_view kClassGroupSpawner = "CGroupSpawner";
+constexpr std::string_view kClassGrenadeManager = "CGrenadeManager";
+constexpr std::string_view kClassCreationMsg = "CCreationMsg";
+constexpr std::string_view kClassMapIcon = "CGuiMapIcon";
+constexpr std::string_view kClassItemDropHandler = "CItemDropHandler";
+constexpr std::string_view kClassParticle = "CParticleObject";
+
+// Global state tokens (W5.3; docs section 8.3). Each entry maps one decoded
+// authored token to the command it asserts. Order is fixed; the table is the
+// single source for indexing and application (no hash-container iteration).
+struct GlobalTokenRule {
+    std::string_view token;
+    WorldCommandKind kind;
+    bool enabled;
+};
+
+constexpr GlobalTokenRule kGlobalTokenRules[] = {
+    {"show_hud", WorldCommandKind::show_hud, true},
+    {"hide_hud", WorldCommandKind::show_hud, false},
+    {"invulnerable_rico", WorldCommandKind::set_invulnerability, true},
+    {"vulnerable_rico", WorldCommandKind::set_invulnerability, false},
+    {"ai_blind_all", WorldCommandKind::set_blindness, true},
+    {"ai_unblind_all", WorldCommandKind::set_blindness, false},
+    // Checkpoint requests (docs 8.3). delayedmemorysave is treated as
+    // immediate: the decoded delay is not modelled in this seam.
+    {"memorysave", WorldCommandKind::capture_checkpoint, true},
+    {"delayedmemorysave", WorldCommandKind::capture_checkpoint, true},
+};
 
 // --- canonical hash helpers (FNV-1a, plan 9.3) ------------------------------
 
@@ -25,8 +66,25 @@ constexpr std::uint64_t kFnvPrime = 0x100000003b3ull;
 
 // Stable section names; the order is part of the canonical state encoding.
 constexpr const char *kHashSections[] = {
-    "clock",   "objectives", "triggers", "timers",  "relays",  "counters",
-    "dialogs", "music",      "spawns",   "spawned", "pending", "unhandled",
+    "clock",
+    "objectives",
+    "triggers",
+    "timers",
+    "relays",
+    "counters",
+    "dialogs",
+    "music",
+    "spawns",
+    "spawned",
+    "pending",
+    "unhandled",
+    // W5.3 tail sections (appended: the original indices above never change).
+    "teleports",
+    "movies",
+    "sequencers",
+    "cyclicals",
+    "class_tokens",
+    "globals",
 };
 constexpr std::size_t kHashSectionCount = sizeof(kHashSections) / sizeof(kHashSections[0]);
 
@@ -128,14 +186,18 @@ MissionRuntime::MissionRuntime(const MissionDefinition &definition) : definition
             triggers_.push_back(
                 MissionTriggerState{index, fields.starts_enabled.value_or(false), false});
             index_trigger_lists(object);
-        } else if (class_name == kClassAgentSpawnPoint || class_name == kClassVehicleSpawnPoint) {
+        } else if ((class_name == kClassAgentSpawnPoint || class_name == kClassVehicleSpawnPoint ||
+                    class_name == kClassObjectSpawnPoint) &&
+                   object.spawn.has_value()) {
             const MissionSpawnFields &fields = *object.spawn;
             spawn_rows_[index] = spawns_.size();
-            spawns_.push_back(MissionSpawnState{index,
-                                                class_name == kClassAgentSpawnPoint
-                                                    ? WorldCommandKind::spawn_agent
-                                                    : WorldCommandKind::spawn_vehicle,
-                                                fields.deferred, false});
+            const WorldCommandKind kind =
+                class_name == kClassVehicleSpawnPoint
+                    ? WorldCommandKind::spawn_vehicle
+                    : (class_name == kClassObjectSpawnPoint ? WorldCommandKind::spawn_object
+                                                            : WorldCommandKind::spawn_agent);
+            spawns_.push_back(
+                MissionSpawnState{index, kind, fields.deferred, false, false, false, false});
             index_spawn_lists(object);
         } else if (class_name == kClassTimerObject) {
             timer_rows_[index] = timers_.size();
@@ -156,11 +218,47 @@ MissionRuntime::MissionRuntime(const MissionDefinition &definition) : definition
             index_dialog_lists(object);
         } else if (class_name == kClassMusicObject) {
             index_music_lists(object);
+        } else if (class_name == kClassTeleport) {
+            teleport_rows_[index] = teleports_.size();
+            teleports_.push_back(MissionTeleportState{index, false});
+            index_teleport_lists(object);
+        } else if (class_name == kClassMovie) {
+            movie_rows_[index] = movies_.size();
+            movies_.push_back(MissionMovieState{index, false, 0});
+            index_movie_lists(object);
+        } else if (class_name == kClassSequencer) {
+            sequencer_rows_[index] = sequencers_.size();
+            sequencers_.push_back(MissionSequencerState{index, false});
+            index_sequencer_lists(object);
+        } else if (class_name == kClassCyclical) {
+            cyclical_rows_[index] = cyclicals_.size();
+            MissionCyclicalState state{index, false, 0, 0};
+            if (object.cyclical.has_value()) {
+                state.enabled = object.cyclical->starts_enabled;
+                const std::size_t entries = object.cyclical->entries.size();
+                const std::int32_t start = object.cyclical->start_index;
+                state.cursor =
+                    entries == 0 ? 0 : static_cast<std::size_t>(start < 0 ? 0 : start) % entries;
+            }
+            cyclicals_.push_back(state);
+            index_cyclical_lists(object);
+        } else if (class_name == kClassActionIcon || class_name == kClassDistanceTrigger ||
+                   class_name == kClassSimpleRigid || class_name == kClassDamageable ||
+                   class_name == kClassDayCycle || class_name == kClassForcePulse ||
+                   class_name == kClassRelationControl ||
+                   class_name == kClassFactionRelationSetter || class_name == kClassGroupSpawner ||
+                   class_name == kClassGrenadeManager || class_name == kClassCreationMsg ||
+                   class_name == kClassMapIcon || class_name == kClassItemDropHandler ||
+                   class_name == kClassParticle) {
+            class_token_rows_[index] = class_tokens_.size();
+            class_tokens_.push_back(MissionClassTokenState{index, 0, std::string()});
+            index_class_lists(object);
         }
-        // CObjectSpawnPoint and every other class carry no decoded VM fields
-        // in this seam: their tokens stay unhandled (docs section 8.3 defer
-        // list: "tokens whose decoded fields do not exist yet").
+        // Every other class carries no decoded VM fields in this seam: its
+        // tokens stay unhandled (token.unmatched.unknown).
     }
+
+    index_global_lists();
 
     // Deduplicate each match bucket by (system, object_index): a token listed
     // twice by one object is applied once (the handlers scan all of the
@@ -213,9 +311,10 @@ void MissionRuntime::index_timer_lists(const MissionObject &object) {
     for (const std::string &token : object.timer->listen_tokens) {
         handled_[token].push_back(TokenMatch{System::timer, object.root_index});
     }
-    // start-by-name is decoded but deferred (8.2): attribute unhandled tokens.
+    // start-by-name is the command field the runtime listens to (jcause N3.4):
+    // it starts the timer like a listen token.
     for (const std::string &token : object.timer->start_by_name_tokens) {
-        deferred_[token].push_back(TokenMatch{System::timer, object.root_index});
+        handled_[token].push_back(TokenMatch{System::timer, object.root_index});
     }
 }
 
@@ -256,16 +355,16 @@ void MissionRuntime::index_dialog_lists(const MissionObject &object) {
     for (const std::string &token : fields.finish_tokens) {
         handled_[token].push_back(TokenMatch{System::dialog, index});
     }
-    // stop/abort/action are decoded and kept for the report (8.2): they are
-    // deferred behavior, so attribute unhandled tokens to "dialog".
+    // stop/abort/action are decoded (8.2) and now handled: stop/abort end an
+    // active dialog; action is recognized with no runtime effect.
     for (const std::string &token : fields.stop_tokens) {
-        deferred_[token].push_back(TokenMatch{System::dialog, index});
+        handled_[token].push_back(TokenMatch{System::dialog, index});
     }
     for (const std::string &token : fields.abort_tokens) {
-        deferred_[token].push_back(TokenMatch{System::dialog, index});
+        handled_[token].push_back(TokenMatch{System::dialog, index});
     }
     for (const std::string &token : fields.action_tokens) {
-        deferred_[token].push_back(TokenMatch{System::dialog, index});
+        handled_[token].push_back(TokenMatch{System::dialog, index});
     }
 }
 
@@ -281,8 +380,134 @@ void MissionRuntime::index_music_lists(const MissionObject &object) {
 }
 
 void MissionRuntime::index_spawn_lists(const MissionObject &object) {
-    for (const std::string &token : object.spawn->spawn_trigger_tokens) {
-        handled_[token].push_back(TokenMatch{System::spawn, object.root_index});
+    const MissionSpawnFields &fields = *object.spawn;
+    const std::size_t index = object.root_index;
+    for (const std::string &token : fields.spawn_trigger_tokens) {
+        handled_[token].push_back(TokenMatch{System::spawn, index});
+    }
+    // Lifecycle lists are inputs from the world (the actor spawned/destroyed/
+    // killed) as well as produced events; indexing them makes them handled.
+    for (const std::string &token : fields.spawned_tokens) {
+        handled_[token].push_back(TokenMatch{System::spawn, index});
+    }
+    for (const std::string &token : fields.destroy_tokens) {
+        handled_[token].push_back(TokenMatch{System::spawn, index});
+    }
+    for (const std::string &token : fields.killed_tokens) {
+        handled_[token].push_back(TokenMatch{System::spawn, index});
+    }
+}
+
+void MissionRuntime::index_teleport_lists(const MissionObject &object) {
+    if (!object.teleport.has_value()) {
+        return;
+    }
+    for (const std::string &token : object.teleport->event_tokens) {
+        handled_[token].push_back(TokenMatch{System::teleport, object.root_index});
+    }
+}
+
+void MissionRuntime::index_movie_lists(const MissionObject &object) {
+    if (!object.movie.has_value()) {
+        return;
+    }
+    const MissionMovieFields &fields = *object.movie;
+    const std::size_t index = object.root_index;
+    for (const std::string &token : fields.play_tokens) {
+        handled_[token].push_back(TokenMatch{System::movie, index});
+    }
+    for (const std::string &token : fields.stop_tokens) {
+        handled_[token].push_back(TokenMatch{System::movie, index});
+    }
+    for (const std::string &token : fields.skip_event_tokens) {
+        handled_[token].push_back(TokenMatch{System::movie, index});
+    }
+}
+
+void MissionRuntime::index_sequencer_lists(const MissionObject &object) {
+    if (!object.sequencer.has_value()) {
+        return;
+    }
+    for (const std::string &token : object.sequencer->start_tokens) {
+        handled_[token].push_back(TokenMatch{System::sequencer, object.root_index});
+    }
+}
+
+void MissionRuntime::index_cyclical_lists(const MissionObject &object) {
+    if (!object.cyclical.has_value()) {
+        return;
+    }
+    const MissionCyclicalFields &fields = *object.cyclical;
+    const std::size_t index = object.root_index;
+    for (const std::string &token : fields.next_tokens) {
+        handled_[token].push_back(TokenMatch{System::cyclical, index});
+    }
+    for (const std::string &token : fields.stop_tokens) {
+        handled_[token].push_back(TokenMatch{System::cyclical, index});
+    }
+}
+
+void MissionRuntime::index_class_lists(const MissionObject &object) {
+    const std::size_t index = object.root_index;
+    auto add = [&](const std::vector<std::string> &tokens) {
+        for (const std::string &token : tokens) {
+            handled_[token].push_back(TokenMatch{System::class_token, index});
+        }
+    };
+    if (object.action_icon.has_value()) {
+        add(object.action_icon->show_tokens);
+        add(object.action_icon->hide_tokens);
+        if (object.action_icon->action_token.has_value()) {
+            handled_[*object.action_icon->action_token].push_back(
+                TokenMatch{System::class_token, index});
+        }
+    }
+    if (object.distance_trigger.has_value()) {
+        add(object.distance_trigger->enable_tokens);
+        add(object.distance_trigger->disable_tokens);
+        add(object.distance_trigger->action_tokens);
+    }
+    if (object.actor_visibility.has_value()) {
+        add(object.actor_visibility->hide_tokens);
+        add(object.actor_visibility->visibility_tokens);
+    }
+    if (object.day_cycle.has_value()) {
+        add(object.day_cycle->tokens);
+    }
+    if (object.force_pulse.has_value()) {
+        add(object.force_pulse->tokens);
+    }
+    if (object.relation_control.has_value()) {
+        add(object.relation_control->start_tokens);
+        add(object.relation_control->assure_tokens);
+    }
+    if (object.faction_relation_setter.has_value()) {
+        add(object.faction_relation_setter->start_tokens);
+        add(object.faction_relation_setter->assure_tokens);
+    }
+    if (object.group_spawner.has_value()) {
+        add(object.group_spawner->tokens);
+    }
+    if (object.grenade_manager.has_value()) {
+        add(object.grenade_manager->tokens);
+    }
+    if (object.creation_msg.has_value()) {
+        add(object.creation_msg->tokens);
+    }
+    if (object.map_icon.has_value()) {
+        add(object.map_icon->tokens);
+    }
+    if (object.item_drop.has_value()) {
+        add(object.item_drop->tokens);
+    }
+    if (object.particle.has_value()) {
+        add(object.particle->tokens);
+    }
+}
+
+void MissionRuntime::index_global_lists() {
+    for (const GlobalTokenRule &rule : kGlobalTokenRules) {
+        handled_[std::string(rule.token)].push_back(TokenMatch{System::global, 0});
     }
 }
 
@@ -296,6 +521,9 @@ std::vector<WorldCommand> MissionRuntime::start_level() {
             emit_spawns(spawn);
         }
     }
+    // Spawned event lists queue tokens; drain them so their chains resolve at
+    // level start (nothing else queues here).
+    drain_pending();
     return std::move(command_sink_);
 }
 
@@ -385,6 +613,24 @@ bool MissionRuntime::apply_token(const MissionToken &token) {
             break;
         case System::spawn:
             apply_spawn_trigger(token, match.object_index);
+            break;
+        case System::teleport:
+            apply_teleport(token, match.object_index);
+            break;
+        case System::movie:
+            apply_movie(token, match.object_index);
+            break;
+        case System::sequencer:
+            apply_sequencer(token, match.object_index);
+            break;
+        case System::cyclical:
+            apply_cyclical(token, match.object_index);
+            break;
+        case System::class_token:
+            apply_class_token(token, match.object_index);
+            break;
+        case System::global:
+            apply_global(token, match.object_index);
             break;
         }
     }
@@ -477,7 +723,8 @@ bool MissionRuntime::apply_trigger_enable(const MissionToken &token, std::size_t
 
 bool MissionRuntime::apply_timer_listen(const MissionToken &token, std::size_t object_index) {
     const MissionTimerFields &fields = *definition_.objects[object_index].timer;
-    if (!list_contains(fields.listen_tokens, token.text)) {
+    if (!list_contains(fields.listen_tokens, token.text) &&
+        !list_contains(fields.start_by_name_tokens, token.text)) {
         return false;
     }
     MissionTimerState &state = timers_[timer_rows_.at(object_index)];
@@ -594,6 +841,21 @@ bool MissionRuntime::apply_dialog(const MissionToken &token, std::size_t object_
         }
         // idle/finished: handled-rejected / idempotent.
     }
+    // W5.3 native interpretation: stop and abort end an active dialog exactly
+    // like finish (idle/finished is handled-rejected). Action is recognized
+    // with no runtime effect: 8.2 decodes it but no verified trigger path
+    // exists, and the action cue itself is presentation owned elsewhere.
+    if (list_contains(fields.stop_tokens, token.text) ||
+        list_contains(fields.abort_tokens, token.text)) {
+        matched = true;
+        if (state.status == MissionDialogStatus::active) {
+            state.status = MissionDialogStatus::finished;
+            state.finished_tick = tick_;
+        }
+    }
+    if (list_contains(fields.action_tokens, token.text)) {
+        matched = true;
+    }
     return matched;
 }
 
@@ -626,19 +888,212 @@ bool MissionRuntime::apply_music(const MissionToken &token, std::size_t object_i
 
 bool MissionRuntime::apply_spawn_trigger(const MissionToken &token, std::size_t object_index) {
     const MissionSpawnFields &fields = *definition_.objects[object_index].spawn;
-    if (!list_contains(fields.spawn_trigger_tokens, token.text)) {
-        return false;
-    }
     MissionSpawnState &state = spawns_[spawn_rows_.at(object_index)];
-    if (!state.spawned) {
-        state.spawned = true;
-        emit_spawns(state);
+    bool matched = false;
+
+    if (list_contains(fields.spawn_trigger_tokens, token.text)) {
+        matched = true;
+        if (!state.spawned) {
+            state.spawned = true;
+            emit_spawns(state);
+        }
+        // Re-trigger of a spawned point: idempotent, no duplicate actor (8.3).
     }
-    // Re-trigger of a spawned point: idempotent, no duplicate actor (8.3).
-    return true;
+    if (list_contains(fields.spawned_tokens, token.text)) {
+        // The actor-spawned event: already produced by emit_spawns(), so a
+        // returned copy is recognized without re-queueing (idempotent).
+        matched = true;
+    }
+    // Destroy/killed are actor lifecycle inputs (native reading, W5.3): the
+    // row records the first event and the actor is disabled in the registry.
+    auto lifecycle = [&](const std::vector<std::string> &tokens, bool &flag) {
+        if (!list_contains(tokens, token.text)) {
+            return;
+        }
+        matched = true;
+        if (!flag) {
+            flag = true;
+            const std::string actor = fields.template_reference.value_or(
+                definition_.objects[object_index].display.value_or(std::string()));
+            emit(WorldCommandKind::enable_actor, actor, object_index, false);
+        }
+    };
+    lifecycle(fields.destroy_tokens, state.destroyed);
+    lifecycle(fields.killed_tokens, state.killed);
+    return matched;
 }
 
 // --- effects ------------------------------------------------------------------------
+
+bool MissionRuntime::apply_teleport(const MissionToken &token, std::size_t object_index) {
+    const MissionTeleportFields &fields = *definition_.objects[object_index].teleport;
+    if (!list_contains(fields.event_tokens, token.text)) {
+        return false;
+    }
+    MissionTeleportState &state = teleports_[teleport_rows_.at(object_index)];
+    // One-shot per object (jcause N10.5); only an enabled teleport with a
+    // decoded transform can move anyone. Disabled/transform-less teleports are
+    // handled (recognized) and never emit.
+    if (!state.fired && fields.enabled && fields.has_transform) {
+        state.fired = true;
+        const MissionVec3 position = fields.position;
+        emit(WorldCommandKind::teleport, token.text, object_index, true, &position);
+    }
+    return true;
+}
+
+bool MissionRuntime::apply_movie(const MissionToken &token, std::size_t object_index) {
+    const MissionMovieFields &fields = *definition_.objects[object_index].movie;
+    MissionMovieState &state = movies_[movie_rows_.at(object_index)];
+    const std::string origin = definition_.objects[object_index].display.value_or(std::string());
+    bool matched = false;
+
+    if (list_contains(fields.play_tokens, token.text)) {
+        matched = true;
+        if (fields.starts_enabled && !state.playing) {
+            state.playing = true;
+            ++state.play_count;
+            emit(WorldCommandKind::queue_movie, token.text, object_index, true);
+            for (const std::string &event : fields.start_event_tokens) {
+                queue_token(event, origin);
+            }
+        }
+        // Already playing: idempotent, no re-queue.
+    }
+    // Stop and skip both end a playing movie; a token in both lists is one
+    // match (single if), so the end events queue once.
+    if (list_contains(fields.stop_tokens, token.text) ||
+        list_contains(fields.skip_event_tokens, token.text)) {
+        matched = true;
+        if (state.playing) {
+            state.playing = false;
+            emit(WorldCommandKind::queue_movie, token.text, object_index, false);
+            for (const std::string &event : fields.end_event_tokens) {
+                queue_token(event, origin);
+            }
+        }
+        // Not playing: handled-rejected / idempotent.
+    }
+    return matched;
+}
+
+bool MissionRuntime::apply_sequencer(const MissionToken &token, std::size_t object_index) {
+    const MissionSequencerFields &fields = *definition_.objects[object_index].sequencer;
+    if (!list_contains(fields.start_tokens, token.text)) {
+        return false;
+    }
+    // W5.3 disposition: the start command is recognized and the row records
+    // it. The `.seq` timeline (actions, camera, fade) is W5.4's runtime; this
+    // handler never advances mission state from sequence decode.
+    sequencers_[sequencer_rows_.at(object_index)].started = true;
+    return true;
+}
+
+bool MissionRuntime::apply_cyclical(const MissionToken &token, std::size_t object_index) {
+    const MissionCyclicalFields &fields = *definition_.objects[object_index].cyclical;
+    MissionCyclicalState &state = cyclicals_[cyclical_rows_.at(object_index)];
+    bool matched = false;
+
+    if (list_contains(fields.next_tokens, token.text)) {
+        matched = true;
+        if (state.enabled && !fields.entries.empty()) {
+            const std::string origin =
+                definition_.objects[object_index].display.value_or(std::string());
+            for (const std::string &event : fields.entries[state.cursor]) {
+                queue_token(event, origin);
+            }
+            ++state.fired;
+            if (state.cursor + 1 < fields.entries.size()) {
+                ++state.cursor;
+            } else if (fields.loop_flag != 0) {
+                state.cursor = 0; // native: loop only when the authored flag is set
+            } else {
+                state.enabled = false; // native: stop at the end
+            }
+        }
+        // Disabled cycle: handled, no effect.
+    }
+    if (list_contains(fields.stop_tokens, token.text)) {
+        matched = true;
+        state.enabled = false;
+    }
+    return matched;
+}
+
+bool MissionRuntime::apply_class_token(const MissionToken &token, std::size_t object_index) {
+    // apply_token only dispatches a token indexed for this object's class
+    // lists, so the token is always a match; the row records it in full.
+    const MissionObject &object = definition_.objects[object_index];
+    MissionClassTokenState &state = class_tokens_[class_token_rows_.at(object_index)];
+    ++state.accepted;
+    state.last_text = token.text;
+
+    if (object.action_icon.has_value()) {
+        const MissionActionIconFields &fields = *object.action_icon;
+        const std::string icon = fields.action_token.value_or(token.text);
+        if (list_contains(fields.show_tokens, token.text)) {
+            emit(WorldCommandKind::show_hud, icon, object_index, true);
+        } else if (list_contains(fields.hide_tokens, token.text)) {
+            emit(WorldCommandKind::show_hud, icon, object_index, false);
+        }
+        // Action token: recorded, no command.
+    }
+    if (object.actor_visibility.has_value()) {
+        // Native interpretation (documented): hide wins over visibility when
+        // one token sits in both decoded lists.
+        const MissionActorVisibilityFields &fields = *object.actor_visibility;
+        if (list_contains(fields.hide_tokens, token.text)) {
+            emit(WorldCommandKind::enable_actor, object.display.value_or(token.text), object_index,
+                 false);
+        } else if (list_contains(fields.visibility_tokens, token.text)) {
+            emit(WorldCommandKind::enable_actor, object.display.value_or(token.text), object_index,
+                 true);
+        }
+    }
+    // Every other class list (distance trigger toggles/actions, day cycle,
+    // force pulse, relation control, group spawner, grenade manager, creation
+    // msg, map icon, item drop, particle) is a documented inert disposition:
+    // the token is recognized and recorded, never invented into an effect.
+    return true;
+}
+
+bool MissionRuntime::apply_global(const MissionToken &token, std::size_t /*object_index*/) {
+    for (const GlobalTokenRule &rule : kGlobalTokenRules) {
+        if (rule.token != token.text) {
+            continue;
+        }
+        switch (rule.kind) {
+        case WorldCommandKind::show_hud:
+            if (globals_.hud_visible != rule.enabled) {
+                globals_.hud_visible = rule.enabled;
+                emit(WorldCommandKind::show_hud, token.text, kJcNoSourceObject, rule.enabled);
+            }
+            break;
+        case WorldCommandKind::set_invulnerability:
+            if (globals_.rico_invulnerable != rule.enabled) {
+                globals_.rico_invulnerable = rule.enabled;
+                emit(WorldCommandKind::set_invulnerability, token.text, kJcNoSourceObject,
+                     rule.enabled);
+            }
+            break;
+        case WorldCommandKind::set_blindness:
+            if (globals_.ai_blind != rule.enabled) {
+                globals_.ai_blind = rule.enabled;
+                emit(WorldCommandKind::set_blindness, token.text, kJcNoSourceObject, rule.enabled);
+            }
+            break;
+        case WorldCommandKind::capture_checkpoint:
+            // Every request is an action, not a flag: emit even when repeated
+            // (the checkpoint service assigns a fresh id per request).
+            emit(WorldCommandKind::capture_checkpoint, token.text, kJcNoSourceObject, true);
+            break;
+        default:
+            break;
+        }
+        return true;
+    }
+    return false;
+}
 
 void MissionRuntime::fire_timer(std::size_t timer_index) {
     MissionTimerState &state = timers_[timer_index];
@@ -664,19 +1119,31 @@ void MissionRuntime::fire_trigger(std::size_t trigger_index) {
 }
 
 void MissionRuntime::emit_spawns(const MissionSpawnState &spawn) {
-    const MissionSpawnFields &fields = *definition_.objects[spawn.object_index].spawn;
+    const MissionObject &object = definition_.objects[spawn.object_index];
+    const MissionSpawnFields &fields = *object.spawn;
     const std::string template_reference = fields.template_reference.value_or(std::string());
-    emit(spawn.kind, template_reference, spawn.object_index);
+    const MissionVec3 *position =
+        object.transform.has_value() ? &object.transform->position : nullptr;
+    emit(spawn.kind, template_reference, spawn.object_index, true, position);
     spawned_.push_back(
         MissionSpawnedActor{spawn.kind, template_reference, spawn.object_index, tick_});
+    // The spawned event list is produced once, when the actor spawns
+    // (docs 2.8: spawned_tokens are commands fired on spawn).
+    MissionSpawnState &state = spawns_[spawn_rows_.at(spawn.object_index)];
+    if (!state.spawned_events_fired) {
+        state.spawned_events_fired = true;
+        const std::string origin = object.display.value_or(std::string());
+        for (const std::string &event : fields.spawned_tokens) {
+            queue_token(event, origin);
+        }
+    }
 }
 
 void MissionRuntime::record_unhandled(const MissionToken &token) {
-    std::string system = "unknown";
-    const auto matches = deferred_.find(token.text);
-    if (matches != deferred_.end() && !matches->second.empty()) {
-        system = matches->second.front().system == System::dialog ? "dialog" : "timer";
-    }
+    // W5.3: every decoded category is handled, so an unmatched token is the
+    // unknown retention path. The `system` field stays on the record for
+    // forward attribution by later steps.
+    const std::string system = "unknown";
     unhandled_.tokens.push_back(MissionUnhandledToken{token, system});
     ++unhandled_.counts_by_system[system];
 }
@@ -702,13 +1169,21 @@ void MissionRuntime::queue_token(std::string_view text, const std::string &origi
     pending_.push_back(std::move(token));
 }
 
-void MissionRuntime::emit(WorldCommandKind kind, std::string_view subject, std::uint64_t source) {
+void MissionRuntime::emit(WorldCommandKind kind, std::string_view subject, std::uint64_t source,
+                          bool enabled, const MissionVec3 *position) {
     WorldCommand command;
     command.kind = kind;
     command.tick = tick_;
     command.sequence = command_sequence_++;
     command.subject = subject;
     command.source_object = source;
+    command.enabled = enabled;
+    if (position != nullptr) {
+        command.has_position = true;
+        command.position_x = position->x;
+        command.position_y = position->y;
+        command.position_z = position->z;
+    }
     command_sink_.push_back(std::move(command));
 }
 
@@ -800,6 +1275,10 @@ void MissionRuntime::hash_section_into(std::size_t section, std::uint64_t &hash)
             mix_u32(hash, static_cast<std::uint32_t>(state.kind));
             mix_bool(hash, state.deferred);
             mix_bool(hash, state.spawned);
+            // W5.3 lifecycle tail (appended fields).
+            mix_bool(hash, state.spawned_events_fired);
+            mix_bool(hash, state.destroyed);
+            mix_bool(hash, state.killed);
         }
         break;
     }
@@ -838,6 +1317,51 @@ void MissionRuntime::hash_section_into(std::size_t section, std::uint64_t &hash)
             mix_text(hash, system);
             mix_u64(hash, count);
         }
+        break;
+    }
+    case 12: { // teleports (W5.3 tail)
+        mix_u64(hash, teleports_.size());
+        for (const MissionTeleportState &state : teleports_) {
+            mix_bool(hash, state.fired);
+        }
+        break;
+    }
+    case 13: { // movies
+        mix_u64(hash, movies_.size());
+        for (const MissionMovieState &state : movies_) {
+            mix_bool(hash, state.playing);
+            mix_u64(hash, state.play_count);
+        }
+        break;
+    }
+    case 14: { // sequencers
+        mix_u64(hash, sequencers_.size());
+        for (const MissionSequencerState &state : sequencers_) {
+            mix_bool(hash, state.started);
+        }
+        break;
+    }
+    case 15: { // cyclicals
+        mix_u64(hash, cyclicals_.size());
+        for (const MissionCyclicalState &state : cyclicals_) {
+            mix_bool(hash, state.enabled);
+            mix_u64(hash, state.cursor);
+            mix_u64(hash, state.fired);
+        }
+        break;
+    }
+    case 16: { // class token rows
+        mix_u64(hash, class_tokens_.size());
+        for (const MissionClassTokenState &state : class_tokens_) {
+            mix_u64(hash, state.accepted);
+            mix_text(hash, state.last_text);
+        }
+        break;
+    }
+    case 17: { // global transient flags
+        mix_bool(hash, globals_.hud_visible);
+        mix_bool(hash, globals_.rico_invulnerable);
+        mix_bool(hash, globals_.ai_blind);
         break;
     }
     default:
