@@ -189,7 +189,8 @@ int hit_kind_rank(JcCombatHitKind kind) noexcept {
 }
 
 void consider_hit(JcCombatHit &best, const JcSegmentHit &candidate, JcCombatHitKind kind,
-                  std::uint64_t id) noexcept {
+                  std::uint64_t id,
+                  JcSurfaceMaterial material = JcSurfaceMaterial::unknown) noexcept {
     if (!candidate.hit) {
         return;
     }
@@ -203,6 +204,7 @@ void consider_hit(JcCombatHit &best, const JcSegmentHit &candidate, JcCombatHitK
         best.t = t;
         best.point = candidate.point;
         best.normal = candidate.normal;
+        best.material = material;
     }
 }
 
@@ -277,6 +279,69 @@ const char *jc_combat_target_kind_name(JcCombatTargetKind kind) noexcept {
         return "object";
     }
     return "unknown";
+}
+
+const char *jc_surface_material_name(JcSurfaceMaterial material) noexcept {
+    switch (material) {
+    case JcSurfaceMaterial::rock:
+        return "rock";
+    case JcSurfaceMaterial::sand:
+        return "sand";
+    case JcSurfaceMaterial::water:
+        return "water";
+    case JcSurfaceMaterial::metal:
+        return "metal";
+    case JcSurfaceMaterial::wood:
+        return "wood";
+    case JcSurfaceMaterial::flesh:
+        return "flesh";
+    case JcSurfaceMaterial::concrete:
+        return "concrete";
+    case JcSurfaceMaterial::unknown:
+        break;
+    }
+    return "unknown";
+}
+
+JcSurfaceMaterial jc_surface_material_from_token(std::string_view token) noexcept {
+    // Case-insensitive exact match on the documented tokens (section 5.7).
+    const auto equals = [token](std::string_view name) {
+        if (token.size() != name.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < token.size(); ++i) {
+            char left = token[i];
+            if (left >= 'A' && left <= 'Z') {
+                left = static_cast<char>(left - 'A' + 'a');
+            }
+            if (left != name[i]) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (equals("rock")) {
+        return JcSurfaceMaterial::rock;
+    }
+    if (equals("sand")) {
+        return JcSurfaceMaterial::sand;
+    }
+    if (equals("water")) {
+        return JcSurfaceMaterial::water;
+    }
+    if (equals("metal")) {
+        return JcSurfaceMaterial::metal;
+    }
+    if (equals("wood")) {
+        return JcSurfaceMaterial::wood;
+    }
+    if (equals("flesh")) {
+        return JcSurfaceMaterial::flesh;
+    }
+    if (equals("concrete")) {
+        return JcSurfaceMaterial::concrete;
+    }
+    return JcSurfaceMaterial::unknown;
 }
 
 const char *jc_weapon_delivery_name(JcWeaponDelivery delivery) noexcept {
@@ -551,11 +616,11 @@ JcCombatHit jc_combat_trace(const JCCombatScene &scene, const JcCombatVec3 &from
     }
     if (scene.terrain != nullptr) {
         consider_hit(best, jc_segment_terrain(from, to, *scene.terrain, scene.terrain_slot),
-                     JcCombatHitKind::terrain, 0);
+                     JcCombatHitKind::terrain, 0, scene.terrain_material);
     }
     for (const JcCombatStatic &body : scene.statics) {
         consider_hit(best, jc_segment_box(from, to, body.center, body.half_extents, body.rotation),
-                     JcCombatHitKind::static_body, body.id);
+                     JcCombatHitKind::static_body, body.id, body.material);
     }
     for (const JcCombatTarget &target : scene.targets) {
         if (!target.enabled || !target.alive) {
@@ -578,11 +643,11 @@ JcCombatHit jc_combat_trace(const JCCombatScene &scene, const JcCombatVec3 &from
             consider_hit(
                 best,
                 jc_segment_box(from, to, target.position, target.half_extents, target.rotation),
-                kind, target.id);
+                kind, target.id, target.material);
         } else {
             consider_hit(
                 best, jc_segment_capsule(from, to, target.position, target.radius, target.height),
-                kind, target.id);
+                kind, target.id, target.material);
         }
     }
     return best;
@@ -869,6 +934,27 @@ JcCombatTick jc_combat_step(JcPlayerCombat &combat, const JCInputFrame &frame) n
         }
     }
 
+    // W6.5 explosive placement: explosive-delivery rows never resolve a damage
+    // trace (jc_weapon_fireable is false for them); the same trigger rules
+    // consume a round and report one placement instead. The session spawns the
+    // explosive entity (timed/triggered/remote) from this tick.
+    if (weapon != nullptr && jc_weapon_delivery(*weapon) == JcWeaponDelivery::explosive &&
+        !combat.reloading && combat.cooldown_ticks == 0 && attack_held &&
+        (!weapon->click_fire || attack_edge)) {
+        const bool unlimited = weapon->magazine <= 0 || weapon->unlimited_ammo;
+        if (unlimited || jc_combat_ammo(combat) > 0) {
+            if (!unlimited) {
+                --combat.slot_ammo[combat.selected];
+            }
+            combat.cooldown_ticks = ticks_at_least_one(weapon->fire_interval);
+            ++combat.shots;
+            ++combat.shot_sequence;
+            combat.last_muzzle_effect = weapon->fire_effect_1;
+            combat.last_fire_sound_id = weapon->sound_fire_id;
+            tick.placed_explosive = true;
+        }
+    }
+
     // Reload pause: counts down AFTER the fire attempt, so the tick that
     // completes the reload does not also fire (the trigger is held but the
     // pause is still active during the attempt) and the refilled magazine is
@@ -962,6 +1048,10 @@ JcShotResult jc_combat_fire(JcPlayerCombat &combat, const JCCombatScene &scene,
         combat.last_damage = result.damage;
     }
     return result;
+}
+
+void jc_combat_discard_shot(JcPlayerCombat &combat) noexcept {
+    combat.shot_pending = false;
 }
 
 JcCombatHit jc_combat_melee(JcPlayerCombat &combat, const JCCombatScene &scene,

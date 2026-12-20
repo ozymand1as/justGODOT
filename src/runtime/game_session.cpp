@@ -570,7 +570,38 @@ JCStateRecordSet JCGameSession::capture_save_state() const {
     record.stable_id = 0xFFFFFFFFu;
     record.payload = session;
     records.push_back(std::move(record));
+    // W6.6: every live death ragdoll contributes its versioned warm state
+    // (the pure pose authority).
+    append_ragdoll_capture_records(records);
     return records;
+}
+
+void JCGameSession::append_ragdoll_capture_records(JCStateRecordSet &records) const {
+    for (const auto &[index, ragdoll] : ragdolls_) {
+        (void)index;
+        bool duplicate = false;
+        for (const JCStateRecord &existing : records) {
+            if (existing.kind == JCRecordKind::ragdoll_warm_state &&
+                existing.stable_id == ragdoll.logical_index) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) {
+            continue;
+        }
+        auto blob = jc_ragdoll_warm_state_serialize(jc_ragdoll_death_capture(ragdoll));
+        if (!blob.has_value() || blob.value().size() != kJCRagdollWarmStateBlobBytes) {
+            continue; // non-finite pose: never invented (the solver keeps finite)
+        }
+        JCStateRecord ragdoll_record;
+        ragdoll_record.kind = JCRecordKind::ragdoll_warm_state;
+        ragdoll_record.stable_id = ragdoll.logical_index;
+        JCRagdollWarmStateRecord payload;
+        std::copy(blob.value().begin(), blob.value().end(), payload.bytes.begin());
+        ragdoll_record.payload = std::move(payload);
+        records.push_back(std::move(ragdoll_record));
+    }
 }
 
 JCResult<std::size_t> JCGameSession::restore_save_state(std::span<const std::uint8_t> bytes,
@@ -668,6 +699,45 @@ JCResult<std::size_t> JCGameSession::restore_save_state(std::span<const std::uin
             water_ = water;
         } else {
             water_.reset();
+        }
+    }
+    // W6.6: a save carrying the session state is authoritative for the
+    // ragdoll runtime (the pure pose authority): the runtime is replaced and
+    // every carried warm state re-applies. Each blob validates itself before
+    // anything is applied; a rejected blob aborts the restore with its named
+    // reason.
+    bool carries_session_state = false;
+    for (const JCStateRecord &record : target) {
+        if (record.kind == JCRecordKind::session_state) {
+            carries_session_state = true;
+            break;
+        }
+    }
+    if (carries_session_state) {
+        std::vector<JCRagdollWarmState> restored_ragdolls;
+        for (const JCStateRecord &record : target) {
+            if (record.kind != JCRecordKind::ragdoll_warm_state) {
+                continue;
+            }
+            const auto *payload = std::get_if<JCRagdollWarmStateRecord>(&record.payload);
+            if (payload == nullptr) {
+                return JCResult<std::size_t>::err(session_error(
+                    JCErrorCode::invalid_argument, "ragdoll record has a foreign payload"));
+            }
+            auto decoded = jc_ragdoll_warm_state_deserialize(
+                std::span<const std::uint8_t>(payload->bytes.data(), payload->bytes.size()));
+            if (!decoded.has_value()) {
+                return JCResult<std::size_t>::err(std::move(decoded.error()));
+            }
+            restored_ragdolls.push_back(std::move(decoded.value()));
+        }
+        ragdolls_.clear();
+        ragdoll_physics_handles_.clear();
+        for (const JCRagdollWarmState &state : restored_ragdolls) {
+            auto applied = restore_ragdoll_warm_state(state);
+            if (!applied.has_value()) {
+                return JCResult<std::size_t>::err(std::move(applied.error()));
+            }
         }
     }
     // A restored run re-engages from the restored tick; the cached hash is
@@ -1135,6 +1205,11 @@ JCResult<JcDamageResult> JCGameSession::apply_actor_damage(SpawnIndex spawn_inde
         ++destroyed_actors_;
         last_destroyed_spawn_index_ = spawn_index;
         last_destroyed_lod_ = damage.destroyed_lod;
+        // W6.6: a dying agent starts its death ragdoll (the pure pose state;
+        // the registry capsule stays as the destroyed record).
+        if (record->kind == ActorKind::agent) {
+            spawn_ragdoll_for_actor(spawn_index, tick);
+        }
         // The documented death-token path: every authored token is fed into
         // the mission VM in order (MissionRuntime::process), and its commands
         // drain through the same consumer as any other VM output. Without a
@@ -1566,6 +1641,198 @@ std::uint64_t JCGameSession::agent_runtime_hash() const noexcept {
     return hash;
 }
 
+// --- W6.5/W6.6 runtime helpers ------------------------------------------------
+
+void JCGameSession::step_projectile_runtime(std::uint64_t post_tick) {
+    if (projectiles_.projectiles.empty()) {
+        return;
+    }
+    std::vector<JcProjectileEvent> events;
+    jc_projectile_step(projectiles_, build_combat_trace_scene(), events);
+    apply_projectile_events(events, post_tick);
+}
+
+void JCGameSession::apply_projectile_events(const std::vector<JcProjectileEvent> &events,
+                                            std::uint64_t post_tick) {
+    if (events.empty()) {
+        return;
+    }
+    // The LOS world for splash: terrain + static bodies only (actors never
+    // block each other -- the same documented rule as agent perception).
+    JCCombatScene los_scene;
+    {
+        const JCCombatScene scene = build_combat_trace_scene();
+        los_scene.terrain = scene.terrain;
+        los_scene.terrain_slot = scene.terrain_slot;
+        los_scene.terrain_material = scene.terrain_material;
+        los_scene.statics = scene.statics;
+    }
+    for (const JcProjectileEvent &event : events) {
+        if (event.kind == JcProjectileEventKind::impact) {
+            last_impact_effect_ = std::string(event.material.effect_id);
+            last_impact_sound_id_ = event.material.sound_id;
+        }
+        if (event.exploded && event.area_radius > 0.0f) {
+            // Splash victims in fixed order: registry records (their stored
+            // order), then the player. The explosion centre is the impact /
+            // detonation point; the direct victim takes full damage.
+            std::vector<JcExplosionTarget> targets;
+            for (const auto &[index, record] : registry_.records()) {
+                if (!record.enabled || record.status != ActorStatus::live ||
+                    jc_damageable_destroyed(record.damage)) {
+                    continue;
+                }
+                JcExplosionTarget target;
+                target.id = index;
+                target.point = {record.transform.values[9], record.transform.values[10],
+                                record.transform.values[11]};
+                switch (record.kind) {
+                case ActorKind::agent:
+                    target.kind = JcCombatTargetKind::agent;
+                    target.point[1] += kJCCapsuleDefaultHeight * 0.5f;
+                    break;
+                case ActorKind::vehicle:
+                    target.kind = JcCombatTargetKind::vehicle;
+                    break;
+                case ActorKind::object:
+                    target.kind = JcCombatTargetKind::object;
+                    break;
+                }
+                targets.push_back(target);
+            }
+            if (player_.has_value() && player_damageable_.health.alive) {
+                JcExplosionTarget target;
+                target.kind = JcCombatTargetKind::agent;
+                target.id = kInvalidSpawnIndex;
+                const JCPlayerState &state = player_->state();
+                target.point = {state.position[0], state.position[1], state.position[2]};
+                targets.push_back(target);
+            }
+            const JcCombatTargetKind direct_kind =
+                event.hit.kind == JcCombatHitKind::vehicle
+                    ? JcCombatTargetKind::vehicle
+                    : (event.hit.kind == JcCombatHitKind::object ? JcCombatTargetKind::object
+                                                                 : JcCombatTargetKind::agent);
+            const std::uint64_t direct_id =
+                event.hit.hit ? event.hit.id : static_cast<std::uint64_t>(kInvalidSpawnIndex) + 1;
+            const std::vector<JcExplosionHit> hits =
+                jc_explosion_targets(los_scene, event.position, event.area_radius,
+                                     event.base_damage, targets, direct_kind, direct_id);
+            for (const JcExplosionHit &hit : hits) {
+                if (!(hit.damage > 0.0f)) {
+                    continue; // blocked by cover: reported, never applied
+                }
+                if (hit.kind == JcCombatTargetKind::agent && hit.id == kInvalidSpawnIndex) {
+                    (void)apply_player_damage(hit.damage, JcDamageSource::explosion, post_tick);
+                } else {
+                    (void)apply_actor_damage(static_cast<SpawnIndex>(hit.id), hit.damage,
+                                             JcDamageSource::explosion, post_tick);
+                }
+            }
+        } else if (event.kind == JcProjectileEventKind::impact && event.hit.hit &&
+                   event.hit.kind != JcCombatHitKind::terrain &&
+                   event.hit.kind != JcCombatHitKind::static_body && event.base_damage > 0.0f) {
+            // Plain projectile direct hit (no splash): one damage event on the
+            // hit actor/vehicle/object.
+            (void)apply_actor_damage(static_cast<SpawnIndex>(event.hit.id), event.base_damage,
+                                     JcDamageSource::weapon, post_tick);
+        }
+    }
+}
+
+void JCGameSession::spawn_ragdoll_for_actor(SpawnIndex spawn_index, std::uint64_t tick) {
+    if (ragdolls_.find(spawn_index) != ragdolls_.end()) {
+        return;
+    }
+    const std::optional<ActorRecord> record = registry_.lookup(spawn_index);
+    if (!record.has_value() || record->kind != ActorKind::agent) {
+        return;
+    }
+    JcRagdollDeathSpawn spawn;
+    spawn.feet = {record->transform.values[9], record->transform.values[10],
+                  record->transform.values[11]};
+    spawn.yaw = basis_yaw(record->transform);
+    // Deterministic spread: a pure function of the spawn slot and the death
+    // tick (no wall clock, no randomness source outside the state).
+    spawn.seed = static_cast<std::uint64_t>(spawn_index) * 0x9E3779B97F4A7C15ull ^ tick;
+    const std::uint32_t logical_index =
+        static_cast<std::uint32_t>(spawn_index % 0x8000u); // the section 7.9 bound
+    JcRagdollInstance instance = jc_ragdoll_death_init(logical_index, spawn_index, spawn);
+    ragdolls_.emplace(spawn_index, std::move(instance));
+    if (ragdoll_physics_enabled_ && physics_ != nullptr) {
+        // Main-thread Jolt mirror at the death boundary: one Jolt ragdoll per
+        // death (bounded by the agent population). The pure pose below stays
+        // the authority; this world has no removal API, so the mirror is
+        // presentation-only and opt-in.
+        JCRagdollDesc desc;
+        const JcRagdollInstance &stored = ragdolls_.at(spawn_index);
+        desc.root_position = stored.parts[0].position;
+        desc.root_rotation = stored.parts[0].rotation;
+        desc.logical_index = logical_index;
+        desc.collision_group_id = logical_index + 1u; // 0 is a valid Jolt group
+        auto added = physics_->add_ragdoll(desc);
+        if (added.has_value()) {
+            ragdoll_physics_handles_[spawn_index] = added.value();
+        }
+    }
+}
+
+void JCGameSession::step_ragdoll_runtime() {
+    if (ragdolls_.empty()) {
+        return;
+    }
+    const TerrainHeightfield *terrain = collision_world_.terrain();
+    const TerrainSourceSlot slot = collision_world_.terrain_slot();
+    for (auto &[index, ragdoll] : ragdolls_) {
+        (void)index;
+        jc_ragdoll_death_step(ragdoll, terrain, slot);
+    }
+}
+
+std::uint64_t JCGameSession::ragdoll_runtime_hash() const noexcept {
+    std::uint64_t hash = kFnvOffsetBasis;
+    hash = fnv_feed_u64(hash, ragdolls_.size());
+    for (const auto &[index, ragdoll] : ragdolls_) {
+        hash = fnv_feed_u64(hash, index);
+        hash = fnv_feed_u64(hash, ragdoll.logical_index);
+        hash = fnv_feed_u8(hash, ragdoll.active ? 1u : 0u);
+        hash = fnv_feed_u64(hash, jc_ragdoll_pose_hash(ragdoll));
+    }
+    return hash;
+}
+
+const JcRagdollInstance *JCGameSession::ragdoll_for(SpawnIndex spawn_index) const noexcept {
+    const auto found = ragdolls_.find(spawn_index);
+    return found != ragdolls_.end() ? &found->second : nullptr;
+}
+
+JCResult<std::size_t> JCGameSession::restore_ragdoll_warm_state(const JCRagdollWarmState &state) {
+    const SpawnIndex spawn_index = static_cast<SpawnIndex>(state.logical_index);
+    auto found = ragdolls_.find(spawn_index);
+    if (found == ragdolls_.end()) {
+        JcRagdollInstance instance;
+        instance.logical_index = state.logical_index;
+        instance.spawn_index = spawn_index;
+        found = ragdolls_.emplace(spawn_index, instance).first;
+    }
+    if (!jc_ragdoll_death_restore(found->second, state)) {
+        return JCResult<std::size_t>::err(
+            session_error(JCErrorCode::invalid_argument, "ragdoll warm state rejected"));
+    }
+    return JCResult<std::size_t>::ok(kJCRagdollPartCount);
+}
+
+std::uint32_t JCGameSession::detonate_remote_explosives() {
+    std::vector<JcProjectileEvent> events;
+    const std::uint32_t detonated = jc_projectile_remote_trigger(projectiles_, events);
+    apply_projectile_events(events, tick_);
+    return detonated;
+}
+
+bool JCGameSession::process_grenade_token(std::string_view token) noexcept {
+    return jc_projectile_grenade_token(projectiles_, token);
+}
+
 void JCGameSession::apply_fall_damage(std::uint64_t post_tick) {
     // The capsule zeroes velocity.y on the landing tick, so the impact speed
     // is the largest downward speed seen while airborne since the last
@@ -1647,13 +1914,52 @@ void JCGameSession::run_combat_tick(const JCInputFrame &frame, std::uint64_t pos
     // Phase 3 (W6.2): the combat state machine consumes the same filtered
     // frame as the player controller, then a fired trigger resolves against
     // the trace scene and the hits land on the W6.3 damageable core.
+    const std::uint32_t previous_actions = combat_.last_actions;
     const JcCombatTick tick = jc_combat_step(combat_, frame);
+    // W6.5 detonator input (native policy): the Use action's rising edge on
+    // foot fires every armed remote charge. In flight the same bit deploys the
+    // parachute (the flight controller owns it), so the detonator is gated.
+    const bool use_edge =
+        (frame.actions & kJCInputActionUse) != 0 && (previous_actions & kJCInputActionUse) == 0;
+    if (use_edge && !flight_.has_value()) {
+        std::vector<JcProjectileEvent> detonations;
+        (void)jc_projectile_remote_trigger(projectiles_, detonations);
+        apply_projectile_events(detonations, post_tick);
+    }
+    const JcWeaponRecord *weapon = jc_combat_weapon(combat_);
     if (tick.fired) {
-        const JcWeaponRecord *weapon = jc_combat_weapon(combat_);
         const JCCombatScene scene = build_combat_trace_scene();
-        const JcShotResult shot = jc_combat_fire(combat_, scene, player_->state());
-        if (weapon != nullptr && shot.fired) {
-            apply_shot_damage(shot, *weapon, post_tick);
+        if (weapon != nullptr && jc_weapon_delivery(*weapon) == JcWeaponDelivery::projectile) {
+            // W6.5: a projectile-delivery row becomes a persistent projectile
+            // entity instead of the immediate W6.2 trace (one pull, one
+            // entity). The manager resolves the impact on a later tick.
+            const JcCombatVec3 eye = jc_combat_eye(player_->state());
+            (void)jc_projectile_spawn_from_weapon(
+                projectiles_, *weapon, eye, jc_combat_forward(combat_), JcProjectileOwner::player,
+                0, static_cast<std::uint32_t>(std::min<std::uint64_t>(post_tick, 0xFFFFFFFFull)));
+            jc_combat_discard_shot(combat_);
+        } else {
+            const JcShotResult shot = jc_combat_fire(combat_, scene, player_->state());
+            if (weapon != nullptr && shot.fired) {
+                apply_shot_damage(shot, *weapon, post_tick);
+            }
+        }
+    }
+    if (tick.placed_explosive && weapon != nullptr) {
+        // W6.5 explosive placement: timed charges are thrown, triggered ones
+        // fly along the aim, remote charges are planted just ahead of the
+        // player. The placement kind is the native row classification.
+        const JcProjectileSpec spec = jc_projectile_spec_from_weapon(*weapon);
+        const JcCombatVec3 eye = jc_combat_eye(player_->state());
+        const JcCombatVec3 forward = jc_combat_forward(combat_);
+        const std::uint32_t tick32 =
+            static_cast<std::uint32_t>(std::min<std::uint64_t>(post_tick, 0xFFFFFFFFull));
+        if (spec.placement == JcExplosivePlacement::remote) {
+            const JcCombatVec3 position{eye[0] + forward[0] * 0.5f, eye[1] + forward[1] * 0.5f,
+                                        eye[2] + forward[2] * 0.5f};
+            (void)jc_projectile_place_explosive(projectiles_, spec, position, {}, tick32);
+        } else {
+            (void)jc_projectile_spawn(projectiles_, spec, eye, forward, tick32);
         }
     }
     if (tick.melee) {
@@ -1843,30 +2149,33 @@ bool JCGameSession::bridge_checkpoint_effects(std::uint64_t post_tick) {
 
 JCStateRecordSet JCGameSession::checkpoint_capture_for_service() const {
     JCStateRecordSet records = checkpoint_capture_;
-    if (!mission_.has_value() || !mission_flow_.has_value()) {
-        return records;
+    const bool servicing = checkpoint_service_.pending_count() > 0;
+    if (mission_.has_value() && mission_flow_.has_value() && servicing) {
+        const std::vector<std::uint8_t> blob = mission_flow_->checkpoint_blob(*mission_);
+        if (!blob.empty()) {
+            // The live mission flow replaces any caller-provided record of the
+            // same kind: at most one per set (stable_id 0).
+            records.erase(std::remove_if(records.begin(), records.end(),
+                                         [](const JCStateRecord &record) {
+                return record.kind == JCRecordKind::mission_flow;
+            }),
+                          records.end());
+            JCStateRecord record;
+            record.kind = JCRecordKind::mission_flow;
+            record.stable_id = 0;
+            JCMissionFlowRecord payload;
+            std::copy(blob.begin(), blob.end(), payload.bytes.begin());
+            record.payload = std::move(payload);
+            records.push_back(std::move(record));
+        }
+        // An empty blob is the documented capacity bound: nothing invented.
     }
-    if (checkpoint_service_.pending_count() == 0) {
-        return records; // no request to service: skip the (bounded) blob build
+    // W6.6: ragdoll warm states ride the checkpoint capture too (the save and
+    // checkpoint paths share one record layout). Built only when a request is
+    // actually being serviced -- the same bounded-work rule as the flow blob.
+    if (servicing) {
+        append_ragdoll_capture_records(records);
     }
-    const std::vector<std::uint8_t> blob = mission_flow_->checkpoint_blob(*mission_);
-    if (blob.empty()) {
-        return records; // documented capacity bound: nothing invented
-    }
-    // The live mission flow replaces any caller-provided record of the same
-    // kind: at most one per set (stable_id 0).
-    records.erase(std::remove_if(records.begin(), records.end(),
-                                 [](const JCStateRecord &record) {
-        return record.kind == JCRecordKind::mission_flow;
-    }),
-                  records.end());
-    JCStateRecord record;
-    record.kind = JCRecordKind::mission_flow;
-    record.stable_id = 0;
-    JCMissionFlowRecord payload;
-    std::copy(blob.begin(), blob.end(), payload.bytes.begin());
-    record.payload = std::move(payload);
-    records.push_back(std::move(record));
     return records;
 }
 
@@ -2056,6 +2365,12 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
     // simulation (owner W6): NO-OP seams.
     sync_agent_runtime();
     step_agent_runtime(post_tick);
+    // W6.5: persistent projectiles and explosive placements step after the
+    // agents (they can be spawned by the phase-3 combat tick or by a death
+    // this tick); their impacts/explosions land on the damageable core.
+    step_projectile_runtime(post_tick);
+    // W6.6: death ragdolls advance their pure pose state one fixed tick.
+    step_ragdoll_runtime();
 
     // Phase 7: physics step in stable ordinal order — one fixed Jolt tick
     // when a world is attached; otherwise a labelled no-op seam (owner:
@@ -2275,6 +2590,10 @@ std::uint64_t JCGameSession::compute_state_hash() const noexcept {
     // over-budget census and every agent's brain/behaviour/rng/presentation
     // state in ascending spawn-index order.
     hash = fnv_feed_u64(hash, agent_runtime_hash());
+    // W6.5/W6.6: the projectile manager hash then the ragdoll runtime hash,
+    // always appended after the agent runtime (documented tail order).
+    hash = fnv_feed_u64(hash, jc_projectile_manager_hash(projectiles_));
+    hash = fnv_feed_u64(hash, ragdoll_runtime_hash());
     return hash;
 }
 
@@ -2457,6 +2776,54 @@ JCGameSnapshot JCGameSession::build_snapshot() const {
         agents.rows.push_back(row);
     }
     agents.state_hash = agent_runtime_hash();
+    // W6.5 projectiles (tail): census, counters, the last material read-out and
+    // one minimal row per live projectile in ascending id order.
+    JCProjectileSnapshot &projectiles = snapshot.projectiles;
+    projectiles.live = projectiles_.projectiles.size();
+    projectiles.next_id = projectiles_.next_id;
+    projectiles.grenades_enabled = projectiles_.grenades_enabled;
+    projectiles.spawned = projectiles_.spawned;
+    projectiles.refused = projectiles_.refused;
+    projectiles.impacts = projectiles_.impacts;
+    projectiles.explosions = projectiles_.explosions;
+    projectiles.expired = projectiles_.expired;
+    projectiles.last_impact_effect = last_impact_effect_;
+    projectiles.last_impact_sound_id = last_impact_sound_id_;
+    for (const JcProjectile &projectile : projectiles_.projectiles) {
+        JCProjectileSnapshotRow row;
+        row.id = projectile.id;
+        row.kind = static_cast<std::uint8_t>(projectile.spec.kind);
+        row.placement = static_cast<std::uint8_t>(projectile.spec.placement);
+        row.weapon_id = projectile.spec.weapon_id;
+        row.position = projectile.position;
+        row.velocity = projectile.velocity;
+        row.travel = projectile.travel;
+        row.ticks = projectile.ticks;
+        row.fuse_ticks_left = projectile.fuse_ticks_left;
+        row.area_radius = projectile.spec.area_radius;
+        projectiles.rows.push_back(row);
+    }
+    projectiles.state_hash = jc_projectile_manager_hash(projectiles_);
+    // W6.6 ragdolls (tail): one row per death ragdoll in ascending spawn index
+    // with its canonical pure-pose hash.
+    JCRagdollSnapshot &ragdolls = snapshot.ragdolls;
+    ragdolls.count = ragdolls_.size();
+    for (const auto &[index, ragdoll] : ragdolls_) {
+        JCRagdollSnapshotRow row;
+        row.spawn_index = index;
+        row.logical_index = ragdoll.logical_index;
+        row.active = ragdoll.active;
+        row.pose_hash = jc_ragdoll_pose_hash(ragdoll);
+        for (std::size_t part = 0; part < kJCRagdollPartCount; ++part) {
+            row.parts[part].position = ragdoll.parts[part].position;
+            row.parts[part].rotation = ragdoll.parts[part].rotation;
+        }
+        if (ragdoll.active) {
+            ++ragdolls.active;
+        }
+        ragdolls.rows.push_back(row);
+    }
+    ragdolls.state_hash = ragdoll_runtime_hash();
     return snapshot;
 }
 

@@ -643,6 +643,23 @@ target_link_libraries(jc_agent_ai_tests PRIVATE
 
 catch_discover_tests(jc_agent_ai_tests)
 
+# W6.5 projectile / explosive / material mapping tests
+# (docs/playability-plan.md W6.5) plus the session-level W6.6 dithered-death
+# and ragdoll save/load gates. Synthetic scenes, weapon rows and in-memory
+# sessions only -- no corpus, no Godot, no Jolt, no wall clock. Links jc_game
+# (the session) which pulls the runtime and the weapon reader through its own
+# dependencies.
+add_executable(jc_projectile_tests
+    test_projectiles_explosions.cpp
+)
+jc_enable_warnings(jc_projectile_tests)
+target_link_libraries(jc_projectile_tests PRIVATE
+    jc_game
+    Catch2::Catch2WithMain
+)
+
+catch_discover_tests(jc_projectile_tests)
+
 # Freefall + parachute flight controller tests (docs/playability-plan.md W4.4):
 # the pure jc_player_controller controller port of the jcause remaster N11.0
 # native flight controller (src/runtime/parachute.hpp). Synthetic

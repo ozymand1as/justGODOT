@@ -19,6 +19,8 @@
 #include "runtime/entity_registry.hpp"
 #include "runtime/parachute.hpp"
 #include "runtime/player_controller.hpp"
+#include "runtime/projectiles.hpp"
+#include "runtime/ragdoll_death.hpp"
 #include "runtime/save_system.hpp"
 #include "runtime/spawn_realizer.hpp"
 #include "runtime/spawn_sink.hpp"
@@ -34,6 +36,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace just_godot {
@@ -399,6 +402,114 @@ struct JCAgentSnapshot {
     }
 };
 
+// W6.5 projectile read-out (one block on the phase-12 snapshot): the live
+// projectile census and one minimal row per live projectile in ascending id
+// order. `state_hash` is the projectile manager's canonical hash (also
+// appended to the session hash tail). `last_impact_effect`/`last_impact_sound_id`
+// mirror the most recent impact's material record for presentation.
+struct JCProjectileSnapshotRow {
+    std::uint32_t id = 0;
+    std::uint8_t kind = 0;      // JcProjectileKind
+    std::uint8_t placement = 0; // JcExplosivePlacement
+    std::int32_t weapon_id = -1;
+    std::array<float, 3> position{};
+    std::array<float, 3> velocity{};
+    float travel = 0.0f;
+    std::uint32_t ticks = 0;
+    std::uint32_t fuse_ticks_left = 0;
+    float area_radius = 0.0f;
+
+    friend bool operator==(const JCProjectileSnapshotRow &lhs,
+                           const JCProjectileSnapshotRow &rhs) noexcept {
+        return lhs.id == rhs.id && lhs.kind == rhs.kind && lhs.placement == rhs.placement &&
+               lhs.weapon_id == rhs.weapon_id && lhs.position == rhs.position &&
+               lhs.velocity == rhs.velocity && lhs.travel == rhs.travel && lhs.ticks == rhs.ticks &&
+               lhs.fuse_ticks_left == rhs.fuse_ticks_left && lhs.area_radius == rhs.area_radius;
+    }
+};
+
+struct JCProjectileSnapshot {
+    std::size_t live = 0;
+    std::uint32_t next_id = 1;
+    bool grenades_enabled = true;
+    std::uint64_t spawned = 0;
+    std::uint64_t refused = 0;
+    std::uint64_t impacts = 0;
+    std::uint64_t explosions = 0;
+    std::uint64_t expired = 0;
+    std::string last_impact_effect;
+    int last_impact_sound_id = -1;
+    std::vector<JCProjectileSnapshotRow> rows; // ascending id
+    std::uint64_t state_hash = 0;
+
+    friend bool operator==(const JCProjectileSnapshot &lhs,
+                           const JCProjectileSnapshot &rhs) noexcept {
+        if (lhs.live != rhs.live || lhs.next_id != rhs.next_id ||
+            lhs.grenades_enabled != rhs.grenades_enabled || lhs.spawned != rhs.spawned ||
+            lhs.refused != rhs.refused || lhs.impacts != rhs.impacts ||
+            lhs.explosions != rhs.explosions || lhs.expired != rhs.expired ||
+            lhs.last_impact_effect != rhs.last_impact_effect ||
+            lhs.last_impact_sound_id != rhs.last_impact_sound_id ||
+            lhs.state_hash != rhs.state_hash || lhs.rows.size() != rhs.rows.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < lhs.rows.size(); ++i) {
+            if (!(lhs.rows[i] == rhs.rows[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
+// W6.6 ragdoll read-out (one block on the phase-12 snapshot): one row per
+// ragdoll in ascending spawn index. `pose_hash` is the canonical warm-state
+// hash of the pure pose (also folded into the session hash tail). `parts`
+// carries the 11 pure part poses in decoded lane order for the bone/box driver.
+struct JCRagdollSnapshotPart {
+    std::array<float, 3> position{};
+    std::array<float, 4> rotation{0.0f, 0.0f, 0.0f, 1.0f}; // (x, y, z, w)
+
+    friend bool operator==(const JCRagdollSnapshotPart &lhs,
+                           const JCRagdollSnapshotPart &rhs) noexcept {
+        return lhs.position == rhs.position && lhs.rotation == rhs.rotation;
+    }
+};
+
+struct JCRagdollSnapshotRow {
+    std::uint64_t spawn_index = kInvalidSpawnIndex;
+    std::uint32_t logical_index = 0;
+    bool active = false;
+    std::uint64_t pose_hash = 0;
+    std::array<JCRagdollSnapshotPart, kJCRagdollPartCount> parts{};
+
+    friend bool operator==(const JCRagdollSnapshotRow &lhs,
+                           const JCRagdollSnapshotRow &rhs) noexcept {
+        return lhs.spawn_index == rhs.spawn_index && lhs.logical_index == rhs.logical_index &&
+               lhs.active == rhs.active && lhs.pose_hash == rhs.pose_hash && lhs.parts == rhs.parts;
+    }
+};
+
+struct JCRagdollSnapshot {
+    std::size_t count = 0;
+    std::size_t active = 0;
+    std::vector<JCRagdollSnapshotRow> rows; // ascending spawn index
+    std::uint64_t state_hash = 0;
+
+    friend bool operator==(const JCRagdollSnapshot &lhs, const JCRagdollSnapshot &rhs) noexcept {
+        if (lhs.count != rhs.count || lhs.active != rhs.active ||
+            lhs.state_hash != rhs.state_hash || lhs.rows.size() != rhs.rows.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < lhs.rows.size(); ++i) {
+            if (!(lhs.rows[i] == rhs.rows[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
 // One read-only session snapshot (W0.1 phase 12; the JCGameStepResult
 // analogue at session level). Rendering interpolates from it; it never
 // mutates simulation. `current_objective_key` is the CObjective key of the
@@ -517,6 +628,16 @@ struct JCGameSnapshot {
     // (ascending spawn index) from the deterministic agent AI runtime.
     JCAgentSnapshot agents;
 
+    // --- W6.5 projectile state (tail) --------------------------------------------
+    // Live projectile census, rows (ascending id), impact material read-out
+    // and the manager's canonical hash.
+    JCProjectileSnapshot projectiles;
+
+    // --- W6.6 ragdoll state (tail) -----------------------------------------------
+    // One row per death ragdoll (ascending spawn index) with its pure pose
+    // hash.
+    JCRagdollSnapshot ragdolls;
+
     // Value equality on all fields.
     friend bool operator==(const JCGameSnapshot &lhs, const JCGameSnapshot &rhs) noexcept {
         return lhs.tick == rhs.tick && lhs.flow == rhs.flow && lhs.substates == rhs.substates &&
@@ -562,7 +683,8 @@ struct JCGameSnapshot {
                lhs.sequencer_fade_to_black == rhs.sequencer_fade_to_black &&
                lhs.sequencer_fade_alpha == rhs.sequencer_fade_alpha &&
                lhs.mission_hud == rhs.mission_hud && lhs.combat == rhs.combat &&
-               lhs.agents == rhs.agents;
+               lhs.agents == rhs.agents && lhs.projectiles == rhs.projectiles &&
+               lhs.ragdolls == rhs.ragdolls;
     }
 };
 
@@ -604,7 +726,9 @@ struct JCGameSnapshot {
 // destroyed spawn index + `.lod` label. The tail order is: flight, water,
 // sequencer (while active), mission flow (while non-pristine), combat.
 // W6.4 appends the agent AI runtime hash after the combat fields (always), so
-// the tail order is combat, agents.
+// the tail order is combat, agents. W6.5 appends the projectile manager hash
+// after the agent runtime and W6.6 the ragdoll runtime hash after it (both
+// always), so the final tail order is combat, agents, projectiles, ragdolls.
 // The Jolt world's INTERNAL state has no public hash API, so it contributes
 // only the attached flag + body count (labelled limit; Jolt determinism is
 // gated by the jc_physics_world tests). Identical input sequences produce
@@ -896,6 +1020,41 @@ public:
                            const std::string &destroyed_lod = std::string(),
                            const std::string &destroyed_effect = std::string(),
                            const std::vector<std::string> &death_tokens = {});
+
+    // --- projectiles / ragdolls (W6.5/W6.6) ------------------------------------
+
+    // The live projectile manager (read-only; diagnostics/presentation/tests).
+    [[nodiscard]] const JcProjectileManager &projectile_manager() const noexcept {
+        return projectiles_;
+    }
+
+    // Detonates every armed remote explosive placed by this session (the
+    // player's detonator input hook). Explosion damage is applied in the same
+    // deterministic pass as a projectile impact. Outputs: the number
+    // detonated.
+    std::uint32_t detonate_remote_explosives();
+
+    // Consumes one grenade-manager token ("grenade_enable"/"grenade_disable";
+    // the W5.3 token classes). Returns true when the token was consumed.
+    bool process_grenade_token(std::string_view token) noexcept;
+
+    // The death ragdolls (read-only; diagnostics/presentation/tests), keyed by
+    // the agent spawn index they belong to.
+    [[nodiscard]] std::size_t ragdoll_count() const noexcept { return ragdolls_.size(); }
+    [[nodiscard]] const JcRagdollInstance *ragdoll_for(SpawnIndex spawn_index) const noexcept;
+
+    // Applies one captured warm state to the ragdoll of `state.logical_index`
+    // (creating the instance when the session has none, e.g. after a restore).
+    // Errors (invalid_argument): the warm state is malformed for the ragdoll.
+    [[nodiscard]] JCResult<std::size_t> restore_ragdoll_warm_state(const JCRagdollWarmState &state);
+
+    // Enables the optional main-thread Jolt mirror: when true and a physics
+    // world is attached, each death also adds one Jolt ragdoll at the death
+    // boundary (JCPhysicsWorld::add_ragdoll). Default false so headless
+    // sessions and the existing baselines are untouched; the PURE pose state
+    // remains the authority either way (the Jolt bodies are presentation).
+    void set_ragdoll_physics_enabled(bool enabled) noexcept { ragdoll_physics_enabled_ = enabled; }
+    [[nodiscard]] bool ragdoll_physics_enabled() const noexcept { return ragdoll_physics_enabled_; }
 
     // --- flow (W0.6) ----------------------------------------------------------
 
@@ -1299,6 +1458,30 @@ private:
     // (no behaviour attached), never fabricated.
     void attach_agent_behaviour(JcSessionAgent &agent, std::string_view reference);
 
+    // --- W6.5/W6.6 runtime helpers ---------------------------------------------
+    // Steps the persistent projectile manager one fixed tick and applies the
+    // reported impacts/explosions (direct damage, splash with the documented
+    // LOS rule, player damage) to the damageable core.
+    void step_projectile_runtime(std::uint64_t post_tick);
+    // Applies the events of one manager step (also used by the remote
+    // detonator path).
+    void apply_projectile_events(const std::vector<JcProjectileEvent> &events,
+                                 std::uint64_t post_tick);
+    // Starts the death ragdoll of one registry actor (agent kinds only) when it
+    // has none yet: pure 11-part pose at the record position, deterministic
+    // seed from spawn index + tick, optional Jolt mirror at this boundary.
+    void spawn_ragdoll_for_actor(SpawnIndex spawn_index, std::uint64_t tick);
+    // Steps every ragdoll once in ascending spawn index (pure pose state).
+    void step_ragdoll_runtime();
+    // Canonical hash of the ragdoll runtime in fixed order (count, then per
+    // ragdoll in ascending spawn index: spawn index, logical index, active
+    // flag, pose hash). Appended to the session hash tail.
+    [[nodiscard]] std::uint64_t ragdoll_runtime_hash() const noexcept;
+    // Appends one versioned warm-state record per live ragdoll (ascending
+    // spawn index) unless the set already carries that logical index. Shared
+    // by the save capture and the phase-10 checkpoint capture.
+    void append_ragdoll_capture_records(JCStateRecordSet &records) const;
+
     // Member declaration order matters (destruction is the reverse of
     // declaration, so every borrower outlives its referent):
     //  - collision_world_ precedes player_ (the controller borrows the world);
@@ -1441,6 +1624,17 @@ private:
     // seed constant. The per-agent stream is a pure function of the spawn
     // index (labelled native), so identical runs reproduce it exactly.
     std::uint64_t agent_world_seed_ = 0;
+
+    // W6.5 persistent projectiles (explosive placement, spawned projectiles,
+    // impacts, the material read-out) and W6.6 death ragdolls (pure pose state
+    // in ascending spawn index + optional Jolt mirror handles). Value state;
+    // replay-safe; hashed at the session tail after the agent runtime.
+    JcProjectileManager projectiles_;
+    std::string last_impact_effect_;
+    int last_impact_sound_id_ = -1;
+    std::map<SpawnIndex, JcRagdollInstance> ragdolls_;
+    std::map<SpawnIndex, std::uint32_t> ragdoll_physics_handles_;
+    bool ragdoll_physics_enabled_ = false;
 
     JCDiagnostics diagnostics_;    // owned
     std::uint64_t state_hash_ = 0; // the most recent step's hash (0 before)

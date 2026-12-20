@@ -256,6 +256,12 @@ add_library(jc_runtime STATIC
     src/runtime/hud_plan.cpp
     src/runtime/world_command_realizer.cpp
     src/runtime/diagnostics.cpp
+    # W6.5/W6.6: persistent projectiles + explosive placement + material
+    # impact mapping, and the ragdoll-death runtime wiring (pure pose state,
+    # warm-state checkpoint capture). Both live beside the combat/damageable
+    # seams; the ragdoll module borrows the W4 model tables (jc_ragdoll).
+    src/runtime/projectiles.cpp
+    src/runtime/ragdoll_death.cpp
 )
 target_include_directories(jc_runtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 # Step 4 remainder: the save system carries the versioned ragdoll warm-state

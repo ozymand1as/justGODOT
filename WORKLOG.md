@@ -2936,3 +2936,50 @@ Legend for provenance of decisions:
   shaders 17/17; exported symbols unchanged.
 - NEXT: W6.5 projectiles/explosions, W6.6 ragdoll death, then P4 vehicles
   (W7).
+
+### P3 Step 31 — W6.5 projectiles/explosions + W6.6 ragdoll death
+- src/runtime/projectiles.{hpp,cpp} (291+525): JcProjectileManager
+  (persistent list, monotonic ids, fixed-dt step in id order; spawn/
+  refused/impact/explosion/expiry counters). Ballistic semi-implicit
+  Euler (world gravity, zero drag, bounded), sweep via jc_combat_trace.
+  Placement: timed (grenade/mine, 180-tick fuse), triggered (rocket/
+  shell, impact), remote (C4/satchel, stationary until detonator) —
+  native classification over decoded name tokens, documented. Thrown
+  timed charge rests on first surface, fuse keeps running, one impact
+  event (no per-tick spam). Material mapping: JcSurfaceMaterial on
+  combat primitives/hits; rock -> bullit_rock, sand -> bullit_sand,
+  water -> water_bullet, unknown -> bullet_hit; sound id -1 (no shipped
+  material->sound table). Explosion: native linear falloff
+  jc_explosion_damage; victim needs clear LOS (terrain + statics only);
+  cover blocks splash; direct victim takes full damage through cover;
+  actors never block actors.
+- Session: explosive rows place on trigger; projectile-delivery player
+  rows spawn persistent entities; Use edge detonates remote charges;
+  splash damages agents/vehicles/objects/player; grenade_enable/disable
+  tokens gate grenade spawns (process_grenade_token). Snapshot + hash
+  tail (order: combat, agents, projectiles, ragdolls).
+- src/runtime/ragdoll_death.{hpp,cpp} (155+445): JcRagdollInstance (11
+  part poses from the decoded model table, optional skeleton layout and
+  scale); deterministic PBD solver (gravity, damping, 4 inverse-mass
+  joint passes over the 10-joint model, terrain clamp with friction);
+  versioned JCRagdollWarmState ("JCRW") capture/serialize/restore; the
+  solver reads only warm-state-carried fields so continuation matches.
+  Session: agent death spawns a ragdoll keyed by spawn index
+  (logical_index = spawn_index % 0x8000), stepped ascending, hashed,
+  snapshot part poses. Checkpoint/save append ragdoll_warm_state records;
+  restore replaces and re-applies. Optional Jolt mirror at the death
+  boundary (off by default; the pure pose is authoritative for hash and
+  checkpoint because JCPhysicsWorld has no ragdoll removal API and
+  restoring lambdas fails closed).
+- Deviations: projectiles not checkpointed (no record kind; snapshot +
+  hash only); grenade VM tokens still not routed from the VM (hook at
+  manager + session API); no explosion force impulse (damage only);
+  agent-fired weapons stay hitscan (persistent projectiles = player-fired
+  rows + placement); session ragdolls use the minimal model (ActorRecord
+  carries no skeleton); ragdoll bone application is a pose hand-off
+  (snapshot 11 named poses), not a Skeleton3D write.
+- Tests: +18 C++ (1108 -> 1126), +6 GDScript (204 -> 210).
+- Verification: ctest 1126/1126; hygiene 0/0 (352 files); clang-format
+  clean; Godot headless import + run_tests 210/210 + smoke + shaders
+  17/17; exported symbols unchanged.
+- NEXT: P4 vehicles (W7.x) and P5 water (W8.x); W6 combat/AI set done.

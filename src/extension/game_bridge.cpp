@@ -688,6 +688,71 @@ Dictionary snapshot_dictionary(const JCGameSnapshot &snapshot) {
     agents["rows"] = agent_rows;
     agents["state_hash"] = static_cast<int64_t>(snapshot.agents.state_hash);
 
+    // W6.5 projectile read-out: census, counters, the last material impact and
+    // one minimal row per live projectile in ascending id order.
+    Dictionary projectiles;
+    projectiles["live"] = static_cast<int64_t>(snapshot.projectiles.live);
+    projectiles["next_id"] = static_cast<int64_t>(snapshot.projectiles.next_id);
+    projectiles["grenades_enabled"] = snapshot.projectiles.grenades_enabled;
+    projectiles["spawned"] = static_cast<int64_t>(snapshot.projectiles.spawned);
+    projectiles["refused"] = static_cast<int64_t>(snapshot.projectiles.refused);
+    projectiles["impacts"] = static_cast<int64_t>(snapshot.projectiles.impacts);
+    projectiles["explosions"] = static_cast<int64_t>(snapshot.projectiles.explosions);
+    projectiles["expired"] = static_cast<int64_t>(snapshot.projectiles.expired);
+    projectiles["last_impact_effect"] = string_from_view(snapshot.projectiles.last_impact_effect);
+    projectiles["last_impact_sound_id"] =
+        static_cast<int64_t>(snapshot.projectiles.last_impact_sound_id);
+    Array projectile_rows;
+    for (const just_godot::JCProjectileSnapshotRow &row : snapshot.projectiles.rows) {
+        Dictionary entry;
+        entry["id"] = static_cast<int64_t>(row.id);
+        entry["kind"] = static_cast<int64_t>(row.kind);
+        entry["kind_name"] = string_from_view(just_godot::jc_projectile_kind_name(
+            static_cast<just_godot::JcProjectileKind>(row.kind)));
+        entry["placement"] = static_cast<int64_t>(row.placement);
+        entry["placement_name"] = string_from_view(just_godot::jc_explosive_placement_name(
+            static_cast<just_godot::JcExplosivePlacement>(row.placement)));
+        entry["weapon_id"] = static_cast<int64_t>(row.weapon_id);
+        entry["position"] = float_array(row.position);
+        entry["velocity"] = float_array(row.velocity);
+        entry["travel"] = static_cast<double>(row.travel);
+        entry["ticks"] = static_cast<int64_t>(row.ticks);
+        entry["fuse_ticks_left"] = static_cast<int64_t>(row.fuse_ticks_left);
+        entry["area_radius"] = static_cast<double>(row.area_radius);
+        projectile_rows.push_back(entry);
+    }
+    projectiles["rows"] = projectile_rows;
+    projectiles["state_hash"] = static_cast<int64_t>(snapshot.projectiles.state_hash);
+
+    // W6.6 ragdoll read-out: one row per death ragdoll (ascending spawn index)
+    // with the pure-pose hash the presentation can match against its bones.
+    Dictionary ragdolls;
+    ragdolls["count"] = static_cast<int64_t>(snapshot.ragdolls.count);
+    ragdolls["active"] = static_cast<int64_t>(snapshot.ragdolls.active);
+    Array ragdoll_rows;
+    for (const just_godot::JCRagdollSnapshotRow &row : snapshot.ragdolls.rows) {
+        Dictionary entry;
+        entry["spawn_index"] = static_cast<int64_t>(row.spawn_index);
+        entry["logical_index"] = static_cast<int64_t>(row.logical_index);
+        entry["active"] = row.active;
+        entry["pose_hash"] = static_cast<int64_t>(row.pose_hash);
+        Array part_rows;
+        for (const just_godot::JCRagdollSnapshotPart &part : row.parts) {
+            Dictionary part_entry;
+            part_entry["position"] = float_array(part.position);
+            Array rotation;
+            for (const float value : part.rotation) {
+                rotation.push_back(static_cast<double>(value));
+            }
+            part_entry["rotation"] = rotation;
+            part_rows.push_back(part_entry);
+        }
+        entry["parts"] = part_rows;
+        ragdoll_rows.push_back(entry);
+    }
+    ragdolls["rows"] = ragdoll_rows;
+    ragdolls["state_hash"] = static_cast<int64_t>(snapshot.ragdolls.state_hash);
+
     Dictionary result;
     result["tick"] = static_cast<int64_t>(snapshot.tick);
     result["flow"] = string_from_view(just_godot::jc_game_flow_state_name(snapshot.flow));
@@ -700,6 +765,8 @@ Dictionary snapshot_dictionary(const JCGameSnapshot &snapshot) {
     result["sequence"] = sequence;
     result["combat"] = combat;
     result["agents"] = agents;
+    result["projectiles"] = projectiles;
+    result["ragdolls"] = ragdolls;
     result["mission"] = mission_hud_dictionary(snapshot.mission_hud);
     result["mission_active"] = snapshot.mission_active;
     result["mission_state_hash"] = static_cast<int64_t>(snapshot.mission_state_hash);

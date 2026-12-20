@@ -270,6 +270,28 @@ func test_snapshot_fields() -> void:
 	expect_eq((player.get("velocity", []) as Array).size(), 3, "player velocity is a triple")
 
 
+## W6.5/W6.6: the projectile and ragdoll read-outs ride the snapshot as their
+## own blocks (rows are Arrays, the state hashes are ints).
+func test_snapshot_projectile_ragdoll_fields() -> void:
+	var bridge := _bridge_or_skip()
+	if bridge == null:
+		return
+	bridge.boot("")
+	var snap: Dictionary = bridge.snapshot()
+	expect_true(snap.has("projectiles"), "snapshot carries the W6.5 projectile block")
+	expect_true(snap.has("ragdolls"), "snapshot carries the W6.6 ragdoll block")
+	var projectiles: Dictionary = snap.get("projectiles", {})
+	for key: String in ["live", "next_id", "grenades_enabled", "spawned", "refused", "impacts",
+			"explosions", "expired", "last_impact_effect", "last_impact_sound_id", "rows",
+			"state_hash"]:
+		expect_true(projectiles.has(key), "projectile block carries %s" % key)
+	expect_true(projectiles.get("rows", null) is Array, "projectile rows are an Array")
+	var ragdolls: Dictionary = snap.get("ragdolls", {})
+	for key: String in ["count", "active", "rows", "state_hash"]:
+		expect_true(ragdolls.has(key), "ragdoll block carries %s" % key)
+	expect_true(ragdolls.get("rows", null) is Array, "ragdoll rows are an Array")
+
+
 ## W5.4: the sequencer read-outs ride the snapshot under "sequence"; before a
 ## mission starts every flag is inert (the presentation driver reads this).
 func test_snapshot_sequence_fields() -> void:

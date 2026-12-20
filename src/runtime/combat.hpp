@@ -144,6 +144,34 @@ enum class JcCombatHitKind : std::uint8_t {
 
 const char *jc_combat_hit_kind_name(JcCombatHitKind kind) noexcept;
 
+// The surface material a trace hit reports (W6.5). The shipped material
+// TEXTURE tokens are decoded asset data; the token -> material classification
+// below is the native policy of docs/decoding-reference.md section 5.7
+// ("rock->bullit_rock, sand->bullit_sand, water->water_bullet,
+// unknown->bullet_hit; no shipped material->effect table exists"). Only those
+// four outcomes are evidenced: every other token (metal, wood, flesh,
+// concrete, ...) classifies as a distinct material but maps to the unknown
+// impact effect.
+enum class JcSurfaceMaterial : std::uint8_t {
+    unknown = 0,
+    rock = 1,
+    sand = 2,
+    water = 3,
+    metal = 4,
+    wood = 5,
+    flesh = 6,
+    concrete = 7,
+};
+
+// Stable lowercase name ("unknown", "rock", ...); out-of-range reads
+// "unknown". Allocation-free.
+const char *jc_surface_material_name(JcSurfaceMaterial material) noexcept;
+
+// Classifies one shipped material/texture token (case-insensitive exact
+// match on the documented tokens: rock, sand, water, metal, wood, flesh,
+// concrete). An empty or unrecognised token is unknown -- never guessed.
+JcSurfaceMaterial jc_surface_material_from_token(std::string_view token) noexcept;
+
 // Actor proxy kind in the scene (maps to JcCombatHitKind for targets).
 enum class JcCombatTargetKind : std::uint8_t {
     agent = 0,
@@ -160,6 +188,9 @@ struct JcCombatStatic {
     JcCombatVec3 center{};
     JcCombatVec3 half_extents{};
     std::array<float, 9> rotation{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+    // Surface material token classification (W6.5; unknown when the caller
+    // has no material evidence).
+    JcSurfaceMaterial material = JcSurfaceMaterial::unknown;
 };
 
 // One actor proxy. Agents are vertical capsules at `position` (feet); vehicles
@@ -176,6 +207,7 @@ struct JcCombatTarget {
     std::array<float, 9> rotation{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
     bool enabled = true;
     bool alive = true;
+    JcSurfaceMaterial material = JcSurfaceMaterial::unknown;
 };
 
 // The trace world: terrain (optional), static bodies and actor targets. The
@@ -184,6 +216,7 @@ struct JcCombatTarget {
 struct JCCombatScene {
     const TerrainHeightfield *terrain = nullptr;
     TerrainSourceSlot terrain_slot = TerrainSourceSlot::Physics;
+    JcSurfaceMaterial terrain_material = JcSurfaceMaterial::unknown;
     std::vector<JcCombatStatic> statics;
     std::vector<JcCombatTarget> targets;
 };
@@ -196,6 +229,9 @@ struct JcCombatHit {
     float t = 1.0f;
     JcCombatVec3 point{};
     JcCombatVec3 normal{};
+    // Surface material of the hit primitive (W6.5; unknown when the scene
+    // carries none).
+    JcSurfaceMaterial material = JcSurfaceMaterial::unknown;
 };
 
 // Nearest hit along from -> to (W6.2 determinism contract): every primitive is
@@ -326,6 +362,10 @@ struct JcCombatTick {
     bool switched = false;
     bool aim_started = false;
     bool aim_stopped = false;
+    // W6.5: an explosive-delivery row was triggered; the session places the
+    // explosive entity. No damage trace is resolved for it (`fired` stays
+    // false), so one trigger pull yields exactly one placement.
+    bool placed_explosive = false;
     int weapon_id = -1;
     int ammo = 0;
 };
@@ -375,6 +415,12 @@ struct JcShotResult {
 // (fired false) when the state has nothing to fire.
 JcShotResult jc_combat_fire(JcPlayerCombat &combat, const JCCombatScene &scene,
                             const JCPlayerState &player) noexcept;
+
+// Consumes a pending shot without resolving a trace: the W6.5 persistent-
+// projectile path owns the damage after the tick reports it fired (the
+// immediate W6.2 trace would double-resolve the same pull). No-op when no shot
+// is pending.
+void jc_combat_discard_shot(JcPlayerCombat &combat) noexcept;
 
 // Resolves one melee swing the previous tick reported: a short trace along
 // the aim direction; the nearest hit is returned and recorded. Unarmed, native

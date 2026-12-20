@@ -28,18 +28,25 @@
 // - the warm state rides the existing save/checkpoint record path
 //   (JCRecordKind::ragdoll_warm_state) end to end.
 
+#include "assets/skeleton_reader.hpp"
+#include "assets/terrain_reader.hpp"
 #include "physics/jc_physics_world.hpp"
 #include "physics/ragdoll.hpp"
 #include "physics/stable_order.hpp"
 #include "runtime/checkpoint_service.hpp"
+#include "runtime/ragdoll_death.hpp"
 #include "runtime/save_system.hpp"
 
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -818,4 +825,229 @@ TEST_CASE("ragdoll body pool is bounded before any part is created") {
     REQUIRE(overflow.error().reason.find("body pool is full") != std::string::npos);
     REQUIRE(world.body_count() == 1024); // nothing created by the rejected call
     REQUIRE(world.ragdoll_count() == 93);
+}
+
+// ---------------------------------------------------------------------------
+// W6.6 ragdoll death runtime wiring (docs/playability-plan.md W6.6)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+JcRagdollDeathSpawn death_spawn() {
+    JcRagdollDeathSpawn spawn;
+    spawn.feet = {1.0f, 2.0f, 3.0f};
+    spawn.yaw = 0.7f;
+    spawn.velocity = {0.5f, 0.0f, -0.25f};
+    spawn.impulse = {0.0f, 0.0f, 2.0f};
+    spawn.scale = 1.0f;
+    spawn.seed = 0x1234567890abcdefull;
+    return spawn;
+}
+
+float part_half_height(std::size_t part) {
+    const JCRagdollPartModel &model = jc_ragdoll_part_model(part);
+    switch (model.shape) {
+    case JCRagdollShapeKind::box:
+        return model.half_extents[1];
+    case JCRagdollShapeKind::sphere:
+        return model.radius;
+    case JCRagdollShapeKind::capsule:
+        return model.capsule_half_height + model.radius;
+    }
+    return 0.0f;
+}
+
+} // namespace
+
+TEST_CASE("ragdoll death initializes the 11-part model from a death", "[ragdoll][death]") {
+    const JcRagdollDeathSpawn spawn = death_spawn();
+    const JcRagdollInstance instance = jc_ragdoll_death_init(7, 7, spawn);
+    CHECK(instance.logical_index == 7);
+    CHECK(instance.spawn_index == 7);
+    CHECK(instance.active);
+    CHECK(instance.ticks == 0);
+    // The pelvis starts at the rest height above the feet.
+    CHECK(instance.parts[0].position[0] == Catch::Approx(spawn.feet[0]).margin(0.5f));
+    CHECK(instance.parts[0].position[1] ==
+          Catch::Approx(spawn.feet[1] + kJcRagdollPelvisHeight).margin(0.01f));
+    for (std::size_t part = 0; part < kJCRagdollPartCount; ++part) {
+        CHECK(instance.parts[part].active);
+        for (const float value : instance.parts[part].position) {
+            CHECK(std::isfinite(value));
+        }
+        for (const float value : instance.parts[part].rotation) {
+            CHECK(std::isfinite(value));
+        }
+    }
+    // A non-finite spawn never produces NaN state.
+    JcRagdollDeathSpawn bad = spawn;
+    bad.feet = {std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f};
+    bad.yaw = std::numeric_limits<float>::infinity();
+    const JcRagdollInstance fallback = jc_ragdoll_death_init(8, 8, bad);
+    for (const JcRagdollPartState &part : fallback.parts) {
+        for (const float value : part.position) {
+            CHECK(std::isfinite(value));
+        }
+    }
+}
+
+TEST_CASE("dithered death: the ragdoll pose hash is deterministic across two runs",
+          "[ragdoll][death]") {
+    const JcRagdollDeathSpawn spawn = death_spawn();
+    JcRagdollInstance first = jc_ragdoll_death_init(9, 9, spawn);
+    JcRagdollInstance second = jc_ragdoll_death_init(9, 9, spawn);
+    for (int tick = 0; tick < 120; ++tick) {
+        jc_ragdoll_death_step(first, nullptr, TerrainSourceSlot::Physics);
+        jc_ragdoll_death_step(second, nullptr, TerrainSourceSlot::Physics);
+    }
+    CHECK(jc_ragdoll_pose_hash(first) == jc_ragdoll_pose_hash(second));
+    for (std::size_t part = 0; part < kJCRagdollPartCount; ++part) {
+        CHECK(first.parts[part].position == second.parts[part].position);
+        CHECK(first.parts[part].rotation == second.parts[part].rotation);
+        CHECK(first.parts[part].linear_velocity == second.parts[part].linear_velocity);
+        CHECK(first.parts[part].angular_velocity == second.parts[part].angular_velocity);
+    }
+    // A different death seed gives a different pose (the spread stream is
+    // live, not ignored).
+    JcRagdollDeathSpawn other = spawn;
+    other.seed += 1;
+    JcRagdollInstance third = jc_ragdoll_death_init(9, 9, other);
+    for (int tick = 0; tick < 120; ++tick) {
+        jc_ragdoll_death_step(third, nullptr, TerrainSourceSlot::Physics);
+    }
+    CHECK(jc_ragdoll_pose_hash(third) != jc_ragdoll_pose_hash(first));
+}
+
+TEST_CASE("ragdoll death warm state checkpoint round-trips cross-process", "[ragdoll][death]") {
+    const JcRagdollDeathSpawn spawn = death_spawn();
+    JcRagdollInstance uninterrupted = jc_ragdoll_death_init(5, 5, spawn);
+    for (int tick = 0; tick < 60; ++tick) {
+        jc_ragdoll_death_step(uninterrupted, nullptr, TerrainSourceSlot::Physics);
+    }
+    const JCRagdollWarmState captured = jc_ragdoll_death_capture(uninterrupted);
+    CHECK(captured.logical_index == 5);
+    CHECK(captured.previous_dt ==
+          Catch::Approx(static_cast<float>(kJCCapsuleFixedDt)).margin(1e-7f));
+    CHECK(captured.parts[0].active == 1);
+    for (const JCRagdollWarmStatePart &part : captured.parts) {
+        CHECK(std::isfinite(part.position[0]));
+        CHECK(std::isfinite(part.rotation[3]));
+    }
+
+    // The blob is process-independent: two independent instances with the
+    // same logical index and input produce identical bytes.
+    JcRagdollInstance twin = jc_ragdoll_death_init(5, 5, spawn);
+    for (int tick = 0; tick < 60; ++tick) {
+        jc_ragdoll_death_step(twin, nullptr, TerrainSourceSlot::Physics);
+    }
+    const JCRagdollWarmState twin_captured = jc_ragdoll_death_capture(twin);
+    auto blob = jc_ragdoll_warm_state_serialize(captured);
+    auto twin_blob = jc_ragdoll_warm_state_serialize(twin_captured);
+    REQUIRE(blob.has_value());
+    REQUIRE(twin_blob.has_value());
+    CHECK(blob.value() == twin_blob.value());
+    CHECK(jc_ragdoll_warm_state_hash(captured) == jc_ragdoll_warm_state_hash(twin_captured));
+
+    // Deserialize the blob (the checkpoint path) and restore into a fresh
+    // instance: continuing both runs matches.
+    auto decoded = jc_ragdoll_warm_state_deserialize(blob.value());
+    REQUIRE(decoded.has_value());
+    JcRagdollInstance restored = jc_ragdoll_death_init(5, 5, spawn);
+    REQUIRE(jc_ragdoll_death_restore(restored, decoded.value()));
+    CHECK(jc_ragdoll_pose_hash(restored) == jc_ragdoll_pose_hash(uninterrupted));
+    for (int tick = 0; tick < 60; ++tick) {
+        jc_ragdoll_death_step(uninterrupted, nullptr, TerrainSourceSlot::Physics);
+        jc_ragdoll_death_step(restored, nullptr, TerrainSourceSlot::Physics);
+    }
+    CHECK(jc_ragdoll_pose_hash(restored) == jc_ragdoll_pose_hash(uninterrupted));
+
+    // Restore fails closed on a foreign logical index or non-finite data.
+    JCRagdollWarmState foreign = captured;
+    foreign.logical_index = 6;
+    CHECK_FALSE(jc_ragdoll_death_restore(restored, foreign));
+    foreign = captured;
+    foreign.parts[2].position[1] = std::numeric_limits<float>::quiet_NaN();
+    CHECK_FALSE(jc_ragdoll_death_restore(restored, foreign));
+}
+
+TEST_CASE("ragdoll death warm state rides the save record path", "[ragdoll][death]") {
+    const JcRagdollDeathSpawn spawn = death_spawn();
+    JcRagdollInstance instance = jc_ragdoll_death_init(3, 3, spawn);
+    for (int tick = 0; tick < 30; ++tick) {
+        jc_ragdoll_death_step(instance, nullptr, TerrainSourceSlot::Physics);
+    }
+    auto blob = jc_ragdoll_warm_state_serialize(jc_ragdoll_death_capture(instance));
+    REQUIRE(blob.has_value());
+    REQUIRE(blob.value().size() == kJCRagdollWarmStateBlobBytes);
+
+    JCStateRecord record;
+    record.kind = JCRecordKind::ragdoll_warm_state;
+    record.stable_id = 3;
+    JCRagdollWarmStateRecord payload;
+    std::copy(blob.value().begin(), blob.value().end(), payload.bytes.begin());
+    record.payload = payload;
+    JCStateRecordSet records;
+    records.push_back(record);
+    auto bytes = jc_serialize_state_records(records);
+    REQUIRE(bytes.has_value());
+    auto decoded = jc_deserialize_state_records(bytes.value());
+    REQUIRE(decoded.has_value());
+    REQUIRE(decoded.value().size() == 1);
+    const auto *stored = std::get_if<JCRagdollWarmStateRecord>(&decoded.value()[0].payload);
+    REQUIRE(stored != nullptr);
+    auto warm = jc_ragdoll_warm_state_deserialize(
+        std::span<const std::uint8_t>(stored->bytes.data(), stored->bytes.size()));
+    REQUIRE(warm.has_value());
+    JcRagdollInstance restored = jc_ragdoll_death_init(3, 3, spawn);
+    REQUIRE(jc_ragdoll_death_restore(restored, warm.value()));
+    CHECK(jc_ragdoll_pose_hash(restored) == jc_ragdoll_pose_hash(instance));
+}
+
+TEST_CASE("ragdoll death rests on the ground plane", "[ragdoll][death]") {
+    TerrainHeightfield field;
+    field.samples.assign(kTerrainGridSampleCount, 0.0f);
+    JcRagdollInstance instance = jc_ragdoll_death_init(2, 2, death_spawn());
+    for (int tick = 0; tick < 300; ++tick) {
+        jc_ragdoll_death_step(instance, &field, TerrainSourceSlot::Physics);
+    }
+    for (std::size_t part = 0; part < kJCRagdollPartCount; ++part) {
+        CHECK(instance.parts[part].position[1] >= part_half_height(part) - 1e-3f);
+        CHECK(std::isfinite(instance.parts[part].position[1]));
+    }
+}
+
+TEST_CASE("ragdoll layout maps a skinned character skeleton when available", "[ragdoll][death]") {
+    Skeleton skeleton;
+    const auto bone = [](std::string name, std::int32_t parent, float x, float y, float z) {
+        SkeletonBone out;
+        out.name = std::move(name);
+        out.parent = parent;
+        out.bind_translation = {x, y, z};
+        return out;
+    };
+    skeleton.bones.push_back(bone("root", -1, 0.0f, 0.0f, 0.0f));
+    skeleton.bones.push_back(bone("pelvis", 0, 0.0f, 0.9f, 0.0f));
+    skeleton.bones.push_back(bone("spine_01", 1, 0.0f, 0.3f, 0.0f));
+    skeleton.bones.push_back(bone("head", 2, 0.0f, 0.6f, 0.0f));
+    skeleton.bones.push_back(bone("upper_arm_l", 2, -0.25f, 0.1f, 0.0f));
+    skeleton.bones.push_back(bone("lower_arm_l", 4, -0.1f, -0.3f, 0.0f));
+    skeleton.bones.push_back(bone("upper_leg_l", 1, -0.1f, -0.4f, 0.0f));
+    skeleton.bones.push_back(bone("lower_leg_l", 6, 0.0f, -0.4f, 0.0f));
+    std::array<std::array<float, 3>, kJCRagdollPartCount> offsets{};
+    float scale = 0.0f;
+    REQUIRE(jc_ragdoll_layout_from_skeleton(skeleton, offsets, scale));
+    CHECK(scale > 0.5f);
+    CHECK(scale <= 2.0f);
+    // The pelvis is the origin of the mapped layout.
+    CHECK(offsets[0][0] == Catch::Approx(0.0f).margin(1e-5f));
+    CHECK(offsets[0][1] == Catch::Approx(0.0f).margin(1e-5f));
+    // The head maps above the pelvis (the accumulated bind translation).
+    CHECK(offsets[2][1] > 0.5f);
+    // The left arm maps to the left side.
+    CHECK(offsets[3][0] < 0.0f);
+    // A two-bone skeleton is unusable: the model table stays.
+    Skeleton tiny;
+    tiny.bones.push_back(bone("root", -1, 0.0f, 0.0f, 0.0f));
+    tiny.bones.push_back(bone("pelvis", 0, 0.0f, 1.0f, 0.0f));
+    CHECK_FALSE(jc_ragdoll_layout_from_skeleton(tiny, offsets, scale));
 }

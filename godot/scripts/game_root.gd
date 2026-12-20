@@ -374,6 +374,17 @@ var _actor_nodes_by_spawn: Dictionary = {}
 var _destroyed_labels: Dictionary = {}
 ## Fixed ticks the muzzle quad stays visible after a shot (presentation).
 const MUZZLE_FLASH_TICKS: int = 3
+## W6.5/W6.6 presentation read-outs: the projectile/ragdoll rows of the last
+## snapshot, the last material impact token, the impact-edge counter and the
+## fixed-tick flash lifetime. Minimal native visuals only (the shared muzzle
+## quad flashes; ragdoll rows park the actor node and keep the pose hash as
+## metadata for the bone driver). Presentation only; never feeds simulation.
+var projectile_rows: Array = []
+var ragdoll_rows: Array = []
+var last_impact_effect: String = ""
+var _last_projectile_impacts: int = 0
+var _last_projectile_explosions: int = 0
+const PROJECTILE_FLASH_TICKS: int = 2
 ## W5.4 sequencer fade overlay (full-rect ColorRect under HudLayer). Null
 ## until the first fade request or without a HUD layer.
 var sequence_fade_rect: ColorRect = null
@@ -647,6 +658,8 @@ func step_once(dt: float) -> void:
 		_drive_combat_state()
 		# W6.4: agent AI presentation (activity/facing/animation vocabulary).
 		_drive_agent_ai()
+		# W6.5/W6.6: projectile impacts and ragdoll pose read-outs.
+		_drive_projectiles_and_ragdolls()
 		# W11.1: the FMV layer observes the same command state and advances on
 		# the fixed tick (presentation only; finishes are reported, not fed).
 		_drive_movie_layer()
@@ -1902,6 +1915,130 @@ func _drive_agent_ai() -> void:
 	var agents: Variant = last_snapshot.get("agents", null)
 	if agents is Dictionary:
 		apply_agent_ai_state(agents)
+
+
+## --- W6.5/W6.6: projectile + ragdoll presentation ---------------------------
+## Presentation only: reads the snapshot's projectiles/ragdolls blocks, never
+## mutates the simulation. The visuals are minimal and labelled native: the
+## shared muzzle quad flashes on a new impact (no particle system -- W2.7 owns
+## the authored effects), and a ragdoll row parks the actor node (the reference
+## hides the static agent mesh) while keeping the pure-pose hash as metadata
+## for the bone driver. Headless-safe: no node is required.
+
+## One presentation row per projectile snapshot row (ascending id). Guarded:
+## an empty/malformed block yields an empty Array.
+func projectile_presentation_rows(block: Dictionary) -> Array:
+	var rows: Array = []
+	var entries: Variant = block.get("rows", [])
+	if not (entries is Array):
+		return rows
+	for entry: Variant in entries:
+		if not (entry is Dictionary):
+			continue
+		var row := entry as Dictionary
+		rows.append({
+			"id": int(row.get("id", 0)),
+			"kind": int(row.get("kind", 0)),
+			"kind_name": str(row.get("kind_name", "unknown")),
+			"placement": int(row.get("placement", 0)),
+			"placement_name": str(row.get("placement_name", "none")),
+			"position": row.get("position", []),
+			"fuse_ticks_left": int(row.get("fuse_ticks_left", 0)),
+		})
+	return rows
+
+
+## One presentation row per ragdoll snapshot row (ascending spawn index).
+func ragdoll_presentation_rows(block: Dictionary) -> Array:
+	var rows: Array = []
+	var entries: Variant = block.get("rows", [])
+	if not (entries is Array):
+		return rows
+	for entry: Variant in entries:
+		if not (entry is Dictionary):
+			continue
+		var row := entry as Dictionary
+		rows.append({
+			"spawn_index": int(row.get("spawn_index", -1)),
+			"logical_index": int(row.get("logical_index", 0)),
+			"active": bool(row.get("active", false)),
+			"pose_hash": int(row.get("pose_hash", 0)),
+			"parts": row.get("parts", []),
+		})
+	return rows
+
+
+## The decoded 11-part lane names in JCRagdollPartKind order (physics/
+## ragdoll.hpp): the bone driver matches these against the character
+## skeleton's bone names.
+const RAGDOLL_PART_NAMES := ["pelvis", "torso", "head", "upper_arm_l",
+	"upper_arm_r", "lower_arm_l", "lower_arm_r", "upper_leg_l", "upper_leg_r",
+	"lower_leg_l", "lower_leg_r"]
+
+
+## One pose row per part of a ragdoll snapshot row: the lane name plus the
+## pure position/rotation the session simulated. Guarded: malformed entries
+## are skipped, never guessed.
+func ragdoll_part_pose_rows(row: Dictionary) -> Array:
+	var poses: Array = []
+	var parts: Variant = row.get("parts", [])
+	if not (parts is Array):
+		return poses
+	for lane: int in range(mini(parts.size(), RAGDOLL_PART_NAMES.size())):
+		var part: Variant = parts[lane]
+		if not (part is Dictionary):
+			continue
+		var entry := part as Dictionary
+		poses.append({
+			"part": lane,
+			"name": RAGDOLL_PART_NAMES[lane],
+			"position": entry.get("position", []),
+			"rotation": entry.get("rotation", []),
+		})
+	return poses
+
+
+## Applies the projectile block: rows plus the impact flash edge. Returns the
+## row count.
+func apply_projectile_state(block: Dictionary) -> int:
+	projectile_rows = projectile_presentation_rows(block)
+	last_impact_effect = str(block.get("last_impact_effect", ""))
+	var impacts := int(block.get("impacts", 0))
+	var explosions := int(block.get("explosions", 0))
+	if impacts > _last_projectile_impacts or explosions > _last_projectile_explosions:
+		muzzle_flash_ticks_left = maxi(muzzle_flash_ticks_left, PROJECTILE_FLASH_TICKS)
+		if muzzle_flash != null and is_instance_valid(muzzle_flash):
+			muzzle_flash.visible = true
+	_last_projectile_impacts = impacts
+	_last_projectile_explosions = explosions
+	return projectile_rows.size()
+
+
+## Applies the ragdoll block to the realized actor nodes: the node is parked
+## (hidden) and carries the pose hash. Returns the number of nodes updated.
+func apply_ragdoll_state(block: Dictionary) -> int:
+	ragdoll_rows = ragdoll_presentation_rows(block)
+	var applied := 0
+	for row: Dictionary in ragdoll_rows:
+		var node: Variant = _actor_nodes_by_spawn.get(row["spawn_index"], null)
+		if not (node is Node3D) or not is_instance_valid(node):
+			continue
+		var actor := node as Node3D
+		actor.visible = false
+		actor.set_meta("ragdoll_pose_hash", row["pose_hash"])
+		actor.set_meta("ragdoll_active", row["active"])
+		applied += 1
+	return applied
+
+
+## W6.5/W6.6 driver: reads last_snapshot["projectiles"]/["ragdolls"].
+func _drive_projectiles_and_ragdolls() -> void:
+	var projectiles: Variant = last_snapshot.get("projectiles", null)
+	if projectiles is Dictionary:
+		apply_projectile_state(projectiles)
+	var ragdolls: Variant = last_snapshot.get("ragdolls", null)
+	if ragdolls is Dictionary:
+		apply_ragdoll_state(ragdolls)
 
 
 ## --- W11.1: FMV playback ---------------------------------------------------------
