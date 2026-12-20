@@ -24,6 +24,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -487,6 +488,7 @@ TEST_CASE("show_hud and the status flags toggle transient runtime state with res
     REQUIRE(realizer.report().hud.size() == 1);
     REQUIRE(realizer.report().hud[0].effect.subject == "mission_brief"); // message id retained
     REQUIRE(realizer.report().hud[0].hud_visible_after);
+    REQUIRE(realizer.hud_subject() == "mission_brief"); // W5.6 HUD label source
 
     // W5.3: the payload's enabled flag asserts the state; a hide command
     // (hide_hud producer) clears visibility.
@@ -495,6 +497,7 @@ TEST_CASE("show_hud and the status flags toggle transient runtime state with res
     consumer.consume(hide);
     REQUIRE_FALSE(realizer.flags().hud_visible);
     REQUIRE_FALSE(realizer.report().hud[1].hud_visible_after);
+    REQUIRE(realizer.hud_subject().empty());
 
     // set_invulnerability: invulnerable_rico — the player becomes
     // invulnerable (vulnerable flag clears); the AI flag is untouched.
@@ -590,6 +593,61 @@ TEST_CASE("teleport records the request and the resolved position; the latest wi
     REQUIRE(realizer.latest_teleport_destination().has_value());
 }
 
+TEST_CASE("teleport target is injected configuration: player by default, vehicle by spawn index",
+          "[world_command_realizer][teleport][vehicle]") {
+    CHECK(std::string_view(jc_world_command_teleport_target_name(
+              JCWorldCommandTeleportTarget::player)) == "player");
+    CHECK(std::string_view(jc_world_command_teleport_target_name(
+              JCWorldCommandTeleportTarget::vehicle)) == "vehicle");
+    CHECK(std::string_view(jc_world_command_teleport_target_name(
+              static_cast<JCWorldCommandTeleportTarget>(99))) == "unknown");
+
+    SyntheticProvider provider;
+    JCAudioDirector director(provider);
+    JCWorldCommandRealizer realizer(director);
+
+    // A player point must not name a spawn index; a vehicle point must.
+    JCWorldCommandTeleportPoint player_point;
+    player_point.subject = "exit_gate";
+    player_point.spawn_index = 7;
+    REQUIRE_FALSE(realizer.register_teleport_point(player_point).has_value());
+
+    JCWorldCommandTeleportPoint vehicle_point;
+    vehicle_point.subject = "jeep_teleport";
+    vehicle_point.target = JCWorldCommandTeleportTarget::vehicle;
+    REQUIRE_FALSE(realizer.register_teleport_point(vehicle_point).has_value());
+    vehicle_point.spawn_index = 42;
+    REQUIRE(realizer.register_teleport_point(vehicle_point).has_value());
+
+    JCWorldCommandConsumer consumer(realizer.sinks());
+    // The decoded position comes from the command; the target and the spawn
+    // index come from the registered point (the payload carries no target).
+    WorldCommand carried = make_command(WorldCommandKind::teleport, "jeep_teleport", 10, 1);
+    carried.has_position = true;
+    carried.position_x = 1.0f;
+    carried.position_y = 2.0f;
+    carried.position_z = 3.0f;
+    consumer.consume(carried);
+    REQUIRE(realizer.report().teleport.size() == 1);
+    const JCWorldCommandTeleportEntry &entry = realizer.report().teleport[0];
+    REQUIRE(entry.point.has_value());
+    CHECK(entry.point->x == 1.0f); // command position wins
+    CHECK(entry.point->y == 2.0f);
+    CHECK(entry.point->z == 3.0f);
+    CHECK(entry.point->target == JCWorldCommandTeleportTarget::vehicle);
+    CHECK(entry.point->spawn_index == 42);
+
+    // An unregistered subject carrying a position stays a player teleport.
+    WorldCommand plain = make_command(WorldCommandKind::teleport, "tp_start", 20, 2);
+    plain.has_position = true;
+    plain.position_x = 9.0f;
+    consumer.consume(plain);
+    REQUIRE(realizer.report().teleport.size() == 2);
+    REQUIRE(realizer.report().teleport[1].point.has_value());
+    CHECK(realizer.report().teleport[1].point->target == JCWorldCommandTeleportTarget::player);
+    CHECK(realizer.report().teleport[1].point->spawn_index == kInvalidSpawnIndex);
+}
+
 TEST_CASE("checkpoint requests are recorded with their tick, in order",
           "[world_command_realizer][checkpoint]") {
     SyntheticProvider provider;
@@ -628,6 +686,18 @@ TEST_CASE("movie queue records are appended in order; enable_actor requests are 
     REQUIRE(realizer.report().movies[0].tick == 5);
     REQUIRE(realizer.report().movies[1].subject == "outro");
     REQUIRE(realizer.report().movies[1].tick == 500);
+
+    // W5.6 FMV seam state: the last play request names the movie and asks
+    // for playback; a stop clears the flag but keeps the label.
+    REQUIRE(realizer.movie_state().play_requested);
+    REQUIRE(realizer.movie_state().subject == "outro");
+    REQUIRE(realizer.movie_state().queued == 2);
+    WorldCommand stop = make_command(WorldCommandKind::queue_movie, "outro_stop", 600, 4);
+    stop.enabled = false;
+    consumer.consume(stop);
+    REQUIRE_FALSE(realizer.movie_state().play_requested);
+    REQUIRE(realizer.movie_state().subject == "outro");
+    REQUIRE(realizer.movie_state().stopped == 1);
 
     // enable_actor: retained/forwarded as a request record; the consumer's
     // own list keeps the effect too (nothing dropped, nothing realized early).

@@ -199,6 +199,7 @@ void JCWorldCommandConsumer::consume(const WorldCommand &command) {
         effect.tick = command.tick;
         effect.sequence = command.sequence;
         effect.enabled = command.enabled;
+        effect.source_object = command.source_object;
         enable_actor_.push_back(effect);
         if (sinks_.on_enable_actor) {
             sinks_.on_enable_actor(effect);
@@ -336,6 +337,7 @@ void JCWorldCommandConsumer::hash_section_into(std::size_t section, std::uint64_
             mix_u64(hash, effect.tick);
             mix_u64(hash, effect.sequence);
             mix_bool(hash, effect.enabled);
+            mix_u64(hash, effect.source_object);
         }
         break;
     }

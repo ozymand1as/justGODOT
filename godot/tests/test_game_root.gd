@@ -206,3 +206,49 @@ func test_mission_hud_shows_objective_and_outcome() -> void:
 	if game_root.hud_layer != null:
 		game_root.hud_layer.free()
 	game_root.free()
+
+
+## W5.6: the command-state HUD consumes the snapshot block (HUD flag, FMV
+## label, invulnerability/blindness markers) and stays headless-safe.
+func test_command_hud_consumes_snapshot_flags() -> void:
+	var game_root := JCGameRoot.new()
+	game_root.hud_layer = CanvasLayer.new()
+	game_root.apply_command_state({
+		"hud_visible": true,
+		"movie_playing": true,
+		"movie_subject": "M01Intro",
+		"rico_vulnerable": false,
+		"ai_sighted": false,
+	})
+	expect_true(game_root.command_hud != null, "command HUD label created")
+	if game_root.command_hud != null:
+		expect_true(game_root.command_hud.visible, "command HUD visible while HUD is on")
+		expect_true(game_root.command_hud.text.contains("FMV: M01Intro"), "FMV label shown")
+		expect_true(game_root.command_hud.text.contains("INVULNERABLE"), "invulnerable marker")
+		expect_true(game_root.command_hud.text.contains("AI BLIND"), "blind marker")
+	# A movie stop keeps the label but reports the queue; cleared flags vanish.
+	game_root.apply_command_state({
+		"hud_visible": true,
+		"movie_playing": false,
+		"movie_subject": "M01Intro",
+		"movie_queue": 2,
+		"rico_vulnerable": true,
+		"ai_sighted": true,
+	})
+	if game_root.command_hud != null:
+		expect_true(game_root.command_hud.text.contains("FMV queued: 2"), "queue label")
+		expect_false(game_root.command_hud.text.contains("INVULNERABLE"), "marker cleared")
+	# The HUD flag hides the labels.
+	game_root.apply_command_state({"hud_visible": false, "movie_playing": true,
+		"movie_subject": "M01Outro"})
+	if game_root.command_hud != null:
+		expect_false(game_root.command_hud.visible, "HUD flag hides the command HUD")
+	# Bare root (no HudLayer): guarded no-op, never a crash.
+	var bare := JCGameRoot.new()
+	bare.apply_command_state({"movie_playing": true, "movie_subject": "x"})
+	expect_true(bare.command_hud == null, "no HUD node without a HudLayer")
+	bare.free()
+	game_root.shutdown()
+	if game_root.hud_layer != null:
+		game_root.hud_layer.free()
+	game_root.free()

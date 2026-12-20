@@ -3,6 +3,7 @@
 #include "runtime/actor_factory.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <string>
 #include <string_view>
@@ -116,6 +117,20 @@ const char *jc_tombstone_outcome_name(TombstoneOutcome outcome) noexcept {
         return "tombstoned";
     case TombstoneOutcome::already_tombstoned:
         return "already_tombstoned";
+    }
+    return "unknown";
+}
+
+const char *jc_actor_enable_outcome_name(ActorEnableOutcome outcome) noexcept {
+    switch (outcome) {
+    case ActorEnableOutcome::enabled:
+        return "enabled";
+    case ActorEnableOutcome::disabled:
+        return "disabled";
+    case ActorEnableOutcome::already_enabled:
+        return "already_enabled";
+    case ActorEnableOutcome::already_disabled:
+        return "already_disabled";
     }
     return "unknown";
 }
@@ -235,6 +250,43 @@ JCResult<TombstoneOutcome> EntityRegistry::tombstone(SpawnIndex spawn_index, std
     return JCResult<TombstoneOutcome>::ok(TombstoneOutcome::tombstoned);
 }
 
+JCResult<ActorEnableOutcome> EntityRegistry::set_enabled(SpawnIndex spawn_index, bool enabled) {
+    const auto slot = records_.find(spawn_index);
+    if (slot == records_.end()) {
+        return JCResult<ActorEnableOutcome>::err(make_registry_error(
+            JCErrorCode::out_of_range, "spawn index was never registered; no enable state"));
+    }
+    ActorRecord &record = slot->second;
+    if (record.enabled == enabled) {
+        return JCResult<ActorEnableOutcome>::ok(enabled ? ActorEnableOutcome::already_enabled
+                                                        : ActorEnableOutcome::already_disabled);
+    }
+    record.enabled = enabled;
+    return JCResult<ActorEnableOutcome>::ok(enabled ? ActorEnableOutcome::enabled
+                                                    : ActorEnableOutcome::disabled);
+}
+
+JCResult<ActorRecord> EntityRegistry::set_actor_position(SpawnIndex spawn_index, float x, float y,
+                                                         float z) {
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+        return JCResult<ActorRecord>::err(make_registry_error(
+            JCErrorCode::invalid_argument, "teleport position component is non-finite"));
+    }
+    const auto slot = records_.find(spawn_index);
+    if (slot == records_.end()) {
+        return JCResult<ActorRecord>::err(make_registry_error(
+            JCErrorCode::out_of_range, "spawn index was never registered; no actor to move"));
+    }
+    ActorRecord &record = slot->second;
+    // Translation only: the orientation values stay as spawned, and the
+    // authored flag records that the position now comes from a command.
+    record.transform.values[9] = x;
+    record.transform.values[10] = y;
+    record.transform.values[11] = z;
+    record.transform.authored = true;
+    return JCResult<ActorRecord>::ok(record);
+}
+
 std::vector<CheckpointReconcileEntry>
 EntityRegistry::reconcile_checkpoint(const std::vector<SpawnIndex> &snapshot_indices,
                                      std::uint64_t tick) {
@@ -328,6 +380,8 @@ std::uint64_t EntityRegistry::state_hash() const noexcept {
         for (const float value : record.transform.values) {
             mix_f32(hash, value);
         }
+        // W5.6 enable state (tail of the record; always hashed).
+        mix_bool(hash, record.enabled);
     }
     return hash;
 }

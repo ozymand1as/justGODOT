@@ -224,6 +224,7 @@ TEST_CASE("every known kind lands in its list with faithful fields and order") {
     REQUIRE(consumer.enable_actor().size() == 1);
     REQUIRE(consumer.enable_actor()[0].subject == "actor_name");
     REQUIRE(consumer.enable_actor()[0].tick == 44);
+    REQUIRE(consumer.enable_actor()[0].source_object == 0); // neutral default
 
     REQUIRE(consumer.unhandled().empty());
 }
@@ -460,6 +461,7 @@ TEST_CASE("W5.3 payload fields flow into the typed effects") {
         make_command(WorldCommandKind::capture_checkpoint, 7, 5, "memorysave");
     WorldCommand actor = make_command(WorldCommandKind::enable_actor, 7, 6, "barrel.ee");
     actor.enabled = false;
+    actor.source_object = 123;
     WorldCommand object_spawn = make_command(WorldCommandKind::spawn_object, 7, 7, "barrel.ee");
     object_spawn.has_position = true;
     object_spawn.position_x = 9.0f;
@@ -479,6 +481,7 @@ TEST_CASE("W5.3 payload fields flow into the typed effects") {
     REQUIRE_FALSE(consumer.movies()[0].enabled);
     REQUIRE(consumer.checkpoints()[0].subject == "memorysave");
     REQUIRE_FALSE(consumer.enable_actor()[0].enabled);
+    REQUIRE(consumer.enable_actor()[0].source_object == 123);
     REQUIRE(consumer.spawns()[0].has_position);
     REQUIRE(consumer.spawns()[0].position_x == 9.0f);
 

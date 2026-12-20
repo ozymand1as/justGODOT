@@ -109,6 +109,9 @@ const CANOPY_NODE_NAME: String = "ParachuteCanopy"
 const FLIGHT_HUD_NODE_NAME: String = "FlightHUD"
 ## W5.5 minimal objective HUD label (W9 builds the real HUD panel).
 const MISSION_HUD_NODE_NAME: String = "MissionHUD"
+## W5.6 command-state HUD label (HUD flags, FMV queue label, status flags;
+## W9/W10/W11 replace the placeholders).
+const COMMAND_HUD_NODE_NAME: String = "CommandHUD"
 ## W5.4 sequencer fade overlay node name (a full-rect ColorRect over the HUD).
 const SEQUENCE_FADE_NODE_NAME: String = "SequenceFade"
 
@@ -262,6 +265,10 @@ var flight_hud: Label = null
 ## until the first mission snapshot or without a HUD layer; W9 builds the real
 ## HUD panel.
 var mission_hud: Label = null
+## W5.6 command-state HUD label (HUD flags, FMV queue label, status flags).
+## Null until the first command-state snapshot or without a HUD layer; W9/W10/
+## W11 replace the placeholder.
+var command_hud: Label = null
 ## W5.4 sequencer fade overlay (full-rect ColorRect under HudLayer). Null
 ## until the first fade request or without a HUD layer.
 var sequence_fade_rect: ColorRect = null
@@ -355,6 +362,7 @@ func initialize(root_path: String = "") -> void:
 	# composition; the scene nodes below are re-resolved).
 	_free_flight_visuals()
 	_free_mission_hud()
+	_free_command_hud()
 	# W5.4: drop the sequencer fade overlay from a previous run.
 	_free_sequence_visuals()
 	# W2.3/W2.4: drop any sky/water from a previous run (re-initialize is a
@@ -436,6 +444,8 @@ func step_once(dt: float) -> void:
 		_drive_flight_visuals()
 		# W5.5: minimal objective HUD from the phase-12 mission read-out.
 		_drive_mission_hud()
+		# W5.6: command-state HUD placeholders (HUD flags, FMV label, status).
+		_drive_command_state()
 
 
 ## Mouse capture policy (W0.4 frontend): CAPTURED while the session flow is
@@ -528,6 +538,7 @@ func shutdown() -> void:
 	_free_player_character()
 	_free_flight_visuals()
 	_free_mission_hud()
+	_free_command_hud()
 	_free_sequence_visuals()
 	_free_sky()
 	_free_water()
@@ -1421,6 +1432,82 @@ func _free_mission_hud() -> void:
 	if mission_hud != null:
 		mission_hud.free()
 	mission_hud = null
+
+
+## --- W5.6: command-state HUD -----------------------------------------------------
+## Presentation only: reads the phase-12 snapshot's command_state block, never
+## mutates the simulation. The HUD flags hide the HUD labels, the FMV label
+## names the queued movie (W11 plays it), and the status flags show the
+## invulnerability/blindness state (their gameplay effect is W6).
+
+## Public seam (tests drive it with synthetic dictionaries): applies one
+## snapshot command_state Dictionary ({hud_visible, hud_subject,
+## rico_vulnerable, ai_sighted, movie_queue, movie_subject, movie_playing,
+## enable_actor_requests, ...}). Guarded: without a HudLayer this is a no-op
+## (headless-safe).
+func apply_command_state(command_state: Dictionary) -> void:
+	if command_state.is_empty():
+		return
+	update_command_hud(command_state)
+	# The HUD flag gates the labels last: a hidden HUD stays hidden even when
+	# the command HUD has text to show.
+	_apply_hud_visibility(bool(command_state.get("hud_visible", true)))
+
+
+## Renders the command-state placeholders into the CommandHUD label:
+## "FMV: <subject>" while a movie is requested (or "FMV queued: N"), plus
+## INVULNERABLE / AI BLIND lines while those flags are asserted. Empty text
+## keeps the label hidden.
+func update_command_hud(command_state: Dictionary) -> void:
+	var lines: PackedStringArray = PackedStringArray()
+	var movie_subject: String = str(command_state.get("movie_subject", ""))
+	if bool(command_state.get("movie_playing", false)):
+		lines.append("FMV: %s" % movie_subject)
+	elif int(command_state.get("movie_queue", 0)) > 0:
+		lines.append("FMV queued: %d" % int(command_state.get("movie_queue", 0)))
+	var hud_subject: String = str(command_state.get("hud_subject", ""))
+	if not hud_subject.is_empty():
+		lines.append("HUD: %s" % hud_subject)
+	if not bool(command_state.get("rico_vulnerable", true)):
+		lines.append("INVULNERABLE")
+	if not bool(command_state.get("ai_sighted", true)):
+		lines.append("AI BLIND")
+	if command_hud == null:
+		if hud_layer == null:
+			return  # no HUD layer (tests/bare root): guarded no-op
+		command_hud = Label.new()
+		command_hud.name = COMMAND_HUD_NODE_NAME
+		command_hud.position = Vector2(24.0, 120.0)
+		hud_layer.add_child(command_hud)
+	command_hud.text = "\n".join(lines)
+	command_hud.visible = not lines.is_empty()
+
+
+## Applies the HUD visibility flag to the presentation labels only (never the
+## fade overlay: a fade is a screen effect, not HUD content).
+func _apply_hud_visibility(visible: bool) -> void:
+	if flight_hud != null:
+		flight_hud.visible = visible
+	if mission_hud != null:
+		mission_hud.visible = visible
+	if command_hud != null and not visible:
+		command_hud.visible = false
+
+
+## W5.6 driver: reads last_snapshot["command_state"] and refreshes the
+## placeholders. Guarded: no block (menu runs, pre-first-step runs, no
+## extension) is a no-op. Called from step_once; never mutates the simulation.
+func _drive_command_state() -> void:
+	var command_state: Variant = last_snapshot.get("command_state", null)
+	if command_state is Dictionary:
+		apply_command_state(command_state)
+
+
+## Frees the command-state HUD label (shutdown / re-initialize).
+func _free_command_hud() -> void:
+	if command_hud != null:
+		command_hud.free()
+	command_hud = null
 
 
 ## --- W5.4: sequencer camera override + screen fade -------------------------------

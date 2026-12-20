@@ -13,6 +13,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -705,4 +706,101 @@ TEST_CASE("registry capacity is enforced before allocation", "[runtime][entity_r
     CHECK(overflow.error().code == JCErrorCode::out_of_range);
     CHECK(registry.size() == kMaxRegistryActors);
     CHECK_FALSE(registry.lookup(kMaxRegistryActors).has_value());
+}
+
+// --- W5.6 enable state ------------------------------------------------------------
+
+TEST_CASE("enable state toggles idempotently and joins the canonical hash",
+          "[runtime][entity_registry][enable]") {
+    CHECK(std::string_view(jc_actor_enable_outcome_name(ActorEnableOutcome::enabled)) == "enabled");
+    CHECK(std::string_view(jc_actor_enable_outcome_name(ActorEnableOutcome::disabled)) ==
+          "disabled");
+    CHECK(std::string_view(jc_actor_enable_outcome_name(ActorEnableOutcome::already_enabled)) ==
+          "already_enabled");
+    CHECK(std::string_view(jc_actor_enable_outcome_name(ActorEnableOutcome::already_disabled)) ==
+          "already_disabled");
+    CHECK(std::string_view(jc_actor_enable_outcome_name(static_cast<ActorEnableOutcome>(99))) ==
+          "unknown");
+
+    EntityRegistry registry;
+    REQUIRE(registry.register_actor(make_definition(7, ActorKind::agent, "hero.ee", 3, 100))
+                .has_value());
+    REQUIRE(registry.lookup(7).has_value());
+    CHECK(registry.lookup(7)->enabled); // a new lifetime starts enabled
+    const std::uint64_t spawned_hash = registry.state_hash();
+
+    const JCResult<ActorEnableOutcome> disabled = registry.set_enabled(7, false);
+    REQUIRE(disabled.has_value());
+    CHECK(disabled.value() == ActorEnableOutcome::disabled);
+    CHECK_FALSE(registry.lookup(7)->enabled);
+    const std::uint64_t disabled_hash = registry.state_hash();
+    CHECK(disabled_hash != spawned_hash);
+
+    // Idempotent repeat: outcome names the no-op, hash unchanged.
+    const JCResult<ActorEnableOutcome> again = registry.set_enabled(7, false);
+    REQUIRE(again.has_value());
+    CHECK(again.value() == ActorEnableOutcome::already_disabled);
+    CHECK(registry.state_hash() == disabled_hash);
+
+    // Re-enable returns the exact spawn-time hash: the flag is the only
+    // difference and it hashes symmetrically.
+    const JCResult<ActorEnableOutcome> enabled = registry.set_enabled(7, true);
+    REQUIRE(enabled.has_value());
+    CHECK(enabled.value() == ActorEnableOutcome::enabled);
+    CHECK(registry.state_hash() == spawned_hash);
+
+    // Deterministic twin: the same sequence hashes identically.
+    EntityRegistry twin;
+    REQUIRE(
+        twin.register_actor(make_definition(7, ActorKind::agent, "hero.ee", 3, 100)).has_value());
+    REQUIRE(twin.set_enabled(7, false).has_value());
+    REQUIRE(twin.set_enabled(7, true).has_value());
+    CHECK(twin.state_hash() == registry.state_hash());
+
+    // Unknown spawn index: structured error, nothing created.
+    const JCResult<ActorEnableOutcome> unknown = registry.set_enabled(99, false);
+    REQUIRE_FALSE(unknown.has_value());
+    CHECK(unknown.error().code == JCErrorCode::out_of_range);
+    CHECK(registry.size() == 1);
+
+    // Slot reuse is a new lifetime: disabled -> respawn -> enabled again.
+    REQUIRE(registry.set_enabled(7, false).has_value());
+    const JCResult<ActorHandle> respawned =
+        registry.respawn_actor(make_definition(7, ActorKind::agent, "hero_v2.ee", 3, 200));
+    REQUIRE(respawned.has_value());
+    CHECK(registry.lookup(7)->enabled);
+}
+
+TEST_CASE("actor position writes the teleport translation only", "[runtime][entity_registry]") {
+    EntityRegistry registry;
+    ActorDefinition definition = make_definition(4, ActorKind::vehicle, "jeep.ee", 2, 50);
+    definition.transform = make_transform();
+    REQUIRE(registry.register_actor(definition).has_value());
+    const std::uint64_t spawn_hash = registry.state_hash();
+
+    const JCResult<ActorRecord> moved = registry.set_actor_position(4, 100.0f, 20.0f, -30.0f);
+    REQUIRE(moved.has_value());
+    // Translation written.
+    CHECK(moved.value().transform.values[9] == 100.0f);
+    CHECK(moved.value().transform.values[10] == 20.0f);
+    CHECK(moved.value().transform.values[11] == -30.0f);
+    // Orientation preserved verbatim (never invented).
+    for (std::size_t index = 0; index < 9; ++index) {
+        CHECK(moved.value().transform.values[index] == static_cast<float>(index));
+    }
+    CHECK(moved.value().transform.authored);
+    CHECK(registry.state_hash() != spawn_hash);
+
+    // Non-finite component: rejected, record untouched.
+    const ActorRecord before = *registry.lookup(4);
+    const JCResult<ActorRecord> bad =
+        registry.set_actor_position(4, std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f);
+    REQUIRE_FALSE(bad.has_value());
+    CHECK(bad.error().code == JCErrorCode::invalid_argument);
+    CHECK(registry.lookup(4)->transform.values[9] == before.transform.values[9]);
+
+    // Unknown spawn index: structured miss.
+    const JCResult<ActorRecord> unknown = registry.set_actor_position(9, 1.0f, 2.0f, 3.0f);
+    REQUIRE_FALSE(unknown.has_value());
+    CHECK(unknown.error().code == JCErrorCode::out_of_range);
 }

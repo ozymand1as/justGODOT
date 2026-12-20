@@ -312,8 +312,10 @@ class JCSpawnBridge;
 // - snapshot(): {tick: int, flow: String, substates: int, player:
 //   {position: [x, y, z], velocity: [x, y, z], grounded, stepped_up,
 //   snapped_down, blocked}, anim: {...}, flight: {...}, water: {...},
-//   command_state: {hud_visible, rico_vulnerable, ai_sighted, movie_queue,
-//   enable_actor_requests}, sequence: {active, entry_index, tick, events,
+//   command_state: {hud_visible, hud_subject, rico_vulnerable, ai_sighted,
+//   movie_queue, movie_subject, movie_playing, enable_actor_requests,
+//   enable_actor_applied, enable_actor_unresolved, actors_disabled},
+//   sequence: {active, entry_index, tick, events,
 //   actions, camera: {valid, name, matrix}, fade: {active, to_black,
 //   alpha}}, mission: {active, outcome, outcome_name, complete_requested,
 //   complete, failure_reason, objective_key, objective_text,
@@ -322,9 +324,9 @@ class JCSpawnBridge;
 //   mission_active: bool, mission_state_hash: int,
 //   objectives_active: int, objectives_satisfied: int,
 //   current_objective_key: String, actors: int, chunk_live: int,
-//   checkpoints_served: int, state_hash: int} — the JCGameSnapshot fields as
-//   Variants, built from the session's live state (hash values above 2^63-1
-//   read as negative; equality is what matters).
+//   checkpoints_served: int, checkpoints_pending: int, state_hash: int} — the
+//   JCGameSnapshot fields as Variants, built from the session's live state
+//   (hash values above 2^63-1 read as negative; equality is what matters).
 //
 // MAIN THREAD ONLY: the session is single-threaded and not reentrant; calling
 // these methods from a worker thread, or from inside another call, is a
@@ -818,6 +820,17 @@ private:
     // boot() with a resolvable root opens it). Declared BEFORE session_ so
     // the session (which borrows the content's resolver) is destroyed first.
     std::unique_ptr<just_godot::JCGameContent> content_;
+
+    // W5.6: the command-realizer audio director the session borrows. The
+    // bridge owns it so the W5.3/W5.6 command sinks (HUD/status/movie/
+    // teleport/checkpoint/enable_actor and audio routing) exist in the Godot
+    // path, not only in C++ tests. The provider is a labelled silent seam
+    // until W10 wires the shipped banks; requests still route through the
+    // director and the realizer records unmapped/error entries, never
+    // dropping a command. Declared provider-then-director BEFORE session_:
+    // destruction is session_, content_, director, provider.
+    std::unique_ptr<just_godot::JCSoundProvider> audio_provider_;
+    std::unique_ptr<just_godot::JCAudioDirector> audio_director_;
 
     // The W1.5 chunk streaming adapter (created by start_streaming(); null
     // while no stack is active): owns the production JcChunkStreamer +

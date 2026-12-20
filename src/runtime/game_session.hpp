@@ -356,6 +356,21 @@ struct JCGameSnapshot {
     std::size_t movie_queue = 0;
     std::size_t enable_actor_requests = 0;
 
+    // --- W5.6 command side effects (tail) ---------------------------------------
+    // HUD: the last show_hud subject (action icon / message identifier; "" before
+    // any) for the W9 HUD. Movie: the FMV seam state (W11 plays it): the last
+    // queued movie identifier and whether playback is requested. enable_actor:
+    // requests applied to the EntityRegistry, requests with no resolvable actor,
+    // and the registry's current disabled-actor count. Checkpoints: requests
+    // submitted but not serviced yet.
+    std::string hud_subject;
+    std::string movie_subject;
+    bool movie_playing = false;
+    std::size_t enable_actor_applied = 0;
+    std::size_t enable_actor_unresolved = 0;
+    std::size_t actors_disabled = 0;
+    std::size_t checkpoints_pending = 0;
+
     // --- W5.4 sequencer state (tail) -------------------------------------------
     // Presentation-only .seq timeline state (sequencer.hpp): the newest
     // active sequence's cursor and the camera/fade presentation the Godot
@@ -409,6 +424,12 @@ struct JCGameSnapshot {
                lhs.rico_vulnerable == rhs.rico_vulnerable && lhs.ai_sighted == rhs.ai_sighted &&
                lhs.movie_queue == rhs.movie_queue &&
                lhs.enable_actor_requests == rhs.enable_actor_requests &&
+               lhs.hud_subject == rhs.hud_subject && lhs.movie_subject == rhs.movie_subject &&
+               lhs.movie_playing == rhs.movie_playing &&
+               lhs.enable_actor_applied == rhs.enable_actor_applied &&
+               lhs.enable_actor_unresolved == rhs.enable_actor_unresolved &&
+               lhs.actors_disabled == rhs.actors_disabled &&
+               lhs.checkpoints_pending == rhs.checkpoints_pending &&
                lhs.sequencer_active == rhs.sequencer_active &&
                lhs.sequencer_entry_index == rhs.sequencer_entry_index &&
                lhs.sequencer_tick == rhs.sequencer_tick &&
@@ -818,6 +839,11 @@ public:
     // hashes.
     [[nodiscard]] std::uint64_t state_hash() const noexcept { return state_hash_; }
 
+    // The phase-12 snapshot of the CURRENT state (read-only). step() returns
+    // the same shape after each step; this accessor lets presentation code
+    // (the Godot bridge) read the live command/queue state without stepping.
+    [[nodiscard]] JCGameSnapshot current_snapshot() const { return build_snapshot(); }
+
     // Advances ONE fixed tick per the twelve-phase map above. Requires the
     // Playing flow state. Inputs: one JCInputFrame (filtered through the
     // allowed-inputs table in phase 1). Outputs: the phase-12 snapshot
@@ -894,6 +920,15 @@ private:
     // apply_teleport's only rejection is a non-finite component. No-op
     // without a command realizer.
     void apply_recorded_teleports();
+
+    // Applies the enable_actor requests the consumer recorded since the last
+    // call (phase 8, W5.6) to the EntityRegistry. Target resolution (labelled
+    // native): the request's source object as a registry slot first; else the
+    // first record in ascending spawn-index order whose prototype reference
+    // equals the request subject. Unresolved requests are counted and left in
+    // the consumer's list, never dropped and never retried. No-op without a
+    // consumer.
+    void apply_recorded_enable_actors();
 
     // Advances the W5.4 sequencer players one fixed tick (phase 2, after the
     // mission VM block). Starts one player per MissionSequencerState row that
@@ -1002,6 +1037,14 @@ private:
     // both advance the cursor; an unresolved request is never re-applied
     // later). Session state like the counters above; replay-safe.
     std::size_t last_teleport_entries_ = 0;
+
+    // Phase-8 enable_actor application cursor and outcome counters (W5.6):
+    // consumer enable_actor effects already applied, requests that resolved a
+    // registry actor, requests that resolved none. Session state like the
+    // counters above; replay-safe.
+    std::size_t last_enable_actor_effects_ = 0;
+    std::size_t enable_actor_applied_ = 0;
+    std::size_t enable_actor_unresolved_ = 0;
 
     // Phase-9 player animation cursor (W3.3; anim_state.hpp): advanced one
     // fixed tick per step (post-step player state + the filtered frame's

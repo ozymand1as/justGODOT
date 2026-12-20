@@ -12,12 +12,17 @@
 // semantics (see game_session.hpp), not original-engine parity.
 #include "runtime/game_session.hpp"
 
+#include "archive/archive_reader.hpp"
+#include "mission/mission_reader.hpp"
+
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <map>
 #include <memory>
@@ -1470,4 +1475,397 @@ TEST_CASE("game session: a serviced checkpoint carries the mission flow and rest
     REQUIRE(session->process_token(make_token("done")).has_value());
     CHECK(session->mission()->state_hash() == replay->mission()->state_hash());
     CHECK(session->mission_flow()->state_hash() == replay->mission_flow()->state_hash());
+}
+
+// --- W5.6 world-command side effects -----------------------------------------
+
+namespace {
+
+MissionObject make_visibility_object(std::size_t index, std::string display,
+                                     std::vector<std::string> hide, std::vector<std::string> show) {
+    MissionObject object = make_object(index, "CDamageableObject");
+    object.display = std::move(display);
+    MissionActorVisibilityFields fields;
+    fields.hide_tokens = std::move(hide);
+    fields.visibility_tokens = std::move(show);
+    object.actor_visibility = std::move(fields);
+    return object;
+}
+
+MissionObject make_teleport_object(std::size_t index, std::vector<std::string> events,
+                                   MissionVec3 position) {
+    MissionObject object = make_object(index, "CTeleport");
+    MissionTeleportFields fields;
+    fields.event_tokens = std::move(events);
+    fields.enabled = true;
+    fields.has_transform = true;
+    fields.position = position;
+    MissionTransform transform;
+    transform.values[0] = 1.0f;
+    transform.values[4] = 1.0f;
+    transform.values[8] = 1.0f;
+    transform.values[9] = position.x;
+    transform.values[10] = position.y;
+    transform.values[11] = position.z;
+    transform.position = position;
+    object.transform = transform;
+    object.teleport = std::move(fields);
+    return object;
+}
+
+MissionObject make_movie_seam_object(std::size_t index, std::vector<std::string> play,
+                                     std::vector<std::string> stop) {
+    MissionObject object = make_object(index, "CGuiFMVObject");
+    MissionMovieFields fields;
+    fields.play_tokens = std::move(play);
+    fields.stop_tokens = std::move(stop);
+    object.movie = std::move(fields);
+    return object;
+}
+
+MissionObject make_icon_object(std::size_t index, std::vector<std::string> show,
+                               std::vector<std::string> hide) {
+    MissionObject object = make_object(index, "CActionIcon");
+    MissionActionIconFields fields;
+    fields.show_tokens = std::move(show);
+    fields.hide_tokens = std::move(hide);
+    object.action_icon = std::move(fields);
+    return object;
+}
+
+MissionObject make_music_seam_object(std::size_t index, std::string asset,
+                                     std::vector<std::string> start,
+                                     std::vector<std::string> stop) {
+    MissionObject object = make_object(index, "CMusicObject");
+    MissionMusicFields fields;
+    fields.asset = std::move(asset);
+    fields.start_tokens = std::move(start);
+    fields.stop_switch_tokens = std::move(stop);
+    object.music = std::move(fields);
+    return object;
+}
+
+// One complete W5.6 run: the snapshot after the stream, the canonical session
+// hash and the registry hash (determinism compares whole runs).
+struct W56Run {
+    JCGameSnapshot snapshot;
+    std::uint64_t state_hash = 0;
+    std::uint64_t registry_hash = 0;
+    std::size_t checkpoints = 0;
+    bool operator==(const W56Run &other) const {
+        return snapshot == other.snapshot && state_hash == other.state_hash &&
+               registry_hash == other.registry_hash && checkpoints == other.checkpoints;
+    }
+};
+
+W56Run run_w56_stream() {
+    SyntheticProvider provider;
+    provider.add_slot(10, 0, "voice1", 120);
+    provider.add_slot(11, 0, "track_a", 240);
+    JCAudioDirector director(provider);
+    JCInMemoryAssetResolver resolver = make_resolver();
+
+    MissionObject spawn = make_spawn_object(0, "HERO.EE", {});
+    spawn.spawn->destroy_tokens = {"hero_destroyed"};
+    spawn.spawn->killed_tokens = {"hero_killed"};
+    MissionDefinition definition = make_definition({
+        std::move(spawn),
+        make_visibility_object(1, "HERO.EE", {"hero_hide"}, {"hero_show"}),
+        make_teleport_object(2, {"tp_player"}, MissionVec3{12.0f, 4.0f, -6.0f}),
+        make_movie_seam_object(3, {"fmv_play"}, {"fmv_stop"}),
+        make_icon_object(4, {"icon_show"}, {"icon_hide"}),
+        make_music_seam_object(5, "track_a", {"music_start"}, {"track_a"}),
+        make_dialog_object(6, "voice1", {"dialog_intro"}, {"voice1"}),
+    });
+
+    auto session = create_session();
+    REQUIRE(session->transition(JCGameEvent::boot_complete).has_value());
+    session->attach_audio_director(&director);
+    session->attach_asset_resolver(resolver);
+    REQUIRE(session->start_mission(std::move(definition)).has_value());
+    REQUIRE(session->transition(JCGameEvent::loading_complete).has_value());
+    add_ground_box(*session);
+    REQUIRE(session->entity_registry().size() == 1); // present spawn realized
+
+    JCWorldCommandAudioMapping voice_mapping;
+    voice_mapping.sound = "voice1";
+    voice_mapping.bank_slot = 10;
+    voice_mapping.bus = JCAudioBus::dialogue;
+    REQUIRE(session->register_audio_mapping(voice_mapping).has_value());
+    JCWorldCommandAudioMapping music_mapping;
+    music_mapping.sound = "track_a";
+    music_mapping.bank_slot = 11;
+    music_mapping.bus = JCAudioBus::sfx; // the music family forces the Music bus
+    REQUIRE(session->register_audio_mapping(music_mapping).has_value());
+    REQUIRE(session->set_checkpoint_capture(make_capture()).has_value());
+
+    auto feed_and_step = [&session](const std::string &token) {
+        REQUIRE(session->process_token(make_token(token)).has_value());
+        auto stepped = session->step(JCInputFrame{});
+        REQUIRE(stepped.has_value());
+        return stepped.value();
+    };
+
+    // enable_actor: subject match disables, then re-enables the spawned actor.
+    JCGameSnapshot snapshot = feed_and_step("hero_hide");
+    CHECK_FALSE(session->entity_registry().lookup(0)->enabled);
+    CHECK(snapshot.actors_disabled == 1);
+    CHECK(snapshot.enable_actor_applied == 1);
+    CHECK(snapshot.enable_actor_unresolved == 0);
+    snapshot = feed_and_step("hero_show");
+    CHECK(session->entity_registry().lookup(0)->enabled);
+    CHECK(snapshot.actors_disabled == 0);
+    CHECK(snapshot.enable_actor_applied == 2);
+    // Spawn destroy: source object is the spawn index -> direct resolution.
+    snapshot = feed_and_step("hero_destroyed");
+    CHECK_FALSE(session->entity_registry().lookup(0)->enabled);
+    CHECK(snapshot.actors_disabled == 1);
+    // An actor request with no registry match is counted, never dropped.
+    snapshot = feed_and_step("hero_killed_endless"); // unknown token: no command
+    CHECK(snapshot.enable_actor_unresolved == 0);    // nothing emitted
+    snapshot = feed_and_step("hero_show");
+
+    // Teleport: the CTeleport position moves the player with spawn semantics.
+    snapshot = feed_and_step("tp_player");
+    CHECK(snapshot.player.position[0] == 12.0f);
+    CHECK(snapshot.player.position[2] == -6.0f);
+    CHECK(snapshot.player.position[1] > 4.0f); // feet at 4 + capsule offset
+    CHECK(snapshot.player.velocity[0] == 0.0f);
+    CHECK(snapshot.player.grounded);
+
+    // FMV seam: play flag + label, then a stop that keeps the label.
+    snapshot = feed_and_step("fmv_play");
+    CHECK(snapshot.movie_playing);
+    CHECK(snapshot.movie_subject == "fmv_play");
+    CHECK(snapshot.movie_queue == 1);
+    snapshot = feed_and_step("fmv_stop");
+    CHECK_FALSE(snapshot.movie_playing);
+    CHECK(snapshot.movie_subject == "fmv_play");
+    CHECK(snapshot.movie_queue == 2);
+
+    // HUD flags: show asserts visible + the subject; hide clears visibility.
+    snapshot = feed_and_step("icon_show");
+    CHECK(snapshot.hud_visible);
+    CHECK(snapshot.hud_subject == "icon_show");
+    snapshot = feed_and_step("icon_hide");
+    CHECK_FALSE(snapshot.hud_visible);
+
+    // Music: start routes to the Music bus, stop retires the tracked voice.
+    snapshot = feed_and_step("music_start");
+    bool music_voice = false;
+    for (const JCAudioVoice &voice : director.voices()) {
+        music_voice = music_voice || voice.bus == JCAudioBus::music;
+    }
+    CHECK(music_voice);
+    snapshot = feed_and_step("track_a");
+    for (const JCAudioVoice &voice : director.voices()) {
+        CHECK(voice.bus != JCAudioBus::music);
+    }
+
+    // Audio: the dialog line becomes a dialogue-bus voice.
+    snapshot = feed_and_step("dialog_intro");
+    bool dialogue_voice = false;
+    for (const JCAudioVoice &voice : director.voices()) {
+        dialogue_voice = dialogue_voice || voice.bus == JCAudioBus::dialogue;
+    }
+    CHECK(dialogue_voice);
+
+    // Invulnerability / blindness: session flags in the snapshot (effects on
+    // damage are W6).
+    snapshot = feed_and_step("invulnerable_rico");
+    CHECK_FALSE(snapshot.rico_vulnerable);
+    snapshot = feed_and_step("ai_blind_all");
+    CHECK_FALSE(snapshot.ai_sighted);
+
+    // Checkpoint: the command reaches the checkpoint service and is serviced.
+    snapshot = feed_and_step("memorysave");
+    CHECK(session->checkpoint_service().checkpoints().size() == 1);
+    CHECK(snapshot.checkpoints_served == 1);
+
+    W56Run run;
+    run.snapshot = snapshot;
+    run.state_hash = session->state_hash();
+    run.registry_hash = session->entity_registry().state_hash();
+    run.checkpoints = session->checkpoint_service().checkpoints().size();
+    return run;
+}
+
+} // namespace
+
+TEST_CASE("game session: W5.6 command stream applies every effect family and is deterministic") {
+    const W56Run first = run_w56_stream();
+    const W56Run second = run_w56_stream();
+    // Determinism gate: two identical runs are byte-identical in snapshot,
+    // canonical session hash and registry hash.
+    CHECK(first.state_hash == second.state_hash);
+    CHECK(first.registry_hash == second.registry_hash);
+    CHECK(first == second);
+    CHECK(first.state_hash != 0);
+}
+
+TEST_CASE("game session: vehicle teleport moves the registry actor, not the player") {
+    SyntheticProvider provider;
+    JCAudioDirector director(provider);
+    auto session = create_session();
+    REQUIRE(session->transition(JCGameEvent::boot_complete).has_value());
+    session->attach_audio_director(&director);
+    REQUIRE(session->start_mission(make_definition({})).has_value());
+    REQUIRE(session->transition(JCGameEvent::loading_complete).has_value());
+    add_ground_box(*session);
+
+    // A registered vehicle slot (the spawn path does not need an asset here:
+    // the registry is the identity authority the teleport names).
+    ActorDefinition definition;
+    definition.spawn_index = 42;
+    definition.kind = ActorKind::vehicle;
+    definition.prototype_reference = "JEEP.EE";
+    REQUIRE(session->entity_registry().register_actor(definition).has_value());
+
+    JCWorldCommandTeleportPoint point;
+    point.subject = "jeep_teleport";
+    point.target = JCWorldCommandTeleportTarget::vehicle;
+    point.spawn_index = 42;
+    point.x = 100.0f;
+    point.y = 5.0f;
+    point.z = -50.0f;
+    REQUIRE(session->register_teleport_point(point).has_value());
+
+    WorldCommand command;
+    command.kind = WorldCommandKind::teleport;
+    command.subject = "jeep_teleport";
+    command.sequence = 1;
+    REQUIRE(session->inject_world_command(command).has_value());
+    const JCPlayerState before = session->player_state();
+    auto stepped = session->step(JCInputFrame{});
+    REQUIRE(stepped.has_value());
+
+    // The registry actor moved; the player's horizontal state did not.
+    const std::optional<ActorRecord> moved = session->entity_registry().lookup(42);
+    REQUIRE(moved.has_value());
+    CHECK(moved->transform.values[9] == 100.0f);
+    CHECK(moved->transform.values[10] == 5.0f);
+    CHECK(moved->transform.values[11] == -50.0f);
+    CHECK(moved->transform.authored);
+    CHECK(stepped.value().player.position[0] == before.position[0]);
+    CHECK(stepped.value().player.position[2] == before.position[2]);
+}
+
+// --- W5.6 corpus: A1M1 command stream (opt-in via JC_GAME_ROOT) --------------
+
+TEST_CASE("corpus: A1M1 command stream applies cleanly when JC_GAME_ROOT is set",
+          "[game][corpus]") {
+    const char *root = std::getenv("JC_GAME_ROOT");
+    if (root == nullptr) {
+        INFO("skipped: set JC_GAME_ROOT to an original installation to run this test");
+        return;
+    }
+    std::filesystem::path dir(root);
+    if (std::filesystem::exists(dir / "Archives" / "pc.tab")) {
+        dir /= "Archives";
+    }
+    auto reader = ArchiveReader::open_directory(dir);
+    REQUIRE(reader);
+    const std::vector<SarcMatch> matches = reader.value().find_entries("a1m1_mission.bl");
+    REQUIRE_FALSE(matches.empty());
+    auto payload = reader.value().read_entry(matches.front().record, matches.front().name);
+    REQUIRE(payload);
+
+    // One census row per run; two identical runs must agree (determinism).
+    struct CorpusRun {
+        JCWorldCommandCounts counts;
+        std::size_t actors = 0;
+        std::size_t disabled = 0;
+        std::size_t movie_queue = 0;
+        std::size_t movie_playing = 0;
+        std::size_t enable_applied = 0;
+        std::size_t enable_unresolved = 0;
+        std::size_t checkpoints = 0;
+        float player_x = 0.0f;
+        std::uint64_t state_hash = 0;
+        std::uint64_t registry_hash = 0;
+        bool operator==(const CorpusRun &other) const {
+            return counts == other.counts && actors == other.actors && disabled == other.disabled &&
+                   movie_queue == other.movie_queue && movie_playing == other.movie_playing &&
+                   enable_applied == other.enable_applied &&
+                   enable_unresolved == other.enable_unresolved &&
+                   checkpoints == other.checkpoints && player_x == other.player_x &&
+                   state_hash == other.state_hash && registry_hash == other.registry_hash;
+        }
+    };
+
+    auto run = [&payload, &matches]() {
+        auto parsed = jc_parse_mission(payload.value(), matches.front().name);
+        REQUIRE(parsed.has_value());
+        SyntheticProvider provider;
+        JCAudioDirector director(provider);
+        auto session = create_session();
+        REQUIRE(session->transition(JCGameEvent::boot_complete).has_value());
+        session->attach_audio_director(&director);
+        REQUIRE(session->start_mission(std::move(parsed.value())).has_value());
+        REQUIRE(session->transition(JCGameEvent::loading_complete).has_value());
+
+        // Drive the authored teleport and movie command producers plus one
+        // decoded global checkpoint request; every command drains through the
+        // consumer and the wired realizer.
+        const MissionDefinition &definition = session->mission()->definition();
+        for (const MissionObject &object : definition.objects) {
+            if (object.teleport.has_value()) {
+                for (const std::string &token : object.teleport->event_tokens) {
+                    REQUIRE(session->process_token(make_token(token)).has_value());
+                }
+            }
+            if (object.movie.has_value()) {
+                for (const std::string &token : object.movie->play_tokens) {
+                    REQUIRE(session->process_token(make_token(token)).has_value());
+                }
+            }
+        }
+        REQUIRE(session->process_token(make_token("memorysave")).has_value());
+        for (int tick = 0; tick < 5; ++tick) {
+            REQUIRE(session->step(JCInputFrame{}).has_value());
+        }
+
+        const JCWorldCommandConsumer *commands = session->world_commands();
+        REQUIRE(commands != nullptr);
+        const JCGameSnapshot snapshot = session->current_snapshot();
+        CorpusRun result;
+        result.counts = commands->counts();
+        result.actors = session->entity_registry().size();
+        result.disabled = snapshot.actors_disabled;
+        result.movie_queue = snapshot.movie_queue;
+        result.movie_playing = snapshot.movie_playing ? 1 : 0;
+        result.enable_applied = snapshot.enable_actor_applied;
+        result.enable_unresolved = snapshot.enable_actor_unresolved;
+        result.checkpoints = session->checkpoint_service().checkpoints().size();
+        result.player_x = snapshot.player.position[0];
+        result.state_hash = session->state_hash();
+        result.registry_hash = session->entity_registry().state_hash();
+        return result;
+    };
+
+    const CorpusRun first = run();
+    const CorpusRun second = run();
+
+    INFO("A1M1 census: consumed=" << first.counts.consumed << " spawns=" << first.counts.spawns
+                                  << " audio=" << first.counts.audio
+                                  << " music=" << first.counts.music << " hud=" << first.counts.hud
+                                  << " teleport=" << first.counts.teleport << " checkpoint="
+                                  << first.counts.checkpoint << " movie=" << first.counts.movie
+                                  << " status=" << first.counts.status_effects
+                                  << " enable_actor=" << first.counts.enable_actor << " unhandled="
+                                  << first.counts.unhandled << " actors=" << first.actors
+                                  << " checkpoints=" << first.checkpoints);
+    // Every command landed in exactly one family list.
+    CHECK(first.counts.consumed ==
+          first.counts.spawns + first.counts.audio + first.counts.music + first.counts.hud +
+              first.counts.teleport + first.counts.checkpoint + first.counts.movie +
+              first.counts.status_effects + first.counts.enable_actor + first.counts.unhandled);
+    CHECK(first.counts.unhandled == 0);
+    CHECK(first.counts.spawns > 0);   // start_level present spawns
+    CHECK(first.counts.teleport > 0); // decoded CTeleport applied
+    CHECK(first.counts.movie > 0);    // movie queue recorded
+    CHECK(first.checkpoints == 1);    // memorysave serviced
+    CHECK(first.player_x != 0.0f);    // the teleport moved the player
+    // Determinism across two identical runs.
+    CHECK(first == second);
 }

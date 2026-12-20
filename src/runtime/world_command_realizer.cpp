@@ -166,6 +166,16 @@ const char *jc_world_command_music_status_name(JCWorldCommandMusicStatus status)
     return "unknown";
 }
 
+const char *jc_world_command_teleport_target_name(JCWorldCommandTeleportTarget target) noexcept {
+    switch (target) {
+    case JCWorldCommandTeleportTarget::player:
+        return "player";
+    case JCWorldCommandTeleportTarget::vehicle:
+        return "vehicle";
+    }
+    return "unknown";
+}
+
 std::uint64_t JCWorldCommandRealizationReport::state_hash() const noexcept {
     std::uint64_t hash = kFnvOffsetBasis;
     mix_text(hash, kReportSection);
@@ -245,6 +255,8 @@ std::uint64_t JCWorldCommandRealizationReport::state_hash() const noexcept {
             mix_f32(hash, entry.point->x);
             mix_f32(hash, entry.point->y);
             mix_f32(hash, entry.point->z);
+            mix_u32(hash, static_cast<std::uint32_t>(entry.point->target));
+            mix_u64(hash, entry.point->spawn_index);
         }
     }
 
@@ -340,6 +352,17 @@ JCWorldCommandRealizer::register_teleport_point(JCWorldCommandTeleportPoint poin
     if (point.subject.empty()) {
         return JCResult<std::size_t>::err(
             invalid_argument_error("teleport point carries an empty subject"));
+    }
+    if (point.target == JCWorldCommandTeleportTarget::vehicle) {
+        if (point.spawn_index == kInvalidSpawnIndex) {
+            return JCResult<std::size_t>::err(invalid_argument_error(
+                "vehicle teleport point '" + point.subject +
+                "' names no spawn index: the registry is the identity authority"));
+        }
+    } else if (point.spawn_index != kInvalidSpawnIndex) {
+        return JCResult<std::size_t>::err(invalid_argument_error(
+            "player teleport point '" + point.subject +
+            "' names a spawn index: only a vehicle target moves a registry actor"));
     }
     for (std::size_t i = 0; i < teleport_points_.size(); ++i) {
         if (teleport_points_[i].subject == point.subject) {
@@ -571,6 +594,7 @@ void JCWorldCommandRealizer::on_hud(const JCHudEffect &effect) {
     // The subject (the HUD message/action identifier) is recorded verbatim for
     // the deferred HUD root.
     flags_.hud_visible = effect.enabled;
+    hud_subject_ = effect.subject;
     JCWorldCommandHudEntry entry;
     entry.effect = effect;
     entry.hud_visible_after = flags_.hud_visible;
@@ -586,18 +610,25 @@ void JCWorldCommandRealizer::on_teleport(const JCTeleportEffect &effect) {
 
     // Resolve the position: the command's own decoded payload wins (W5.3
     // CTeleport); otherwise an injected teleport point matching the subject
-    // (the pre-W5.3 configuration seam). Never fabricated.
+    // (the pre-W5.3 configuration seam). Never fabricated. The target and the
+    // vehicle spawn index always come from the registered point when one
+    // matches (W5.6): the command payload carries no target kind.
     JCWorldCommandTeleportEntry entry;
     entry.effect = effect;
+    const JCWorldCommandTeleportPoint *registered = find_teleport_point(effect.subject);
     if (effect.has_position) {
         JCWorldCommandTeleportPoint point;
         point.subject = effect.subject;
         point.x = effect.position_x;
         point.y = effect.position_y;
         point.z = effect.position_z;
+        if (registered != nullptr) {
+            point.target = registered->target;
+            point.spawn_index = registered->spawn_index;
+        }
         entry.point = point;
-    } else if (const JCWorldCommandTeleportPoint *point = find_teleport_point(effect.subject)) {
-        entry.point = *point;
+    } else if (registered != nullptr) {
+        entry.point = *registered;
     }
     report_.teleport.push_back(std::move(entry));
 }
@@ -622,7 +653,17 @@ void JCWorldCommandRealizer::on_movie(const JCMovieEffect &effect) {
     report_.calls.push_back(call);
 
     // Append to the movie queue (tick + movie id) for the deferred step-10
-    // FMV playback; never played here.
+    // FMV playback; never played here. The seam state records the last
+    // request: a play names the movie, a stop clears the play flag but keeps
+    // the subject for the label (W11 consumes the queue).
+    if (effect.enabled) {
+        movie_state_.play_requested = true;
+        movie_state_.subject = effect.subject;
+        ++movie_state_.queued;
+    } else {
+        movie_state_.play_requested = false;
+        ++movie_state_.stopped;
+    }
     report_.movies.push_back(effect);
 }
 

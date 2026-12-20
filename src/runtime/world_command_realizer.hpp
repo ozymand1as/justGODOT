@@ -3,6 +3,7 @@
 #include "core/jc_error.hpp"
 #include "mission/world_command_consumer.hpp"
 #include "runtime/audio_director.hpp"
+#include "runtime/entity_registry.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -83,9 +84,12 @@ namespace just_godot {
 //    The transient flags expose set_hud_visible() and
 //    restore_transient_flags() too; the status mapping interprets enabled=false
 //    (the off variants) without a new kind.
-//  - enable_actor realization: requests are recorded and exposed; wiring them
-//    to the registry/actor bridge is later work. Nothing is dropped: the
-//    consumer keeps the effect in its own list regardless.
+//  - enable_actor realization: requests are recorded and exposed; W5.6 wires
+//    them to the EntityRegistry at the session boundary (JCGameSession applies
+//    each request to a registry slot and spawn destroy/killed requests disable
+//    it). The realizer itself stays registry-free: it records the request
+//    verbatim (subject, tick, sequence, enabled, source object). Nothing is
+//    dropped: the consumer keeps the effect in its own list regardless.
 //  - Completion-token matching against authored mission tokens: jc_audio_completion_token
 //    (audio_director.hpp) fixes the token shape and MissionRuntime::process consumes it
 //    (tested upstream in tests/cpp/test_audio_director.cpp); this seam's
@@ -356,22 +360,44 @@ inline bool operator==(const JCWorldCommandStatusEntry &lhs, const JCWorldComman
 
 // --- teleport / checkpoint / movie / enable_actor records --------------------------
 
+// What a teleport request moves (W5.6, additive extension): the player (the
+// W4.3 apply_teleport path) or a vehicle actor in the EntityRegistry. The
+// mission VM's CTeleport payload carries no target kind, so the target is
+// injected configuration on the teleport point table (register_teleport_point)
+// and never inferred: an unconfigured teleport stays a player teleport.
+enum class JCWorldCommandTeleportTarget : std::uint8_t {
+    player,
+    vehicle,
+};
+
+// Returns the stable lowercase name of a teleport target ("player",
+// "vehicle"); any out-of-range value returns "unknown". Deterministic.
+const char *jc_world_command_teleport_target_name(JCWorldCommandTeleportTarget target) noexcept;
+
 // One injected teleport position: the world position a teleport subject maps
 // to. Injected configuration (register_teleport_point), labelled native until
 // decoded: the teleport command payload is undefined until its producer lands
 // (mission_tokens.hpp), so the seam records a position only for subjects with
 // a registered point and never fabricates one otherwise.
+//
+// W5.6: `target` selects what moves (default player). For a vehicle target
+// `spawn_index` is the EntityRegistry slot the session moves (required: the
+// registry is the identity authority and the seam never guesses a slot). A
+// player point requires kInvalidSpawnIndex (nothing else is moved).
 struct JCWorldCommandTeleportPoint {
     std::string subject; // exact teleport subject; non-empty; unique
     float x = 0.0f;      // world meters
     float y = 0.0f;
     float z = 0.0f;
+    JCWorldCommandTeleportTarget target = JCWorldCommandTeleportTarget::player;
+    SpawnIndex spawn_index = kInvalidSpawnIndex; // vehicle target only
 };
 
 // Value equality on all fields.
 inline bool operator==(const JCWorldCommandTeleportPoint &lhs,
                        const JCWorldCommandTeleportPoint &rhs) {
-    return lhs.subject == rhs.subject && lhs.x == rhs.x && lhs.y == rhs.y && lhs.z == rhs.z;
+    return lhs.subject == rhs.subject && lhs.x == rhs.x && lhs.y == rhs.y && lhs.z == rhs.z &&
+           lhs.target == rhs.target && lhs.spawn_index == rhs.spawn_index;
 }
 
 // One collected teleport realization: the effect verbatim plus the resolved
@@ -389,9 +415,29 @@ inline bool operator==(const JCWorldCommandTeleportEntry &lhs,
     return lhs.effect == rhs.effect && lhs.point == rhs.point;
 }
 
+// FMV seam state (W5.6): what the movie queue currently asks for. Derived from
+// the consumed queue_movie effects: `play_requested` is the last request's
+// enabled flag (true queues playback, false requests a stop), `subject` is the
+// last movie identifier queued (kept across a stop so the label still names the
+// movie being stopped), and the counts are the requests observed. Actual
+// playback is W11: this is state plus label, not a player.
+struct JCWorldCommandMovieState {
+    bool play_requested = false;
+    std::string subject;
+    std::size_t queued = 0;
+    std::size_t stopped = 0;
+};
+
+// Value equality on all fields.
+inline bool operator==(const JCWorldCommandMovieState &lhs, const JCWorldCommandMovieState &rhs) {
+    return lhs.play_requested == rhs.play_requested && lhs.subject == rhs.subject &&
+           lhs.queued == rhs.queued && lhs.stopped == rhs.stopped;
+}
+
 // The checkpoint, movie and enable_actor records are the consumer's effect
-// records themselves (JCCheckpointEffect = {tick, sequence}; JCMovieEffect =
-// {subject, tick, sequence}; JCEnableActorEffect = {subject, tick, sequence}):
+// records themselves (JCCheckpointEffect = {tick, sequence, subject};
+// JCMovieEffect = {subject, tick, sequence, enabled}; JCEnableActorEffect =
+// {subject, tick, sequence, enabled, source_object}):
 // the seam records them verbatim in consumption order — checkpoint requests
 // for the deferred step-11 save service, movie queue entries for the deferred
 // step-10 FMV playback, enable_actor requests for the future registry/actor
@@ -470,8 +516,9 @@ public:
     [[nodiscard]] JCResult<std::size_t> register_audio_mapping(JCWorldCommandAudioMapping mapping);
 
     // Registers one teleport position. Inputs: the point (subject non-empty;
-    // subject unique). Outputs: the stored index. Errors (invalid_argument):
-    // empty subject or a duplicate subject.
+    // subject unique; a vehicle target must name a spawn index, a player
+    // target must not). Outputs: the stored index. Errors (invalid_argument):
+    // empty subject, a duplicate subject, or the target/spawn-index mismatch.
     [[nodiscard]] JCResult<std::size_t> register_teleport_point(JCWorldCommandTeleportPoint point);
 
     // The mapping / teleport tables in registration order (inspection).
@@ -506,12 +553,23 @@ public:
     // for direct runtime control until then (show_hud itself asserts true).
     void set_hud_visible(bool visible) noexcept { flags_.hud_visible = visible; }
 
+    // The HUD identifier of the most recent show_hud effect ("" before any):
+    // the action-icon/message subject the W9 HUD renders. Derived from the
+    // report (not independently hashed).
+    const std::string &hud_subject() const noexcept { return hud_subject_; }
+
+    // The FMV seam state: the movie queue's play flag and last subject
+    // (W5.6; actual playback is W11). Derived from the report's movie
+    // records (not independently hashed).
+    const JCWorldCommandMovieState &movie_state() const noexcept { return movie_state_; }
+
     // The most recent resolved teleport destination: the position of the last
     // consumed teleport request when its subject matched a registered point
     // (nullopt when no teleport was consumed or the last one resolved no
-    // position). The game loop applies this to the player at the next
-    // fixed-step boundary; the seam never moves actors itself (no player
-    // coupling here — player_controller.hpp is the application side).
+    // position). The point carries its target (W5.6: player or a vehicle
+    // spawn index), so the caller applies it to the right thing; the seam
+    // never moves actors itself (no player coupling here —
+    // player_controller.hpp is the application side).
     [[nodiscard]] std::optional<JCWorldCommandTeleportPoint>
     latest_teleport_destination() const noexcept;
 
@@ -577,6 +635,11 @@ private:
     // music voices.
     std::optional<std::uint64_t> music_voice_id_;
     std::string music_subject_;
+
+    // W5.6 presentation labels derived from the report (never independently
+    // hashed): the last HUD subject and the FMV movie queue state.
+    std::string hud_subject_;
+    JCWorldCommandMovieState movie_state_;
 };
 
 } // namespace just_godot

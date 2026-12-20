@@ -770,26 +770,73 @@ void JCGameSession::apply_recorded_teleports() {
     }
     const std::vector<JCWorldCommandTeleportEntry> &entries = command_realizer_->report().teleport;
     for (std::size_t i = last_teleport_entries_; i < entries.size(); ++i) {
-        if (entries[i].point.has_value()) {
-            const JCWorldCommandTeleportPoint &point = *entries[i].point;
-            (void)apply_teleport(point);
-            // W5.3 native airborne-teleport policy: a destination clearly
-            // above the attached terrain starts a freefall/parachute flight
-            // (the A1M1 start teleport is 929 m over the beach). The
-            // clearance threshold is native, not decoded; without terrain no
-            // flight is started (the height cannot be judged).
-            if (!flight_active() && collision_world_.terrain() != nullptr) {
-                const auto ground = jc_terrain_sample_bilinear(
-                    *collision_world_.terrain(), point.x, point.z, collision_world_.terrain_slot());
-                if (ground.has_value() &&
-                    point.y - ground.value() > kJcTeleportFlightClearanceMeters) {
-                    const std::array<float, 3> feet{point.x, point.y, point.z};
-                    (void)begin_flight(feet, true);
-                }
+        if (!entries[i].point.has_value()) {
+            continue;
+        }
+        const JCWorldCommandTeleportPoint &point = *entries[i].point;
+        if (point.target == JCWorldCommandTeleportTarget::vehicle) {
+            // W5.6 vehicle teleport: move the registry actor the injected point
+            // names. The registry is the identity authority; an unknown slot is
+            // a no-op (the request stays recorded in the realizer report).
+            (void)registry_.set_actor_position(point.spawn_index, point.x, point.y, point.z);
+            continue;
+        }
+        (void)apply_teleport(point);
+        // W5.3 native airborne-teleport policy: a destination clearly
+        // above the attached terrain starts a freefall/parachute flight
+        // (the A1M1 start teleport is 929 m over the beach). The
+        // clearance threshold is native, not decoded; without terrain no
+        // flight is started (the height cannot be judged).
+        if (!flight_active() && collision_world_.terrain() != nullptr) {
+            const auto ground = jc_terrain_sample_bilinear(
+                *collision_world_.terrain(), point.x, point.z, collision_world_.terrain_slot());
+            if (ground.has_value() && point.y - ground.value() > kJcTeleportFlightClearanceMeters) {
+                const std::array<float, 3> feet{point.x, point.y, point.z};
+                (void)begin_flight(feet, true);
             }
         }
     }
     last_teleport_entries_ = entries.size();
+}
+
+void JCGameSession::apply_recorded_enable_actors() {
+    // Phase 8 (W5.6): apply the consumer's enable_actor requests since the last
+    // call to the registry. The request's source object names the producing
+    // MissionObject: a spawn point's root index is its registry spawn index, so
+    // spawn destroy/killed resolves directly. Actor visibility requests name a
+    // different object, so the subject (actor/template name) is the fallback
+    // match against the record's prototype reference. An unresolved request
+    // advances the cursor (never retried) and is counted: nothing is dropped
+    // from the consumer's list.
+    if (!consumer_.has_value()) {
+        return;
+    }
+    const std::vector<JCEnableActorEffect> &effects = consumer_->enable_actor();
+    for (std::size_t i = last_enable_actor_effects_; i < effects.size(); ++i) {
+        const JCEnableActorEffect &effect = effects[i];
+        std::optional<SpawnIndex> target;
+        if (registry_.lookup(effect.source_object).has_value()) {
+            target = effect.source_object;
+        } else if (!effect.subject.empty()) {
+            for (const auto &[index, record] : registry_.records()) {
+                if (record.prototype_reference == effect.subject) {
+                    target = index;
+                    break;
+                }
+            }
+        }
+        if (!target.has_value()) {
+            ++enable_actor_unresolved_;
+            continue;
+        }
+        auto applied = registry_.set_enabled(*target, effect.enabled);
+        if (!applied.has_value()) {
+            ++enable_actor_unresolved_; // unreachable: the slot was just found
+            continue;
+        }
+        ++enable_actor_applied_;
+    }
+    last_enable_actor_effects_ = effects.size();
 }
 
 void JCGameSession::advance_sequences() {
@@ -1087,15 +1134,18 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
     }
 
     // Phase 8: apply outcomes (bounded) — bridge the consumer's
-    // checkpoint-request effects into the checkpoint service, then apply the
-    // teleport requests the command realizer recorded since the last call
-    // (W4.3: resolved positions move the player with spawn semantics; the
-    // position producer is still deferred — owner W5 mission tokens).
+    // checkpoint-request effects into the checkpoint service, apply the
+    // enable_actor requests to the registry (W5.6: actor show/hide and spawn
+    // destroy/killed disable), then apply the teleport requests the command
+    // realizer recorded since the last call (W4.3: resolved positions move the
+    // player with spawn semantics, or a vehicle registry actor for a vehicle
+    // target; the position producer is the W5 mission VM).
     // Deaths/health/tokens: NO-OP seam (owner W6).
     if (!bridge_checkpoint_effects(post_tick)) {
         return JCResult<JCGameSnapshot>::err(
             session_error(JCErrorCode::invalid_argument, "checkpoint request submission failed"));
     }
+    apply_recorded_enable_actors();
     apply_recorded_teleports();
 
     // Phase 9 (W3.3): animation cursors and presentation state — the
@@ -1334,17 +1384,30 @@ JCGameSnapshot JCGameSession::build_snapshot() const {
         snapshot.water_submerged = water_->submerged;
         snapshot.water_state_hash = jc_water_state_hash(*water_);
     }
-    // W5.3 command state: the realizer's transient flags and the deferred
-    // queues (movie -> W11, enable_actor -> entity registry wiring).
+    // W5.3/W5.6 command state: the realizer's transient flags and presentation
+    // labels, the deferred movie queue (-> W11 FMV) and the enable_actor
+    // requests already applied to the registry.
     if (command_realizer_.has_value()) {
         snapshot.hud_visible = command_realizer_->flags().hud_visible;
         snapshot.rico_vulnerable = command_realizer_->flags().rico_vulnerable;
         snapshot.ai_sighted = command_realizer_->flags().ai_sighted;
+        snapshot.hud_subject = command_realizer_->hud_subject();
+        const JCWorldCommandMovieState &movie = command_realizer_->movie_state();
+        snapshot.movie_subject = movie.subject;
+        snapshot.movie_playing = movie.play_requested;
     }
     if (consumer_.has_value()) {
         snapshot.movie_queue = consumer_->movies().size();
         snapshot.enable_actor_requests = consumer_->enable_actor().size();
     }
+    snapshot.enable_actor_applied = enable_actor_applied_;
+    snapshot.enable_actor_unresolved = enable_actor_unresolved_;
+    for (const auto &slot : registry_.records()) {
+        if (!slot.second.enabled) {
+            ++snapshot.actors_disabled;
+        }
+    }
+    snapshot.checkpoints_pending = checkpoint_service_.pending_count();
     // W5.4 sequencer (tail): aggregate counters over every started timeline,
     // and the presentation of the newest ACTIVE player (row order: the last
     // active row wins). Presentation-only; never read back by the VM.

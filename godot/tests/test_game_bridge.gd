@@ -322,3 +322,28 @@ func test_snapshot_mission_fields() -> void:
 		PackedByteArray("#D#obj#D#,#D#Text#D#\n".to_utf8_buffer()))
 	expect_eq(str(text_result.get("disposition", "")), "ok", "text table attaches")
 	expect_eq(int(text_result.get("entries", 0)), 1, "one CSV row decoded")
+
+
+## W5.6: the command-state block carries the HUD flags, the FMV seam state and
+## the enable-actor census; before a mission every value is the documented
+## default (the Godot driver reads this, W9/W11 consume it).
+func test_snapshot_command_state_fields() -> void:
+	var bridge := _bridge_or_skip()
+	if bridge == null:
+		return
+	bridge.boot("")
+	var snap: Dictionary = bridge.snapshot()
+	expect_true(snap.has("command_state"), "snapshot carries the W5.6 command-state block")
+	expect_true(snap.has("checkpoints_pending"), "snapshot carries the checkpoint pending count")
+	var command_state: Dictionary = snap.get("command_state", {})
+	for key: String in ["hud_visible", "hud_subject", "rico_vulnerable", "ai_sighted",
+			"movie_queue", "movie_subject", "movie_playing", "enable_actor_requests",
+			"enable_actor_applied", "enable_actor_unresolved", "actors_disabled"]:
+		expect_true(command_state.has(key), "command_state carries %s" % key)
+	expect_eq(bool(command_state.get("hud_visible", false)), true, "HUD starts visible")
+	expect_eq(bool(command_state.get("rico_vulnerable", false)), true, "Rico starts vulnerable")
+	expect_eq(bool(command_state.get("ai_sighted", false)), true, "AI starts sighted")
+	expect_eq(bool(command_state.get("movie_playing", true)), false, "no movie before a mission")
+	expect_eq(str(command_state.get("movie_subject", "x")), "", "no movie subject yet")
+	expect_eq(int(command_state.get("movie_queue", -1)), 0, "empty movie queue")
+	expect_eq(int(command_state.get("actors_disabled", -1)), 0, "no actors before a mission")

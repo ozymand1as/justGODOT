@@ -30,6 +30,42 @@
 #include <utility>
 
 // ---------------------------------------------------------------------------
+// W5.6 bridge-owned audio provider: a labelled silent seam. The Godot path
+// needs a JCAudioDirector for the session's command realizer to exist (HUD,
+// status, movie, teleport, checkpoint and enable_actor sinks plus audio
+// routing). W10 wires the shipped `.sab`/`.sob` banks; until then every
+// lookup is a structured miss, so the director routes and the realizer records
+// unmapped/error entries instead of any command being dropped.
+// ---------------------------------------------------------------------------
+namespace {
+
+class SilentSoundProvider final : public just_godot::JCSoundProvider {
+public:
+    [[nodiscard]] just_godot::JCResult<just_godot::JCSoundDescriptor>
+    resolve(std::uint32_t bank_slot, std::uint32_t sample_index) override {
+        return miss("slot " + std::to_string(bank_slot) + " sample " +
+                    std::to_string(sample_index));
+    }
+
+    [[nodiscard]] just_godot::JCResult<just_godot::JCSoundDescriptor>
+    resolve(std::string_view name) override {
+        return miss("name '" + std::string(name) + "'");
+    }
+
+private:
+    static just_godot::JCResult<just_godot::JCSoundDescriptor> miss(std::string what) {
+        just_godot::JCError error;
+        error.code = just_godot::JCErrorCode::out_of_range;
+        error.source = "game_bridge_audio";
+        error.offset = 0;
+        error.reason = "no audio content wired yet (W10): " + std::move(what);
+        return just_godot::JCResult<just_godot::JCSoundDescriptor>::err(std::move(error));
+    }
+};
+
+} // namespace
+
+// ---------------------------------------------------------------------------
 // Pure seam: the W0.4 quantization, the W0.6 menu-action mapping and the W0.5
 // replay packer/unpacker. No Godot types, no wall clock; unit-tested
 // headlessly in tests/cpp/test_game_bridge.cpp.
@@ -544,15 +580,22 @@ Dictionary snapshot_dictionary(const JCGameSnapshot &snapshot) {
     water["submerged"] = snapshot.water_submerged;
     water["state_hash"] = static_cast<int64_t>(snapshot.water_state_hash);
 
-    // W5.3 command state (tail): transient HUD/status flags (restore =
-    // visible/vulnerable/sighted) plus the deferred movie and enable-actor
-    // queues the later FMV/registry steps consume.
+    // W5.3/W5.6 command state (tail): transient HUD/status flags (restore =
+    // visible/vulnerable/sighted), the HUD subject, the FMV movie queue state
+    // (W11 plays it) and the enable_actor application census.
     Dictionary command_state;
     command_state["hud_visible"] = snapshot.hud_visible;
+    command_state["hud_subject"] = string_from_view(snapshot.hud_subject);
     command_state["rico_vulnerable"] = snapshot.rico_vulnerable;
     command_state["ai_sighted"] = snapshot.ai_sighted;
     command_state["movie_queue"] = static_cast<int64_t>(snapshot.movie_queue);
+    command_state["movie_subject"] = string_from_view(snapshot.movie_subject);
+    command_state["movie_playing"] = snapshot.movie_playing;
     command_state["enable_actor_requests"] = static_cast<int64_t>(snapshot.enable_actor_requests);
+    command_state["enable_actor_applied"] = static_cast<int64_t>(snapshot.enable_actor_applied);
+    command_state["enable_actor_unresolved"] =
+        static_cast<int64_t>(snapshot.enable_actor_unresolved);
+    command_state["actors_disabled"] = static_cast<int64_t>(snapshot.actors_disabled);
 
     // W5.4 sequencer read-outs (presentation-only; the Godot driver applies
     // the camera override and the fade). The camera matrix is the decoded
@@ -600,6 +643,7 @@ Dictionary snapshot_dictionary(const JCGameSnapshot &snapshot) {
     result["actors"] = static_cast<int64_t>(snapshot.actors);
     result["chunk_live"] = static_cast<int64_t>(snapshot.chunk_live);
     result["checkpoints_served"] = static_cast<int64_t>(snapshot.checkpoints_served);
+    result["checkpoints_pending"] = static_cast<int64_t>(snapshot.checkpoints_pending);
     result["state_hash"] = static_cast<int64_t>(snapshot.state_hash);
     return result;
 }
@@ -955,6 +999,12 @@ Dictionary JCGameBridge::boot(const String &install_root) {
         return with_error(result, created.error());
     }
     session_ = std::move(created.value());
+    // W5.6: own the audio director the session borrows so the command realizer
+    // (and every non-spawn command sink) exists in the Godot path. The silent
+    // provider is a labelled W10 seam: routing works, sound resolution misses.
+    audio_provider_ = std::make_unique<SilentSoundProvider>();
+    audio_director_ = std::make_unique<just_godot::JCAudioDirector>(*audio_provider_);
+    session_->attach_audio_director(audio_director_.get());
     Dictionary result = flow_result(session_.get());
     result["install_root"] = install_root;
     // W1.1: when the root resolves, open the archive content service and
@@ -2086,45 +2136,20 @@ Dictionary JCGameBridge::menu_action(const String &action) {
 }
 
 Dictionary JCGameBridge::build_snapshot_dictionary() const {
-    JCGameSnapshot snapshot;
     if (session_ == nullptr) {
         // Zeroed snapshot with flow "" (the no-session convention).
+        JCGameSnapshot snapshot;
         snapshot.flow = JCGameFlowState::Boot;
         Dictionary result = snapshot_dictionary(snapshot);
         result["flow"] = String();
         return result;
     }
-    snapshot.tick = session_->tick();
-    snapshot.flow = session_->flow_state();
-    snapshot.substates = session_->substates();
-    snapshot.player = session_->player_state();
-    snapshot.mission_active = session_->mission() != nullptr;
-    if (const just_godot::MissionRuntime *mission = session_->mission()) {
-        snapshot.mission_state_hash = mission->state_hash();
-        for (const just_godot::MissionObjectiveState &objective : mission->objectives()) {
-            if (objective.status == just_godot::MissionObjectiveStatus::active) {
-                ++snapshot.objectives_active;
-            } else {
-                ++snapshot.objectives_satisfied;
-            }
-        }
-        const auto current = mission->current_objective();
-        if (current.has_value()) {
-            snapshot.current_objective_key = mission->objectives()[current.value()].key;
-        }
-        if (session_->mission_flow() != nullptr) {
-            snapshot.mission_hud =
-                session_->mission_flow()->hud(*mission, session_->mission_text());
-        }
-    }
-    snapshot.actors = session_->entity_registry().size();
-    // chunk_live: the bridge attaches no chunk streamer yet (labelled: 0 is
-    // the honest count, not a missing read).
-    snapshot.chunk_live = 0;
-    snapshot.checkpoints_served = session_->checkpoint_service().checkpoints().size();
-    snapshot.state_hash = session_->state_hash();
-    snapshot.anim_cursor = session_->anim_cursor();
-    return snapshot_dictionary(snapshot);
+    // The session's phase-12 snapshot is the single source (it carries the
+    // player, flight/water, W5.3/W5.6 command state, W5.4 sequence, W5.5
+    // mission HUD and the canonical hash); this bridge only maps it to
+    // Variants. Before W5.6 the bridge rebuilt a partial snapshot by hand and
+    // lost the command-state block; the session accessor is the fix.
+    return snapshot_dictionary(session_->current_snapshot());
 }
 
 PackedByteArray JCGameBridge::pack_input_frame(float move_x, float move_z, float look_pitch,

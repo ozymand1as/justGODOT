@@ -2568,3 +2568,35 @@ Legend for provenance of decisions:
   17/17; exported symbols unchanged.
 - NEXT: W5.6 world-command side effects in Godot, W5.1 loop polish, W9
   HUD, W10 audio, W11 basics.
+
+### P2 Step 21 — W5.6 WorldCommand side effects in Godot
+- EntityRegistry: enable/disable state (hashed at record tail; no pinned
+  hash literals exist, relative determinism tests pass) + translation-only
+  set_actor_position. enable_actor commands (with source_object) applied
+  via JCGameSession::apply_recorded_enable_actors; spawn destroy/killed
+  -> enable_actor(false) via source spawn index. Unresolved requests
+  advance the cursor and are counted (enable_actor_unresolved; never
+  retried).
+- Applied: spawn agent/vehicle (existing), teleport player (existing
+  apply_teleport + flight), teleport vehicle (registry actor position;
+  native extension — CTeleport carries no target kind, so
+  JCWorldCommandTeleportPoint gained target/spawn_index additively),
+  checkpoint capture (consumer -> JCCheckpointService; checkpoints_
+  pending exposed), play_audio/start_music/stop_music -> AudioDirector
+  routing, HUD flags + invulnerability/blindness + movie queue as
+  snapshot state.
+- Seams (state + label, owner later): movie playback W11 (movie_queue/
+  movie_subject/movie_playing), HUD rendering W9, sound content W10
+  (bridge-owned JCAudioDirector with labelled silent provider added —
+  the Godot path previously had no director), damage/AI honouring
+  rico_vulnerable/ai_sighted W6, vehicle body W7 (registry transform is
+  the logical placeholder). spawn_object stays skipped
+  (object_spawn_not_decoded).
+- A1M1 corpus census: consumed=9 spawns=1 hud=1 teleport=3 checkpoint=1
+  movie=3 unhandled=0 checkpoints=1.
+- Tests: +6 C++ (1007 -> 1013), +2 GDScript (133 -> 135).
+- Verification: ctest 1013/1013; corpus 8/8 -R "corpus: A1M1"; hygiene
+  0/0 (306 files); clang-format clean; Godot headless import + run_tests
+  135/135 + smoke + shaders 17/17; exported symbols unchanged.
+- NEXT: W9 HUD (data/art, nodes, state), W10 audio playback, W11 basics
+  (FMV, loading, save/checkpoint integration), then P3 combat.

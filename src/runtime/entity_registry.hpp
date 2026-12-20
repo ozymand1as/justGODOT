@@ -136,6 +136,12 @@ struct ActorRecord {
     std::uint64_t spawned_tick = 0;    // tick of the current lifetime
     std::uint64_t tombstoned_tick = 0; // tick of the tombstone; 0 while live
     ActorTransform transform;          // spawn transform from the definition
+    // W5.6 enable state: the actor's runtime visibility/activity flag driven by
+    // the mission VM's enable_actor commands (actor show/hide, spawn destroy/
+    // killed). Independent of `status`: a tombstone is a checkpoint-lifecycle
+    // marker, this flag is a runtime state. A new lifetime starts enabled; the
+    // flag is hashed at the tail of each record.
+    bool enabled = true;
 };
 
 // Actor-factory input (plan 6.4): everything one lifetime needs. The
@@ -185,6 +191,20 @@ enum class TombstoneOutcome : std::uint8_t {
 // Returns the stable lowercase name of an outcome; any out-of-range value
 // returns "unknown".
 const char *jc_tombstone_outcome_name(TombstoneOutcome outcome) noexcept;
+
+// Result of EntityRegistry::set_enabled (W5.6): whether the slot's enable
+// state changed, or the idempotent repeat.
+enum class ActorEnableOutcome : std::uint8_t {
+    enabled,          // was disabled; now enabled
+    disabled,         // was enabled; now disabled
+    already_enabled,  // idempotent repeat; nothing changed
+    already_disabled, // idempotent repeat; nothing changed
+};
+
+// Returns the stable lowercase name of an outcome ("enabled", "disabled",
+// "already_enabled", "already_disabled"); any out-of-range value returns
+// "unknown".
+const char *jc_actor_enable_outcome_name(ActorEnableOutcome outcome) noexcept;
 
 // Per-slot action of EntityRegistry::reconcile_checkpoint (plan 9.2).
 enum class CheckpointReconcileAction : std::uint8_t {
@@ -270,6 +290,22 @@ public:
     // stays a distinct answer for unknown indices.
     JCResult<TombstoneOutcome> tombstone(SpawnIndex spawn_index, std::uint64_t tick);
 
+    // W5.6 enable state (the mission VM's enable_actor commands): sets one
+    // slot's runtime enable flag. Independent of `status` (a tombstoned slot
+    // keeps its tombstone; the flag is runtime state, not lifetime identity).
+    // Idempotent: repeating the current state reports already_enabled /
+    // already_disabled and changes nothing. Errors: out_of_range when the
+    // spawn index was never registered. Otherwise total.
+    JCResult<ActorEnableOutcome> set_enabled(SpawnIndex spawn_index, bool enabled);
+
+    // W5.6 vehicle teleport: writes one teleport translation into a registered
+    // slot's spawn transform (values 9..11). The orientation (values 0..8) is
+    // preserved and the authored flag becomes true: the position is authored
+    // by the command, the orientation is not invented. Errors:
+    // invalid_argument (a non-finite component; nothing changes) or
+    // out_of_range (unknown spawn index). Outputs: the updated record.
+    JCResult<ActorRecord> set_actor_position(SpawnIndex spawn_index, float x, float y, float z);
+
     // Checkpoint-restore reconciliation (plan 9.2): `snapshot_indices` is the
     // set of spawn indices the restored checkpoint carries. Every registered
     // slot whose index is NOT in the snapshot is tombstoned at `tick`; slots
@@ -310,9 +346,13 @@ public:
     // order: slot count, then each slot in ascending spawn-index order —
     // index, kind, generation, status, prototype reference (length-prefixed,
     // never truncated), source object, spawned/tombstoned ticks, transform
-    // (authored flag + 12 floats by IEEE-754 bit pattern). Two identical
-    // spawn/checkpoint sequences produce identical hashes, in any insertion
-    // order; no hash-container iteration order feeds it.
+    // (authored flag + 12 floats by IEEE-754 bit pattern) and the W5.6 enable
+    // flag. Two identical spawn/checkpoint sequences produce identical
+    // hashes, in any insertion order; no hash-container iteration order feeds
+    // it. W5.6 appended the enable flag at the tail of each record, so every
+    // registry hash changed once (a legitimate state extension: the field is
+    // always hashed); the determinism tests compare hashes relative to each
+    // other, not to pinned literals.
     std::uint64_t state_hash() const noexcept;
 
 private:

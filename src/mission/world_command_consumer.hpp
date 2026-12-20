@@ -222,17 +222,20 @@ inline bool operator==(const JCStatusEffect &lhs, const JCStatusEffect &rhs) {
 
 // One consumed enable_actor command: `subject` names the actor and `enabled`
 // is the asserted state (W5.3: spawn destroy/killed -> false, actor
-// visibility show -> true / hide -> false).
+// visibility show -> true / hide -> false). W5.6 adds `source_object` (the
+// producing MissionObject root index) so the runtime can resolve the actor by
+// its spawn identity first, then by subject.
 struct JCEnableActorEffect {
     std::string subject;
     std::uint64_t tick = 0;
     std::uint64_t sequence = 0;
     bool enabled = true;
+    std::uint64_t source_object = 0;
 };
 
 inline bool operator==(const JCEnableActorEffect &lhs, const JCEnableActorEffect &rhs) {
     return lhs.subject == rhs.subject && lhs.tick == rhs.tick && lhs.sequence == rhs.sequence &&
-           lhs.enabled == rhs.enabled;
+           lhs.enabled == rhs.enabled && lhs.source_object == rhs.source_object;
 }
 
 // Optional realization callbacks, one per effect family — the seam the Godot
