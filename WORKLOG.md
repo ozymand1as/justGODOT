@@ -3161,3 +3161,39 @@ Legend for provenance of decisions:
   17/17; exported symbols unchanged.
 - NEXT: W8.3 water contact particles + audio, then P6 (W2.5-2.9, W9.4,
   W10 rest, W11.2 front-end, W11.4, W11.5).
+
+### P5 Step 37 — W8.3 water contact particles + audio (P5 exit)
+- src/runtime/water_fx.{hpp,cpp} (169+210): pure per-tick event extraction
+  with hashed determinism. Kinds: player_enter (W4.5 edge, gated by
+  water_ticks <= 1), player_exit, player_swim, projectile_splash (W6.5
+  water impacts only), body_splash (W8.1 row active, sum_volume > 0,
+  speed >= 1 m/s), hull_spray (speed >= 4 m/s within 2.5 m of surface).
+  Events carry tick, position, intensity, source, seed (FNV of all). Fixed
+  emission order; block hash folds count + kind counts + events. Session
+  hash tail order: ..., vehicle mount, vehicle route, floating bodies,
+  water fx.
+- godot/scripts/water_fx.gd (319): data-driven presentation mapping
+  (particle_config() returns a plain Dictionary so a P6 authored-effect
+  table can replace the native curves). Decoded anchors (5.9): atlases
+  water_ring.dds 2679611970 (512x128, 4x1), particle_water.dds 662255893,
+  bubble.dds 4190819503; ring lifetime 2.22656 s; bubble 1.5 s + upward
+  force 1.398; water_bullet token. Atlases fetched from content by record
+  id through the new bridge water_particle_texture (real decoded DDS).
+- Native (labelled): all event kinds, thresholds, intensity curves,
+  hull-spray rule, kind->atlas mapping, frame choice, particle params and
+  audio bank names (water_splash/water_swim/water_spray) — no decoded
+  water-contact event or sound table exists. Sound plays only when the
+  director resolves the name; otherwise a counted skip.
+- Deviations: W8.1 rows carry no plane-gate flag (sum_volume > 0 is the
+  contact gate; JcWaterFxBodySample.gated exists for future callers);
+  presentation edge tracker not checkpointed (resets on restore; enter
+  edge is water_ticks-gated so no spurious re-entry); hitscan water
+  impacts are not events (the combat snapshot has no material read-out).
+- Tests: +11 C++ (1185 -> 1196), +10 GDScript (220 -> 230).
+- Verification: ctest 1196/1196; hygiene 0/0 (368 files); clang-format
+  clean; Godot headless import + run_tests 230/230 + smoke + shaders
+  17/17; exported symbols unchanged.
+- MILESTONE P5 COMPLETE.
+- NEXT: P6 full presentation — W2.5 shadows, W2.6 vegetation, W2.7
+  particles, W2.8/2.9 material/HUD rest, W9.4, W10 rest, W11.2 front-end,
+  W11.4, W11.5; then P7 (W12 all missions, W13 hardening).

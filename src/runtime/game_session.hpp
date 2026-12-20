@@ -27,6 +27,7 @@
 #include "runtime/save_system.hpp"
 #include "runtime/spawn_realizer.hpp"
 #include "runtime/spawn_sink.hpp"
+#include "runtime/water_fx.hpp"
 #include "runtime/water_locomotion.hpp"
 #include "runtime/world_command_realizer.hpp"
 #include "runtime/world_terrain.hpp"
@@ -1004,6 +1005,13 @@ struct JCGameSnapshot {
     // authority pose/velocities and the aggregate canonical hash.
     JCFloatingBodySnapshot floating_bodies;
 
+    // --- W8.3 water contact presentation (tail) ----------------------------------
+    // The events extracted from this tick's water read-out, projectile impacts
+    // and floating-body rows (water_fx.hpp), with the per-kind counts and the
+    // block's canonical hash. Presentation-only: the Godot driver maps each
+    // event to a particle one-shot and an optional splash sound.
+    JcWaterFxSnapshot water_fx;
+
     // Value equality on all fields.
     friend bool operator==(const JCGameSnapshot &lhs, const JCGameSnapshot &rhs) noexcept {
         return lhs.tick == rhs.tick && lhs.flow == rhs.flow && lhs.substates == rhs.substates &&
@@ -1051,7 +1059,8 @@ struct JCGameSnapshot {
                lhs.mission_hud == rhs.mission_hud && lhs.combat == rhs.combat &&
                lhs.agents == rhs.agents && lhs.projectiles == rhs.projectiles &&
                lhs.ragdolls == rhs.ragdolls && lhs.vehicle == rhs.vehicle &&
-               lhs.vehicle_route == rhs.vehicle_route && lhs.floating_bodies == rhs.floating_bodies;
+               lhs.vehicle_route == rhs.vehicle_route &&
+               lhs.floating_bodies == rhs.floating_bodies && lhs.water_fx == rhs.water_fx;
     }
 };
 
@@ -1097,7 +1106,14 @@ struct JCGameSnapshot {
 // after the agent runtime and W6.6 the ragdoll runtime hash after it (both
 // always). W7.2 appends the vehicle mount state hash after the ragdoll runtime
 // (always), so the final tail order is combat, agents, projectiles, ragdolls,
-// vehicle mount.
+// vehicle mount. W7.5 appends the route state hash, W8.1 the floating-body
+// aggregate hash and W8.3 the water contact block hash after them (all
+// always), so the final tail order is ..., vehicle mount, vehicle route,
+// floating bodies, water fx. The W8.3 block is presentation data derived from
+// the same tick's simulation state; its edge tracker is not checkpointed
+// (documented on water_fx.hpp), so a restored run may drop one exit event but
+// never re-enters spuriously (the W4.5 water_ticks counter gates the enter
+// edge).
 // The Jolt world's INTERNAL state has no public hash API, so it contributes
 // only the attached flag + body count (labelled limit; Jolt determinism is
 // gated by the jc_physics_world tests). Identical input sequences produce
@@ -1968,6 +1984,14 @@ private:
     // index order plus the aggregate canonical hash (the session hash tail).
     [[nodiscard]] JCFloatingBodySnapshot build_floating_body_snapshot() const;
 
+    // --- W8.3 water contact presentation helpers ----------------------------------
+    // Extracts this tick's water presentation events (water_fx.hpp) from the
+    // W4.5 water runtime, the W6.5 projectile water impacts recorded by
+    // apply_projectile_events and the W8.1 floating-body rows, then stores the
+    // block for the snapshot and the session hash tail. Deterministic; no
+    // nodes, no audio (the Godot driver consumes the block).
+    void step_water_fx(std::uint64_t post_tick);
+
     // --- W7.5 vehicle route helpers ---------------------------------------------
     // Steps the active route: follower input from the chassis pose, engine
     // model + Jolt input, re-plan on a retry request, completion feed. Runs
@@ -2226,6 +2250,15 @@ private:
     // W8.1 floating bodies, keyed by registry spawn index (std::map: ascending,
     // deterministic iteration).
     std::map<SpawnIndex, JCFloatingBodyConfig> floating_body_configs_;
+
+    // W8.3 water contact presentation (water_fx.hpp): the per-tick extracted
+    // block (also folded into the session hash tail), the carried edge tracker
+    // and the water projectile impacts recorded this tick. Presentation-only
+    // value state; the native thresholds are the documented defaults.
+    JcWaterFxSnapshot water_fx_;
+    JcWaterFxState water_fx_state_;
+    std::vector<JcWaterFxProjectileSample> water_fx_projectile_hits_;
+    JcWaterFxConfig water_fx_config_{};
 
     // W7.5 vehicle route autopilot: the driven vehicle, the planned polyline,
     // the follower state and the trace. Independent of the player's seat (the

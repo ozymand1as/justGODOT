@@ -4,6 +4,7 @@
 #include "assets/blo_reader.hpp"
 #include "assets/fmv_manifest.hpp"
 #include "assets/lod_reader.hpp"
+#include "assets/texture_decoder.hpp"
 #include "extension/ai_bridge.hpp"
 #include "extension/game_content.hpp"
 #include "extension/hud_art_bridge.hpp"
@@ -882,6 +883,33 @@ Dictionary snapshot_dictionary(const JCGameSnapshot &snapshot) {
     floating_bodies["rows"] = floating_rows;
     floating_bodies["state_hash"] = static_cast<int64_t>(snapshot.floating_bodies.state_hash);
 
+    // W8.3 water contact presentation: the extracted events with their kind
+    // names, positions, intensities, sources and deterministic seeds, the
+    // per-kind counts and the block's canonical hash. The Godot driver
+    // (godot/scripts/water_fx.gd) maps each event to a particle one-shot and an
+    // optional splash sound; this block never mutates the simulation.
+    Dictionary water_fx;
+    water_fx["count"] = static_cast<int64_t>(snapshot.water_fx.count);
+    Array water_kind_counts;
+    for (const std::size_t kind_count : snapshot.water_fx.kind_counts) {
+        water_kind_counts.push_back(static_cast<int64_t>(kind_count));
+    }
+    water_fx["kind_counts"] = water_kind_counts;
+    Array water_events;
+    for (const just_godot::JcWaterFxEvent &event : snapshot.water_fx.events) {
+        Dictionary entry;
+        entry["kind"] = static_cast<int64_t>(event.kind);
+        entry["kind_name"] = string_from_view(just_godot::jc_water_fx_kind_name(event.kind));
+        entry["tick"] = static_cast<int64_t>(event.tick);
+        entry["position"] = float_array(event.position);
+        entry["intensity"] = static_cast<double>(event.intensity);
+        entry["source"] = static_cast<int64_t>(event.source);
+        entry["seed"] = static_cast<int64_t>(event.seed);
+        water_events.push_back(entry);
+    }
+    water_fx["events"] = water_events;
+    water_fx["state_hash"] = static_cast<int64_t>(snapshot.water_fx.state_hash);
+
     Dictionary result;
     result["tick"] = static_cast<int64_t>(snapshot.tick);
     result["flow"] = string_from_view(just_godot::jc_game_flow_state_name(snapshot.flow));
@@ -899,6 +927,7 @@ Dictionary snapshot_dictionary(const JCGameSnapshot &snapshot) {
     result["projectiles"] = projectiles;
     result["ragdolls"] = ragdolls;
     result["floating_bodies"] = floating_bodies;
+    result["water_fx"] = water_fx;
     result["mission"] = mission_hud_dictionary(snapshot.mission_hud);
     result["mission_active"] = snapshot.mission_active;
     result["mission_state_hash"] = static_cast<int64_t>(snapshot.mission_state_hash);
@@ -2121,6 +2150,82 @@ Dictionary JCGameBridge::water_detail_texture() {
     result["container"] = String(std::string(detail.container).c_str());
     result["width"] = static_cast<int64_t>(detail.width);
     result["height"] = static_cast<int64_t>(detail.height);
+    return result;
+}
+
+// --- W8.3 water contact particle atlas resolution ------------------------------
+
+Dictionary JCGameBridge::water_particle_texture(int64_t record_id, const String &source_name) {
+    // Resolves one water contact particle atlas (docs/decoding-reference.md
+    // section 5.9: water_ring.dds 2679611970, particle_water.dds 662255893,
+    // bubble.dds 4190819503) through the content service and decodes it with
+    // the shared jc_decode_image DDS path (the W2.4 water_detail_texture
+    // pattern). Main-thread only. Never crashes: a miss/decode failure is a
+    // structured disposition and the caller keeps its labelled native
+    // fallback.
+    Dictionary result;
+    result["disposition"] = String("skipped");
+    result["texture"] = Variant();
+    result["record_id"] = record_id;
+    result["source"] = source_name;
+    result["width"] = 0;
+    result["height"] = 0;
+    result["mip_count"] = 0;
+    result["reason"] = String();
+    if (content_ == nullptr) {
+        result["reason"] = String("no content service (no installation)");
+        return result;
+    }
+    if (record_id < 0 || record_id > 0xffffffffll) {
+        result["disposition"] = String("error");
+        result["reason"] = String("particle atlas record id is out of range");
+        return result;
+    }
+    const auto resolved = content_->resolve_record(static_cast<std::uint32_t>(record_id));
+    if (!resolved.has_value()) {
+        result["disposition"] = String("error");
+        result["reason"] = string_from_view(resolved.error().format());
+        return result;
+    }
+    if (!resolved.value().has_value()) {
+        result["reason"] = String("particle atlas record not found in the archive");
+        return result;
+    }
+    const auto &bytes = resolved.value().value();
+    auto decoded = just_godot::jc_decode_image(
+        std::span<const std::uint8_t>(bytes.data(), bytes.size()), string_to_view(source_name));
+    if (!decoded.has_value()) {
+        result["disposition"] = String("error");
+        result["reason"] = string_from_view(decoded.error().format());
+        return result;
+    }
+    const just_godot::Texture &texture = decoded.value();
+    if (texture.levels.empty()) {
+        result["disposition"] = String("error");
+        result["reason"] = String("decoded atlas carries no level 0 (defensive)");
+        return result;
+    }
+    const just_godot::TextureLevel &level = texture.levels.front();
+    const std::size_t expected =
+        static_cast<std::size_t>(level.width) * static_cast<std::size_t>(level.height) * 4u;
+    if (level.rgba.size() != expected) {
+        result["disposition"] = String("error");
+        result["reason"] = String("particle atlas level-0 byte count mismatch (defensive)");
+        return result;
+    }
+    Ref<Image> image = Image::create_from_data(static_cast<int32_t>(level.width),
+                                               static_cast<int32_t>(level.height), false,
+                                               Image::FORMAT_RGBA8, packed_from_bytes(level.rgba));
+    if (image.is_null()) {
+        result["disposition"] = String("error");
+        result["reason"] = String("particle atlas image build failed (defensive)");
+        return result;
+    }
+    result["texture"] = ImageTexture::create_from_image(image);
+    result["disposition"] = String("resolved");
+    result["width"] = static_cast<int64_t>(level.width);
+    result["height"] = static_cast<int64_t>(level.height);
+    result["mip_count"] = static_cast<int64_t>(texture.mip_count);
     return result;
 }
 
@@ -4200,6 +4305,8 @@ void JCGameBridge::_bind_methods() {
     ClassDB::bind_method(D_METHOD("content_cache_key"), &JCGameBridge::content_cache_key);
     ClassDB::bind_method(D_METHOD("content_info"), &JCGameBridge::content_info);
     ClassDB::bind_method(D_METHOD("water_detail_texture"), &JCGameBridge::water_detail_texture);
+    ClassDB::bind_method(D_METHOD("water_particle_texture", "record_id", "source_name"),
+                         &JCGameBridge::water_particle_texture);
     ClassDB::bind_method(D_METHOD("load_terrain_global"), &JCGameBridge::load_terrain_global);
     ClassDB::bind_method(
         D_METHOD("load_terrain_for_rect", "first_x", "first_z", "last_x", "last_z"),

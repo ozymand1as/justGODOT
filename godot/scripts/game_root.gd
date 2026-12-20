@@ -11,6 +11,7 @@ const JCLoadingLayer = preload("res://scripts/loading_layer.gd")
 const JCPauseMenu = preload("res://scripts/pause_menu.gd")
 const JCSaveLoadMenu = preload("res://scripts/save_load_menu.gd")
 const JCTransitionFade = preload("res://scripts/transition_fade.gd")
+const JCWaterFx = preload("res://scripts/water_fx.gd")
 
 ## Emitted when the pause menu's Quit-to-desktop action runs (before the tree
 ## actually quits). Tests observe it without a tree; a real run then quits.
@@ -393,6 +394,13 @@ var last_impact_effect: String = ""
 var _last_projectile_impacts: int = 0
 var _last_projectile_explosions: int = 0
 const PROJECTILE_FLASH_TICKS: int = 2
+## W8.3 water contact presentation: the live one-shot emitters spawned from the
+## snapshot water_fx block (bounded by JCWaterFx.MAX_LIVE_EMITTERS) and the
+## labelled skip counters (no audio bridge / unresolved bank name / no node).
+## Presentation only; never feeds simulation.
+var water_fx_live: Array = []
+var water_fx_skips: int = 0
+var water_audio_skips: int = 0
 ## W5.4 sequencer fade overlay (full-rect ColorRect under HudLayer). Null
 ## until the first fade request or without a HUD layer.
 var sequence_fade_rect: ColorRect = null
@@ -670,6 +678,8 @@ func step_once(dt: float) -> void:
 		_drive_agent_ai()
 		# W6.5/W6.6: projectile impacts and ragdoll pose read-outs.
 		_drive_projectiles_and_ragdolls()
+		# W8.3: water contact particles + splash audio from the water_fx block.
+		_drive_water_fx()
 		# W11.1: the FMV layer observes the same command state and advances on
 		# the fixed tick (presentation only; finishes are reported, not fed).
 		_drive_movie_layer()
@@ -779,6 +789,7 @@ func shutdown() -> void:
 	_free_sequence_visuals()
 	_free_sky()
 	_free_water()
+	_free_water_fx()
 	hud_art = {}
 	game_bridge = null
 	if input_bridge != null:
@@ -2222,6 +2233,46 @@ func _drive_projectiles_and_ragdolls() -> void:
 	var ragdolls: Variant = last_snapshot.get("ragdolls", null)
 	if ragdolls is Dictionary:
 		apply_ragdoll_state(ragdolls)
+
+
+## W8.3 water contact driver: maps the snapshot water_fx events to particle
+## one-shots (JCWaterFx.spawn, headless-safe) and splash audio through the W10
+## audio bridge. Every unresolved texture/audio path is counted and labelled,
+## never fabricated. Guarded: no water_fx block (menu runs, pre-first-step,
+## no extension) is a no-op. Presentation only; never mutates simulation.
+func _drive_water_fx() -> void:
+	var block: Variant = last_snapshot.get("water_fx", null)
+	if not (block is Dictionary):
+		return
+	var events: Variant = (block as Dictionary).get("events", [])
+	if not (events is Array):
+		return
+	for entry: Variant in events:
+		if not (entry is Dictionary):
+			continue
+		var event: Dictionary = entry
+		var sound: Dictionary = JCWaterFx.play_audio(game_bridge, event)
+		if not bool(sound.get("played", false)):
+			water_audio_skips += 1
+		var emitter: CPUParticles3D = JCWaterFx.spawn(world_3d, event, game_bridge)
+		if emitter == null:
+			water_fx_skips += 1
+			continue
+		emitter.finished.connect(emitter.queue_free)
+		water_fx_live.append(emitter)
+	# Bounded presentation: free the oldest one-shots beyond the cap.
+	while water_fx_live.size() > JCWaterFx.MAX_LIVE_EMITTERS:
+		var oldest: Variant = water_fx_live.pop_front()
+		if oldest is Node and is_instance_valid(oldest):
+			(oldest as Node).queue_free()
+
+
+## Frees every live water one-shot (shutdown / re-initialize).
+func _free_water_fx() -> void:
+	for entry: Variant in water_fx_live:
+		if entry is Node and is_instance_valid(entry):
+			(entry as Node).queue_free()
+	water_fx_live.clear()
 
 
 ## --- W11.1: FMV playback ---------------------------------------------------------

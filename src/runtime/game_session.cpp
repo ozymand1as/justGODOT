@@ -704,6 +704,12 @@ JCResult<std::size_t> JCGameSession::restore_save_state(std::span<const std::uin
         } else {
             water_.reset();
         }
+        // W8.3: the water presentation edge tracker is not checkpointed (it is
+        // derived presentation state); reset it so a restored run starts clean
+        // from the restored water state instead of a stale edge.
+        water_fx_state_ = JcWaterFxState{};
+        water_fx_projectile_hits_.clear();
+        water_fx_ = JcWaterFxSnapshot{};
     }
     // W7.3: restore the driven-vehicle records (registry state always; the
     // attached Jolt vehicle too when this session still owns it).
@@ -3266,6 +3272,16 @@ void JCGameSession::apply_projectile_events(const std::vector<JcProjectileEvent>
         if (event.kind == JcProjectileEventKind::impact) {
             last_impact_effect_ = std::string(event.material.effect_id);
             last_impact_sound_id_ = event.material.sound_id;
+            // W8.3: water impacts feed the water contact presentation block
+            // (the decoded `water_bullet` mapping -> ring + bubble effects).
+            if (event.material.material == JcSurfaceMaterial::water) {
+                JcWaterFxProjectileSample sample;
+                sample.projectile = event.projectile_id;
+                sample.position = event.position;
+                sample.material = event.material.material;
+                sample.exploded = event.exploded;
+                water_fx_projectile_hits_.push_back(sample);
+            }
         }
         if (event.exploded && event.area_radius > 0.0f) {
             // Splash victims in fixed order: registry records (their stored
@@ -4000,6 +4016,10 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
     step_projectile_runtime(post_tick);
     // W6.6: death ragdolls advance their pure pose state one fixed tick.
     step_ragdoll_runtime();
+    // W8.3: extract the water contact presentation events from this tick's
+    // water/projectile/floating read-outs (no nodes, no audio; the Godot
+    // driver consumes the snapshot block).
+    step_water_fx(post_tick);
 
     // Phase 7: physics step in stable ordinal order — one fixed Jolt tick
     // when a world is attached; otherwise a labelled no-op seam (owner:
@@ -4171,6 +4191,54 @@ JCFloatingBodySnapshot JCGameSession::build_floating_body_snapshot() const {
     return snapshot;
 }
 
+void JCGameSession::step_water_fx(std::uint64_t post_tick) {
+    // W8.3: one pure extraction per tick. The inputs are read-outs of this
+    // tick's simulation state only (no clock, no randomness): the W4.5 water
+    // runtime, the W6.5 projectile water impacts recorded in
+    // apply_projectile_events, and the W8.1 floating-body rows in registry
+    // (ascending spawn index) order.
+    JcWaterFxInput input;
+    input.tick = post_tick;
+    if (water_.has_value()) {
+        input.player_state = water_->state;
+        input.player_depth = water_->depth;
+        input.player_submerged = water_->submerged;
+        input.player_water_ticks = water_->water_ticks;
+    }
+    if (player_.has_value()) {
+        const JCPlayerState &state = player_->state();
+        input.player_position = state.position;
+        input.player_speed =
+            std::hypot(state.velocity[0], std::hypot(state.velocity[1], state.velocity[2]));
+    }
+    input.projectile_hits = std::move(water_fx_projectile_hits_);
+    water_fx_projectile_hits_.clear();
+    float water_level = 0.0f;
+    if (floating_water_level(water_level)) {
+        input.has_water_level = true;
+        input.water_level = water_level;
+    }
+    for (const auto &[index, record] : registry_.records()) {
+        if (record.kind != ActorKind::vehicle) {
+            continue;
+        }
+        const JCFloatingBodyRuntimeState &runtime = record.floating_body;
+        if (!runtime.active && runtime.ticks == 0) {
+            continue;
+        }
+        JcWaterFxBodySample body;
+        body.vehicle = index;
+        body.active = runtime.active;
+        body.position = runtime.position;
+        body.linear_velocity = runtime.linear_velocity;
+        body.sum_volume = runtime.sum_volume;
+        // `gated` stays false: the W8.1 snapshot row does not carry the
+        // step's plane-gate flag, so sum_volume > 0 is the contact gate.
+        input.bodies.push_back(body);
+    }
+    jc_water_fx_collect(input, water_fx_config_, water_fx_state_, water_fx_);
+}
+
 std::uint64_t JCGameSession::compute_state_hash() const noexcept {
     // Fixed field order (the class comment lists it): no map iteration, no
     // wall clock, no randomness. The Jolt world contributes only the
@@ -4295,6 +4363,11 @@ std::uint64_t JCGameSession::compute_state_hash() const noexcept {
     // floating-body rows (ascending spawn index), always appended after the
     // route state (the documented tail). The empty set has a stable hash.
     hash = fnv_feed_u64(hash, build_floating_body_snapshot().state_hash);
+    // W8.3 water contact presentation: the extracted block's canonical hash,
+    // always appended after the floating-body aggregate (the documented tail).
+    // The block is a deterministic function of this tick's simulation state;
+    // its edge tracker is not checkpointed (water_fx.hpp).
+    hash = fnv_feed_u64(hash, water_fx_.state_hash);
     return hash;
 }
 
@@ -4455,6 +4528,9 @@ JCGameSnapshot JCGameSession::build_snapshot() const {
     // W8.1 floating bodies: the registry rows plus the aggregate hash (the
     // same value the session hash tail folds).
     snapshot.floating_bodies = build_floating_body_snapshot();
+    // W8.3 water contact presentation: the extracted event block (the same
+    // hash the session hash tail folds).
+    snapshot.water_fx = water_fx_;
     // W5.3/W5.6 command state: the realizer's transient flags and presentation
     // labels, the deferred movie queue (-> W11 FMV) and the enable_actor
     // requests already applied to the registry.

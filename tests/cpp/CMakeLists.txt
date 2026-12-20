@@ -768,6 +768,9 @@ catch_discover_tests(jc_parachute_tests)
 # wall clock, no randomness.
 add_executable(jc_water_tests
     test_water_locomotion.cpp
+    # W8.3: the water contact presentation event extraction (pure seam) +
+    # the session snapshot/hash integration.
+    test_water_fx.cpp
 )
 jc_enable_warnings(jc_water_tests)
 target_link_libraries(jc_water_tests PRIVATE

@@ -43,6 +43,7 @@ const TEST_SUITES: Array[String] = [
 	"res://tests/test_terrain_render.gd",
 	"res://tests/test_texture_material.gd",
 	"res://tests/test_water_locomotion.gd",
+	"res://tests/test_water_fx.gd",
 ]
 
 

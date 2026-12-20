@@ -606,6 +606,11 @@ add_library(jc_game STATIC
     # Lives here because it composes jc_assets graphs, the W6.2 combat trace
     # and the session's registry.
     src/runtime/agent_ai.cpp
+    # W8.3: the water contact presentation event extraction (pure; consumes
+    # the W4.5 water read-out, the W6.5 projectile impacts and the W8.1
+    # floating-body rows; the Godot driver maps the events to particles and
+    # splash audio). Lives beside the session it feeds.
+    src/runtime/water_fx.cpp
 )
 target_include_directories(jc_game PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(jc_game PUBLIC jc_core jc_mission jc_runtime jc_player_controller jc_physics_world jc_terrain_collision jc_fmv jc_route_planner jc_buoyancy)

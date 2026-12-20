@@ -553,6 +553,20 @@ public:
     // "error" with the structured reason on a lookup/decode failure.
     Dictionary water_detail_texture();
 
+    // --- W8.3 water contact particle textures ----------------------------------
+
+    // Resolves + decodes one water contact particle atlas by shipped record id
+    // through the opened content service (docs/decoding-reference.md section
+    // 5.9 atlas identities: water_ring.dds 2679611970, particle_water.dds
+    // 662255893, bubble.dds 4190819503) with the shared jc_decode_image DDS
+    // path. `source_name` only labels the atlas in errors. Main-thread only
+    // (creates Godot image/texture resources). Returns {disposition, texture,
+    // record_id, source, width, height, mip_count, reason}: "resolved" +
+    // texture on success; "skipped" without a content service or when the
+    // record is absent (the caller uses the labelled native fallback);
+    // "error" with the structured reason on a decode failure.
+    Dictionary water_particle_texture(int64_t record_id, const String &source_name);
+
     // --- W1.3 terrain world mesh + collision ------------------------------------
 
     // Builds the WHOLE-ISLAND terrain (docs/playability-plan.md W1.3):
