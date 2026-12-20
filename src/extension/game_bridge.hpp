@@ -315,7 +315,11 @@ class JCSpawnBridge;
 //   command_state: {hud_visible, rico_vulnerable, ai_sighted, movie_queue,
 //   enable_actor_requests}, sequence: {active, entry_index, tick, events,
 //   actions, camera: {valid, name, matrix}, fade: {active, to_black,
-//   alpha}}, mission_active: bool, mission_state_hash: int,
+//   alpha}}, mission: {active, outcome, outcome_name, complete_requested,
+//   complete, failure_reason, objective_key, objective_text,
+//   objectives_active, objectives_satisfied, objectives: [...], markers:
+//   [...], counters: [...], movies: {queued, finished, outro}},
+//   mission_active: bool, mission_state_hash: int,
 //   objectives_active: int, objectives_satisfied: int,
 //   current_objective_key: String, actors: int, chunk_live: int,
 //   checkpoints_served: int, state_hash: int} — the JCGameSnapshot fields as
@@ -419,6 +423,13 @@ public:
     // built from the session's live state. Before boot: a zeroed snapshot
     // with flow "" and state_hash 0 (never a crash).
     Dictionary snapshot();
+
+    // W5.5: parses one mission CSV text table (the `.csv` shipped beside the
+    // mission `.bl`, decoding-reference 8.1) and attaches it to the session so
+    // the objective HUD resolves CObjective keys to English text. Content,
+    // not simulation state (never hashed). Returns {disposition, entries,
+    // error}; requires a booted session.
+    Dictionary set_mission_text(const PackedByteArray &bytes);
 
     // The session's canonical 64-bit state hash as an int64 (0 before the
     // first step / without a session). Bit pattern preserved; equality is

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mission/mission_flow.hpp"
 #include "mission/mission_runtime.hpp"
 #include "mission/mission_tokens.hpp"
 
@@ -8,6 +9,7 @@
 #include <godot_cpp/variant/array.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
+#include <godot_cpp/variant/vector3.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -98,6 +100,24 @@ public:
     // produce identical hashes (mission_runtime.hpp determinism guarantee).
     std::uint64_t state_hash() const noexcept;
 
+    // --- W5.5 mission flow -----------------------------------------------------
+    // Attaches the mission CSV text table (parsed from the `.csv` beside the
+    // mission `.bl`) so the objective HUD resolves CObjective keys. A value
+    // copy; replaces any previous table.
+    void load_text(std::span<const std::uint8_t> bytes);
+    std::size_t text_entries() const noexcept { return text_.size(); }
+
+    // The objective HUD read-out (mission_flow.hpp) over the current VM state
+    // and text table. Empty/inert when not loaded.
+    MissionHudState objective_hud() const;
+
+    // The mission.complete flag (the flow's one-way completion latch).
+    bool mission_complete() const noexcept;
+
+    // Explicit completion request / failure (see MissionFlow).
+    void request_complete();
+    void fail_mission(std::string reason);
+
     // Full unhandled-token report (retained tokens in retention order plus
     // per-system counts); an empty report when not loaded.
     const MissionUnhandledReport &unhandled_report() const noexcept;
@@ -111,6 +131,8 @@ public:
 private:
     std::unique_ptr<MissionDefinition> definition_;
     std::unique_ptr<MissionRuntime> runtime_;
+    std::unique_ptr<MissionFlow> flow_;      // W5.5; built with runtime_
+    MissionCsvTable text_;                   // W5.5 mission CSV text table
     MissionUnhandledReport unloaded_report_; // stable empty return when unloaded
 };
 
@@ -188,6 +210,24 @@ public:
     // order) plus per-system counts: {tokens: Array[Dictionary], counts:
     // Dictionary}. Empty when no mission is loaded.
     Dictionary unhandled_report() const;
+
+    // W5.5: parses one mission CSV text table (PackedByteArray of the `.csv`
+    // bytes) and attaches it to the session for objective HUD text. Returns
+    // {disposition, entries, error}; never fails (the CSV parser is lenient).
+    Dictionary load_mission_text(const PackedByteArray &bytes);
+
+    // W5.5 objective HUD: {active, outcome, outcome_name, complete_requested,
+    // complete, failure_reason, objective_key, objective_text,
+    // objectives_active, objectives_satisfied, objectives: [{key, text,
+    // text_localized, status, status_name, current, icon, has_marker, marker:
+    // Vector3}], markers: [{key, position: Vector3, active, icon}],
+    // counters: [{name, count, target, completed, enabled}],
+    // movies: {queued, finished, outro}}. Empty/inert when no mission is
+    // loaded.
+    Dictionary objective_hud() const;
+
+    // W5.5 mission.complete flag (the flow's one-way completion latch).
+    bool mission_complete() const;
 
     // Clears the runtime to fresh VM state over the same loaded mission (see
     // JCMissionSession::reset). No-op when no mission is loaded.

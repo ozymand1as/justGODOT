@@ -199,3 +199,27 @@ func test_bridge_determinism() -> void:
 		log.append_array(_process(bridge, "bogus"))
 		logs.append([log, bridge.state_hash()])
 	expect_eq(logs[0], logs[1], "identical sequences produce identical logs and hashes")
+
+
+## W5.5: the objective HUD surface and the mission CSV text table. The VM
+## stays the source of truth; the HUD is a derived read-out (inert before any
+## objective exists) and mission.complete is a one-way latch.
+func test_objective_hud_shape_and_text_table() -> void:
+	var bridge := _bridge_or_skip()
+	if bridge == null:
+		return
+	var loaded: Dictionary = bridge.load_mission(_w53_mission_bytes())
+	expect_eq(str(loaded.get("disposition", "")), "ok", "mission loads")
+	var csv := PackedByteArray("#D#objective_m01_1_a#D#,#D#Meet with Sheldon#D#\n".to_utf8_buffer())
+	var text_result: Dictionary = bridge.load_mission_text(csv)
+	expect_eq(str(text_result.get("disposition", "")), "ok", "text table loads")
+	expect_eq(int(text_result.get("entries", 0)), 1, "one CSV row decoded")
+	var hud: Dictionary = bridge.objective_hud()
+	for key: String in ["active", "outcome", "outcome_name", "complete_requested", "complete",
+			"objective_key", "objective_text", "objectives_active", "objectives_satisfied",
+			"objectives", "markers", "counters", "movies"]:
+		expect_true(hud.has(key), "objective HUD carries %s" % key)
+	expect_eq(str(hud.get("outcome_name", "")), "playing", "outcome starts playing")
+	expect_eq(bool(hud.get("complete", true)), false, "mission starts incomplete")
+	expect_eq((hud.get("objectives", []) as Array).size(), 0, "no objectives before an add")
+	expect_false(bridge.mission_complete(), "mission.complete is false")

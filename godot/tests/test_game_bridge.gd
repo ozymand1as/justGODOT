@@ -297,3 +297,28 @@ func test_step_input_quantizes_axes() -> void:
 	# Wrongly typed keys read as zero, never crash.
 	var typed: Dictionary = bridge.step_input({"move_x": "wide", "action_bits": 1.5})
 	expect_eq(typed.get("disposition", ""), "ok", "wrongly typed keys are tolerated")
+
+
+## W5.5: the mission flow read-out rides the snapshot under "mission"
+## (objective text/markers/counters/outcome + the mission.complete flag).
+## Before a mission every value is inert and the block is always present.
+func test_snapshot_mission_fields() -> void:
+	var bridge := _bridge_or_skip()
+	if bridge == null:
+		return
+	bridge.boot("")
+	var snap: Dictionary = bridge.snapshot()
+	expect_true(snap.has("mission"), "snapshot carries the W5.5 mission block")
+	var mission: Dictionary = snap.get("mission", {})
+	for key: String in ["active", "outcome", "outcome_name", "complete_requested", "complete",
+			"failure_reason", "objective_key", "objective_text", "objectives_active",
+			"objectives_satisfied", "objectives", "markers", "counters", "movies"]:
+		expect_true(mission.has(key), "mission block carries %s" % key)
+	expect_eq(str(mission.get("outcome_name", "")), "playing", "outcome starts playing")
+	expect_eq(bool(mission.get("complete", true)), false, "mission.complete starts false")
+	expect_eq((mission.get("objectives", []) as Array).size(), 0, "no objective rows yet")
+	# The mission CSV text table is content, not simulation state.
+	var text_result: Dictionary = bridge.set_mission_text(
+		PackedByteArray("#D#obj#D#,#D#Text#D#\n".to_utf8_buffer()))
+	expect_eq(str(text_result.get("disposition", "")), "ok", "text table attaches")
+	expect_eq(int(text_result.get("entries", 0)), 1, "one CSV row decoded")

@@ -192,6 +192,11 @@ void mix_record(std::uint64_t &hash, const JCStateRecord &record) noexcept {
             for (const std::uint8_t byte : payload.bytes) {
                 mix_byte(hash, byte);
             }
+        } else if constexpr (std::is_same_v<T, JCMissionFlowRecord>) {
+            // Opaque mission-flow blob: same rule as the ragdoll warm state.
+            for (const std::uint8_t byte : payload.bytes) {
+                mix_byte(hash, byte);
+            }
         }
     }, record.payload);
 }
@@ -216,12 +221,14 @@ const char *jc_record_kind_name(JCRecordKind kind) noexcept {
         return "checkpoint_delayed";
     case JCRecordKind::ragdoll_warm_state:
         return "ragdoll_warm_state";
+    case JCRecordKind::mission_flow:
+        return "mission_flow";
     }
     return "unknown";
 }
 std::optional<JCRecordKind> jc_record_kind_from_name(std::string_view name) noexcept {
-    for (std::uint16_t value = 1;
-         value <= static_cast<std::uint16_t>(JCRecordKind::ragdoll_warm_state); ++value) {
+    for (std::uint16_t value = 1; value <= static_cast<std::uint16_t>(JCRecordKind::mission_flow);
+         ++value) {
         if (name == jc_record_kind_name(static_cast<JCRecordKind>(value))) {
             return static_cast<JCRecordKind>(value);
         }
@@ -242,9 +249,11 @@ std::uint16_t jc_record_kind_latest_schema_version(JCRecordKind kind) noexcept {
     case JCRecordKind::vehicle_entry:
     case JCRecordKind::rng_state:
     case JCRecordKind::ragdoll_warm_state:
+    case JCRecordKind::mission_flow:
         // v1 = the versioned ragdoll warm-state blob (the blob carries its
         // own inner format version; appending an inner schema bumps the
-        // blob's version AND this record schema together).
+        // blob's version AND this record schema together). mission_flow
+        // follows the same rule: v1 = the current mission-flow inner format.
         return 1;
     }
     return 0;
@@ -280,6 +289,10 @@ std::uint16_t jc_record_payload_size(JCRecordKind kind, std::uint16_t schema_ver
         // payload); the size is the ragdoll layout constant (2428 bytes for
         // the current inner format — inside the u16 record payload bound).
         return schema_version == 1 ? static_cast<std::uint16_t>(kJCRagdollWarmStateBlobBytes) : 0;
+    case JCRecordKind::mission_flow:
+        // v1 = the complete versioned mission-flow blob (fixed capacity; the
+        // blob's own payload size field bounds the used prefix).
+        return schema_version == 1 ? static_cast<std::uint16_t>(kJCMissionCheckpointBlobBytes) : 0;
     }
     return 0;
 }
@@ -369,6 +382,8 @@ JCResult<std::vector<std::uint8_t>> jc_serialize_state_records(const JCStateReco
                                   record.kind == JCRecordKind::checkpoint_delayed;
             } else if constexpr (std::is_same_v<T, JCRagdollWarmStateRecord>) {
                 payload_matches = record.kind == JCRecordKind::ragdoll_warm_state;
+            } else if constexpr (std::is_same_v<T, JCMissionFlowRecord>) {
+                payload_matches = record.kind == JCRecordKind::mission_flow;
             }
         }, record.payload);
         if (!payload_matches) {
@@ -454,6 +469,9 @@ JCResult<std::vector<std::uint8_t>> jc_serialize_state_records(const JCStateReco
             } else if constexpr (std::is_same_v<T, JCRagdollWarmStateRecord>) {
                 // Opaque blob bytes, verbatim (the blob is self-describing:
                 // magic + version + size + hash + payload).
+                payload.insert(payload.end(), typed.bytes.begin(), typed.bytes.end());
+            } else if constexpr (std::is_same_v<T, JCMissionFlowRecord>) {
+                // Opaque mission-flow blob bytes, verbatim (same rule).
                 payload.insert(payload.end(), typed.bytes.begin(), typed.bytes.end());
             }
         }, record.payload);
@@ -568,8 +586,7 @@ JCResult<JCStateRecordSet> jc_deserialize_state_records(const std::span<const st
             return JCResult<JCStateRecordSet>::err(validation_error(
                 JCStateValidationError::truncated_data, JCErrorCode::malformed, reader.offset()));
         }
-        if (raw_kind == 0 ||
-            raw_kind > static_cast<std::uint16_t>(JCRecordKind::ragdoll_warm_state)) {
+        if (raw_kind == 0 || raw_kind > static_cast<std::uint16_t>(JCRecordKind::mission_flow)) {
             return JCResult<JCStateRecordSet>::err(
                 validation_error(JCStateValidationError::unknown_record_kind,
                                  JCErrorCode::malformed, record_offset));
@@ -686,11 +703,23 @@ JCResult<JCStateRecordSet> jc_deserialize_state_records(const std::span<const st
             }
             // v1 checkpoints carry no mission_tick: it stays 0.
             record.payload = typed;
-        } else { // ragdoll_warm_state
+        } else if (kind == JCRecordKind::ragdoll_warm_state) {
             // Opaque fixed-size blob bytes (the size was validated against
             // the kind/schema table above); the blob validates itself on
             // jc_ragdoll_warm_state_deserialize, not here.
             JCRagdollWarmStateRecord typed;
+            const std::uint8_t *first = nullptr;
+            if (!reader.read_bytes(typed.bytes.size(), first)) {
+                return JCResult<JCStateRecordSet>::err(
+                    validation_error(JCStateValidationError::truncated_data, JCErrorCode::malformed,
+                                     reader.offset()));
+            }
+            std::memcpy(typed.bytes.data(), first, typed.bytes.size());
+            record.payload = typed;
+        } else { // mission_flow
+            // Opaque fixed-size mission-flow blob; validates itself on
+            // MissionFlow::restore_checkpoint_blob.
+            JCMissionFlowRecord typed;
             const std::uint8_t *first = nullptr;
             if (!reader.read_bytes(typed.bytes.size(), first)) {
                 return JCResult<JCStateRecordSet>::err(

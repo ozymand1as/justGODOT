@@ -107,6 +107,8 @@ const CANOPY_COLOR := Color(0.82, 0.16, 0.16, 0.92)
 const CANOPY_HEIGHT_OFFSET: float = 3.0  # m above the snapshot player position
 const CANOPY_NODE_NAME: String = "ParachuteCanopy"
 const FLIGHT_HUD_NODE_NAME: String = "FlightHUD"
+## W5.5 minimal objective HUD label (W9 builds the real HUD panel).
+const MISSION_HUD_NODE_NAME: String = "MissionHUD"
 ## W5.4 sequencer fade overlay node name (a full-rect ColorRect over the HUD).
 const SEQUENCE_FADE_NODE_NAME: String = "SequenceFade"
 
@@ -256,6 +258,10 @@ var _flight_clip_skip_noted: bool = false
 var canopy_instance: MeshInstance3D = null
 var canopy_report: Dictionary = {}
 var flight_hud: Label = null
+## W5.5 minimal objective HUD label (objective text, counters, outcome). Null
+## until the first mission snapshot or without a HUD layer; W9 builds the real
+## HUD panel.
+var mission_hud: Label = null
 ## W5.4 sequencer fade overlay (full-rect ColorRect under HudLayer). Null
 ## until the first fade request or without a HUD layer.
 var sequence_fade_rect: ColorRect = null
@@ -348,6 +354,7 @@ func initialize(root_path: String = "") -> void:
 	# W4.4: drop any canopy/HUD from a previous run (re-initialize is a fresh
 	# composition; the scene nodes below are re-resolved).
 	_free_flight_visuals()
+	_free_mission_hud()
 	# W5.4: drop the sequencer fade overlay from a previous run.
 	_free_sequence_visuals()
 	# W2.3/W2.4: drop any sky/water from a previous run (re-initialize is a
@@ -427,6 +434,8 @@ func step_once(dt: float) -> void:
 		# W4.4: drive the canopy + flight HUD from the phase-12 flight
 		# read-outs (presentation only — never mutates simulation).
 		_drive_flight_visuals()
+		# W5.5: minimal objective HUD from the phase-12 mission read-out.
+		_drive_mission_hud()
 
 
 ## Mouse capture policy (W0.4 frontend): CAPTURED while the session flow is
@@ -518,6 +527,7 @@ func shutdown() -> void:
 	_free_mission_world()
 	_free_player_character()
 	_free_flight_visuals()
+	_free_mission_hud()
 	_free_sequence_visuals()
 	_free_sky()
 	_free_water()
@@ -1358,6 +1368,59 @@ func _free_flight_visuals() -> void:
 	if flight_hud != null:
 		flight_hud.free()
 	flight_hud = null
+
+
+## --- W5.5: minimal objective HUD -------------------------------------------------
+## Presentation only: reads the phase-12 snapshot's mission block, never mutates
+## the simulation. W9 replaces this with the decoded HUD panel (layout, icons,
+## counters); this is the smallest readable surface for the flow state.
+
+## Public seam (tests drive it with synthetic dictionaries): renders one
+## snapshot mission Dictionary ({objective_text, complete, outcome_name,
+## counters: [{name, count, target}], ...} — the snapshot["mission"] shape)
+## into the HudLayer label. Complete/failed replace the objective text with the
+## outcome line. Guarded: without a HudLayer (bare-root test pattern) this is a
+## no-op.
+func update_mission_hud(mission: Dictionary) -> void:
+	if mission.is_empty():
+		return
+	var text: String = ""
+	if bool(mission.get("complete", false)):
+		text = "MISSION COMPLETE"
+	elif str(mission.get("outcome_name", "")) == "failed":
+		text = "MISSION FAILED: %s" % str(mission.get("failure_reason", ""))
+	else:
+		text = str(mission.get("objective_text", ""))
+		for counter: Variant in mission.get("counters", []):
+			if counter is Dictionary:
+				var target: int = int(counter.get("target", -1))
+				if target >= 0:
+					text += "\n%s %d/%d" % [str(counter.get("name", "")),
+						int(counter.get("count", 0)), target]
+	if mission_hud == null:
+		if hud_layer == null:
+			return  # no HUD layer (tests/bare root): guarded no-op
+		mission_hud = Label.new()
+		mission_hud.name = MISSION_HUD_NODE_NAME
+		mission_hud.position = Vector2(24.0, 72.0)
+		hud_layer.add_child(mission_hud)
+	mission_hud.text = text
+
+
+## W5.5 driver: reads last_snapshot["mission"] and refreshes the HUD label.
+## Guarded: no mission block (menu runs, pre-first-step runs, no extension)
+## is a no-op. Called from step_once; never mutates the simulation.
+func _drive_mission_hud() -> void:
+	var mission: Variant = last_snapshot.get("mission", null)
+	if mission is Dictionary:
+		update_mission_hud(mission)
+
+
+## Frees the mission HUD label (shutdown / re-initialize).
+func _free_mission_hud() -> void:
+	if mission_hud != null:
+		mission_hud.free()
+	mission_hud = null
 
 
 ## --- W5.4: sequencer camera override + screen fade -------------------------------

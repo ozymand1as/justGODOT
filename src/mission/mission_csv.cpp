@@ -67,6 +67,11 @@ const std::string *MissionCsvTable::find(std::string_view key) const noexcept {
     return nullptr;
 }
 
+std::string MissionCsvTable::text_or_empty(std::string_view key) const {
+    const std::string *found = find(key);
+    return found != nullptr ? *found : std::string();
+}
+
 MissionCsvTable jc_parse_mission_csv(std::span<const std::uint8_t> bytes) {
     MissionCsvTable table;
     std::string_view text(reinterpret_cast<const char *>(bytes.data()), bytes.size());

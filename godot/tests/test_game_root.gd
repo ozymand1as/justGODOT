@@ -170,3 +170,39 @@ func test_sequence_camera_override_applies_matrix() -> void:
 	scene_tree.root.remove_child(camera)
 	camera.free()
 	game_root.free()
+
+
+## W5.5: the minimal objective HUD renders the snapshot's mission block
+## (objective text + counter progress, then the complete/failed outcome line).
+func test_mission_hud_shows_objective_and_outcome() -> void:
+	var game_root := JCGameRoot.new()
+	game_root.hud_layer = CanvasLayer.new()
+	game_root.update_mission_hud({
+		"objective_text": "Meet with Sheldon",
+		"complete": false,
+		"outcome_name": "playing",
+		"counters": [{"name": "Assault_2", "count": 3, "target": 7}],
+	})
+	expect_true(game_root.mission_hud != null, "mission HUD label created")
+	if game_root.mission_hud != null:
+		expect_true(game_root.mission_hud.text.contains("Meet with Sheldon"),
+			"objective text shown")
+		expect_true(game_root.mission_hud.text.contains("Assault_2 3/7"),
+			"counter progress shown")
+	game_root.update_mission_hud({"complete": true, "outcome_name": "complete"})
+	if game_root.mission_hud != null:
+		expect_eq(game_root.mission_hud.text, "MISSION COMPLETE", "complete outcome line")
+	game_root.update_mission_hud({"complete": false, "outcome_name": "failed",
+		"failure_reason": "gameover"})
+	if game_root.mission_hud != null:
+		expect_true(game_root.mission_hud.text.begins_with("MISSION FAILED"),
+			"failed outcome line")
+	# Bare root (no HudLayer): guarded no-op, never a crash.
+	var bare := JCGameRoot.new()
+	bare.update_mission_hud({"objective_text": "x"})
+	expect_true(bare.mission_hud == null, "no HUD node without a HudLayer")
+	bare.free()
+	game_root.shutdown()
+	if game_root.hud_layer != null:
+		game_root.hud_layer.free()
+	game_root.free()

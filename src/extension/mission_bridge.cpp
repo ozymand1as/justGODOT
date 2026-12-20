@@ -25,6 +25,7 @@ JCMissionLoadOutcome JCMissionSession::load_mission(std::span<const std::uint8_t
     // leaves a clean, unloaded session instead of a stale mixture.
     definition_.reset();
     runtime_.reset();
+    flow_.reset();
 
     JCResult<MissionDefinition> parsed = jc_parse_mission(bytes, source);
     if (!parsed.has_value()) {
@@ -36,6 +37,7 @@ JCMissionLoadOutcome JCMissionSession::load_mission(std::span<const std::uint8_t
 
     definition_ = std::make_unique<MissionDefinition>(std::move(parsed.value()));
     runtime_ = std::make_unique<MissionRuntime>(*definition_);
+    flow_ = std::make_unique<MissionFlow>(*definition_);
 
     JCMissionLoadOutcome outcome;
     outcome.ok = true;
@@ -53,11 +55,26 @@ std::vector<WorldCommand> JCMissionSession::start_level() {
 }
 
 std::vector<WorldCommand> JCMissionSession::advance(std::uint64_t ticks) {
-    return runtime_ != nullptr ? runtime_->advance(ticks) : std::vector<WorldCommand>{};
+    if (runtime_ == nullptr) {
+        return {};
+    }
+    std::vector<WorldCommand> commands = runtime_->advance(ticks);
+    if (flow_ != nullptr) {
+        flow_->observe(*runtime_);
+    }
+    return commands;
 }
 
 std::vector<WorldCommand> JCMissionSession::process_token(const MissionToken &token) {
-    return runtime_ != nullptr ? runtime_->process(token) : std::vector<WorldCommand>{};
+    if (runtime_ == nullptr) {
+        return {};
+    }
+    std::vector<WorldCommand> commands = runtime_->process(token);
+    if (flow_ != nullptr) {
+        flow_->observe_token(token);
+        flow_->observe(*runtime_);
+    }
+    return commands;
 }
 
 std::uint64_t JCMissionSession::state_hash() const noexcept {
@@ -71,6 +88,37 @@ const MissionUnhandledReport &JCMissionSession::unhandled_report() const noexcep
 void JCMissionSession::reset() {
     if (definition_ != nullptr) {
         runtime_ = std::make_unique<MissionRuntime>(*definition_);
+        flow_ = std::make_unique<MissionFlow>(*definition_);
+    }
+}
+
+void JCMissionSession::load_text(std::span<const std::uint8_t> bytes) {
+    text_ = jc_parse_mission_csv(bytes);
+}
+
+MissionHudState JCMissionSession::objective_hud() const {
+    if (runtime_ == nullptr || flow_ == nullptr) {
+        return MissionHudState{};
+    }
+    return flow_->hud(*runtime_, text_);
+}
+
+bool JCMissionSession::mission_complete() const noexcept {
+    return flow_ != nullptr && flow_->mission_complete();
+}
+
+void JCMissionSession::request_complete() {
+    if (flow_ != nullptr) {
+        flow_->request_complete();
+        if (runtime_ != nullptr) {
+            flow_->observe(*runtime_);
+        }
+    }
+}
+
+void JCMissionSession::fail_mission(std::string reason) {
+    if (flow_ != nullptr) {
+        flow_->fail(std::move(reason));
     }
 }
 
@@ -189,6 +237,10 @@ void JCMissionBridge::_bind_methods() {
     ClassDB::bind_method(D_METHOD("process_token", "token"), &JCMissionBridge::process_token);
     ClassDB::bind_method(D_METHOD("state_hash"), &JCMissionBridge::state_hash);
     ClassDB::bind_method(D_METHOD("unhandled_report"), &JCMissionBridge::unhandled_report);
+    ClassDB::bind_method(D_METHOD("load_mission_text", "bytes"),
+                         &JCMissionBridge::load_mission_text);
+    ClassDB::bind_method(D_METHOD("objective_hud"), &JCMissionBridge::objective_hud);
+    ClassDB::bind_method(D_METHOD("mission_complete"), &JCMissionBridge::mission_complete);
     ClassDB::bind_method(D_METHOD("reset"), &JCMissionBridge::reset);
 }
 
@@ -247,6 +299,83 @@ Dictionary JCMissionBridge::unhandled_report() const {
 
 void JCMissionBridge::reset() {
     session_.reset();
+}
+
+Dictionary JCMissionBridge::load_mission_text(const PackedByteArray &bytes) {
+    // W5.5: the mission CSV text table (English column) for objective HUD
+    // text. The parser is lenient and total: malformed rows are skipped.
+    const std::span<const std::uint8_t> input =
+        bytes.size() > 0
+            ? std::span<const std::uint8_t>(bytes.ptr(), static_cast<std::size_t>(bytes.size()))
+            : std::span<const std::uint8_t>{};
+    session_.load_text(input);
+    Dictionary result;
+    result["disposition"] = String("ok");
+    result["entries"] = static_cast<int64_t>(session_.text_entries());
+    result["error"] = Dictionary();
+    return result;
+}
+
+Dictionary JCMissionBridge::objective_hud() const {
+    const just_godot::MissionHudState hud = session_.objective_hud();
+    Dictionary result;
+    result["active"] = hud.mission_active;
+    result["outcome"] = static_cast<int64_t>(hud.outcome);
+    result["outcome_name"] = string_from_view(just_godot::jc_mission_outcome_name(hud.outcome));
+    result["complete_requested"] = hud.complete_requested;
+    result["complete"] = hud.mission_complete;
+    result["failure_reason"] = string_from_view(hud.failure_reason);
+    result["objective_key"] = string_from_view(hud.active_objective_key);
+    result["objective_text"] = string_from_view(hud.active_objective_text);
+    result["objectives_active"] = static_cast<int64_t>(hud.objectives_active);
+    result["objectives_satisfied"] = static_cast<int64_t>(hud.objectives_satisfied);
+    Array objectives;
+    for (const just_godot::MissionObjectiveHud &row : hud.objectives) {
+        Dictionary entry;
+        entry["key"] = string_from_view(row.key);
+        entry["text"] = string_from_view(row.text);
+        entry["text_localized"] = row.text_localized;
+        entry["status"] = static_cast<int64_t>(row.status);
+        entry["status_name"] =
+            string_from_view(just_godot::jc_mission_objective_status_name(row.status));
+        entry["current"] = row.current;
+        entry["icon"] = string_from_view(row.icon);
+        entry["has_marker"] = row.has_marker;
+        entry["marker"] = Vector3(row.marker.x, row.marker.y, row.marker.z);
+        objectives.push_back(entry);
+    }
+    result["objectives"] = objectives;
+    Array markers;
+    for (const just_godot::MissionMarkerHud &row : hud.markers) {
+        Dictionary entry;
+        entry["key"] = string_from_view(row.key);
+        entry["position"] = Vector3(row.position.x, row.position.y, row.position.z);
+        entry["active"] = row.active;
+        entry["icon"] = string_from_view(row.icon);
+        markers.push_back(entry);
+    }
+    result["markers"] = markers;
+    Array counters;
+    for (const just_godot::MissionCounterHud &row : hud.counters) {
+        Dictionary entry;
+        entry["name"] = string_from_view(row.name);
+        entry["count"] = static_cast<int64_t>(row.count);
+        entry["target"] = row.target.has_value() ? static_cast<int64_t>(*row.target) : -1;
+        entry["completed"] = row.completed;
+        entry["enabled"] = row.enabled;
+        counters.push_back(entry);
+    }
+    result["counters"] = counters;
+    Dictionary movies;
+    movies["queued"] = static_cast<int64_t>(hud.movies_queued);
+    movies["finished"] = static_cast<int64_t>(hud.movies_finished);
+    movies["outro"] = hud.outro_movie.has_value() ? static_cast<int64_t>(*hud.outro_movie) : -1;
+    result["movies"] = movies;
+    return result;
+}
+
+bool JCMissionBridge::mission_complete() const {
+    return session_.mission_complete();
 }
 
 } // namespace godot

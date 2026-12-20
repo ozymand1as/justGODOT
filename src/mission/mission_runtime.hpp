@@ -197,11 +197,16 @@ struct MissionMovieState {
     std::uint64_t play_count = 0;
 };
 
-// One CSequencerObject row (W5.3 disposition). The `.seq` timeline runtime is
-// W5.4; this row records only that the decoded start command arrived.
+// One CSequencerObject row (W5.3 disposition; W5.5 end hook). `started` is
+// true between the decoded start command and the timeline end; `finished` is
+// the one-way end latch (the session reports the `.seq` player's end back
+// through finish_sequence, which fires the decoded end-event list). A row can
+// be started again only by a new start token after a finish (the VM never
+// re-arms `finished`; restore replaces the row wholesale).
 struct MissionSequencerState {
     std::size_t object_index = 0;
     bool started = false;
+    bool finished = false;
 };
 
 // One CCyclical row (W5.3; jcause N9.11). `cursor` indexes entries(); it
@@ -247,6 +252,38 @@ struct MissionUnhandledToken {
 struct MissionUnhandledReport {
     std::vector<MissionUnhandledToken> tokens;
     std::map<std::string, std::size_t> counts_by_system;
+};
+
+// Full VM checkpoint state (W5.5): every value member of MissionRuntime
+// except the borrowed definition. Plain copyable data in the runtime's stable
+// row order. capture_state() copies it out; restore_state() validates it
+// against the current definition (row counts and objective object indices)
+// and then replaces the runtime state atomically. The pending token queue and
+// the unhandled report are included, so a restored run reproduces the same
+// subsequent command stream for the same input tokens.
+struct MissionRuntimeSnapshot {
+    std::uint64_t tick = 0;
+    std::uint64_t token_sequence = 0;
+    std::uint64_t command_sequence = 0;
+    std::vector<MissionObjectiveState> objectives;
+    std::vector<MissionTriggerState> triggers;
+    std::vector<MissionTimerState> timers;
+    std::vector<MissionRelayState> relays;
+    std::vector<MissionCounterState> counters;
+    std::vector<MissionDialogState> dialogs;
+    std::vector<MissionSpawnState> spawns;
+    std::vector<MissionSpawnedActor> spawned;
+    std::vector<MissionTeleportState> teleports;
+    std::vector<MissionMovieState> movies;
+    std::vector<MissionSequencerState> sequencers;
+    std::vector<MissionCyclicalState> cyclicals;
+    std::vector<MissionClassTokenState> class_tokens;
+    std::optional<std::size_t> current_objective;
+    std::optional<std::size_t> last_completed;
+    std::optional<std::pair<std::size_t, std::string>> music;
+    MissionGlobalState globals;
+    std::deque<MissionToken> pending;
+    MissionUnhandledReport unhandled;
 };
 
 // The deterministic mission VM. Built once from a decoded MissionDefinition;
@@ -373,6 +410,14 @@ public:
     // the emitted commands, then drains the queue.
     std::vector<WorldCommand> sample_triggers(MissionVec3 position);
 
+    // W5.5 sequencer end hook: ends one started CSequencerObject row (the
+    // session calls it when its `.seq` player reaches the timeline end). Sets
+    // started=false and the one-way finished latch, queues the decoded
+    // end-event list (0xD8EA41E0), drains the queue and returns the emitted
+    // commands. A row that is not started or already finished is a no-op
+    // (empty result), so a repeated end report is idempotent.
+    std::vector<WorldCommand> finish_sequence(std::size_t row);
+
     // --- queries --------------------------------------------------------------
 
     const MissionDefinition &definition() const noexcept { return definition_; }
@@ -413,22 +458,36 @@ public:
 
     // --- determinism (plan 9.3) ------------------------------------------------
 
+    // Full VM state capture/restore (W5.5 checkpoint). capture_state() returns
+    // every value member in row order. restore_state() validates the snapshot
+    // against the current definition FIRST (fixed row counts for triggers,
+    // timers, relays, counters, dialogs, spawns, teleports, movies, sequencers,
+    // cyclicals and class tokens; objective rows must name decoded objects and
+    // be unique) and returns false without changing anything on a mismatch.
+    // On success it replaces the whole VM state (including the clock, pending
+    // queue and unhandled report). The command sink is transient per call and
+    // is not part of the snapshot.
+    [[nodiscard]] MissionRuntimeSnapshot capture_state() const;
+    [[nodiscard]] bool restore_state(const MissionRuntimeSnapshot &snapshot);
+
     // Canonical 64-bit FNV-1a hash over the whole mission state in fixed
     // field order: clock and emission counters, objectives, triggers,
     // timers, relays, counters, dialogs, music, spawns, spawned-actor
     // bookkeeping, pending queue, unhandled report, then the W5.3 tail
     // sections (teleports, movies, sequencers, cyclicals, class tokens,
-    // globals). Strings are hashed whole (length-prefixed, never truncated).
-    // Two identical input sequences produce identical hashes; no
-    // hash-container iteration order feeds it.
+    // globals), then the W5.5 `sequencer_end` section ONLY when at least one
+    // sequencer row is finished (so a mission that never ended a sequence
+    // keeps its pre-W5.5 hash). Strings are hashed whole (length-prefixed,
+    // never truncated). Two identical input sequences produce identical
+    // hashes; no hash-container iteration order feeds it.
     std::uint64_t state_hash() const noexcept;
 
     // Per-subsystem canonical hashes (same encoding, one section each), for
     // diagnosing the first divergent subsystem (plan 9.3). Section names are
     // stable: clock, objectives, triggers, timers, relays, counters,
     // dialogs, music, spawns, spawned, pending, unhandled, teleports,
-    // movies, sequencers, cyclicals, class_tokens, globals. Returned in that
-    // fixed order (the W5.3 sections are appended at the tail).
+    // movies, sequencers, cyclicals, class_tokens, globals, sequencer_end.
+    // Returned in that fixed order (the W5.5 section is appended at the tail).
     std::vector<std::pair<std::string, std::uint64_t>> subsystem_hashes() const;
 
 private:

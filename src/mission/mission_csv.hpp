@@ -45,6 +45,12 @@ struct MissionCsvTable {
     // comparison; nullptr when no entry matches. Never invents a value.
     const std::string *find(std::string_view key) const noexcept;
 
+    // Resolved English text for `key` (case-insensitive, first match), or an
+    // empty string when the table has no entry. Additive convenience over
+    // find(): callers that need to distinguish a miss from an empty authored
+    // value use find() directly.
+    std::string text_or_empty(std::string_view key) const;
+
     // Number of decoded entries.
     std::size_t size() const noexcept { return entries.size(); }
 

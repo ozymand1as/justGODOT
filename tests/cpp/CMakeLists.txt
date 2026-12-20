@@ -68,6 +68,7 @@ add_executable(jc_mission_tests
     test_mission_vm_handlers.cpp
     test_mission_world_map.cpp
     test_sequencer.cpp
+    test_mission_flow.cpp
 )
 jc_enable_warnings(jc_mission_tests)
 target_link_libraries(jc_mission_tests PRIVATE jc_mission Catch2::Catch2WithMain)

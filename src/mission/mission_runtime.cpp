@@ -85,6 +85,8 @@ constexpr const char *kHashSections[] = {
     "cyclicals",
     "class_tokens",
     "globals",
+    // W5.5 tail section: mixed into state_hash() only when it carries state.
+    "sequencer_end",
 };
 constexpr std::size_t kHashSectionCount = sizeof(kHashSections) / sizeof(kHashSections[0]);
 
@@ -578,6 +580,28 @@ std::vector<WorldCommand> MissionRuntime::sample_triggers(MissionVec3 position) 
     return std::move(command_sink_);
 }
 
+std::vector<WorldCommand> MissionRuntime::finish_sequence(std::size_t row) {
+    command_sink_.clear();
+    if (row >= sequencers_.size()) {
+        return std::move(command_sink_);
+    }
+    MissionSequencerState &state = sequencers_[row];
+    if (!state.started || state.finished) {
+        return std::move(command_sink_); // idempotent end report
+    }
+    state.started = false;
+    state.finished = true;
+    const MissionObject &object = definition_.objects[state.object_index];
+    if (object.sequencer.has_value()) {
+        const std::string origin = object.display.value_or(std::string());
+        for (const std::string &event : object.sequencer->end_event_tokens) {
+            queue_token(event, origin);
+        }
+    }
+    drain_pending();
+    return std::move(command_sink_);
+}
+
 // --- token application -------------------------------------------------------------
 
 bool MissionRuntime::apply_token(const MissionToken &token) {
@@ -982,10 +1006,19 @@ bool MissionRuntime::apply_sequencer(const MissionToken &token, std::size_t obje
     if (!list_contains(fields.start_tokens, token.text)) {
         return false;
     }
-    // W5.3 disposition: the start command is recognized and the row records
-    // it. The `.seq` timeline (actions, camera, fade) is W5.4's runtime; this
-    // handler never advances mission state from sequence decode.
-    sequencers_[sequencer_rows_.at(object_index)].started = true;
+    MissionSequencerState &state = sequencers_[sequencer_rows_.at(object_index)];
+    if (state.started) {
+        return true; // already started: idempotent, no duplicate start events
+    }
+    // W5.5: the start command begins the sequence and fires its decoded start
+    // event list (0xC0974A84) once; the session's `.seq` player consumes the
+    // timeline from here. A finished row can be re-started by a new start
+    // token (the latch records the last end, it does not block replay).
+    state.started = true;
+    const std::string origin = definition_.objects[object_index].display.value_or(std::string());
+    for (const std::string &event : fields.start_event_tokens) {
+        queue_token(event, origin);
+    }
     return true;
 }
 
@@ -1196,6 +1229,137 @@ std::optional<std::size_t> MissionRuntime::objective_row(std::size_t object_inde
     return std::nullopt;
 }
 
+// --- checkpoint snapshot (W5.5) ------------------------------------------------------
+
+MissionRuntimeSnapshot MissionRuntime::capture_state() const {
+    MissionRuntimeSnapshot snapshot;
+    snapshot.tick = tick_;
+    snapshot.token_sequence = token_sequence_;
+    snapshot.command_sequence = command_sequence_;
+    snapshot.objectives = objectives_;
+    snapshot.triggers = triggers_;
+    snapshot.timers = timers_;
+    snapshot.relays = relays_;
+    snapshot.counters = counters_;
+    snapshot.dialogs = dialogs_;
+    snapshot.spawns = spawns_;
+    snapshot.spawned = spawned_;
+    snapshot.teleports = teleports_;
+    snapshot.movies = movies_;
+    snapshot.sequencers = sequencers_;
+    snapshot.cyclicals = cyclicals_;
+    snapshot.class_tokens = class_tokens_;
+    snapshot.current_objective = current_objective_;
+    snapshot.last_completed = last_completed_;
+    snapshot.music = music_;
+    snapshot.globals = globals_;
+    snapshot.pending = pending_;
+    snapshot.unhandled = unhandled_;
+    return snapshot;
+}
+
+bool MissionRuntime::restore_state(const MissionRuntimeSnapshot &snapshot) {
+    // Validate FIRST: fixed row counts are definition-derived, objective rows
+    // must name decoded CObjective objects uniquely, and the current/last
+    // cursors must address captured objectives. A mismatch changes nothing.
+    if (snapshot.triggers.size() != triggers_.size() || snapshot.timers.size() != timers_.size() ||
+        snapshot.relays.size() != relays_.size() || snapshot.counters.size() != counters_.size() ||
+        snapshot.dialogs.size() != dialogs_.size() || snapshot.spawns.size() != spawns_.size() ||
+        snapshot.teleports.size() != teleports_.size() ||
+        snapshot.movies.size() != movies_.size() ||
+        snapshot.sequencers.size() != sequencers_.size() ||
+        snapshot.cyclicals.size() != cyclicals_.size() ||
+        snapshot.class_tokens.size() != class_tokens_.size()) {
+        return false;
+    }
+    for (std::size_t index = 0; index < snapshot.objectives.size(); ++index) {
+        const MissionObjectiveState &row = snapshot.objectives[index];
+        if (row.object_index >= definition_.objects.size() ||
+            !definition_.objects[row.object_index].objective.has_value()) {
+            return false;
+        }
+        for (std::size_t earlier = 0; earlier < index; ++earlier) {
+            if (snapshot.objectives[earlier].object_index == row.object_index) {
+                return false; // duplicate objective row
+            }
+        }
+    }
+    if (snapshot.current_objective.has_value() &&
+        *snapshot.current_objective >= snapshot.objectives.size()) {
+        return false;
+    }
+    if (snapshot.last_completed.has_value() &&
+        *snapshot.last_completed >= snapshot.objectives.size()) {
+        return false;
+    }
+    if (snapshot.music.has_value() && snapshot.music->first >= definition_.objects.size()) {
+        return false;
+    }
+
+    // Row identity (object_index) is definition-derived and not part of the
+    // serialized blob: keep the live rows' indices for the fixed per-class
+    // vectors (the blob restores their mutable state only). Objective rows
+    // carry their object index in the blob and were validated above.
+    MissionRuntimeSnapshot restored = snapshot;
+    for (std::size_t index = 0; index < triggers_.size(); ++index) {
+        restored.triggers[index].object_index = triggers_[index].object_index;
+    }
+    for (std::size_t index = 0; index < timers_.size(); ++index) {
+        restored.timers[index].object_index = timers_[index].object_index;
+    }
+    for (std::size_t index = 0; index < relays_.size(); ++index) {
+        restored.relays[index].object_index = relays_[index].object_index;
+    }
+    for (std::size_t index = 0; index < counters_.size(); ++index) {
+        restored.counters[index].object_index = counters_[index].object_index;
+    }
+    for (std::size_t index = 0; index < dialogs_.size(); ++index) {
+        restored.dialogs[index].object_index = dialogs_[index].object_index;
+    }
+    for (std::size_t index = 0; index < spawns_.size(); ++index) {
+        restored.spawns[index].object_index = spawns_[index].object_index;
+    }
+    for (std::size_t index = 0; index < teleports_.size(); ++index) {
+        restored.teleports[index].object_index = teleports_[index].object_index;
+    }
+    for (std::size_t index = 0; index < movies_.size(); ++index) {
+        restored.movies[index].object_index = movies_[index].object_index;
+    }
+    for (std::size_t index = 0; index < sequencers_.size(); ++index) {
+        restored.sequencers[index].object_index = sequencers_[index].object_index;
+    }
+    for (std::size_t index = 0; index < cyclicals_.size(); ++index) {
+        restored.cyclicals[index].object_index = cyclicals_[index].object_index;
+    }
+    for (std::size_t index = 0; index < class_tokens_.size(); ++index) {
+        restored.class_tokens[index].object_index = class_tokens_[index].object_index;
+    }
+
+    tick_ = restored.tick;
+    token_sequence_ = restored.token_sequence;
+    command_sequence_ = restored.command_sequence;
+    objectives_ = restored.objectives;
+    triggers_ = restored.triggers;
+    timers_ = restored.timers;
+    relays_ = restored.relays;
+    counters_ = restored.counters;
+    dialogs_ = restored.dialogs;
+    spawns_ = restored.spawns;
+    spawned_ = restored.spawned;
+    teleports_ = restored.teleports;
+    movies_ = restored.movies;
+    sequencers_ = restored.sequencers;
+    cyclicals_ = restored.cyclicals;
+    class_tokens_ = restored.class_tokens;
+    current_objective_ = restored.current_objective;
+    last_completed_ = restored.last_completed;
+    music_ = restored.music;
+    globals_ = restored.globals;
+    pending_ = restored.pending;
+    unhandled_ = restored.unhandled;
+    return true;
+}
+
 // --- determinism (plan 9.3) -----------------------------------------------------------
 
 void MissionRuntime::hash_section_into(std::size_t section, std::uint64_t &hash) const {
@@ -1364,6 +1528,21 @@ void MissionRuntime::hash_section_into(std::size_t section, std::uint64_t &hash)
         mix_bool(hash, globals_.ai_blind);
         break;
     }
+    case 18: { // sequencer end latch (W5.5; mixed only when non-empty)
+        std::size_t finished = 0;
+        for (const MissionSequencerState &state : sequencers_) {
+            if (state.finished) {
+                ++finished;
+            }
+        }
+        mix_u64(hash, finished);
+        for (std::size_t index = 0; index < sequencers_.size(); ++index) {
+            if (sequencers_[index].finished) {
+                mix_u64(hash, index);
+            }
+        }
+        break;
+    }
     default:
         break; // unknown section: hashes as empty
     }
@@ -1372,6 +1551,21 @@ void MissionRuntime::hash_section_into(std::size_t section, std::uint64_t &hash)
 std::uint64_t MissionRuntime::state_hash() const noexcept {
     std::uint64_t hash = kFnvOffsetBasis;
     for (std::size_t section = 0; section < kHashSectionCount; ++section) {
+        // W5.5: the sequencer_end section is appended to the encoding ONLY when
+        // it carries state, so a mission that never ended a sequence keeps its
+        // pre-W5.5 hash bit for bit.
+        if (section == 18) {
+            bool any_finished = false;
+            for (const MissionSequencerState &state : sequencers_) {
+                if (state.finished) {
+                    any_finished = true;
+                    break;
+                }
+            }
+            if (!any_finished) {
+                continue;
+            }
+        }
         mix_text(hash, kHashSections[section]);
         hash_section_into(section, hash);
     }

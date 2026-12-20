@@ -1022,13 +1022,15 @@ TEST_CASE("state_hash is stable and diagnosable per subsystem", "[mission][runti
     REQUIRE(fresh.subsystem_hashes() == other.subsystem_hashes());
 
     // Section names are stable and ordered (W5.3 sections appended at the
-    // tail: teleports, movies, sequencers, cyclicals, class_tokens, globals).
+    // tail: teleports, movies, sequencers, cyclicals, class_tokens, globals;
+    // W5.5 appends sequencer_end last).
     const auto sections = fresh.subsystem_hashes();
     static constexpr const char *kExpected[] = {
-        "clock",     "objectives", "triggers",   "timers",    "relays",       "counters",
-        "dialogs",   "music",      "spawns",     "spawned",   "pending",      "unhandled",
-        "teleports", "movies",     "sequencers", "cyclicals", "class_tokens", "globals"};
-    REQUIRE(sections.size() == 18);
+        "clock",     "objectives",   "triggers",  "timers",       "relays",
+        "counters",  "dialogs",      "music",     "spawns",       "spawned",
+        "pending",   "unhandled",    "teleports", "movies",       "sequencers",
+        "cyclicals", "class_tokens", "globals",   "sequencer_end"};
+    REQUIRE(sections.size() == 19);
     for (std::size_t index = 0; index < sections.size(); ++index) {
         REQUIRE(sections[index].first == kExpected[index]);
     }

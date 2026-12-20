@@ -650,8 +650,8 @@ TEST_CASE("game session: trigger volume fires on entry and drives the relay chai
 
 // --- W5.4 sequencer wiring --------------------------------------------------------------
 
-TEST_CASE("game session: a mission sequence fires at its decoded tick and never advances "
-          "mission state") {
+TEST_CASE("game session: a mission sequence fires at its decoded tick and the end hook "
+          "closes the VM start flag") {
     auto session = create_playing_session(make_sequence_definition());
     auto twin = create_playing_session(make_sequence_definition());
     const std::vector<std::uint8_t> bytes = synthetic_sequence_bytes();
@@ -666,7 +666,17 @@ TEST_CASE("game session: a mission sequence fires at its decoded tick and never 
         REQUIRE(stepped.has_value());
         REQUIRE(other.has_value());
         last = stepped.value();
-        REQUIRE(session->mission()->state_hash() == twin->mission()->state_hash());
+        // W5.5 end hook closes the one-way started flag: until the timeline
+        // ends both runs match; afterwards the timeline run holds the end
+        // latch (started=false, finished=true) while the twin, which never
+        // advanced a timeline, is still "started".
+        if (session->mission()->sequencers()[0].finished) {
+            CHECK_FALSE(session->mission()->sequencers()[0].started);
+            CHECK(twin->mission()->sequencers()[0].started);
+            CHECK_FALSE(twin->mission()->sequencers()[0].finished);
+        } else {
+            REQUIRE(session->mission()->state_hash() == twin->mission()->state_hash());
+        }
         if (i == 0) {
             // The trigger fires in phase 2, the relay starts the sequencer and
             // the player advances the same tick: entry @0 (the fade) is due.
@@ -694,9 +704,12 @@ TEST_CASE("game session: a mission sequence fires at its decoded tick and never 
         }
     }
     // Tick 121 passed the sequence end: the presentation is inactive again
-    // and the session hash matches the no-timeline twin's (nothing appended).
+    // and the W5.5 end hook latched the VM row as finished (the twin never
+    // advanced a timeline, so its row stays started).
     CHECK_FALSE(last.sequencer_active);
-    CHECK(session->state_hash() == twin->state_hash());
+    CHECK(session->mission()->sequencers()[0].finished);
+    CHECK_FALSE(session->mission()->sequencers()[0].started);
+    CHECK(twin->mission()->sequencers()[0].started);
 }
 
 TEST_CASE("game session: sequencer state joins the hash tail only while active") {
@@ -717,13 +730,16 @@ TEST_CASE("game session: sequencer state joins the hash tail only while active")
         }
     }
     REQUIRE(active_hash != 0);
-    // A third identical session without a timeline: after the sequence ends
-    // the hashes converge (the tail is appended only while active).
+    // A third identical session without a timeline: the sequencer TAIL is
+    // appended only while active, but the W5.5 end hook leaves the VM end
+    // latch on the timeline run (the no-timeline run stays started), so the
+    // overall session hashes intentionally diverge after the end.
     auto plain = create_playing_session(make_sequence_definition());
     for (int i = 0; i < 130; ++i) {
         REQUIRE(plain->step(pattern_frame(static_cast<std::uint64_t>(i))).has_value());
     }
-    CHECK(first->state_hash() == plain->state_hash());
+    CHECK(first->mission()->sequencers()[0].finished);
+    CHECK(plain->mission()->sequencers()[0].started);
 
     // Replay determinism: a fresh session reproduces the active hash exactly.
     auto replay = create_playing_session(make_sequence_definition());
@@ -1281,4 +1297,177 @@ TEST_CASE("game session: checkpoint captures stay byte-identical with the cursor
         REQUIRE(perturbed->step(frame).has_value());
     }
     REQUIRE(perturbed->state_hash() != first->state_hash());
+}
+
+// --- W5.5 mission flow wiring ---------------------------------------------------
+
+namespace {
+
+MissionObject flow_objective(std::size_t index, std::string_view key,
+                             std::vector<std::string> add_tokens,
+                             std::vector<std::string> complete_tokens,
+                             std::optional<MissionVec3> marker = std::nullopt) {
+    MissionObject object = make_object(index, "CObjective");
+    MissionObjectiveFields fields;
+    fields.objective_key = std::string(key);
+    fields.add_tokens = std::move(add_tokens);
+    fields.complete_tokens = std::move(complete_tokens);
+    object.objective = std::move(fields);
+    object.marker = marker;
+    return object;
+}
+
+MissionObject flow_movie(std::size_t index, std::vector<std::string> play_tokens,
+                         std::vector<std::string> stop_tokens) {
+    MissionObject object = make_object(index, "CGuiFMVObject");
+    MissionMovieFields fields;
+    fields.play_tokens = std::move(play_tokens);
+    fields.stop_tokens = std::move(stop_tokens);
+    object.movie = std::move(fields);
+    return object;
+}
+
+MissionCsvTable flow_text() {
+    const std::string csv = "#D#obj_1#D#,#D#Meet with Sheldon#D#\n";
+    return jc_parse_mission_csv(std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t *>(csv.data()), csv.size()));
+}
+
+} // namespace
+
+TEST_CASE("game session: mission HUD snapshot carries CSV text, markers and counters") {
+    auto session = create_playing_session(make_definition({
+        flow_objective(0, "OBJ_1", {"obj_add"}, {"obj_done"}, MissionVec3{7.0f, 8.0f, 9.0f}),
+        make_relay_object(1, {"touch"}, {"counter_arm"}),
+        [](std::size_t index) {
+        MissionObject object = make_object(index, "CGuiCounterObject");
+        MissionCounterFields fields;
+        fields.target = 1;
+        fields.enable_events = {"counter_arm"};
+        fields.add_events = {"counter_kill"};
+        object.counter = std::move(fields);
+        object.display = "Assault_2";
+        return object;
+    }(2),
+    }));
+    session->set_mission_text(flow_text());
+
+    REQUIRE(session->process_token(make_token("obj_add")).has_value());
+    REQUIRE(session->process_token(make_token("touch")).has_value());
+    REQUIRE(session->process_token(make_token("counter_kill")).has_value());
+    auto stepped = session->step(pattern_frame(0));
+    REQUIRE(stepped.has_value());
+
+    const MissionHudState &hud = stepped.value().mission_hud;
+    REQUIRE(hud.mission_active);
+    REQUIRE(hud.objectives.size() == 1);
+    CHECK(hud.objectives[0].key == "OBJ_1");
+    CHECK(hud.objectives[0].text == "Meet with Sheldon");
+    CHECK(hud.objectives[0].text_localized);
+    REQUIRE(hud.markers.size() == 1);
+    CHECK(hud.markers[0].position.x == 7.0f);
+    CHECK(hud.markers[0].position.y == 8.0f);
+    CHECK(hud.markers[0].position.z == 9.0f);
+    REQUIRE(hud.counters.size() == 1);
+    CHECK(hud.counters[0].name == "Assault_2");
+    CHECK(hud.counters[0].count == 1);
+    CHECK(hud.counters[0].completed);
+    CHECK(hud.outcome == MissionOutcome::playing);
+    CHECK_FALSE(hud.mission_complete);
+}
+
+TEST_CASE("game session: mission flow completes after the outro movie and fails on gameover") {
+    auto session = create_playing_session(make_definition({
+        flow_movie(0, {"mv_play"}, {"mv_stop"}),
+    }));
+    REQUIRE(session->process_token(make_token("mv_play")).has_value());
+    session->request_mission_complete();
+    CHECK(session->mission_flow()->outcome() == MissionOutcome::outro);
+    REQUIRE(session->process_token(make_token("mv_stop")).has_value());
+    CHECK(session->mission_flow()->outcome() == MissionOutcome::complete);
+    CHECK(session->mission_flow()->mission_complete());
+    auto stepped = session->step(pattern_frame(0));
+    REQUIRE(stepped.has_value());
+    CHECK(stepped.value().mission_hud.mission_complete);
+    CHECK(stepped.value().mission_hud.outcome == MissionOutcome::complete);
+
+    // Failure path: the engine-produced gameover token fails the mission.
+    auto failing = create_playing_session(make_definition({
+        flow_objective(0, "OBJ", {"add"}, {"done"}),
+    }));
+    REQUIRE(failing->process_token(make_token("gameover")).has_value());
+    CHECK(failing->mission_flow()->outcome() == MissionOutcome::failed);
+    CHECK(failing->mission_flow()->failure_reason() == "gameover");
+    auto failed_step = failing->step(pattern_frame(0));
+    REQUIRE(failed_step.has_value());
+    CHECK(failed_step.value().mission_hud.outcome == MissionOutcome::failed);
+    CHECK_FALSE(failed_step.value().mission_hud.mission_complete);
+    // Terminal: completing objectives afterwards never flips it.
+    REQUIRE(failing->process_token(make_token("add")).has_value());
+    REQUIRE(failing->process_token(make_token("done")).has_value());
+    CHECK(failing->mission_flow()->outcome() == MissionOutcome::failed);
+}
+
+TEST_CASE("game session: a serviced checkpoint carries the mission flow and restores mid-mission") {
+    auto session = create_playing_session(make_definition({
+        flow_objective(0, "OBJ_1", {"add"}, {"done"}, MissionVec3{1.0f, 2.0f, 3.0f}),
+    }));
+    session->set_mission_text(flow_text());
+    REQUIRE(session->process_token(make_token("add")).has_value());
+
+    // A decoded checkpoint request token services on the next fixed step; the
+    // capture set carries the live mission-flow record automatically.
+    REQUIRE(session->process_token(make_token("memorysave")).has_value());
+    REQUIRE(session->step(pattern_frame(0)).has_value());
+    // The serviced state is the post-step VM state (phase 2 advanced the
+    // clock): take the reference AFTER the step, before any further token.
+    const std::uint64_t captured_vm = session->mission()->state_hash();
+    const MissionHudState captured_hud =
+        session->mission_flow()->hud(*session->mission(), session->mission_text());
+    const auto &checkpoints = session->checkpoint_service().checkpoints();
+    REQUIRE(checkpoints.size() == 1);
+    const std::vector<JCStateRecord> records =
+        jc_deserialize_state_records(checkpoints[0].blob).value();
+    std::size_t mission_flow_records = 0;
+    std::vector<std::uint8_t> stored_blob;
+    for (const JCStateRecord &record : records) {
+        if (record.kind == JCRecordKind::mission_flow) {
+            ++mission_flow_records;
+            const auto *payload = std::get_if<JCMissionFlowRecord>(&record.payload);
+            REQUIRE(payload != nullptr);
+            stored_blob.assign(payload->bytes.begin(), payload->bytes.end());
+        }
+    }
+    CHECK(mission_flow_records == 1);
+
+    // Move past the checkpoint, then restore it.
+    REQUIRE(session->process_token(make_token("done")).has_value());
+    REQUIRE(session->mission()->state_hash() != captured_vm);
+    JCStateRestoreGate gate;
+    gate.restore_enabled = true;
+    // Diagnostic: the stored blob is a well-formed JCMF header.
+    REQUIRE(stored_blob.size() == kJCMissionCheckpointBlobBytes);
+    CHECK(stored_blob[0] == 'J');
+    CHECK(stored_blob[1] == 'C');
+    CHECK(stored_blob[2] == 'M');
+    CHECK(stored_blob[3] == 'F');
+    const auto restored = session->restore_checkpoint(checkpoints[0].checkpoint_id, gate);
+    INFO((restored.has_value() ? std::string() : restored.error().reason));
+    REQUIRE(restored.has_value());
+    CHECK(session->mission()->state_hash() == captured_vm);
+    CHECK(session->mission_flow()->hud(*session->mission(), session->mission_text()) ==
+          captured_hud);
+    CHECK(session->mission_flow()->outcome() == MissionOutcome::playing);
+
+    // The restored run continues exactly like a replay driven to the same point.
+    auto replay = create_playing_session(make_definition({
+        flow_objective(0, "OBJ_1", {"add"}, {"done"}, MissionVec3{1.0f, 2.0f, 3.0f}),
+    }));
+    REQUIRE(replay->process_token(make_token("add")).has_value());
+    REQUIRE(replay->process_token(make_token("memorysave")).has_value());
+    REQUIRE(replay->step(pattern_frame(0)).has_value());
+    REQUIRE(replay->process_token(make_token("done")).has_value());
+    REQUIRE(session->process_token(make_token("done")).has_value());
+    CHECK(session->mission()->state_hash() == replay->mission()->state_hash());
+    CHECK(session->mission_flow()->state_hash() == replay->mission_flow()->state_hash());
 }

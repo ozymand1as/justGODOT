@@ -2489,3 +2489,48 @@ Legend for provenance of decisions:
   + shaders 17/17; exported symbols unchanged.
 - NEXT: W5.1/W5.2 session loop + trigger volumes, W5.5 objectives/flow,
   W5.6 side effects, then W9 HUD, W10 audio, W11 basics.
+
+### P2 Step 19 — W5.5 objectives & mission flow
+- New src/mission/mission_flow.{hpp,cpp} (219+958): MissionOutcome
+  playing -> outro -> complete | failed. complete_requested when every
+  added objective satisfied (jcause refresh_current rule) or explicit
+  request; movie lifecycle observed per CGuiFMVObject row (queued =
+  play_count rise, finished = playing->stopped); completion waits while
+  a movie plays; mission_complete latches when none plays. Failure:
+  native reading of the shipped engine-produced gameover token (A1M1
+  consumes it in dialogs/timers/relay extra-disable; ships
+  MUSIC_MISSION_FAILED_01) + explicit fail(reason) for W6 death/W11 UI
+  (no decoded CObjective fail list exists; none invented).
+- HUD derived, not owned: objective rows with CSV English text
+  (case-insensitive key match via additive MissionCsvTable::text_or_empty),
+  marker world position/icon from CObjective, counter count/target,
+  active objective text, outcome.
+- Checkpoint: versioned JCMF blob (magic/version/size/FNV hash) carrying
+  flow fields + full MissionRuntimeSnapshot; restore validates, atomic;
+  save record = JCRecordKind::mission_flow fixed-capacity opaque blob.
+  Restore rewinds mission VM/flow only (world/consumer/sequence players
+  not rewound; sequence players dropped so a started sequence re-engages
+  from timeline start) — documented.
+- MissionRuntime: sequencer start/end events + finish_sequence (closes the
+  W5.4 one-way flag); capture_state/restore_state; conditional
+  sequencer_end hash section. Hash tail order: flight, water, sequencer
+  (while active), mission flow (while non-pristine); subsystem sections
+  19.
+- A1M1 reachability headless: mission load, CSV text, objective
+  add/complete/force/next, counters, movie queue/stop, sequencer
+  start/end, checkpoint round-trip, 5/5 objectives via the authored token
+  walk, mission.complete (corpus: active text "Meet with Sheldon in El
+  Rosario", marker (14694.705, 71.658, -13808.998)). Real 5/5 route still
+  needs input bot (P3/P4), combat (W6), MG mount (W7), safehouse trigger +
+  FMV outro (W11) — documented, not faked.
+- Deviations: checkpoint has no player state yet (existing player_state
+  record is health/armour/ammo/weapon, W6 owns); mission.complete is a
+  flag not an automatic session transition (step() stops at Complete/
+  Failed; driver applies); intro/outro share the generic movie lifecycle
+  (outro_movie = row playing at completion request).
+- Tests: +11 C++ (990 -> 1001), +3 GDScript (130 -> 133).
+- Verification: ctest 1001/1001; corpus green (36 tests); hygiene 0/0
+  (306 files); clang-format clean; Godot headless import + run_tests
+  133/133 + smoke + shaders 17/17; exported symbols unchanged.
+- NEXT: W5.1/W5.2 session loop + trigger volumes, W5.6 side effects, W9
+  HUD, W10 audio, W11 basics; P3 combat unlocks the real route.

@@ -332,6 +332,9 @@ JCResult<JCGameFlowState> JCGameSession::start_mission(MissionDefinition definit
     const MissionDefinition &home =
         spawn_realizer_.has_value() ? spawn_realizer_->definition() : definition_;
     mission_.emplace(home);
+    // W5.5: the flow state machine observes the VM and owns the outcome/HUD
+    // bookkeeping. Declared after mission_ (destroyed first).
+    mission_flow_.emplace(home);
     // Build the command realizer when an audio director is attached: it
     // owns the eight non-spawn sinks (audio/music/hud/teleport/checkpoint/
     // movie/status/enable_actor) and the transient flags.
@@ -376,7 +379,63 @@ JCResult<std::size_t> JCGameSession::process_token(const MissionToken &token) {
     }
     const std::vector<WorldCommand> commands = mission_->process(token);
     drain_commands(commands);
+    if (mission_flow_.has_value()) {
+        mission_flow_->observe_token(token);
+        mission_flow_->observe(*mission_);
+    }
     return JCResult<std::size_t>::ok(commands.size());
+}
+
+void JCGameSession::request_mission_complete() {
+    if (mission_flow_.has_value()) {
+        mission_flow_->request_complete();
+        observe_mission_flow();
+    }
+}
+
+void JCGameSession::fail_mission(std::string reason) {
+    if (mission_flow_.has_value()) {
+        mission_flow_->fail(std::move(reason));
+    }
+}
+
+JCResult<std::size_t> JCGameSession::restore_checkpoint(std::uint32_t checkpoint_id,
+                                                        const JCStateRestoreGate &gate) {
+    if (!mission_.has_value() || !mission_flow_.has_value()) {
+        return JCResult<std::size_t>::err(
+            session_error(JCErrorCode::invalid_argument, "no mission is active"));
+    }
+    JCStateRecordSet target;
+    auto restored = checkpoint_service_.restore(target, checkpoint_id, gate);
+    if (!restored.has_value()) {
+        return JCResult<std::size_t>::err(restored.error());
+    }
+    bool applied_flow = false;
+    for (const JCStateRecord &record : target) {
+        if (record.kind != JCRecordKind::mission_flow) {
+            continue;
+        }
+        const auto *payload = std::get_if<JCMissionFlowRecord>(&record.payload);
+        if (payload == nullptr) {
+            return JCResult<std::size_t>::err(session_error(
+                JCErrorCode::invalid_argument, "mission checkpoint record has a foreign payload"));
+        }
+        const std::span<const std::uint8_t> blob(payload->bytes.data(), payload->bytes.size());
+        if (!mission_flow_->restore_checkpoint_blob(blob, *mission_)) {
+            return JCResult<std::size_t>::err(
+                session_error(JCErrorCode::invalid_argument, "mission checkpoint blob rejected"));
+        }
+        applied_flow = true;
+    }
+    if (!applied_flow) {
+        // The set carried no mission state (a caller-captured checkpoint):
+        // the save-system restore happened, nothing mission-side to apply.
+        return JCResult<std::size_t>::ok(restored.value());
+    }
+    // A restored sequence row re-engages from its timeline start: the exact
+    // mid-sequence cursor is presentation state, not VM state.
+    sequence_players_.clear();
+    return JCResult<std::size_t>::ok(restored.value());
 }
 
 JCResult<std::size_t> JCGameSession::register_sequence(std::string name,
@@ -768,6 +827,24 @@ void JCGameSession::advance_sequences() {
             player->advance(1);
         }
     }
+    // W5.5 end hook: a player that reached the timeline end this tick reports
+    // the end to the VM for its row. finish_sequence fires the decoded end
+    // event list, drains the queue and returns the emitted commands; the
+    // consumer realizes them now. The `.seq` player is presentation state and
+    // never writes mission state directly.
+    for (std::size_t i = 0; i < sequence_players_.size() && i < rows.size(); ++i) {
+        const std::optional<SequencerPlayer> &player = sequence_players_[i];
+        if (!player.has_value() || !player->frame().stopped || rows[i].finished) {
+            continue;
+        }
+        drain_commands(mission_->finish_sequence(i));
+    }
+}
+
+void JCGameSession::observe_mission_flow() {
+    if (mission_.has_value() && mission_flow_.has_value()) {
+        mission_flow_->observe(*mission_);
+    }
 }
 
 void JCGameSession::drain_commands(const std::vector<WorldCommand> &commands) {
@@ -802,6 +879,35 @@ bool JCGameSession::bridge_checkpoint_effects(std::uint64_t post_tick) {
     }
     last_checkpoint_effects_ = effects.size();
     return true;
+}
+
+JCStateRecordSet JCGameSession::checkpoint_capture_for_service() const {
+    JCStateRecordSet records = checkpoint_capture_;
+    if (!mission_.has_value() || !mission_flow_.has_value()) {
+        return records;
+    }
+    if (checkpoint_service_.pending_count() == 0) {
+        return records; // no request to service: skip the (bounded) blob build
+    }
+    const std::vector<std::uint8_t> blob = mission_flow_->checkpoint_blob(*mission_);
+    if (blob.empty()) {
+        return records; // documented capacity bound: nothing invented
+    }
+    // The live mission flow replaces any caller-provided record of the same
+    // kind: at most one per set (stable_id 0).
+    records.erase(std::remove_if(records.begin(), records.end(),
+                                 [](const JCStateRecord &record) {
+        return record.kind == JCRecordKind::mission_flow;
+    }),
+                  records.end());
+    JCStateRecord record;
+    record.kind = JCRecordKind::mission_flow;
+    record.stable_id = 0;
+    JCMissionFlowRecord payload;
+    std::copy(blob.begin(), blob.end(), payload.bytes.begin());
+    record.payload = std::move(payload);
+    records.push_back(std::move(record));
+    return records;
 }
 
 JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
@@ -880,8 +986,12 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
         }
         // W5.4: advance the .seq timeline players one fixed tick. The mission
         // VM above owns the start; the players own the timeline and feed only
-        // presentation state (never the VM).
+        // presentation state (never the VM) except the W5.5 end hook, which
+        // reports a finished timeline back to the VM.
         advance_sequences();
+        // W5.5: refresh the flow state machine (outcome, movie lifecycle) from
+        // the VM after every phase-2 mutation.
+        observe_mission_flow();
     }
 
     // World streaming update (labelled native placement: phase 2 world
@@ -1018,7 +1128,7 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
     // session record set once. The capture set is validated at set time, so
     // servicing cannot fail on validation; the error path is forwarded for
     // totality.
-    auto served = checkpoint_service_.service_due(post_tick, checkpoint_capture_);
+    auto served = checkpoint_service_.service_due(post_tick, checkpoint_capture_for_service());
     if (!served.has_value()) {
         return JCResult<JCGameSnapshot>::err(served.error());
     }
@@ -1142,11 +1252,20 @@ std::uint64_t JCGameSession::compute_state_hash() const noexcept {
             }
         }
     }
+    // W5.5 mission flow: appended ONLY while the flow is not pristine, so a
+    // mission whose flow state is unchanged keeps its pre-W5.5 hash. Fixed
+    // order: marker, then the flow's canonical hash (outcome, completion
+    // flags, failure reason, movie lifecycle).
+    if (mission_flow_.has_value() && !mission_flow_->pristine()) {
+        hash = fnv_feed_u8(hash, 1u);
+        hash = fnv_feed_u64(hash, mission_flow_->state_hash());
+    }
     // W5.3 adds no new INDEPENDENT session state: the mission VM state feeds
     // mission_->state_hash(), and the HUD/status flags, movie queue and
     // enable_actor requests flow through the consumer/realizer hashes above.
-    // The tail order therefore stays: flight, water (and the W5.4 sequencer
-    // fields only while a sequence is active).
+    // The tail order therefore stays: flight, water (the W5.4 sequencer
+    // fields only while a sequence is active, then the W5.5 mission flow
+    // fields only while the flow is not pristine).
     return hash;
 }
 
@@ -1248,6 +1367,11 @@ JCGameSnapshot JCGameSession::build_snapshot() const {
         snapshot.sequencer_fade = frame.fade_active;
         snapshot.sequencer_fade_to_black = frame.fade_to_black;
         snapshot.sequencer_fade_alpha = frame.fade_alpha;
+    }
+    // W5.5 mission flow HUD (tail): objective rows with CSV text and markers,
+    // counters and the outcome state machine read-out.
+    if (mission_.has_value() && mission_flow_.has_value()) {
+        snapshot.mission_hud = mission_flow_->hud(*mission_, mission_text_);
     }
     return snapshot;
 }

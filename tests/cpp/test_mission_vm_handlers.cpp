@@ -475,16 +475,31 @@ TEST_CASE("W5.3 cyclical: advance fires entries, loops or stops", "[mission][vm]
 
 // --- sequencer -------------------------------------------------------------------
 
-TEST_CASE("W5.3 sequencer: start records state; timeline is W5.4", "[mission][vm][w53]") {
+TEST_CASE("W5.5 sequencer: start/end events and the end hook", "[mission][vm][w55]") {
     const MissionDefinition definition = make_definition({
         make_sequencer(0, {"seq_play"}, {"seq_start_event"}, {"seq_end_event"}),
     });
     MissionRuntime runtime(definition);
     REQUIRE(runtime.process(make_token("seq_play")).empty());
     REQUIRE(runtime.sequencers()[0].started);
-    // Idempotent; the authored event lists are not fired by W5.3.
+    REQUIRE_FALSE(runtime.sequencers()[0].finished);
+    // W5.5: the decoded start-event list fires once; the token has no other
+    // consumer here so it is retained as unhandled (never dropped).
+    REQUIRE(runtime.unhandled_report().tokens.size() == 1);
+    REQUIRE(runtime.unhandled_report().tokens[0].token.text == "seq_start_event");
+    // Idempotent: a repeated start neither re-fires the start list nor the
+    // unhandled report grows.
     REQUIRE(runtime.process(make_token("seq_play")).empty());
-    REQUIRE(runtime.unhandled_report().tokens.empty());
+    REQUIRE(runtime.unhandled_report().tokens.size() == 1);
+    // The session reports the timeline end: the row latches finished, the
+    // decoded end-event list fires, and a repeated report is a no-op.
+    REQUIRE(runtime.finish_sequence(0).empty());
+    REQUIRE_FALSE(runtime.sequencers()[0].started);
+    REQUIRE(runtime.sequencers()[0].finished);
+    REQUIRE(runtime.unhandled_report().tokens.size() == 2);
+    REQUIRE(runtime.unhandled_report().tokens[1].token.text == "seq_end_event");
+    REQUIRE(runtime.finish_sequence(0).empty());
+    REQUIRE(runtime.unhandled_report().tokens.size() == 2);
 }
 
 // --- action icon / class token rows ---------------------------------------------

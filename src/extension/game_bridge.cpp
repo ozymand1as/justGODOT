@@ -435,6 +435,73 @@ Array float_array(const std::array<float, 3> &values) {
 // see the class comment). W3.3: the "anim" sub-Dictionary carries the
 // phase-9 player animation cursor (state name + raw state byte + time +
 // tick) — the Godot driver's clip-name + seek input.
+// W5.5 mission flow read-out (mission_flow.hpp): objective rows with their
+// CSV text, markers, counters and the outcome state machine. Fixed key order;
+// arrays keep the module's deterministic row order.
+Dictionary mission_hud_dictionary(const just_godot::MissionHudState &hud) {
+    Dictionary mission;
+    mission["active"] = hud.mission_active;
+    mission["outcome"] = static_cast<int64_t>(hud.outcome);
+    mission["outcome_name"] = string_from_view(just_godot::jc_mission_outcome_name(hud.outcome));
+    mission["complete_requested"] = hud.complete_requested;
+    mission["complete"] = hud.mission_complete;
+    mission["failure_reason"] = string_from_view(hud.failure_reason);
+    mission["objective_key"] = string_from_view(hud.active_objective_key);
+    mission["objective_text"] = string_from_view(hud.active_objective_text);
+    mission["objectives_active"] = static_cast<int64_t>(hud.objectives_active);
+    mission["objectives_satisfied"] = static_cast<int64_t>(hud.objectives_satisfied);
+
+    Array objectives;
+    for (const just_godot::MissionObjectiveHud &row : hud.objectives) {
+        Dictionary entry;
+        entry["key"] = string_from_view(row.key);
+        entry["text"] = string_from_view(row.text);
+        entry["text_localized"] = row.text_localized;
+        entry["status"] = static_cast<int64_t>(row.status);
+        entry["status_name"] =
+            string_from_view(just_godot::jc_mission_objective_status_name(row.status));
+        entry["current"] = row.current;
+        entry["icon"] = string_from_view(row.icon);
+        entry["has_marker"] = row.has_marker;
+        entry["marker"] = Vector3(row.marker.x, row.marker.y, row.marker.z);
+        entry["added_tick"] = static_cast<int64_t>(row.added_tick);
+        entry["completed_tick"] =
+            row.completed_tick.has_value() ? static_cast<int64_t>(*row.completed_tick) : -1;
+        objectives.push_back(entry);
+    }
+    mission["objectives"] = objectives;
+
+    Array markers;
+    for (const just_godot::MissionMarkerHud &row : hud.markers) {
+        Dictionary entry;
+        entry["key"] = string_from_view(row.key);
+        entry["position"] = Vector3(row.position.x, row.position.y, row.position.z);
+        entry["active"] = row.active;
+        entry["icon"] = string_from_view(row.icon);
+        markers.push_back(entry);
+    }
+    mission["markers"] = markers;
+
+    Array counters;
+    for (const just_godot::MissionCounterHud &row : hud.counters) {
+        Dictionary entry;
+        entry["name"] = string_from_view(row.name);
+        entry["count"] = static_cast<int64_t>(row.count);
+        entry["target"] = row.target.has_value() ? static_cast<int64_t>(*row.target) : -1;
+        entry["completed"] = row.completed;
+        entry["enabled"] = row.enabled;
+        counters.push_back(entry);
+    }
+    mission["counters"] = counters;
+
+    Dictionary movies;
+    movies["queued"] = static_cast<int64_t>(hud.movies_queued);
+    movies["finished"] = static_cast<int64_t>(hud.movies_finished);
+    movies["outro"] = hud.outro_movie.has_value() ? static_cast<int64_t>(*hud.outro_movie) : -1;
+    mission["movies"] = movies;
+    return mission;
+}
+
 Dictionary snapshot_dictionary(const JCGameSnapshot &snapshot) {
     Dictionary player;
     player["position"] = float_array(snapshot.player.position);
@@ -524,6 +591,7 @@ Dictionary snapshot_dictionary(const JCGameSnapshot &snapshot) {
     result["water"] = water;
     result["command_state"] = command_state;
     result["sequence"] = sequence;
+    result["mission"] = mission_hud_dictionary(snapshot.mission_hud);
     result["mission_active"] = snapshot.mission_active;
     result["mission_state_hash"] = static_cast<int64_t>(snapshot.mission_state_hash);
     result["objectives_active"] = static_cast<int64_t>(snapshot.objectives_active);
@@ -1115,6 +1183,25 @@ Dictionary JCGameBridge::run_replay(const PackedByteArray &frames) {
 
 Dictionary JCGameBridge::snapshot() {
     return build_snapshot_dictionary();
+}
+
+Dictionary JCGameBridge::set_mission_text(const PackedByteArray &bytes) {
+    // W5.5: parse the mission CSV text table and hand it to the session so the
+    // objective HUD can resolve CObjective keys to English text. The table is
+    // content, not simulation state (never hashed); malformed rows are simply
+    // skipped by the lenient parser.
+    Dictionary result;
+    result["error"] = Dictionary();
+    if (session_ == nullptr) {
+        return with_error(result, bridge_error("set_mission_text: boot() has not run"));
+    }
+    const std::span<const std::uint8_t> input = byte_span(bytes);
+    just_godot::MissionCsvTable table = just_godot::jc_parse_mission_csv(input);
+    const int64_t entries = static_cast<int64_t>(table.size());
+    session_->set_mission_text(std::move(table));
+    result["disposition"] = String("ok");
+    result["entries"] = entries;
+    return result;
 }
 
 int64_t JCGameBridge::state_hash() {
@@ -2025,6 +2112,10 @@ Dictionary JCGameBridge::build_snapshot_dictionary() const {
         if (current.has_value()) {
             snapshot.current_objective_key = mission->objectives()[current.value()].key;
         }
+        if (session_->mission_flow() != nullptr) {
+            snapshot.mission_hud =
+                session_->mission_flow()->hud(*mission, session_->mission_text());
+        }
     }
     snapshot.actors = session_->entity_registry().size();
     // chunk_live: the bridge attaches no chunk streamer yet (labelled: 0 is
@@ -2155,6 +2246,7 @@ void JCGameBridge::_bind_methods() {
     ClassDB::bind_method(D_METHOD("step_input_bytes", "frame"), &JCGameBridge::step_input_bytes);
     ClassDB::bind_method(D_METHOD("run_replay", "frames"), &JCGameBridge::run_replay);
     ClassDB::bind_method(D_METHOD("snapshot"), &JCGameBridge::snapshot);
+    ClassDB::bind_method(D_METHOD("set_mission_text", "bytes"), &JCGameBridge::set_mission_text);
     ClassDB::bind_method(D_METHOD("state_hash"), &JCGameBridge::state_hash);
     ClassDB::bind_method(D_METHOD("flow_state"), &JCGameBridge::flow_state);
     ClassDB::bind_method(D_METHOD("booted"), &JCGameBridge::booted);

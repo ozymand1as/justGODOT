@@ -1,6 +1,8 @@
 #pragma once
 
 #include "core/jc_error.hpp"
+#include "mission/mission_csv.hpp"
+#include "mission/mission_flow.hpp"
 #include "mission/mission_reader.hpp"
 #include "mission/mission_runtime.hpp"
 #include "mission/mission_tokens.hpp"
@@ -372,6 +374,14 @@ struct JCGameSnapshot {
     bool sequencer_fade_to_black = true;
     float sequencer_fade_alpha = 0.0f;
 
+    // --- W5.5 mission flow state (tail) ------------------------------------------
+    // Objective HUD read-out (mission_flow.hpp): active objective key/text (the
+    // text resolved from the attached mission CSV table), objective rows with
+    // markers, counter progress and the outcome state machine. `mission_complete`
+    // is the mission.complete flag (one-way; also mirrored by the "complete"
+    // flow event the driver may apply). Empty/inert before a mission starts.
+    MissionHudState mission_hud;
+
     // Value equality on all fields.
     friend bool operator==(const JCGameSnapshot &lhs, const JCGameSnapshot &rhs) noexcept {
         return lhs.tick == rhs.tick && lhs.flow == rhs.flow && lhs.substates == rhs.substates &&
@@ -409,7 +419,8 @@ struct JCGameSnapshot {
                lhs.sequencer_camera_matrix == rhs.sequencer_camera_matrix &&
                lhs.sequencer_fade == rhs.sequencer_fade &&
                lhs.sequencer_fade_to_black == rhs.sequencer_fade_to_black &&
-               lhs.sequencer_fade_alpha == rhs.sequencer_fade_alpha;
+               lhs.sequencer_fade_alpha == rhs.sequencer_fade_alpha &&
+               lhs.mission_hud == rhs.mission_hud;
     }
 };
 
@@ -442,11 +453,15 @@ struct JCGameSnapshot {
 // — the tail order is: flight, water. W5.4 appends the sequencer fields ONLY
 // while a sequence is active (one marker, then each started sequence's
 // active flag and SequencerPlayer state hash in row order), so an inactive
-// session keeps its pre-W5.4 hash.
-// The Jolt world's INTERNAL state has no public hash API, so it
-// contributes only the attached flag + body count (labelled limit; Jolt
-// determinism is gated by the jc_physics_world tests). Identical input
-// sequences produce identical hashes.
+// session keeps its pre-W5.4 hash. W5.5 appends the mission flow fields (one
+// marker, then MissionFlow's canonical hash) ONLY while the flow is not
+// pristine (no outcome, movie or failure state observed), so a mission whose
+// flow state is unchanged keeps its pre-W5.5 hash. The tail order is:
+// flight, water, sequencer (while active), mission flow (while non-pristine).
+// The Jolt world's INTERNAL state has no public hash API, so it contributes
+// only the attached flag + body count (labelled limit; Jolt determinism is
+// gated by the jc_physics_world tests). Identical input sequences produce
+// identical hashes.
 class JCGameSession {
 public:
     // Creates a session: validates the spawn floats, builds the player
@@ -724,6 +739,44 @@ public:
         return mission_.has_value() ? &*mission_ : nullptr;
     }
 
+    // --- mission flow (W5.5) -------------------------------------------------------
+
+    // Attaches the mission CSV text table the objective HUD resolves its text
+    // from (a value copy; the mission `.csv` beside the `.bl`). Replaces any
+    // previous table. The table is content, never simulation state, so it is
+    // not part of the canonical hash.
+    void set_mission_text(MissionCsvTable table) { mission_text_ = std::move(table); }
+    [[nodiscard]] const MissionCsvTable &mission_text() const noexcept { return mission_text_; }
+
+    // The mission flow state machine (nullptr when no mission is active). It
+    // observes every VM call; the HUD snapshot is built from it.
+    [[nodiscard]] const MissionFlow *mission_flow() const noexcept {
+        return mission_flow_.has_value() ? &*mission_flow_ : nullptr;
+    }
+
+    // Requests mission completion explicitly (a decoded completion event
+    // owner calls this; the all-objectives rule requests it automatically).
+    // No-op without a mission.
+    void request_mission_complete();
+
+    // Fails the mission with a verbatim reason (player death W6, fail UI W11
+    // or an engine token). No-op without a mission.
+    void fail_mission(std::string reason);
+
+    // Restores one serviced checkpoint into the mission flow + VM (W5.5): the
+    // stored record set is applied through the save system's restore gate,
+    // then the mission_flow record (when present) restores the flow outcome
+    // and the full mission VM snapshot. The W5.4 sequence players are dropped
+    // (a started sequence re-engages from its timeline start; the exact
+    // mid-sequence cursor is presentation state, not VM state). The world and
+    // command-consumer side effects are NOT rewound (documented bound).
+    // Errors: checkpoint_not_found, the restore gate/format reasons, and
+    // invalid_argument when no mission is active or the flow blob is rejected
+    // (nothing is applied in that case). Outputs: the number of records
+    // restored.
+    [[nodiscard]] JCResult<std::size_t> restore_checkpoint(std::uint32_t checkpoint_id,
+                                                           const JCStateRestoreGate &gate = {});
+
     // --- audio mapping -----------------------------------------------------------
 
     // Registers one play_audio mapping on the session's command realizer
@@ -845,9 +898,24 @@ private:
     // Advances the W5.4 sequencer players one fixed tick (phase 2, after the
     // mission VM block). Starts one player per MissionSequencerState row that
     // became started since the last call, resolving its authored
-    // sequence_file against the registered timelines. Presentation-only: it
-    // reads mission state and never feeds anything back into the VM.
+    // sequence_file against the registered timelines. W5.5 end hook: a player
+    // that reached the timeline end calls MissionRuntime::finish_sequence for
+    // its row (the decoded end-event list runs), so the VM's one-way started
+    // flag is closed. Presentation-only otherwise: it never feeds mission
+    // state.
     void advance_sequences();
+
+    // Observes the VM after a call (MissionFlow::observe) when a mission is
+    // active; no-op otherwise.
+    void observe_mission_flow();
+
+    // The record set serviced at checkpoint boundaries: the caller-captured
+    // set plus the live mission_flow record (the flow state + full VM
+    // snapshot) when a mission is active. Caller-provided mission_flow
+    // records are replaced by the live one (stable_id 0), so the set always
+    // carries at most one and it is always current. The blob is skipped when
+    // it cannot be encoded (documented capacity bound).
+    [[nodiscard]] JCStateRecordSet checkpoint_capture_for_service() const;
 
     // The canonical session hash (fixed field order; see the class comment).
     [[nodiscard]] std::uint64_t compute_state_hash() const noexcept;
@@ -898,7 +966,11 @@ private:
         spawn_realizer_;                    // owns a definition copy; borrows registry_/resolver_
     std::optional<JCSpawnSink> spawn_sink_; // borrows spawn_realizer_
     std::optional<MissionRuntime> mission_; // references the definition's home
-    JCAudioDirector *audio_ = nullptr;      // borrowed
+    // W5.5 mission flow + CSV text. Declared AFTER mission_ so the flow (which
+    // borrows the definition through the runtime's home) is destroyed first.
+    std::optional<MissionFlow> mission_flow_;                // references the definition's home
+    MissionCsvTable mission_text_;                           // content, not simulation state
+    JCAudioDirector *audio_ = nullptr;                       // borrowed
     std::optional<JCWorldCommandRealizer> command_realizer_; // borrows audio_
     std::optional<JCWorldCommandConsumer> consumer_;         // sinks reference the members above
 

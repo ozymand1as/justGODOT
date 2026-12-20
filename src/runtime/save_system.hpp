@@ -1,5 +1,6 @@
 #pragma once
 #include "core/jc_error.hpp"
+#include "mission/mission_checkpoint.hpp" // mission-flow checkpoint blob capacity (W5.5)
 #include "physics/ragdoll.hpp" // ragdoll warm-state record payload size (step 4 remainder)
 #include <array>
 #include <cstddef>
@@ -122,6 +123,15 @@ enum class JCRecordKind : std::uint16_t {
     // payload), which carries its own version tag and is cross-process
     // stable. Schema v1 = the blob of kJCRagdollWarmStateFormatVersion.
     ragdoll_warm_state,
+    // W5.5 mission-flow checkpoint: one opaque fixed-size mission-flow blob
+    // (mission_flow.hpp: MissionFlow::checkpoint_blob) carrying the flow
+    // outcome bookkeeping and the full mission VM snapshot. APPENDED after
+    // every earlier kind, so existing kind values and serialized sets are
+    // unchanged. The blob is self-describing (magic "JCMF", version, payload
+    // size, FNV hash) and validates itself on
+    // MissionFlow::restore_checkpoint_blob; schema v1 = the current inner
+    // format.
+    mission_flow,
 };
 // Returns the stable lowercase name of a record kind; out-of-range values
 // return "unknown". Deterministic and allocation-free.
@@ -215,10 +225,19 @@ struct JCCheckpointRecord {
 struct JCRagdollWarmStateRecord {
     std::array<std::uint8_t, kJCRagdollWarmStateBlobBytes> bytes{};
 };
+// Mission-flow checkpoint record (W5.5): the complete versioned mission-flow
+// blob (magic "JCMF" + format version + payload size + FNV-1a payload hash +
+// payload) produced by MissionFlow::checkpoint_blob. The payload is opaque to
+// the save system (like the ragdoll warm state): it validates itself on
+// MissionFlow::restore_checkpoint_blob, which also restores the mission VM
+// snapshot inside it. `stable_id` addresses the record within the set.
+struct JCMissionFlowRecord {
+    std::array<std::uint8_t, kJCMissionCheckpointBlobBytes> bytes{};
+};
 using JCStateRecordPayload =
     std::variant<JCMissionCursorRecord, JCPlayerStateRecord, JCSpawnMaskRecord, JCAgentStateRecord,
                  JCVehicleStateRecord, JCRngStateRecord, JCCheckpointRecord,
-                 JCRagdollWarmStateRecord>;
+                 JCRagdollWarmStateRecord, JCMissionFlowRecord>;
 // One record: kind, a stable identity unique within the set (agents/
 // vehicles/missions are addressed by stable index/id), and the typed payload.
 struct JCStateRecord {
