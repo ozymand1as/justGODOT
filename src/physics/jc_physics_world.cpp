@@ -26,6 +26,7 @@
 #include <Jolt/Math/Mat44.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Body/BodyInterface.h>
+#include <Jolt/Physics/Body/BodyLock.h>
 #include <Jolt/Physics/Collision/BroadPhase/BroadPhaseLayer.h>
 #include <Jolt/Physics/Collision/GroupFilterTable.h>
 #include <Jolt/Physics/Collision/ObjectLayer.h>
@@ -36,6 +37,7 @@
 #include <Jolt/Physics/Collision/Shape/HeightFieldShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/MutableCompoundShape.h>
+#include <Jolt/Physics/Collision/Shape/OffsetCenterOfMassShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Constraints/SwingTwistConstraint.h>
@@ -479,15 +481,16 @@ JCResult<std::uint32_t> JCPhysicsWorld::add_body(const JCPhysicsBodyDesc &desc) 
     // Finiteness gate (stage 1 fields + the stage 2 additions). The stage 2
     // floats follow the same never-coerce rule; the sign/range policies
     // below reject what finiteness alone cannot catch.
-    bool finite_floats = all_finite(desc.position) && all_finite(desc.rotation) &&
-                         std::isfinite(desc.mass) && all_finite(desc.shape_offset) &&
-                         all_finite(desc.capsule_axis_rotation) &&
-                         all_finite(desc.capsule_offset) && std::isfinite(desc.capsule_radius) &&
-                         std::isfinite(desc.capsule_half_height) &&
-                         std::isfinite(desc.convex_radius) && std::isfinite(desc.friction) &&
-                         std::isfinite(desc.restitution) && std::isfinite(desc.linear_damping) &&
-                         std::isfinite(desc.angular_damping) && all_finite(desc.linear_velocity) &&
-                         all_finite(desc.angular_velocity) && all_finite(desc.inertia_diagonal);
+    bool finite_floats =
+        all_finite(desc.position) && all_finite(desc.rotation) && std::isfinite(desc.mass) &&
+        all_finite(desc.shape_offset) && all_finite(desc.capsule_axis_rotation) &&
+        all_finite(desc.capsule_offset) && std::isfinite(desc.capsule_radius) &&
+        std::isfinite(desc.capsule_half_height) && std::isfinite(desc.convex_radius) &&
+        std::isfinite(desc.friction) && std::isfinite(desc.restitution) &&
+        std::isfinite(desc.linear_damping) && std::isfinite(desc.angular_damping) &&
+        all_finite(desc.linear_velocity) && all_finite(desc.angular_velocity) &&
+        all_finite(desc.inertia_diagonal) && std::isfinite(desc.gravity_factor) &&
+        all_finite(desc.center_of_mass_offset);
     for (const std::array<float, 3> &vertex : desc.convex_vertices) {
         if (!all_finite(vertex)) {
             finite_floats = false;
@@ -651,6 +654,17 @@ JCResult<std::uint32_t> JCPhysicsWorld::add_body(const JCPhysicsBodyDesc &desc) 
     JCResult<JPH::RefConst<JPH::Shape>> shape = make_body_shape(desc);
     if (!shape)
         return JCResult<std::uint32_t>::err(std::move(shape.error()));
+    if (desc.center_of_mass_offset_enabled) {
+        // W8.1 sea chassis (reference section 7.16): OffsetCenterOfMassShape
+        // shifts the reported COM without moving the collision geometry.
+        JPH::OffsetCenterOfMassShapeSettings com_settings(to_jolt_vec(desc.center_of_mass_offset),
+                                                          shape.value().GetPtr());
+        JCResult<JPH::RefConst<JPH::Shape>> wrapped =
+            shape_result(com_settings.Create(), "center-of-mass offset");
+        if (!wrapped)
+            return JCResult<std::uint32_t>::err(std::move(wrapped.error()));
+        shape = std::move(wrapped);
+    }
 
     // The body rotation is normalized once (Jolt asserts unit quaternions in
     // its rotation paths; see normalize_rotation).
@@ -703,6 +717,8 @@ JCResult<std::uint32_t> JCPhysicsWorld::add_body(const JCPhysicsBodyDesc &desc) 
     settings.mAngularDamping = std::max(0.0f, desc.angular_damping);
     settings.mLinearVelocity = to_jolt_vec(desc.linear_velocity);
     settings.mAngularVelocity = to_jolt_vec(desc.angular_velocity);
+    // W8.1: per-body gravity multiplier (Jolt default 1.0 when unset).
+    settings.mGravityFactor = desc.gravity_factor;
 
     JPH::BodyID body_id =
         impl.physics.GetBodyInterface().CreateAndAddBody(settings, JPH::EActivation::Activate);
@@ -841,6 +857,73 @@ JCResult<JCPhysicsBodyTransform> JCPhysicsWorld::get_transform(std::uint32_t han
     transform.position = from_jolt_rvec(body_interface.GetCenterOfMassPosition(body_id));
     transform.rotation = from_jolt_quat(body_interface.GetRotation(body_id));
     return JCResult<JCPhysicsBodyTransform>::ok(transform);
+}
+
+// --- W8.1 sea chassis -------------------------------------------------------
+
+JCResult<std::uint32_t> JCPhysicsWorld::add_sea_chassis(const JCPhysicsSeaChassisDesc &desc) {
+    // Validate the sea-chassis contract before add_body sees the composed desc
+    // (nothing mutates on rejection).
+    if (!std::isfinite(desc.mass) || !(desc.mass > 0.0f))
+        return JCResult<std::uint32_t>::err(
+            make_error(JCErrorCode::invalid_argument, "sea chassis mass must be > 0 and finite"));
+    for (const float lane : desc.inertia_diagonal) {
+        if (!std::isfinite(lane) || !(lane > 0.0f))
+            return JCResult<std::uint32_t>::err(
+                make_error(JCErrorCode::invalid_argument,
+                           "sea chassis inertia diagonal lanes must be > 0 and finite"));
+    }
+    for (const float lane : desc.shape_center_of_mass) {
+        if (!std::isfinite(lane))
+            return JCResult<std::uint32_t>::err(make_error(
+                JCErrorCode::invalid_argument, "sea chassis shape center of mass must be finite"));
+    }
+    if (!std::isfinite(desc.gravity_factor) || !(desc.gravity_factor > 0.0f))
+        return JCResult<std::uint32_t>::err(make_error(
+            JCErrorCode::invalid_argument, "sea chassis gravity factor must be > 0 and finite"));
+
+    // The decoded sea-chassis body (section 7.16): dynamic, the payload mass
+    // and tensor verbatim, the COM offset from the hull's own COM.
+    JCPhysicsBodyDesc body = desc.hull;
+    body.motion = JCPhysicsMotionKind::dynamic;
+    body.mass = desc.mass;
+    body.provided_inertia = true;
+    body.inertia_diagonal = desc.inertia_diagonal;
+    body.position = desc.position;
+    body.rotation = desc.rotation;
+    body.gravity_factor = desc.gravity_factor;
+    body.center_of_mass_offset_enabled = true;
+    body.center_of_mass_offset = {-desc.shape_center_of_mass[0], -desc.shape_center_of_mass[1],
+                                  -desc.shape_center_of_mass[2]};
+    body.friction = desc.friction;
+    body.restitution = desc.restitution;
+    body.linear_damping = desc.linear_damping;
+    body.angular_damping = desc.angular_damping;
+    body.stable_ordinal = desc.stable_ordinal;
+    return add_body(body);
+}
+
+JCResult<float> JCPhysicsWorld::body_gravity_factor(std::uint32_t handle) const {
+    Impl &impl = *impl_;
+    if (handle >= impl.handles.size())
+        return JCResult<float>::err(make_error(JCErrorCode::out_of_range, "handle out of range"));
+    const JPH::BodyLockRead lock(impl.physics.GetBodyLockInterface(), impl.handles[handle]);
+    if (!lock.Succeeded())
+        return JCResult<float>::err(
+            make_error(JCErrorCode::out_of_range, "Jolt body is no longer present"));
+    return JCResult<float>::ok(lock.GetBody().GetMotionProperties()->GetGravityFactor());
+}
+
+JCResult<float> JCPhysicsWorld::body_mass(std::uint32_t handle) const {
+    Impl &impl = *impl_;
+    if (handle >= impl.handles.size())
+        return JCResult<float>::err(make_error(JCErrorCode::out_of_range, "handle out of range"));
+    const JPH::BodyLockRead lock(impl.physics.GetBodyLockInterface(), impl.handles[handle]);
+    if (!lock.Succeeded())
+        return JCResult<float>::err(
+            make_error(JCErrorCode::out_of_range, "Jolt body is no longer present"));
+    const float inverse_mass = lock.GetBody().GetMotionProperties()->GetInverseMassUnchecked();
+    return JCResult<float>::ok(inverse_mass > 0.0f ? 1.0f / inverse_mass : 0.0f);
 }
 
 // --- Step 8 part 2: the Jolt VehicleConstraint backend -----------------------

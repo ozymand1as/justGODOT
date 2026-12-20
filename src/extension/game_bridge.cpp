@@ -853,6 +853,35 @@ Dictionary snapshot_dictionary(const JCGameSnapshot &snapshot) {
     ragdolls["rows"] = ragdoll_rows;
     ragdolls["state_hash"] = static_cast<int64_t>(snapshot.ragdolls.state_hash);
 
+    // W8.1 floating-body read-out: one row per registry floating body
+    // (ascending spawn index) with the pure authority pose/velocities and the
+    // aggregate canonical hash.
+    Dictionary floating_bodies;
+    floating_bodies["count"] = static_cast<int64_t>(snapshot.floating_bodies.count);
+    floating_bodies["active"] = static_cast<int64_t>(snapshot.floating_bodies.active);
+    Array floating_rows;
+    for (const just_godot::JCFloatingBodySnapshotRow &row : snapshot.floating_bodies.rows) {
+        Dictionary entry;
+        entry["spawn_index"] = static_cast<int64_t>(row.vehicle);
+        entry["active"] = row.active;
+        entry["world_handle"] = static_cast<int64_t>(row.world_handle);
+        entry["position"] = float_array(row.position);
+        Array rotation;
+        for (const float value : row.rotation) {
+            rotation.push_back(static_cast<double>(value));
+        }
+        entry["rotation"] = rotation;
+        entry["linear_velocity"] = float_array(row.linear_velocity);
+        entry["angular_velocity"] = float_array(row.angular_velocity);
+        entry["damp_val"] = static_cast<double>(row.damp_val);
+        entry["sum_volume"] = static_cast<double>(row.sum_volume);
+        entry["ticks"] = static_cast<int64_t>(row.ticks);
+        entry["state_hash"] = static_cast<int64_t>(row.state_hash);
+        floating_rows.push_back(entry);
+    }
+    floating_bodies["rows"] = floating_rows;
+    floating_bodies["state_hash"] = static_cast<int64_t>(snapshot.floating_bodies.state_hash);
+
     Dictionary result;
     result["tick"] = static_cast<int64_t>(snapshot.tick);
     result["flow"] = string_from_view(just_godot::jc_game_flow_state_name(snapshot.flow));
@@ -869,6 +898,7 @@ Dictionary snapshot_dictionary(const JCGameSnapshot &snapshot) {
     result["agents"] = agents;
     result["projectiles"] = projectiles;
     result["ragdolls"] = ragdolls;
+    result["floating_bodies"] = floating_bodies;
     result["mission"] = mission_hud_dictionary(snapshot.mission_hud);
     result["mission_active"] = snapshot.mission_active;
     result["mission_state_hash"] = static_cast<int64_t>(snapshot.mission_state_hash);

@@ -140,6 +140,15 @@ public:
     // Full vehicle readback. Errors (out_of_range): handle >= vehicle_count().
     [[nodiscard]] JCResult<JCPhysicsVehicleState> get_vehicle_state(std::uint32_t handle) const;
 
+    // --- W8.1 sea chassis (forwards to JCPhysicsWorld) -----------------------
+    // Adds one sea-chassis dynamic body (decoded COM pivot, OffsetCenterOfMass
+    // Shape, verbatim tensor, mGravityFactor 9.82/22) and returns its body
+    // handle. Errors are the world's (invalid_argument/unsupported).
+    [[nodiscard]] JCResult<std::uint32_t> add_sea_chassis(const JCPhysicsSeaChassisDesc &desc);
+    // Jolt MotionProperties read-backs of one body. Errors (out_of_range).
+    [[nodiscard]] JCResult<float> body_gravity_factor(std::uint32_t handle) const;
+    [[nodiscard]] JCResult<float> body_mass(std::uint32_t handle) const;
+
     // Overrides the gravity vector (m/s^2). The world uses components
     // verbatim with no validation, so the session checks finiteness here and
     // returns false (no mutation) for a non-finite component. Default:
@@ -346,6 +355,18 @@ public:
     // Wires the native engine model's outputs and returns {disposition,
     // error}. "output" carries "axle_force" and "engine_omega".
     Dictionary set_vehicle_engine_output(int64_t handle, const Dictionary &output);
+
+    // W8.1: adds one sea chassis and returns {disposition, handle, error}.
+    // "desc" carries "hull" (a JCPhysicsBodyDesc Dictionary: shape fields) plus
+    // optional "mass", "inertia_diagonal" [3], "shape_center_of_mass" [3],
+    // "position" [3], "rotation" [4], "gravity_factor", "friction",
+    // "restitution", "linear_damping", "angular_damping", "stable_ordinal".
+    Dictionary add_sea_chassis(const Dictionary &desc);
+
+    // W8.1: one sea-chassis body readback {disposition, position, rotation,
+    // gravity_factor, mass, error}. Errors (out_of_range): the body handle is
+    // not a body of this session.
+    Dictionary sea_chassis_state(int64_t handle);
 
     // Returns the JCPhysicsVehicleState readback as {disposition, position:
     // Array[3], rotation: Array[4], linear_velocity: Array[3], wheels: Array of

@@ -575,6 +575,8 @@ JCStateRecordSet JCGameSession::capture_save_state() const {
     append_ragdoll_capture_records(records);
     // W7.3: every driven vehicle contributes its chassis/engine state.
     append_vehicle_physics_capture_records(records);
+    // W8.1: every active floating body contributes its pose/velocities/damping.
+    append_floating_body_capture_records(records);
     return records;
 }
 
@@ -708,6 +710,12 @@ JCResult<std::size_t> JCGameSession::restore_save_state(std::span<const std::uin
     if (!apply_vehicle_physics_records(target)) {
         return JCResult<std::size_t>::err(
             session_error(JCErrorCode::invalid_argument, "vehicle physics record rejected"));
+    }
+    // W8.1: restore the floating-body records (registry state always; the
+    // attached sea chassis too when this session still owns it).
+    if (!apply_floating_body_records(target)) {
+        return JCResult<std::size_t>::err(
+            session_error(JCErrorCode::invalid_argument, "floating body record rejected"));
     }
     // W6.6: a save carrying the session state is authoritative for the
     // ragdoll runtime (the pure pose authority): the runtime is replaced and
@@ -1920,6 +1928,242 @@ void JCGameSession::refresh_vehicle_mount_physics() {
     }
 }
 
+// --- W8.1 floating bodies (buoyancy_integration.hpp) ------------------------
+
+namespace {
+
+// Stable identity namespace of the floating-body save records (above the
+// small spawn indices and distinct from the W7.3 vehicle namespace
+// 0x80000000).
+constexpr std::uint32_t kJCFloatingBodyRecordIdBase = 0xC0000000u;
+
+JCVec3 to_jc_vec(const std::array<float, 3> &values) noexcept {
+    return JCVec3{values[0], values[1], values[2]};
+}
+
+std::array<float, 3> from_jc_vec(const JCVec3 &value) noexcept {
+    return {value.x, value.y, value.z};
+}
+
+// Canonical hash of one registry floating-body row in fixed field order.
+std::uint64_t floating_body_row_hash(const JCFloatingBodyRuntimeState &state) noexcept {
+    std::uint64_t hash = kFnvOffsetBasis;
+    hash = fnv_feed_u8(hash, state.active ? 1u : 0u);
+    hash = fnv_feed(hash, state.position.data(), state.position.size() * sizeof(float));
+    hash = fnv_feed(hash, state.rotation.data(), state.rotation.size() * sizeof(float));
+    hash =
+        fnv_feed(hash, state.linear_velocity.data(), state.linear_velocity.size() * sizeof(float));
+    hash = fnv_feed(hash, state.angular_velocity.data(),
+                    state.angular_velocity.size() * sizeof(float));
+    hash = fnv_feed(hash, &state.damp_val, sizeof(state.damp_val));
+    hash = fnv_feed(hash, &state.sum_volume, sizeof(state.sum_volume));
+    hash = fnv_feed(hash, &state.ticks, sizeof(state.ticks));
+    return hash;
+}
+
+} // namespace
+
+bool JCGameSession::floating_water_level(float &level) const noexcept {
+    if (water_override_) {
+        if (!water_has_) {
+            return false;
+        }
+        level = water_level_;
+        return true;
+    }
+    if (terrain_.has_value()) {
+        level = terrain_->water_level;
+        return true;
+    }
+    return false;
+}
+
+JCResult<bool> JCGameSession::set_floating_body_config(SpawnIndex vehicle,
+                                                       const JCFloatingBodyConfig &config) {
+    const std::optional<ActorRecord> record = registry_.lookup(vehicle);
+    if (!record.has_value()) {
+        return JCResult<bool>::err(
+            session_error(JCErrorCode::out_of_range, "unknown spawn index; no floating body"));
+    }
+    if (record->kind != ActorKind::vehicle) {
+        return JCResult<bool>::err(
+            session_error(JCErrorCode::invalid_argument, "the record is not a vehicle"));
+    }
+    // Validate the model through the pure path: init (mass/pose domain) then a
+    // zero-dt probe step (inertia/COM/rate/pfxBoyancy domain). Nothing mutates.
+    const auto probe =
+        jc_floating_body_state_init(config.model, JCVec3{}, {0.0f, 0.0f, 0.0f, 1.0f});
+    if (!probe.has_value()) {
+        return JCResult<bool>::err(probe.error());
+    }
+    JCFloatingBodyStepInput probe_input;
+    probe_input.dt = 0.0f;
+    probe_input.inv_mass = 1.0f / config.model.mass;
+    probe_input.gravity = JCVec3{};
+    const auto probe_step = jc_floating_body_step(config.model, probe.value(), probe_input);
+    if (!probe_step.has_value()) {
+        return JCResult<bool>::err(probe_step.error());
+    }
+    if (!std::isfinite(config.gravity_factor) || !(config.gravity_factor > 0.0f)) {
+        return JCResult<bool>::err(
+            session_error(JCErrorCode::invalid_argument, "gravity factor must be > 0 and finite"));
+    }
+    floating_body_configs_[vehicle] = config;
+    return JCResult<bool>::ok(true);
+}
+
+const JCFloatingBodyConfig *JCGameSession::floating_body_config(SpawnIndex vehicle) const {
+    const auto it = floating_body_configs_.find(vehicle);
+    return it != floating_body_configs_.end() ? &it->second : nullptr;
+}
+
+const JCFloatingBodyRuntimeState *JCGameSession::floating_body_state(SpawnIndex vehicle) const {
+    const auto it = registry_.records().find(vehicle);
+    return it != registry_.records().end() ? &it->second.floating_body : nullptr;
+}
+
+void JCGameSession::step_floating_bodies(const JCInputFrame &frame) {
+    float water_level = 0.0f;
+    if (!floating_water_level(water_level)) {
+        return; // no effective water plane: the bodies stay untouched
+    }
+    const std::array<float, 3> gravity_values =
+        physics_ != nullptr ? physics_->gravity() : kJCPhysicsWorldDefaultGravity;
+    const JCVec3 gravity{gravity_values[0], gravity_values[1], gravity_values[2]};
+
+    for (auto &[index, config] : floating_body_configs_) {
+        const std::optional<ActorRecord> record = registry_.lookup(index);
+        if (!record.has_value() || record->kind != ActorKind::vehicle) {
+            continue;
+        }
+        const JCFloatingBodyRuntimeState &runtime = record->floating_body;
+
+        // The pure authority state: restored from the registry when active,
+        // else initialized from the vehicle pose (physics readback first).
+        JCFloatingBodyState pure;
+        if (runtime.active) {
+            pure.position = to_jc_vec(runtime.position);
+            pure.rotation = runtime.rotation;
+            pure.linear_velocity = to_jc_vec(runtime.linear_velocity);
+            pure.angular_velocity = to_jc_vec(runtime.angular_velocity);
+            pure.damping.seed = config.model.mass;
+            pure.damping.damp_val = runtime.damp_val;
+            pure.ticks = runtime.ticks;
+        } else {
+            JCVec3 position;
+            std::array<float, 4> rotation{0.0f, 0.0f, 0.0f, 1.0f};
+            if (record->vehicle_physics.active) {
+                position = to_jc_vec(record->vehicle_physics.position);
+                rotation = record->vehicle_physics.rotation;
+            } else if (record->transform.authored) {
+                const float lift = drive_config_for(index).chassis_lift;
+                position = JCVec3{record->transform.values[9], record->transform.values[10] + lift,
+                                  record->transform.values[11]};
+                rotation = yaw_quaternion(
+                    std::atan2(record->transform.values[0], record->transform.values[2]));
+            }
+            const auto initialized = jc_floating_body_state_init(config.model, position, rotation);
+            if (!initialized.has_value()) {
+                continue; // invalid model/pose: never fabricated
+            }
+            pure = initialized.value();
+        }
+
+        float throttle = 0.0f;
+        float steering = 0.0f;
+        if (vehicle_route_.active && vehicle_route_.vehicle == index) {
+            throttle = vehicle_route_.last_input.throttle;
+            steering = vehicle_route_.last_input.steering;
+        } else if (vehicle_mount_.mounted && vehicle_mount_.vehicle == index &&
+                   vehicle_mount_.seat_data.kind == JcVehicleSeatKind::Driver) {
+            throttle = std::clamp(static_cast<float>(frame.move_z) / 127.0f, -1.0f, 1.0f);
+            steering = std::clamp(static_cast<float>(frame.move_x) / 127.0f, -1.0f, 1.0f);
+        }
+
+        JCFloatingBodyStepInput input;
+        input.water_level = water_level;
+        input.dt = static_cast<float>(kJCGameFixedDt);
+        // The decoded sea chassis multiplies the scene gravity by 9.82/22
+        // (mGravityFactor, section 7.16). The pure authority mirrors it, so
+        // the decoded F_lift = 1000*Boyancy*V*9.82 balance holds exactly.
+        input.gravity = JCVec3{gravity.x * config.gravity_factor, gravity.y * config.gravity_factor,
+                               gravity.z * config.gravity_factor};
+        input.inv_mass =
+            pure.damping.damp_val > 0.0f ? 1.0f / pure.damping.damp_val : 1.0f / config.model.mass;
+        JCBoatRudderInput rudder;
+        if (config.engine_enabled) {
+            input.engine = &config.engine;
+            input.throttle = throttle;
+            input.body_right = jc_rotate_by_quaternion(pure.rotation, JCVec3{1.0f, 0.0f, 0.0f});
+            input.engine_axis_world =
+                jc_rotate_by_quaternion(pure.rotation, config.engine.engine_axis);
+            const JCVec3 rudder_local{
+                config.engine.rudder_position_cs.x - config.model.center_of_mass[0],
+                config.engine.rudder_position_cs.y - config.model.center_of_mass[1],
+                config.engine.rudder_position_cs.z - config.model.center_of_mass[2]};
+            rudder.velocity_com = pure.linear_velocity;
+            rudder.omega = pure.angular_velocity;
+            rudder.rudder_offset = jc_rotate_by_quaternion(pure.rotation, rudder_local);
+            rudder.prop_angle = steering * config.engine.max_prop_angle;
+            rudder.right_native = input.body_right;
+            rudder.up = jc_rotate_by_quaternion(pure.rotation, JCVec3{0.0f, 1.0f, 0.0f});
+            rudder.turn_force = config.engine.turn_force;
+            rudder.max_turn_force = config.engine.max_turn_force;
+            rudder.force_scale = 1.0f;
+            input.rudder = &rudder;
+        }
+
+        const auto stepped = jc_floating_body_step(config.model, pure, input);
+        if (!stepped.has_value()) {
+            continue; // a rejected step leaves the stored state untouched
+        }
+        JCFloatingBodyRuntimeState next = runtime;
+        next.active = true;
+        next.position = from_jc_vec(stepped.value().state.position);
+        next.rotation = stepped.value().state.rotation;
+        next.linear_velocity = from_jc_vec(stepped.value().state.linear_velocity);
+        next.angular_velocity = from_jc_vec(stepped.value().state.angular_velocity);
+        next.damp_val = stepped.value().damp_val;
+        next.sum_volume = stepped.value().sum_volume;
+        next.ticks = stepped.value().state.ticks;
+        (void)registry_.set_floating_body_state(index, next);
+    }
+}
+
+void JCGameSession::sync_floating_bodies() {
+    if (physics_ == nullptr) {
+        return;
+    }
+    for (auto &[index, config] : floating_body_configs_) {
+        const std::optional<ActorRecord> record = registry_.lookup(index);
+        if (!record.has_value() || !record->floating_body.active) {
+            continue;
+        }
+        JCFloatingBodyRuntimeState runtime = record->floating_body;
+        if (runtime.world_handle == kInvalidVehicleWorldHandle) {
+            JCPhysicsSeaChassisDesc chassis;
+            chassis.hull = config.hull;
+            chassis.mass = config.model.mass;
+            chassis.inertia_diagonal = config.model.inertia_diagonal;
+            chassis.shape_center_of_mass = config.shape_center_of_mass;
+            chassis.position = runtime.position;
+            chassis.rotation = runtime.rotation;
+            chassis.gravity_factor = config.gravity_factor;
+            chassis.stable_ordinal = config.stable_ordinal;
+            const JCResult<std::uint32_t> added = physics_->add_sea_chassis(chassis);
+            if (!added.has_value()) {
+                continue; // structured rejection: no body this tick
+            }
+            runtime.world_handle = added.value();
+            (void)registry_.set_floating_body_state(index, runtime);
+        }
+        physics_->set_body_transform(runtime.world_handle,
+                                     JCPhysicsBodyTransform{runtime.position, runtime.rotation});
+        physics_->set_body_linear_velocity(runtime.world_handle, runtime.linear_velocity);
+        physics_->set_body_angular_velocity(runtime.world_handle, runtime.angular_velocity);
+    }
+}
+
 // --- W7.5 vehicle route autopilot (route_follow.hpp; docs section 7.13) ------
 
 std::uint64_t JCVehicleRouteState::state_hash() const noexcept {
@@ -2357,6 +2601,73 @@ bool JCGameSession::apply_vehicle_physics_records(const JCStateRecordSet &record
         if (vehicle_mount_.mounted && vehicle_mount_.vehicle == index) {
             refresh_vehicle_mount_physics();
             solve_vehicle_mount();
+        }
+    }
+    return true;
+}
+
+void JCGameSession::append_floating_body_capture_records(JCStateRecordSet &records) const {
+    for (const auto &[index, actor] : registry_.records()) {
+        if (actor.kind != ActorKind::vehicle || !actor.floating_body.active) {
+            continue;
+        }
+        JCFloatingBodyStateRecord payload;
+        payload.stable_index = static_cast<std::uint32_t>(index);
+        payload.position = actor.floating_body.position;
+        payload.rotation = actor.floating_body.rotation;
+        payload.linear_velocity = actor.floating_body.linear_velocity;
+        payload.angular_velocity = actor.floating_body.angular_velocity;
+        payload.damp_val = actor.floating_body.damp_val;
+        JCStateRecord record;
+        record.kind = JCRecordKind::floating_body_state;
+        record.stable_id =
+            kJCFloatingBodyRecordIdBase | (static_cast<std::uint32_t>(index) & 0x3FFFFFFFu);
+        record.payload = payload;
+        // Same replacement rule as the vehicle records: never duplicated.
+        records.erase(std::remove_if(records.begin(), records.end(),
+                                     [&record](const JCStateRecord &existing) {
+            return existing.kind == record.kind && existing.stable_id == record.stable_id;
+        }),
+                      records.end());
+        records.push_back(std::move(record));
+    }
+}
+
+bool JCGameSession::apply_floating_body_records(const JCStateRecordSet &records) {
+    for (const JCStateRecord &record : records) {
+        if (record.kind != JCRecordKind::floating_body_state) {
+            continue;
+        }
+        const auto *payload = std::get_if<JCFloatingBodyStateRecord>(&record.payload);
+        if (payload == nullptr) {
+            continue; // the save gate rejects a foreign payload before this
+        }
+        const SpawnIndex index = payload->stable_index;
+        const std::optional<ActorRecord> existing = registry_.lookup(index);
+        if (!existing.has_value() || existing->kind != ActorKind::vehicle) {
+            continue; // never fabricated: an unknown slot is ignored
+        }
+        JCFloatingBodyRuntimeState state = existing->floating_body;
+        state.active = true;
+        state.position = payload->position;
+        state.rotation = payload->rotation;
+        state.linear_velocity = payload->linear_velocity;
+        state.angular_velocity = payload->angular_velocity;
+        state.damp_val = payload->damp_val;
+        // The world handle is only valid in the session that created it; a
+        // fresh session re-creates the sea chassis on the next floating tick.
+        // The floating CONFIG is not serialized either (the same bound as the
+        // W7.3 drive config): a restored state keeps stepping only after the
+        // caller reconfigures the vehicle with set_floating_body_config.
+        if (physics_ == nullptr) {
+            state.world_handle = kInvalidVehicleWorldHandle;
+        }
+        (void)registry_.set_floating_body_state(index, state);
+        if (physics_ != nullptr && state.world_handle != kInvalidVehicleWorldHandle) {
+            physics_->set_body_transform(state.world_handle,
+                                         JCPhysicsBodyTransform{state.position, state.rotation});
+            physics_->set_body_linear_velocity(state.world_handle, state.linear_velocity);
+            physics_->set_body_angular_velocity(state.world_handle, state.angular_velocity);
         }
     }
     return true;
@@ -3470,6 +3781,7 @@ JCStateRecordSet JCGameSession::checkpoint_capture_for_service() const {
     if (servicing) {
         append_ragdoll_capture_records(records);
         append_vehicle_physics_capture_records(records);
+        append_floating_body_capture_records(records);
     }
     return records;
 }
@@ -3651,6 +3963,11 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
     // Jolt readback after the physics step closes the loop.
     step_vehicle_route();
 
+    // Phase 3d (W8.1): the floating-body step runs after the drive/route inputs
+    // are known and before the Jolt step; the pure integrator is the authority
+    // (the sea chassis is synchronized from it in phase 7).
+    step_floating_bodies(consumed);
+
     // Phase 3b (W6): fall damage from the completed capsule motion, then the
     // player combat tick over the same filtered frame and post-step state.
     // A dead player stops firing (death presentation/ragdoll is W6.6).
@@ -3697,6 +4014,9 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
         // W7.3: the chassis pose/velocity/engine readback is the mount source
         // for the next solve; the occupant pin happens after it.
         sync_vehicle_drive();
+        // W8.1: create the sea chassis on first need and synchronize it from
+        // the pure floating-body authority (after the Jolt step).
+        sync_floating_bodies();
     }
     if (vehicle_mount_.mounted) {
         apply_vehicle_mount_player_state();
@@ -3803,6 +4123,52 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
     // Phase 12: visual interpolation state — the read-only snapshot below
     // (rendering interpolates only; never mutates simulation).
     return JCResult<JCGameSnapshot>::ok(build_snapshot());
+}
+
+JCFloatingBodySnapshot JCGameSession::build_floating_body_snapshot() const {
+    JCFloatingBodySnapshot snapshot;
+    // Registry order is ascending spawn index (std::map): canonical.
+    for (const auto &[index, actor] : registry_.records()) {
+        if (actor.kind != ActorKind::vehicle) {
+            continue;
+        }
+        const JCFloatingBodyRuntimeState &state = actor.floating_body;
+        if (!state.active && state.ticks == 0) {
+            continue;
+        }
+        JCFloatingBodySnapshotRow row;
+        row.vehicle = index;
+        row.active = state.active;
+        row.world_handle = state.world_handle;
+        row.position = state.position;
+        row.rotation = state.rotation;
+        row.linear_velocity = state.linear_velocity;
+        row.angular_velocity = state.angular_velocity;
+        row.damp_val = state.damp_val;
+        row.sum_volume = state.sum_volume;
+        row.ticks = state.ticks;
+        row.state_hash = floating_body_row_hash(state);
+        snapshot.rows.push_back(row);
+    }
+    snapshot.count = snapshot.rows.size();
+    for (const JCFloatingBodySnapshotRow &row : snapshot.rows) {
+        if (row.active) {
+            ++snapshot.active;
+        }
+    }
+    // Aggregate canonical hash: count, active count then each row hash in
+    // ascending spawn-index order. The counts are fed as fixed-width u64 so the
+    // hash is cross-platform (size_t width never leaks in).
+    std::uint64_t hash = kFnvOffsetBasis;
+    const std::uint64_t count = snapshot.count;
+    const std::uint64_t active = snapshot.active;
+    hash = fnv_feed(hash, &count, sizeof(count));
+    hash = fnv_feed(hash, &active, sizeof(active));
+    for (const JCFloatingBodySnapshotRow &row : snapshot.rows) {
+        hash = fnv_feed(hash, &row.state_hash, sizeof(row.state_hash));
+    }
+    snapshot.state_hash = hash;
+    return snapshot;
 }
 
 std::uint64_t JCGameSession::compute_state_hash() const noexcept {
@@ -3925,6 +4291,10 @@ std::uint64_t JCGameSession::compute_state_hash() const noexcept {
     // appended after the mount state (the documented tail). Inert before the
     // first route; the trace hash makes a route replay bit-identical.
     hash = fnv_feed_u64(hash, vehicle_route_.state_hash());
+    // W8.1 floating bodies: the aggregate canonical hash of the registry
+    // floating-body rows (ascending spawn index), always appended after the
+    // route state (the documented tail). The empty set has a stable hash.
+    hash = fnv_feed_u64(hash, build_floating_body_snapshot().state_hash);
     return hash;
 }
 
@@ -4082,6 +4452,9 @@ JCGameSnapshot JCGameSession::build_snapshot() const {
     route_snapshot.plan_retry_tier = route.plan.retry_tier;
     route_snapshot.completions = route.completions;
     route_snapshot.state_hash = route.state_hash();
+    // W8.1 floating bodies: the registry rows plus the aggregate hash (the
+    // same value the session hash tail folds).
+    snapshot.floating_bodies = build_floating_body_snapshot();
     // W5.3/W5.6 command state: the realizer's transient flags and presentation
     // labels, the deferred movie queue (-> W11 FMV) and the enable_actor
     // requests already applied to the registry.

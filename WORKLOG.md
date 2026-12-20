@@ -3127,3 +3127,37 @@ Legend for provenance of decisions:
 - MILESTONE P4 COMPLETE (vehicle enters/drives, mounted gun, route to
   roadblock; frontend user-run).
 - NEXT: P5 water (W8.1 buoyancy integration first).
+
+### P5 Step 36 — W8.1 buoyancy integration
+- src/physics/buoyancy_integration.{hpp,cpp} (182+390): floating-body
+  model/state/step API + decoded SEVE_008 constants. jc_floating_body_step
+  = decoded jc_water_step (Boyancy -> boat -> SeaVehicle tail -> damping
+  tail -> Havok integrate order) + NATIVE torque/pose integration; fixed
+  field order, FNV-1a output hash, no wall clock. Sphere world transform,
+  point velocities, plane gate strict water_level > aabb_min_y + 0.15 (D4;
+  caller override else sphere-probe AABB, labelled native).
+- Determinism boundary: the pure C++ state is the authority; the Jolt sea
+  chassis is presentation/collision, synchronized from the pure state in
+  phase 7 after the Jolt step (chosen because W8.1's acceptance is
+  deterministic float tests and the project determinism gate needs a pure
+  authority; documented). mGravityFactor 9.82/22 applied to both the Jolt
+  body and the pure gravity input so the decoded F_lift balance holds.
+- Sea chassis (jc_physics_world + physics_bridge): JCPhysicsSeaChassisDesc
+  (hull from caller — RBMDL convex hull when resolved, box proxy
+  otherwise; OffsetCenterOfMassShape(-shapeCOM); tensor diag 3.2e6
+  verbatim; mass 80,000; gravity factor) via add_sea_chassis, main-thread.
+- Checkpoint: floating_body_state record appended after vehicle_physics_
+  state (60-byte v1 payload; stable-id namespace 0xC0000000; pose/
+  rotation/linear+angular velocity/damp_val); restore applies to registry
+  and attached body. Configs are not serialized (same bound as W7.3).
+- Registry: JCFloatingBodyRuntimeState tail field (hashed). Snapshot
+  floating_bodies block. Hash tail after the route state.
+- Deviations: Jolt contact response not fed back to the pure state
+  (documented bound); PFX body <-> pfxBoyancy association caller-side (no
+  decoded link evidence); angular accumulation/pose integration native.
+- Tests: +18 C++ (1167 -> 1185), +2 GDScript (218 -> 220).
+- Verification: ctest 1185/1185; hygiene 0/0 (363 files); clang-format
+  clean; Godot headless import + run_tests 220/220 + smoke + shaders
+  17/17; exported symbols unchanged.
+- NEXT: W8.3 water contact particles + audio, then P6 (W2.5-2.9, W9.4,
+  W10 rest, W11.2 front-end, W11.4, W11.5).

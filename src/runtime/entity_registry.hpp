@@ -141,6 +141,27 @@ struct JCVehiclePhysicsState {
     std::int32_t current_gear = 0;
 };
 
+// W8.1 floating-body runtime state carried by a vehicle record (plain data:
+// no Jolt or physics-header types, so jc_runtime keeps its layering). It is the
+// checkpoint mirror of the pure floating-body authority
+// (src/physics/buoyancy_integration.hpp): COM pose, linear/angular velocity,
+// the decoded damping-tail value, the last same-step volume sum and a tick
+// counter. `world_handle` is the attached sea-chassis body handle, or
+// kInvalidVehicleWorldHandle when the Jolt body is not (re)attached yet (a
+// restored save carries no world handle: the floating step re-creates the
+// body on the next tick).
+struct JCFloatingBodyRuntimeState {
+    bool active = false;
+    std::uint32_t world_handle = kInvalidVehicleWorldHandle;
+    std::array<float, 3> position{};
+    std::array<float, 4> rotation{0.0f, 0.0f, 0.0f, 1.0f}; // (x, y, z, w)
+    std::array<float, 3> linear_velocity{};
+    std::array<float, 3> angular_velocity{};
+    float damp_val = 0.0f;
+    float sum_volume = 0.0f;
+    std::uint64_t ticks = 0;
+};
+
 // One actor record (plan 6.4): the logical actor state the registry stores
 // and hands out. No engine state — the integration seam for visuals/physics/
 // animation is documented on jc_create_actor_record.
@@ -197,6 +218,10 @@ struct ActorRecord {
     // agents/objects and for vehicles that never mounted. Additive tail
     // field, hashed after the occupant fields.
     JCVehiclePhysicsState vehicle_physics;
+    // W8.1 floating-body state (the checkpoint mirror of the pure buoyancy
+    // integration). Inactive for agents/objects and for vehicles that are not
+    // floating bodies. Additive tail field, hashed after the vehicle physics.
+    JCFloatingBodyRuntimeState floating_body;
 };
 
 // Actor-factory input (plan 6.4): everything one lifetime needs. The
@@ -404,6 +429,13 @@ public:
     // updated record.
     JCResult<ActorRecord> set_vehicle_physics_state(SpawnIndex spawn_index,
                                                     const JCVehiclePhysicsState &state);
+
+    // W8.1: replaces one vehicle's floating-body state. Same contract as
+    // set_vehicle_physics_state: the slot must exist and be a vehicle, and
+    // every float must be finite (never coerced). The world handle may be
+    // kInvalidVehicleWorldHandle (no Jolt body attached).
+    JCResult<ActorRecord> set_floating_body_state(SpawnIndex spawn_index,
+                                                  const JCFloatingBodyRuntimeState &state);
 
     // Checkpoint-restore reconciliation (plan 9.2): `snapshot_indices` is the
     // set of spawn indices the restored checkpoint carries. Every registered

@@ -497,6 +497,9 @@ jc_enable_warnings(jc_route_planner)
 # supplies JCResult/JCError.
 add_library(jc_buoyancy STATIC
     src/physics/buoyancy.cpp
+    # W8.1: the floating-body integration seam over the decoded math core
+    # (pure rigid state; Jolt application lives in jc_physics_world).
+    src/physics/buoyancy_integration.cpp
 )
 target_include_directories(jc_buoyancy PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(jc_buoyancy PUBLIC jc_core)
@@ -605,7 +608,7 @@ add_library(jc_game STATIC
     src/runtime/agent_ai.cpp
 )
 target_include_directories(jc_game PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(jc_game PUBLIC jc_core jc_mission jc_runtime jc_player_controller jc_physics_world jc_terrain_collision jc_fmv jc_route_planner)
+target_link_libraries(jc_game PUBLIC jc_core jc_mission jc_runtime jc_player_controller jc_physics_world jc_terrain_collision jc_fmv jc_route_planner jc_buoyancy)
 jc_enable_warnings(jc_game)
 
 # Thin GDExtension wrapper compiled against the pinned godot-cpp bindings.

@@ -8,6 +8,7 @@
 #include "mission/mission_tokens.hpp"
 #include "mission/sequencer.hpp"
 #include "mission/world_command_consumer.hpp"
+#include "physics/buoyancy_integration.hpp"
 #include "physics/jc_physics_world.hpp"
 #include "physics/route_follow.hpp"
 #include "physics/route_planner.hpp"
@@ -567,6 +568,85 @@ struct JCVehicleDriveConfig {
 // jc_default_vehicle_engine_curves).
 [[nodiscard]] JCVehicleDriveConfig jc_default_vehicle_drive_config() noexcept;
 
+// --- W8.1 floating bodies (docs/playability-plan.md W8.1) -------------------
+//
+// One registry vehicle's floating-body configuration. `model` is the pure
+// authority model: the decoded pfxBoyancy model (sphere radius, Boyancy/Drag/
+// SideArea, sphere centres) plus the body's mass/inertia/COM and the native
+// damping rates (buoyancy_integration.hpp). The pfxBoyancy fields come from
+// `jc_buoyancy_model_from_bytes` on the PFX payload (section 7.5) and the mass
+// properties from the PFX rigid body (JCPhysicsRigidBodyDesc: mass, tensor
+// diagonal, decoded COM pivot) — the association of a floating rigid body
+// with its buoyancy block is the caller's (the payload carries no link
+// evidence). `engine_enabled` turns on the
+// decoded pfxBoatEngine propulsion (throttle/steer come from the mounted
+// driver input); `hull` is the Jolt sea-chassis collision shape (a box proxy
+// until the visual RBMDL hull is resolved), `shape_center_of_mass` its own COM
+// for the OffsetCenterOfMassShape, `gravity_factor` the decoded 9.82/22 and
+// `stable_ordinal` the vehicle stable slot. The pure step is the authority;
+// the Jolt sea chassis is synchronized from it (the determinism boundary
+// documented on buoyancy_integration.hpp).
+struct JCFloatingBodyConfig {
+    JCFloatingBodyModel model;
+    bool engine_enabled = false;
+    JCBoatEngineDesc engine;
+    JCPhysicsBodyDesc hull; // shape fields; the sea chassis overrides the rest
+    std::array<float, 3> shape_center_of_mass{};
+    float gravity_factor = JCPhysicsSeaChassisDesc::kGravityFactor;
+    std::uint32_t stable_ordinal = 0;
+};
+
+// W8.1 snapshot row for one floating vehicle (ascending spawn index). Plain
+// read-out: the registry floating state plus its canonical row hash.
+struct JCFloatingBodySnapshotRow {
+    SpawnIndex vehicle = kInvalidSpawnIndex;
+    bool active = false;
+    std::uint32_t world_handle = kInvalidVehicleWorldHandle;
+    std::array<float, 3> position{};
+    std::array<float, 4> rotation{};
+    std::array<float, 3> linear_velocity{};
+    std::array<float, 3> angular_velocity{};
+    float damp_val = 0.0f;
+    float sum_volume = 0.0f;
+    std::uint64_t ticks = 0;
+    std::uint64_t state_hash = 0;
+
+    friend bool operator==(const JCFloatingBodySnapshotRow &lhs,
+                           const JCFloatingBodySnapshotRow &rhs) noexcept {
+        return lhs.vehicle == rhs.vehicle && lhs.active == rhs.active &&
+               lhs.world_handle == rhs.world_handle && lhs.position == rhs.position &&
+               lhs.rotation == rhs.rotation && lhs.linear_velocity == rhs.linear_velocity &&
+               lhs.angular_velocity == rhs.angular_velocity && lhs.damp_val == rhs.damp_val &&
+               lhs.sum_volume == rhs.sum_volume && lhs.ticks == rhs.ticks &&
+               lhs.state_hash == rhs.state_hash;
+    }
+};
+
+// W8.1 floating-body read-out (one block on the phase-12 snapshot): one row
+// per registry floating body in ascending spawn-index order plus the
+// aggregate canonical hash appended to the session hash tail after the route
+// state.
+struct JCFloatingBodySnapshot {
+    std::size_t count = 0;
+    std::size_t active = 0;
+    std::vector<JCFloatingBodySnapshotRow> rows;
+    std::uint64_t state_hash = 0;
+
+    friend bool operator==(const JCFloatingBodySnapshot &lhs,
+                           const JCFloatingBodySnapshot &rhs) noexcept {
+        if (lhs.count != rhs.count || lhs.active != rhs.active ||
+            lhs.state_hash != rhs.state_hash || lhs.rows.size() != rhs.rows.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < lhs.rows.size(); ++i) {
+            if (!(lhs.rows[i] == rhs.rows[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
 // W7.2 vehicle seat read-out (one block on the phase-12 snapshot): the
 // mounted seat, its world placement, the seat camera the Godot rig applies
 // and the mounted-gun read-out. `state_hash` is the canonical mount state hash
@@ -919,6 +999,11 @@ struct JCGameSnapshot {
     // last drive input and the deterministic trace hash).
     JCVehicleRouteSnapshot vehicle_route;
 
+    // --- W8.1 floating-body state (tail) -----------------------------------------
+    // One row per registry floating body (ascending spawn index) with the pure
+    // authority pose/velocities and the aggregate canonical hash.
+    JCFloatingBodySnapshot floating_bodies;
+
     // Value equality on all fields.
     friend bool operator==(const JCGameSnapshot &lhs, const JCGameSnapshot &rhs) noexcept {
         return lhs.tick == rhs.tick && lhs.flow == rhs.flow && lhs.substates == rhs.substates &&
@@ -966,7 +1051,7 @@ struct JCGameSnapshot {
                lhs.mission_hud == rhs.mission_hud && lhs.combat == rhs.combat &&
                lhs.agents == rhs.agents && lhs.projectiles == rhs.projectiles &&
                lhs.ragdolls == rhs.ragdolls && lhs.vehicle == rhs.vehicle &&
-               lhs.vehicle_route == rhs.vehicle_route;
+               lhs.vehicle_route == rhs.vehicle_route && lhs.floating_bodies == rhs.floating_bodies;
     }
 };
 
@@ -1301,6 +1386,26 @@ public:
     // The drive readback of one vehicle (the registry record's W7.3 physics
     // state; nullptr for an unknown spawn index). Diagnostics/test surface.
     [[nodiscard]] const JCVehiclePhysicsState *vehicle_physics_state(SpawnIndex vehicle) const;
+
+    // --- floating bodies (W8.1) -------------------------------------------------
+    //
+    // Configures one registry vehicle as a floating body: the decoded PFX
+    // buoyancy model + mass properties, the optional boat engine and the Jolt
+    // sea-chassis hull. Errors: out_of_range (unknown spawn index),
+    // invalid_argument (not a vehicle, or a model the pure step rejects:
+    // non-finite parameters, mass <= 0, ...). Outputs: true. The config may be
+    // set before or after the vehicle's mission spawn is realized; the step
+    // only runs for live registry vehicles.
+    [[nodiscard]] JCResult<bool> set_floating_body_config(SpawnIndex vehicle,
+                                                          const JCFloatingBodyConfig &config);
+
+    // The stored floating-body configuration of one vehicle (nullptr when
+    // none was stored). Diagnostics/test surface.
+    [[nodiscard]] const JCFloatingBodyConfig *floating_body_config(SpawnIndex vehicle) const;
+
+    // The floating-body runtime readback of one vehicle (the registry record's
+    // W8.1 state; nullptr for an unknown spawn index). Diagnostics/test surface.
+    [[nodiscard]] const JCFloatingBodyRuntimeState *floating_body_state(SpawnIndex vehicle) const;
 
     // --- vehicle route autopilot (W7.5) -----------------------------------------
 
@@ -1840,6 +1945,29 @@ private:
     // The stored config or the defaults (inserts the defaults on first use).
     const JCVehicleDriveConfig &drive_config_for(SpawnIndex vehicle);
 
+    // --- W8.1 floating-body helpers ----------------------------------------------
+    // The effective water plane for floating bodies (the water override, else
+    // the terrain plan's water level); false when neither exists.
+    [[nodiscard]] bool floating_water_level(float &level) const noexcept;
+    // Runs the pure floating-body step for every configured vehicle (phase 3,
+    // the vehicle phase) and stores the authority state in the registry. The
+    // mounted driver's throttle/steering feed the boat engine; every other
+    // floating vehicle gets zero input. A rejected step leaves the stored
+    // state untouched.
+    void step_floating_bodies(const JCInputFrame &frame);
+    // Creates the Jolt sea chassis on first need and synchronizes its pose/
+    // velocities from the pure authority state (phase 7, after the Jolt step).
+    void sync_floating_bodies();
+    // W8.1 checkpoint records (save_system.hpp floating_body_state kind):
+    // appended at the tail of a capture set, one per active floating body, and
+    // applied on restore (registry state + the attached sea chassis when the
+    // session still owns it).
+    void append_floating_body_capture_records(JCStateRecordSet &records) const;
+    bool apply_floating_body_records(const JCStateRecordSet &records);
+    // The phase-12 read-out: registry floating bodies in ascending spawn
+    // index order plus the aggregate canonical hash (the session hash tail).
+    [[nodiscard]] JCFloatingBodySnapshot build_floating_body_snapshot() const;
+
     // --- W7.5 vehicle route helpers ---------------------------------------------
     // Steps the active route: follower input from the chassis pose, engine
     // model + Jolt input, re-plan on a retry request, completion feed. Runs
@@ -2095,6 +2223,9 @@ private:
     // one exists keeps the W7.2 static mount path (documented bound).
     std::map<SpawnIndex, JCVehicleDriveConfig> vehicle_drive_configs_;
     SpawnIndex vehicle_drive_index_ = kInvalidSpawnIndex;
+    // W8.1 floating bodies, keyed by registry spawn index (std::map: ascending,
+    // deterministic iteration).
+    std::map<SpawnIndex, JCFloatingBodyConfig> floating_body_configs_;
 
     // W7.5 vehicle route autopilot: the driven vehicle, the planned polyline,
     // the follower state and the trace. Independent of the player's seat (the

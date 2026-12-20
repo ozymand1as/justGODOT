@@ -387,6 +387,35 @@ EntityRegistry::set_vehicle_physics_state(SpawnIndex spawn_index,
     return JCResult<ActorRecord>::ok(slot->second);
 }
 
+JCResult<ActorRecord>
+EntityRegistry::set_floating_body_state(SpawnIndex spawn_index,
+                                        const JCFloatingBodyRuntimeState &state) {
+    const auto slot = records_.find(spawn_index);
+    if (slot == records_.end()) {
+        return JCResult<ActorRecord>::err(make_registry_error(
+            JCErrorCode::out_of_range, "spawn index was never registered; no floating body"));
+    }
+    if (slot->second.kind != ActorKind::vehicle) {
+        return JCResult<ActorRecord>::err(
+            make_registry_error(JCErrorCode::invalid_argument, "the record is not a vehicle"));
+    }
+    const auto finite3 = [](const std::array<float, 3> &values) {
+        return std::isfinite(values[0]) && std::isfinite(values[1]) && std::isfinite(values[2]);
+    };
+    const auto finite4 = [](const std::array<float, 4> &values) {
+        return std::isfinite(values[0]) && std::isfinite(values[1]) && std::isfinite(values[2]) &&
+               std::isfinite(values[3]);
+    };
+    if (!finite3(state.position) || !finite4(state.rotation) || !finite3(state.linear_velocity) ||
+        !finite3(state.angular_velocity) || !std::isfinite(state.damp_val) ||
+        !std::isfinite(state.sum_volume)) {
+        return JCResult<ActorRecord>::err(make_registry_error(JCErrorCode::invalid_argument,
+                                                              "floating body state is not finite"));
+    }
+    slot->second.floating_body = state;
+    return JCResult<ActorRecord>::ok(slot->second);
+}
+
 std::vector<CheckpointReconcileEntry>
 EntityRegistry::reconcile_checkpoint(const std::vector<SpawnIndex> &snapshot_indices,
                                      std::uint64_t tick) {
@@ -514,6 +543,26 @@ std::uint64_t EntityRegistry::state_hash() const noexcept {
         mix_f32(hash, record.vehicle_physics.clutch_slip_rpm);
         mix_f32(hash, record.vehicle_physics.clutch_transmitted_torque);
         mix_u32(hash, static_cast<std::uint32_t>(record.vehicle_physics.current_gear));
+        // W8.1 floating-body state (tail; always hashed after the vehicle
+        // physics): active flag, world handle, pose, velocities, damping and
+        // the last volume sum.
+        mix_bool(hash, record.floating_body.active);
+        mix_u32(hash, record.floating_body.world_handle);
+        for (const float value : record.floating_body.position) {
+            mix_f32(hash, value);
+        }
+        for (const float value : record.floating_body.rotation) {
+            mix_f32(hash, value);
+        }
+        for (const float value : record.floating_body.linear_velocity) {
+            mix_f32(hash, value);
+        }
+        for (const float value : record.floating_body.angular_velocity) {
+            mix_f32(hash, value);
+        }
+        mix_f32(hash, record.floating_body.damp_val);
+        mix_f32(hash, record.floating_body.sum_volume);
+        mix_u64(hash, record.floating_body.ticks);
     }
     return hash;
 }

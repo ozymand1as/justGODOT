@@ -150,6 +150,13 @@ enum class JCRecordKind : std::uint16_t {
     // serialized (never Jolt IDs/SaveState streams): a restore re-creates the
     // constraint on the next mount and applies this state.
     vehicle_physics_state,
+    // W8.1 floating-body state: one record per active floating vehicle.
+    // APPENDED after every earlier kind, so existing kind values and
+    // serialized sets are unchanged. Schema v1 is the field list of
+    // JCFloatingBodyStateRecord (COM pose, linear/angular velocity and the
+    // decoded damping-tail value). The Jolt sea-chassis body is not
+    // serialized: a restore applies the state to the re-created body.
+    floating_body_state,
 };
 // Returns the stable lowercase name of a record kind; out-of-range values
 // return "unknown". Deterministic and allocation-free.
@@ -296,11 +303,25 @@ struct JCVehiclePhysicsStateRecord {
     float clutch_transmitted_torque = 0.0F;
     std::int32_t current_gear = 0;
 };
+// Floating-body state record (W8.1): one floating vehicle's dynamic state.
+// Field order is the serialization order (fixed little-endian; floats by
+// IEEE-754 bits): stable_index u32, position f32 x3, rotation f32 x4
+// (x/y/z/w), linear_velocity f32 x3, angular_velocity f32 x3, damp_val f32.
+// The Jolt sea-chassis body is not serialized; a restore applies this state
+// to the re-created body.
+struct JCFloatingBodyStateRecord {
+    std::uint32_t stable_index = 0;
+    std::array<float, 3> position{};
+    std::array<float, 4> rotation{0.0F, 0.0F, 0.0F, 1.0F};
+    std::array<float, 3> linear_velocity{};
+    std::array<float, 3> angular_velocity{};
+    float damp_val = 0.0F;
+};
 using JCStateRecordPayload =
     std::variant<JCMissionCursorRecord, JCPlayerStateRecord, JCSpawnMaskRecord, JCAgentStateRecord,
                  JCVehicleStateRecord, JCRngStateRecord, JCCheckpointRecord,
                  JCRagdollWarmStateRecord, JCMissionFlowRecord, JCSessionStateRecord,
-                 JCVehiclePhysicsStateRecord>;
+                 JCVehiclePhysicsStateRecord, JCFloatingBodyStateRecord>;
 // One record: kind, a stable identity unique within the set (agents/
 // vehicles/missions are addressed by stable index/id), and the typed payload.
 struct JCStateRecord {

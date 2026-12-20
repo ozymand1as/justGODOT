@@ -337,7 +337,10 @@ class JCSpawnBridge;
 //   agents: {managed, dead, over_budget, state_counts: [6], rows:
 //   [{spawn_index, activity, activity_name, faction, faction_name, aim_yaw,
 //   aim_pitch, moving, firing, health, anim_state, anim_state_name,
-//   anim_time}], state_hash}} — the
+//   anim_time}], state_hash},
+//   floating_bodies: {count, active, rows: [{spawn_index, active,
+//   world_handle, position, rotation, linear_velocity, angular_velocity,
+//   damp_val, sum_volume, ticks, state_hash}], state_hash}} — the
 //   JCGameSnapshot fields as Variants, built from the session's live state
 //   (hash values above 2^63-1 read as negative; equality is what matters).
 //

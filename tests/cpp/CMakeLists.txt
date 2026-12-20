@@ -279,6 +279,27 @@ target_link_libraries(jc_buoyancy_tests PRIVATE jc_buoyancy Catch2::Catch2WithMa
 
 catch_discover_tests(jc_buoyancy_tests)
 
+# W8.1 buoyancy integration tests (docs/playability-plan.md W8.1): the
+# floating-body seam over the decoded math core (plane gate, drag split,
+# damping tail, integrate order, equilibrium, two-run hash determinism,
+# checkpoint round-trip, boat thrust/rudder, non-finite rejection) plus the
+# Jolt sea chassis (gravity factor 9.82/22, COM offset, verbatim tensor).
+# Synthetic bodies only; links the pure buoyancy lib, the Jolt world and the
+# runtime save-record seam.
+add_executable(jc_buoyancy_integration_tests
+    test_buoyancy_integration.cpp
+)
+jc_enable_warnings(jc_buoyancy_integration_tests)
+target_link_libraries(jc_buoyancy_integration_tests PRIVATE
+    jc_buoyancy
+    jc_physics_world
+    jc_runtime
+    jc_game
+    Catch2::Catch2WithMain
+)
+
+catch_discover_tests(jc_buoyancy_integration_tests)
+
 # Physics stage 2 mapping tests (M8): synthetic PFX byte graphs covering the
 # hkRigidBody member decode, the basic shape decodes, the structured
 # rejection paths, the COM/shape-offset rule and deterministic world building

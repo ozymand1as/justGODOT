@@ -265,6 +265,24 @@ struct JCPhysicsBodyDesc {
     // later increment; this flag only removes the body from Jolt
     // collision. Default false preserves the stage 1/2 behaviour.
     bool water_proxy = false;
+
+    // --- W8.1 additive fields (defaults preserve the earlier behaviour) ------
+    //
+    // Per-body gravity multiplier (Jolt MotionProperties::mGravityFactor via
+    // BodyCreationSettings). The decoded sea chassis sets mGravityFactor =
+    // 9.82/22 = 0.4464 (docs/decoding-reference.md section 7.16) so the
+    // buoyancy gravity 9.82 applies against a world gravity of 22. Must be
+    // finite; 1.0 (the Jolt default) preserves every earlier body exactly.
+    float gravity_factor = 1.0f;
+    // When true the finished shape is wrapped in Jolt's
+    // OffsetCenterOfMassShape with center_of_mass_offset. This shifts the
+    // reported center of mass WITHOUT moving the collision geometry (the
+    // decorator contract), so a body pivot can sit at the decoded COM while
+    // the hull keeps its authored mesh-local placement (reference section
+    // 7.16: the sea chassis uses OffsetCenterOfMassShape(-shapeCOM) so the
+    // provided tensor references the COM). Default false = unwrapped.
+    bool center_of_mass_offset_enabled = false;
+    std::array<float, 3> center_of_mass_offset{};
 };
 
 // One body transform snapshot. `position` is the world-space center of mass
@@ -552,6 +570,53 @@ struct JCPhysicsVehicleState {
 [[nodiscard]] std::uint64_t jc_vehicle_state_hash(std::uint64_t seed,
                                                   const JCPhysicsVehicleState &state) noexcept;
 
+// --- W8.1 sea chassis (docs/playability-plan.md W8.1; docs/decoding-
+// reference.md section 7.16) -------------------------------------------------
+//
+// The decoded sea-chassis dynamic body, created through the add_body path:
+// a convex hull of the visual RBMDL when available (the PFX/storage-mesh
+// vertices the caller resolves) or a box proxy, mass and payload tensor
+// verbatim, the decoded COM pivot as the body position, OffsetCenterOfMassShape
+// (-shape_center_of_mass) so the provided tensor references the COM, and
+// mGravityFactor = 9.82/22. This is the Jolt substrate of the floating body;
+// the deterministic floating-body authority (forces, damping tail, pose) is
+// the pure jc_buoyancy_integration step, and the runtime synchronizes this
+// body from that state (the documented determinism boundary).
+//
+// The SEVE_008 decoded values (section 7.16) are the defaults: mass 80,000 kg,
+// tensor exactly diag(3.2e6), COM (0.001177, 0.200, 0.000012), gravity factor
+// 9.82/22. The hull fields come from `hull` (shape fields only: the desc's
+// motion/mass/position/rotation/inertia are overridden by the sea-chassis
+// contract below).
+struct JCPhysicsSeaChassisDesc {
+    // Decoded sea-chassis gravity factor: mGravityFactor = 9.82/22 (section
+    // 7.16; the buoyancy gravity 9.82 against the scene gravity 22). Kept as
+    // the local literal here so jc_physics_world stays independent of the
+    // buoyancy math library.
+    static constexpr float kGravityFactor = 9.82f / 22.0f;
+    // Hull shape (box, convex_hull, ...): the visual RBMDL convex hull when
+    // the caller has one, a box proxy otherwise. Its motion is forced to
+    // dynamic; its mass/position/rotation/inertia fields are ignored.
+    JCPhysicsBodyDesc hull;
+    float mass = 80000.0f;                                         // kg (section 7.16 SEVE_008)
+    std::array<float, 3> inertia_diagonal{3.2e6f, 3.2e6f, 3.2e6f}; // payload tensor
+    // The hull shape's own center of mass in body-local space (computed by
+    // the caller from the RBMDL hull; zero for a centered proxy). The shape is
+    // wrapped in OffsetCenterOfMassShape(-shape_center_of_mass), so the body
+    // COM lands on the body position.
+    std::array<float, 3> shape_center_of_mass{};
+    // The decoded COM pivot: the body position (and rotation) of the chassis.
+    std::array<float, 3> position{};
+    std::array<float, 4> rotation{0.0f, 0.0f, 0.0f, 1.0f}; // (x, y, z, w)
+    // mGravityFactor: 9.82/22 for the decoded sea chassis.
+    float gravity_factor = kGravityFactor;
+    float friction = 0.2f;
+    float restitution = 0.0f;
+    float linear_damping = 0.05f;
+    float angular_damping = 0.05f;
+    std::uint32_t stable_ordinal = 0; // caller stamps the vehicle stable slot
+};
+
 // A minimal deterministic rigid-body world over the pinned, patched Jolt
 // (stage 1). Move-only; non-copyable. The constructor is infallible: it
 // initializes a single-threaded Jolt system with fixed limits and the
@@ -613,6 +678,22 @@ public:
     // (unsupported): Jolt rejected the shape or body despite valid inputs.
     // The description is never mutated.
     [[nodiscard]] JCResult<std::uint32_t> add_terrain_heightfield(const JCPhysicsTerrainDesc &desc);
+
+    // W8.1: adds one sea-chassis dynamic body per the JCPhysicsSeaChassisDesc
+    // contract through the add_body path and returns its body handle (it
+    // counts toward kJCPhysicsWorldMaxBodies). The hull is the caller's
+    // convex hull (or proxy), the mass/tensor are verbatim, the COM offset is
+    // Jolt's OffsetCenterOfMassShape and the gravity factor is 9.82/22.
+    // Errors (invalid_argument): a contract violation (non-finite float,
+    // non-positive mass/inertia lane/gravity factor, bad hull shape); the
+    // add_body errors forwarded verbatim; (unsupported): Jolt rejected the
+    // hull despite valid inputs.
+    [[nodiscard]] JCResult<std::uint32_t> add_sea_chassis(const JCPhysicsSeaChassisDesc &desc);
+
+    // W8.1 read-backs: the Jolt MotionProperties gravity factor / mass of one
+    // body. Errors (out_of_range): handle >= body_count().
+    [[nodiscard]] JCResult<float> body_gravity_factor(std::uint32_t handle) const;
+    [[nodiscard]] JCResult<float> body_mass(std::uint32_t handle) const;
 
     // Number of bodies added so far (handles 0..body_count()-1 are valid).
     [[nodiscard]] std::size_t body_count() const noexcept;

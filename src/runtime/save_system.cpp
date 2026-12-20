@@ -243,6 +243,21 @@ void mix_record(std::uint64_t &hash, const JCStateRecord &record) noexcept {
             mix_f32(hash, payload.clutch_slip_rpm);
             mix_f32(hash, payload.clutch_transmitted_torque);
             mix_u32(hash, static_cast<std::uint32_t>(payload.current_gear));
+        } else if constexpr (std::is_same_v<T, JCFloatingBodyStateRecord>) {
+            mix_u32(hash, payload.stable_index);
+            for (const float value : payload.position) {
+                mix_f32(hash, value);
+            }
+            for (const float value : payload.rotation) {
+                mix_f32(hash, value);
+            }
+            for (const float value : payload.linear_velocity) {
+                mix_f32(hash, value);
+            }
+            for (const float value : payload.angular_velocity) {
+                mix_f32(hash, value);
+            }
+            mix_f32(hash, payload.damp_val);
         }
     }, record.payload);
 }
@@ -273,12 +288,14 @@ const char *jc_record_kind_name(JCRecordKind kind) noexcept {
         return "session_state";
     case JCRecordKind::vehicle_physics_state:
         return "vehicle_physics_state";
+    case JCRecordKind::floating_body_state:
+        return "floating_body_state";
     }
     return "unknown";
 }
 std::optional<JCRecordKind> jc_record_kind_from_name(std::string_view name) noexcept {
     for (std::uint16_t value = 1;
-         value <= static_cast<std::uint16_t>(JCRecordKind::vehicle_physics_state); ++value) {
+         value <= static_cast<std::uint16_t>(JCRecordKind::floating_body_state); ++value) {
         if (name == jc_record_kind_name(static_cast<JCRecordKind>(value))) {
             return static_cast<JCRecordKind>(value);
         }
@@ -302,6 +319,7 @@ std::uint16_t jc_record_kind_latest_schema_version(JCRecordKind kind) noexcept {
     case JCRecordKind::mission_flow:
     case JCRecordKind::session_state:
     case JCRecordKind::vehicle_physics_state:
+    case JCRecordKind::floating_body_state:
         // v1 = the versioned ragdoll warm-state blob (the blob carries its
         // own inner format version; appending an inner schema bumps the
         // blob's version AND this record schema together). mission_flow
@@ -352,6 +370,10 @@ std::uint16_t jc_record_payload_size(JCRecordKind kind, std::uint16_t schema_ver
         // v1 = stable_index u32 + position x3 + rotation x4 + velocity x3 +
         // engine_rpm + clutch_slip_rpm + transmitted torque f32 + gear i32
         // (60 bytes, packed).
+        return schema_version == 1 ? 60 : 0;
+    case JCRecordKind::floating_body_state:
+        // v1 = stable_index u32 + position x3 + rotation x4 + linear
+        // velocity x3 + angular velocity x3 + damp_val f32 (60 bytes, packed).
         return schema_version == 1 ? 60 : 0;
     }
     return 0;
@@ -448,6 +470,8 @@ JCResult<std::vector<std::uint8_t>> jc_serialize_state_records(const JCStateReco
                 payload_matches = record.kind == JCRecordKind::session_state;
             } else if constexpr (std::is_same_v<T, JCVehiclePhysicsStateRecord>) {
                 payload_matches = record.kind == JCRecordKind::vehicle_physics_state;
+            } else if constexpr (std::is_same_v<T, JCFloatingBodyStateRecord>) {
+                payload_matches = record.kind == JCRecordKind::floating_body_state;
             }
         }, record.payload);
         if (!payload_matches) {
@@ -506,6 +530,20 @@ JCResult<std::vector<std::uint8_t>> jc_serialize_state_records(const JCStateReco
                 finite_failed = finite_failed || !std::isfinite(payload.engine_rpm) ||
                                 !std::isfinite(payload.clutch_slip_rpm) ||
                                 !std::isfinite(payload.clutch_transmitted_torque);
+            } else if constexpr (std::is_same_v<T, JCFloatingBodyStateRecord>) {
+                for (const float value : payload.position) {
+                    finite_failed = finite_failed || !std::isfinite(value);
+                }
+                for (const float value : payload.rotation) {
+                    finite_failed = finite_failed || !std::isfinite(value);
+                }
+                for (const float value : payload.linear_velocity) {
+                    finite_failed = finite_failed || !std::isfinite(value);
+                }
+                for (const float value : payload.angular_velocity) {
+                    finite_failed = finite_failed || !std::isfinite(value);
+                }
+                finite_failed = finite_failed || !std::isfinite(payload.damp_val);
             }
         }, record.payload);
         if (finite_failed) {
@@ -593,6 +631,21 @@ JCResult<std::vector<std::uint8_t>> jc_serialize_state_records(const JCStateReco
                 put_f32(payload, typed.clutch_slip_rpm);
                 put_f32(payload, typed.clutch_transmitted_torque);
                 put_u32(payload, static_cast<std::uint32_t>(typed.current_gear));
+            } else if constexpr (std::is_same_v<T, JCFloatingBodyStateRecord>) {
+                put_u32(payload, typed.stable_index);
+                for (const float value : typed.position) {
+                    put_f32(payload, value);
+                }
+                for (const float value : typed.rotation) {
+                    put_f32(payload, value);
+                }
+                for (const float value : typed.linear_velocity) {
+                    put_f32(payload, value);
+                }
+                for (const float value : typed.angular_velocity) {
+                    put_f32(payload, value);
+                }
+                put_f32(payload, typed.damp_val);
             }
         }, record.payload);
         const std::uint16_t payload_size =
@@ -707,7 +760,7 @@ JCResult<JCStateRecordSet> jc_deserialize_state_records(const std::span<const st
                 JCStateValidationError::truncated_data, JCErrorCode::malformed, reader.offset()));
         }
         if (raw_kind == 0 ||
-            raw_kind > static_cast<std::uint16_t>(JCRecordKind::vehicle_physics_state)) {
+            raw_kind > static_cast<std::uint16_t>(JCRecordKind::floating_body_state)) {
             return JCResult<JCStateRecordSet>::err(
                 validation_error(JCStateValidationError::unknown_record_kind,
                                  JCErrorCode::malformed, record_offset));
@@ -897,6 +950,60 @@ JCResult<JCStateRecordSet> jc_deserialize_state_records(const std::span<const st
             finite_failed = finite_failed || !std::isfinite(typed.engine_rpm) ||
                             !std::isfinite(typed.clutch_slip_rpm) ||
                             !std::isfinite(typed.clutch_transmitted_torque);
+            record.payload = typed;
+        } else if (kind == JCRecordKind::floating_body_state) {
+            JCFloatingBodyStateRecord typed;
+            if (!reader.read_u32(typed.stable_index)) {
+                return JCResult<JCStateRecordSet>::err(
+                    validation_error(JCStateValidationError::truncated_data, JCErrorCode::malformed,
+                                     reader.offset()));
+            }
+            for (float &value : typed.position) {
+                if (!reader.read_f32(value)) {
+                    return JCResult<JCStateRecordSet>::err(
+                        validation_error(JCStateValidationError::truncated_data,
+                                         JCErrorCode::malformed, reader.offset()));
+                }
+            }
+            for (float &value : typed.rotation) {
+                if (!reader.read_f32(value)) {
+                    return JCResult<JCStateRecordSet>::err(
+                        validation_error(JCStateValidationError::truncated_data,
+                                         JCErrorCode::malformed, reader.offset()));
+                }
+            }
+            for (float &value : typed.linear_velocity) {
+                if (!reader.read_f32(value)) {
+                    return JCResult<JCStateRecordSet>::err(
+                        validation_error(JCStateValidationError::truncated_data,
+                                         JCErrorCode::malformed, reader.offset()));
+                }
+            }
+            for (float &value : typed.angular_velocity) {
+                if (!reader.read_f32(value)) {
+                    return JCResult<JCStateRecordSet>::err(
+                        validation_error(JCStateValidationError::truncated_data,
+                                         JCErrorCode::malformed, reader.offset()));
+                }
+            }
+            if (!reader.read_f32(typed.damp_val)) {
+                return JCResult<JCStateRecordSet>::err(
+                    validation_error(JCStateValidationError::truncated_data, JCErrorCode::malformed,
+                                     reader.offset()));
+            }
+            for (const float value : typed.position) {
+                finite_failed = finite_failed || !std::isfinite(value);
+            }
+            for (const float value : typed.rotation) {
+                finite_failed = finite_failed || !std::isfinite(value);
+            }
+            for (const float value : typed.linear_velocity) {
+                finite_failed = finite_failed || !std::isfinite(value);
+            }
+            for (const float value : typed.angular_velocity) {
+                finite_failed = finite_failed || !std::isfinite(value);
+            }
+            finite_failed = finite_failed || !std::isfinite(typed.damp_val);
             record.payload = typed;
         } else { // session_state
             JCSessionStateRecord typed;

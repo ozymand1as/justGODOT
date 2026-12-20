@@ -346,6 +346,24 @@ func test_snapshot_vehicle_route_fields() -> void:
 		expect_true(input.has(key), "route input carries %s" % key)
 
 
+## W8.1: the floating-body read-out rides the snapshot under "floating_bodies"
+## with inert defaults before a floating vehicle exists; rows are an Array.
+func test_snapshot_floating_body_fields() -> void:
+	var bridge := _bridge_or_skip()
+	if bridge == null:
+		return
+	bridge.boot("")
+	var snap: Dictionary = bridge.snapshot()
+	expect_true(snap.has("floating_bodies"), "snapshot carries the W8.1 floating block")
+	var floating: Dictionary = snap.get("floating_bodies", {})
+	for key: String in ["count", "active", "rows", "state_hash"]:
+		expect_true(floating.has(key), "floating_bodies block carries %s" % key)
+	expect_true(floating.get("rows", null) is Array, "floating rows are an Array")
+	expect_eq(int(floating.get("count", -1)), 0, "no floating body before one is configured")
+	expect_eq(int(floating.get("active", -1)), 0, "no active floating body")
+	expect_ne(int(floating.get("state_hash", 0)), 0, "the empty aggregate hash is stable, not zero")
+
+
 ## W5.4: the sequencer read-outs ride the snapshot under "sequence"; before a
 ## mission starts every flag is inert (the presentation driver reads this).
 func test_snapshot_sequence_fields() -> void:

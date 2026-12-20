@@ -95,6 +95,43 @@ func _vehicle_desc() -> Dictionary:
 	}
 
 
+## W8.1: the sea-chassis create/read path through the bridge: the decoded
+## gravity factor 9.82/22, the verbatim payload mass and the pivot pose.
+func test_sea_chassis_create_and_read() -> void:
+	var bridge := _bridge_or_skip()
+	if bridge == null:
+		return # documented skip: the native extension is not loaded
+
+	var added: Dictionary = bridge.add_sea_chassis({
+		"hull": {
+			"shape": "box",
+			"box_half_extents": [2.0, 0.5, 10.0],
+		},
+		"mass": 80000.0,
+		"inertia_diagonal": [3200000.0, 3200000.0, 3200000.0],
+		"shape_center_of_mass": [0.0, 0.0, 0.0],
+		"position": [3.0, 70.0, -4.0],
+		"rotation": [0.0, 0.0, 0.0, 1.0],
+		"gravity_factor": 9.82 / 22.0,
+	})
+	expect_eq(added["disposition"], "ok", "add_sea_chassis: %s" % str(added.get("error", {})))
+	var handle: int = int(added.get("handle", -1))
+	expect_eq(handle, 0, "first body handle is 0")
+	expect_eq(bridge.body_count(), 1, "the sea chassis counts toward the body pool")
+
+	var state: Dictionary = bridge.sea_chassis_state(handle)
+	expect_eq(state["disposition"], "ok", "sea chassis state: %s" % str(state.get("error", {})))
+	expect_true(abs(float(state["gravity_factor"]) - 9.82 / 22.0) < 1.0e-6,
+		"decoded mGravityFactor 9.82/22")
+	expect_true(abs(float(state["mass"]) - 80000.0) < 1.0e-2, "payload mass verbatim")
+	var position: Array = state["position"]
+	expect_eq(position.size(), 3, "position is a float triple")
+	expect_true(abs(float(position[1]) - 70.0) < 1.0e-3, "pivot pose applied")
+
+	var bad: Dictionary = bridge.sea_chassis_state(99)
+	expect_eq(bad["disposition"], "error", "an unknown body handle is a structured error")
+
+
 func test_vehicle_drive_through_the_bridge() -> void:
 	begin_test("vehicle drive through the bridge")
 	var bridge := _bridge_or_skip()

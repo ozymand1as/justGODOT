@@ -51,6 +51,18 @@ JCResult<JCPhysicsVehicleState> JCPhysicsSession::get_vehicle_state(std::uint32_
     return world_.get_vehicle_state(handle);
 }
 
+JCResult<std::uint32_t> JCPhysicsSession::add_sea_chassis(const JCPhysicsSeaChassisDesc &desc) {
+    return world_.add_sea_chassis(desc);
+}
+
+JCResult<float> JCPhysicsSession::body_gravity_factor(std::uint32_t handle) const {
+    return world_.body_gravity_factor(handle);
+}
+
+JCResult<float> JCPhysicsSession::body_mass(std::uint32_t handle) const {
+    return world_.body_mass(handle);
+}
+
 bool JCPhysicsSession::set_gravity(const std::array<float, 3> &gravity) noexcept {
     // The world uses components verbatim (jc_physics_world.hpp contract:
     // callers must keep them finite), so the guard lives here; a rejected
@@ -510,6 +522,39 @@ just_godot::JCResult<just_godot::JCPhysicsBodyDesc> dict_to_body_desc(const Dict
     return just_godot::JCResult<just_godot::JCPhysicsBodyDesc>::ok(std::move(out));
 }
 
+// JCPhysicsSeaChassisDesc <- Dictionary (W8.1): "hull" is a JCPhysicsBodyDesc
+// Dictionary (shape fields); absent scalar keys keep the decoded SEVE_008
+// defaults. Value validation stays with JCPhysicsWorld.
+just_godot::JCResult<just_godot::JCPhysicsSeaChassisDesc>
+dict_to_sea_chassis_desc(const Dictionary &desc) {
+    just_godot::JCPhysicsSeaChassisDesc out;
+    const Variant hull_value = desc.get(StringName("hull"), Variant());
+    if (hull_value.get_type() != Variant::DICTIONARY) {
+        return bridge_error<just_godot::JCPhysicsSeaChassisDesc>(
+            "sea chassis key 'hull' must be a body description Dictionary");
+    }
+    auto hull = dict_to_body_desc(static_cast<Dictionary>(hull_value));
+    if (!hull.has_value()) {
+        return just_godot::JCResult<just_godot::JCPhysicsSeaChassisDesc>::err(hull.error());
+    }
+    out.hull = std::move(hull.value());
+    FieldReader reader(desc);
+    if (!reader.read_float("mass", out.mass) ||
+        !reader.read_vector3("inertia_diagonal", out.inertia_diagonal) ||
+        !reader.read_vector3("shape_center_of_mass", out.shape_center_of_mass) ||
+        !reader.read_vector3("position", out.position) ||
+        !reader.read_vector4("rotation", out.rotation) ||
+        !reader.read_float("gravity_factor", out.gravity_factor) ||
+        !reader.read_float("friction", out.friction) ||
+        !reader.read_float("restitution", out.restitution) ||
+        !reader.read_float("linear_damping", out.linear_damping) ||
+        !reader.read_float("angular_damping", out.angular_damping) ||
+        !reader.read_uint32("stable_ordinal", out.stable_ordinal)) {
+        return bridge_error<just_godot::JCPhysicsSeaChassisDesc>(reader.reason());
+    }
+    return just_godot::JCResult<just_godot::JCPhysicsSeaChassisDesc>::ok(std::move(out));
+}
+
 // --- Vehicle description parsers (W7.3) ---------------------------------------
 
 // JCPhysicsVehicleWheelDesc <- Dictionary (absent keys keep the defaults; the
@@ -856,6 +901,9 @@ void JCPhysicsBridge::_bind_methods() {
     ClassDB::bind_method(D_METHOD("set_gravity", "gravity"), &JCPhysicsBridge::set_gravity);
     ClassDB::bind_method(D_METHOD("gravity"), &JCPhysicsBridge::gravity);
     ClassDB::bind_method(D_METHOD("add_vehicle", "desc"), &JCPhysicsBridge::add_vehicle);
+    ClassDB::bind_method(D_METHOD("add_sea_chassis", "desc"), &JCPhysicsBridge::add_sea_chassis);
+    ClassDB::bind_method(D_METHOD("sea_chassis_state", "handle"),
+                         &JCPhysicsBridge::sea_chassis_state);
     ClassDB::bind_method(D_METHOD("vehicle_count"), &JCPhysicsBridge::vehicle_count);
     ClassDB::bind_method(D_METHOD("set_vehicle_input", "handle", "input"),
                          &JCPhysicsBridge::set_vehicle_input);
@@ -1109,6 +1157,69 @@ Dictionary JCPhysicsBridge::get_vehicle_state(int64_t handle) {
         const Variant key = keys[i];
         result[key] = values[key];
     }
+    return result;
+}
+
+Dictionary JCPhysicsBridge::add_sea_chassis(const Dictionary &desc) {
+    Dictionary result;
+    result["handle"] = static_cast<int64_t>(-1);
+    result["error"] = Dictionary();
+    const auto parsed = dict_to_sea_chassis_desc(desc);
+    if (!parsed.has_value()) {
+        result["disposition"] = String("error");
+        result["error"] = make_error_dictionary(parsed.error());
+        return result;
+    }
+    const auto added = session_.add_sea_chassis(parsed.value());
+    if (!added.has_value()) {
+        result["disposition"] = String("error");
+        result["error"] = make_error_dictionary(added.error());
+        return result;
+    }
+    result["disposition"] = String("ok");
+    result["handle"] = static_cast<int64_t>(added.value());
+    return result;
+}
+
+Dictionary JCPhysicsBridge::sea_chassis_state(int64_t handle) {
+    Dictionary result;
+    result["position"] = Array();
+    result["rotation"] = Array();
+    result["gravity_factor"] = 0.0f;
+    result["mass"] = 0.0f;
+    result["error"] = Dictionary();
+    if (!handle_in_range(handle)) {
+        result["disposition"] = String("error");
+        result["error"] = make_error_dictionary(
+            just_godot::JCError{just_godot::JCErrorCode::invalid_argument, "physics_bridge", 0,
+                                "body handle must be in 0..4294967295"});
+        return result;
+    }
+    const auto body = static_cast<std::uint32_t>(handle);
+    const auto transform = session_.get_transform(body);
+    const auto gravity_factor = session_.body_gravity_factor(body);
+    const auto mass = session_.body_mass(body);
+    if (!transform.has_value()) {
+        result["disposition"] = String("error");
+        result["error"] = make_error_dictionary(transform.error());
+        return result;
+    }
+    if (!gravity_factor.has_value()) {
+        result["disposition"] = String("error");
+        result["error"] = make_error_dictionary(gravity_factor.error());
+        return result;
+    }
+    if (!mass.has_value()) {
+        result["disposition"] = String("error");
+        result["error"] = make_error_dictionary(mass.error());
+        return result;
+    }
+    result["disposition"] = String("ok");
+    const Dictionary values = transform_to_dict(transform.value());
+    result["position"] = values["position"];
+    result["rotation"] = values["rotation"];
+    result["gravity_factor"] = gravity_factor.value();
+    result["mass"] = mass.value();
     return result;
 }
 
