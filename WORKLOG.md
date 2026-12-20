@@ -2807,3 +2807,40 @@ Legend for provenance of decisions:
   route needs P3 combat + input bot; frontend user-run).
 - NEXT: P3 combat (W6.1 weapons data -> W6.2 player combat -> W6.3
   health/damage -> W6.4 AI -> W6.5/6.6 as planned).
+
+### P3 Step 28 — W6.1 weapons data decoder
+- src/assets/weapon_reader.{hpp,cpp} (323+979): strict text Raw Property
+  parser for weapons_pc.bin (root object "weapons", 44 weapon_N records;
+  text <object>/<value> grammar, not the binary section reader).
+- Typed records: id, name/display, model + stem, weapontype/animtype,
+  icon, master_weapon, accuracy/aim ranges ai/player, aim-angle bounds,
+  ammo max damage ai/player + range, firerate, magazine, reload, velocity,
+  area radius, bulletsper shot, burst, vehicle/ammo flags, recoil/scope/
+  silencer, sound ids, effects. Every property retained in document order
+  (name, type, text, byte offset, decoded provenance, state
+  decoded/duplicate/unknown/invalid). 2,018 authored properties (2,017
+  weapon + root weaponcount), 36-51 per weapon, 56 distinct names.
+- Native placeholders per record (labelled, resolved=false, no invented
+  numbers): projectile_flight, explosion, vehicle_mount, scope_fov,
+  aim_cone. Canonical FNV-1a hash over sorted records.
+- Prototype reader: named agent field id constants (weapon 0xca3d2419,
+  max health 0x721305f0, base behaviour 0x00289e92) reused.
+- Corpus: 44 records, ids 1..44, 5 copies, 0 rejected, unknown=1
+  (weaponcount, no schema evidence), invalid=0; selected copy 1088724268;
+  hash 0xbc65a8fbf9eaea19 stable on reload. Named rows: id 2 Assault Rifle
+  ADLER FF M-72 dmg 40 range 100 rate 0.15 mag 30; id 13 1H SMG AVIV
+  SCARAB dmg 25; id 12 Revolver mag 6; id 17 Grenade Launcher dmg 1400
+  area 10. Census: damage_ai 0..3500, range 0..7000, firerate 0.05..4,
+  pellets 1..10, 16 rows area>0, 2 scoped rows.
+- Deviations: text grammar (weapons_pc.bin is text); copy selection rule
+  most records -> most properties -> lowest id (differs from jcause's
+  lowest-id tie-break; copies differ only by optional ammo_explosion_
+  effect, shared values agree); weaponcount retained not interpreted
+  (43 vs 44); 16 mounted/vehicle rows carry no RBMDL (empty model, not an
+  error).
+- Tests: +5 C++ (1039 -> 1044). No GDScript (not exposed to Godot yet).
+- Verification: ctest 1044/1044; corpus green; hygiene 0/0 (327 files);
+  clang-format clean; Godot headless run_tests 192/192 + smoke + shaders
+  17/17; exported symbols unchanged.
+- NEXT: W6.2 player combat, W6.3 health/damage, W6.4 agent AI, W6.5
+  projectiles/explosions, W6.6 ragdoll death.

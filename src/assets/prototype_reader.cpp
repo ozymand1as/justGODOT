@@ -52,10 +52,7 @@ constexpr std::uint32_t kKeyCharacterLod = 0x206d0589u;
 constexpr std::uint32_t kSkeletonSkl = 0xdbb70e08u;
 constexpr std::uint32_t kAnimationUpper = 0x4ee10b6du;
 constexpr std::uint32_t kAnimationFull = 0x97fbdb91u;
-constexpr std::uint32_t kBaseBehaviour = 0x00289e92u;
-constexpr std::uint32_t kMaxHealth = 0x721305f0u;
 constexpr std::uint32_t kShootingSkill = 0xe901211eu;
-constexpr std::uint32_t kWeaponId = 0xca3d2419u;
 constexpr std::uint32_t kFaction = 0xe2704360u;
 constexpr std::uint32_t kDeathTokens = 0xa0cc3516u;
 
@@ -431,10 +428,10 @@ void decode_agent(const RawPropertyNode &root, AgentPrototype &out,
     take_text(kSkeletonSkl, out.skeleton_skl);
     take_text(kAnimationUpper, out.animation_upper);
     take_text(kAnimationFull, out.animation_full);
-    take_text(kBaseBehaviour, out.base_behaviour);
-    take_int(kMaxHealth, out.max_health);
+    take_text(kAgentPrototypeBaseBehaviourId, out.base_behaviour);
+    take_int(kAgentPrototypeMaxHealthId, out.max_health);
     take_int(kShootingSkill, out.shooting_skill);
-    take_int(kWeaponId, out.weapon_id);
+    take_int(kAgentPrototypeWeaponId, out.weapon_id);
     take_int(kFaction, out.faction);
     take_text(kDeathTokens, out.death_tokens);
 }

@@ -179,6 +179,14 @@ struct VehiclePrototype {
     float gun_yaw_speed = 0.0f;
 };
 
+// Hashed ids of the agent combat defaults exposed by AgentPrototype (docs
+// section 2.6 agent table): 0xca3d2419 weapon id, 0x721305f0 max health and
+// 0x00289e92 base behaviour `.xml`. Callers (for example the weapon table
+// integration) use the names instead of repeating the literals.
+inline constexpr std::uint32_t kAgentPrototypeBaseBehaviourId = 0x00289e92u;
+inline constexpr std::uint32_t kAgentPrototypeMaxHealthId = 0x721305f0u;
+inline constexpr std::uint32_t kAgentPrototypeWeaponId = 0xca3d2419u;
+
 // Agent prototype fields (docs section 2.6 agent table). All decode from
 // hashed variants of the listed ids (no named fallbacks are evidenced for
 // agent prototypes). Missing numeric fields default to -1 (docs section 2.6:
