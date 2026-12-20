@@ -145,6 +145,28 @@ func test_snapshot_fields() -> void:
 	expect_eq((player.get("velocity", []) as Array).size(), 3, "player velocity is a triple")
 
 
+## W5.4: the sequencer read-outs ride the snapshot under "sequence"; before a
+## mission starts every flag is inert (the presentation driver reads this).
+func test_snapshot_sequence_fields() -> void:
+	var bridge := _bridge_or_skip()
+	if bridge == null:
+		return
+	bridge.boot("")
+	var snap: Dictionary = bridge.snapshot()
+	expect_true(snap.has("sequence"), "snapshot carries the W5.4 sequence block")
+	var sequence: Dictionary = snap.get("sequence", {})
+	expect_eq(bool(sequence.get("active", true)), false, "no sequence is active before a mission")
+	expect_eq(int(sequence.get("entry_index", -1)), 0, "entry index starts at zero")
+	expect_eq(int(sequence.get("tick", -1)), 0, "sequence tick starts at zero")
+	var camera: Dictionary = sequence.get("camera", {})
+	expect_eq(bool(camera.get("valid", true)), false, "no camera override is active")
+	expect_eq((camera.get("matrix", PackedFloat32Array()) as PackedFloat32Array).size(), 0,
+		"no camera matrix without an active camera")
+	var fade: Dictionary = sequence.get("fade", {})
+	expect_eq(bool(fade.get("active", true)), false, "no fade is active")
+	expect_eq(float(fade.get("alpha", -1.0)), 0.0, "fade alpha starts clear")
+
+
 func test_mission_start_paths() -> void:
 	var bridge := _bridge_or_skip()
 	if bridge == null:

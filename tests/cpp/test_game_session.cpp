@@ -22,6 +22,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -290,6 +291,70 @@ MissionObject make_dialog_object(std::size_t index, std::string sound,
     fields.finish_tokens = std::move(finish_tokens);
     object.dialog = std::move(fields);
     return object;
+}
+
+MissionObject make_sequencer_object(std::size_t index, std::vector<std::string> start_tokens,
+                                    std::string sequence_file) {
+    MissionObject object = make_object(index, "CSequencerObject");
+    MissionSequencerFields fields;
+    fields.start_tokens = std::move(start_tokens);
+    fields.sequence_file = std::move(sequence_file);
+    object.sequencer = std::move(fields);
+    return object;
+}
+
+// A shipped-shape `.seq`: fade @0 s (0.5 s), camera @0.5 s, send-event @1 s.
+std::string synthetic_sequence_text() {
+    return "<object name=\"actions\">\r\n"
+           "<object name=\"action_0\">\r\n"
+           "<value name=\"_class\" type=\"string\">CActionFadeScreen</value>\r\n"
+           "<value name=\"name\" type=\"string\">Fade Screen</value>\r\n"
+           "<value name=\"b_fade_in\" type=\"int\">0</value>\r\n"
+           "<value name=\"b_fade_time\" type=\"float\">0.5</value>\r\n"
+           "</object>\r\n"
+           "<object name=\"action_1\">\r\n"
+           "<value name=\"-275702508\" type=\"string\">CActionMovieCamera</value>\r\n"
+           "<value name=\"-1191454578\" type=\"string\">Movie Camera</value>\r\n"
+           "<value name=\"987889722\" type=\"mat\">1,0,0, 0,1,0, 0,0,1, 10,20,30</value>\r\n"
+           "</object>\r\n"
+           "<object name=\"action_2\">\r\n"
+           "<value name=\"-275702508\" type=\"string\">CActionSendEvent</value>\r\n"
+           "<value name=\"-503923202\" type=\"string\">foo bar </value>\r\n"
+           "</object>\r\n"
+           "</object>\r\n"
+           "<object name=\"sequence\">\r\n"
+           "<object name=\"entry_0\">\r\n"
+           "<value name=\"time\" type=\"float\">0.5</value>\r\n"
+           "<value name=\"action\" type=\"int\">1</value>\r\n"
+           "</object>\r\n"
+           "<object name=\"entry_1\">\r\n"
+           "<value name=\"683303940\" type=\"float\">0</value>\r\n"
+           "<value name=\"248100583\" type=\"int\">0</value>\r\n"
+           "</object>\r\n"
+           "<object name=\"entry_2\">\r\n"
+           "<value name=\"683303940\" type=\"float\">1</value>\r\n"
+           "<value name=\"248100583\" type=\"int\">2</value>\r\n"
+           "</object>\r\n"
+           "</object>\r\n";
+}
+
+std::vector<std::uint8_t> synthetic_sequence_bytes() {
+    const std::string text = synthetic_sequence_text();
+    return std::vector<std::uint8_t>(text.begin(), text.end());
+}
+
+std::span<const std::uint8_t> bytes_span(const std::vector<std::uint8_t> &bytes) {
+    return std::span<const std::uint8_t>(bytes.data(), bytes.size());
+}
+
+// Relay touch -> seq_play + an always-enabled trigger volume at the origin +
+// a sequencer started by seq_play (its timeline is registered by the test).
+MissionDefinition make_sequence_definition() {
+    return make_definition({
+        make_relay_object(0, {"touch"}, {"seq_play"}),
+        make_trigger(1, true, {"touch"}, make_box_volume({0.0f, 0.0f, 0.0f})),
+        make_sequencer_object(2, {"seq_play"}, "synthetic.seq"),
+    });
 }
 
 MissionObject make_spawn_object(std::size_t index, std::string_view template_reference,
@@ -581,6 +646,90 @@ TEST_CASE("game session: trigger volume fires on entry and drives the relay chai
     REQUIRE(session->mission()->triggers()[0].enabled);
     REQUIRE(session->mission()->relays()[0].fired);
     REQUIRE(session->mission()->objectives()[0].status == MissionObjectiveStatus::completed);
+}
+
+// --- W5.4 sequencer wiring --------------------------------------------------------------
+
+TEST_CASE("game session: a mission sequence fires at its decoded tick and never advances "
+          "mission state") {
+    auto session = create_playing_session(make_sequence_definition());
+    auto twin = create_playing_session(make_sequence_definition());
+    const std::vector<std::uint8_t> bytes = synthetic_sequence_bytes();
+    REQUIRE(session->register_sequence("synthetic.seq", bytes_span(bytes)).has_value());
+    // The twin runs the SAME mission without a registered timeline: its VM
+    // state must stay identical (the player never writes back).
+    JCGameSnapshot last{};
+
+    for (int i = 0; i < 130; ++i) {
+        auto stepped = session->step(pattern_frame(static_cast<std::uint64_t>(i)));
+        auto other = twin->step(pattern_frame(static_cast<std::uint64_t>(i)));
+        REQUIRE(stepped.has_value());
+        REQUIRE(other.has_value());
+        last = stepped.value();
+        REQUIRE(session->mission()->state_hash() == twin->mission()->state_hash());
+        if (i == 0) {
+            // The trigger fires in phase 2, the relay starts the sequencer and
+            // the player advances the same tick: entry @0 (the fade) is due.
+            REQUIRE(session->mission()->sequencers()[0].started);
+            CHECK(stepped.value().sequencer_active);
+            CHECK(stepped.value().sequencer_entry_index == 1);
+            CHECK(stepped.value().sequencer_tick == 1);
+            CHECK(stepped.value().sequencer_fade);
+            CHECK_FALSE(stepped.value().sequencer_camera);
+            CHECK_FALSE(other.value().sequencer_active);
+        }
+        if (i == 29) { // tick 30: half of the 0.5 s fade that started at 0
+            CHECK(stepped.value().sequencer_fade);
+            CHECK(stepped.value().sequencer_fade_to_black);
+            CHECK(std::abs(stepped.value().sequencer_fade_alpha - 0.5f) < 0.0001f);
+        }
+        if (i == 59) { // tick 60: the camera entry is emitted exactly at 0.5 s
+            CHECK(stepped.value().sequencer_entry_index == 2);
+            CHECK(stepped.value().sequencer_camera);
+            CHECK(stepped.value().sequencer_camera_name == "Movie Camera");
+        }
+        if (i == 119) { // tick 120: the send-event action is emitted and recorded
+            CHECK(stepped.value().sequencer_entry_index == 3);
+            CHECK(stepped.value().sequencer_actions == 1);
+        }
+    }
+    // Tick 121 passed the sequence end: the presentation is inactive again
+    // and the session hash matches the no-timeline twin's (nothing appended).
+    CHECK_FALSE(last.sequencer_active);
+    CHECK(session->state_hash() == twin->state_hash());
+}
+
+TEST_CASE("game session: sequencer state joins the hash tail only while active") {
+    const std::vector<std::uint8_t> bytes = synthetic_sequence_bytes();
+    auto first = create_playing_session(make_sequence_definition());
+    auto second = create_playing_session(make_sequence_definition());
+    REQUIRE(first->register_sequence("synthetic.seq", bytes_span(bytes)).has_value());
+    REQUIRE(second->register_sequence("synthetic.seq", bytes_span(bytes)).has_value());
+    std::uint64_t active_hash = 0;
+    for (int i = 0; i < 130; ++i) {
+        auto a = first->step(pattern_frame(static_cast<std::uint64_t>(i)));
+        auto b = second->step(pattern_frame(static_cast<std::uint64_t>(i)));
+        REQUIRE(a.has_value());
+        REQUIRE(b.has_value());
+        REQUIRE(a.value() == b.value()); // full snapshot equality incl. hash
+        if (i == 0) {
+            active_hash = first->state_hash();
+        }
+    }
+    REQUIRE(active_hash != 0);
+    // A third identical session without a timeline: after the sequence ends
+    // the hashes converge (the tail is appended only while active).
+    auto plain = create_playing_session(make_sequence_definition());
+    for (int i = 0; i < 130; ++i) {
+        REQUIRE(plain->step(pattern_frame(static_cast<std::uint64_t>(i))).has_value());
+    }
+    CHECK(first->state_hash() == plain->state_hash());
+
+    // Replay determinism: a fresh session reproduces the active hash exactly.
+    auto replay = create_playing_session(make_sequence_definition());
+    REQUIRE(replay->register_sequence("synthetic.seq", bytes_span(bytes)).has_value());
+    REQUIRE(replay->step(pattern_frame(0)).has_value());
+    CHECK(replay->state_hash() == active_hash);
 }
 
 // --- W0.6 state machine --------------------------------------------------------------------

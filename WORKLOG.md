@@ -2454,3 +2454,38 @@ Legend for provenance of decisions:
   + shaders 17/17; exported symbols unchanged.
 - NEXT: W5.4 sequencer runtime, W5.1/W5.2 session loop + trigger decodes,
   W5.5 objectives/flow, W5.6 side effects.
+
+### P2 Step 18 — W5.4 sequencer runtime
+- Pure .seq reader + player src/mission/sequencer.{hpp,cpp} (176+529):
+  XML-like tree (<object>/<value> with readable and hashed name
+  encodings), timeline pairs action index with time in seconds; classes
+  CActionMovieCamera (Matrix4x3), CActionFadeScreen, CActionSendEvent,
+  CActionPlayDialog. Decoded: container structure + field names (shipped
+  text + jcause N9.12/N9.15). Native (labelled): 120 Hz tick conversion
+  llround(s*120), ordering (time, authored index), derived durations, end
+  tick with fade tails, fade-enable default true, due/stop sampling.
+- SequencerPlayer: pure advance(ticks) -> events (camera request, fade
+  request with alpha, action token). MissionRuntime owns WHEN (W5.3
+  sequencer state); player owns the timeline; events are presentation-
+  only (never advance mission state from decode).
+- Session: register_sequence(name, bytes) (the Godot bridge resolves
+  authored sequence_file from content before start_mission, retrying
+  name + ".seq" — A1M1 stores InGame1-Roadblock_01, SARC entry has the
+  suffix); sequence starts at the decoded mission event in phase 2;
+  camera override + fade fields in the snapshot; hash tail appended only
+  while active (inactive sessions keep pre-W5.4 hashes; converges after
+  end with a no-timeline twin).
+- game_root.gd applies camera override matrix + ColorRect fade.
+- Corpus: shipped A1M1 .seq entries=9 cameras=2 fades=4 actions=3
+  end_tick=1110.
+- Deviations: session does not own JCGameContent (bytes registered via
+  the bridge); VM exposes a one-way started flag so the player stops at
+  timeline end (mission end events = W5.5); send-event/dialog actions
+  recorded, not dispatched (deliberate); camera matrix conversion native,
+  projection/FOV undecoded.
+- Tests: +7 C++ (983 -> 990), +3 GDScript (127 -> 130).
+- Verification: ctest 990/990; corpus green; hygiene 0/0 (302 files);
+  clang-format clean; Godot headless import + run_tests 130/130 + smoke
+  + shaders 17/17; exported symbols unchanged.
+- NEXT: W5.1/W5.2 session loop + trigger volumes, W5.5 objectives/flow,
+  W5.6 side effects, then W9 HUD, W10 audio, W11 basics.

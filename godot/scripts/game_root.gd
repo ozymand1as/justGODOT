@@ -107,6 +107,8 @@ const CANOPY_COLOR := Color(0.82, 0.16, 0.16, 0.92)
 const CANOPY_HEIGHT_OFFSET: float = 3.0  # m above the snapshot player position
 const CANOPY_NODE_NAME: String = "ParachuteCanopy"
 const FLIGHT_HUD_NODE_NAME: String = "FlightHUD"
+## W5.4 sequencer fade overlay node name (a full-rect ColorRect over the HUD).
+const SEQUENCE_FADE_NODE_NAME: String = "SequenceFade"
 
 ## W4.5 flight clip playback: the clip SARC record id (DECODED census: variant
 ## 2, 286 entries, the 12 flight clip names below). Entry names carry the
@@ -254,6 +256,9 @@ var _flight_clip_skip_noted: bool = false
 var canopy_instance: MeshInstance3D = null
 var canopy_report: Dictionary = {}
 var flight_hud: Label = null
+## W5.4 sequencer fade overlay (full-rect ColorRect under HudLayer). Null
+## until the first fade request or without a HUD layer.
+var sequence_fade_rect: ColorRect = null
 var _canopy_build_attempted: bool = false
 
 ## W2.3 sky/atmosphere: the WorldEnvironment (ProceduralSkyMaterial +
@@ -310,6 +315,9 @@ func _process(delta: float) -> void:
 		camera_rig.aiming = Input.is_action_pressed("jc_aim")
 		var flow: String = game_bridge.flow_state() if game_bridge != null else ""
 		camera_rig.update_frame(last_snapshot, flow, delta)
+	# W5.4: the sequencer camera override and fade are applied after the rig
+	# (the override wins while a sequence is active). Presentation only.
+	apply_sequencer_presentation(last_snapshot)
 	_streaming_frame()
 
 
@@ -340,6 +348,8 @@ func initialize(root_path: String = "") -> void:
 	# W4.4: drop any canopy/HUD from a previous run (re-initialize is a fresh
 	# composition; the scene nodes below are re-resolved).
 	_free_flight_visuals()
+	# W5.4: drop the sequencer fade overlay from a previous run.
+	_free_sequence_visuals()
 	# W2.3/W2.4: drop any sky/water from a previous run (re-initialize is a
 	# fresh composition; the scene nodes below are re-resolved).
 	_free_sky()
@@ -508,6 +518,7 @@ func shutdown() -> void:
 	_free_mission_world()
 	_free_player_character()
 	_free_flight_visuals()
+	_free_sequence_visuals()
 	_free_sky()
 	_free_water()
 	game_bridge = null
@@ -1347,6 +1358,76 @@ func _free_flight_visuals() -> void:
 	if flight_hud != null:
 		flight_hud.free()
 	flight_hud = null
+
+
+## --- W5.4: sequencer camera override + screen fade -------------------------------
+## Presentation only: reads the phase-12 snapshot, never mutates simulation.
+## The .seq timeline itself runs in the session (C++); this driver only applies
+## the camera matrix and the fade alpha. Headless-safe (no DisplayServer calls).
+
+## Applies the snapshot's sequencer presentation. Inactive sequences hide the
+## fade overlay and leave the camera to the W4.2 rig; an active sequence may
+## override the camera and/or drive the fade.
+func apply_sequencer_presentation(snapshot: Dictionary) -> void:
+	var sequence: Dictionary = snapshot.get("sequence", {})
+	var active: bool = bool(sequence.get("active", false))
+	_apply_sequence_fade(sequence.get("fade", {}), active)
+	if not active:
+		return
+	var camera_state: Dictionary = sequence.get("camera", {})
+	if bool(camera_state.get("valid", false)):
+		_apply_sequence_camera(camera_state)
+
+
+## Applies the fade request: a full-rect black ColorRect over the HUD, alpha 0
+## (clear) .. 1 (fully black). Inactive hides the overlay. Guarded: without a
+## HUD layer (tests/bare root) there is nowhere to attach it.
+func _apply_sequence_fade(fade: Dictionary, sequence_active: bool) -> void:
+	var active: bool = sequence_active and bool(fade.get("active", false))
+	if not active:
+		if sequence_fade_rect != null:
+			sequence_fade_rect.visible = false
+		return
+	if sequence_fade_rect == null:
+		if hud_layer == null:
+			return
+		sequence_fade_rect = ColorRect.new()
+		sequence_fade_rect.name = SEQUENCE_FADE_NODE_NAME
+		sequence_fade_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		sequence_fade_rect.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+		sequence_fade_rect.color = Color(0.0, 0.0, 0.0, 0.0)
+		hud_layer.add_child(sequence_fade_rect)
+	sequence_fade_rect.visible = true
+	sequence_fade_rect.color = Color(
+		0.0, 0.0, 0.0, clampf(float(fade.get("alpha", 0.0)), 0.0, 1.0))
+
+
+## Applies the decoded Matrix4x3 camera override. The authored text is four
+## rows of three; jcause N9.15 reads the basis as columns (column 1 right,
+## column 2 up, column 3 forward) and the fourth row as the eye in original
+## world coordinates. Godot cameras look down -Z, so the basis' third axis is
+## the negated forward column. Labelled native conversion (the original
+## projection/FOV is not decoded).
+func _apply_sequence_camera(camera_state: Dictionary) -> void:
+	if camera == null:
+		return
+	var matrix: PackedFloat32Array = camera_state.get("matrix", PackedFloat32Array())
+	if matrix.size() != 12:
+		return
+	var right := Vector3(matrix[0], matrix[3], matrix[6])
+	var up := Vector3(matrix[1], matrix[4], matrix[7])
+	var forward := Vector3(matrix[2], matrix[5], matrix[8])
+	var eye := Vector3(matrix[9], matrix[10], matrix[11])
+	if forward.length_squared() < 0.000001:
+		return
+	camera.global_transform = Transform3D(Basis(right, up, -forward), eye)
+
+
+## Frees the sequencer fade overlay (shutdown / re-initialize).
+func _free_sequence_visuals() -> void:
+	if sequence_fade_rect != null:
+		sequence_fade_rect.free()
+	sequence_fade_rect = null
 
 
 ## Frees the canopy instance only (build_canopy rebuilds through it).

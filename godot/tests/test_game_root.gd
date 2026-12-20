@@ -123,3 +123,50 @@ func test_shutdown_clears_state() -> void:
 	expect_eq(game_root.asset_manifest, null, "shutdown releases services")
 	game_root.free()
 	set_game_root(previous)
+
+
+## W5.4: an active fade request creates the full-rect overlay with the snapshot
+## alpha; an inactive one hides it again (presentation only).
+func test_sequence_fade_applies_and_clears() -> void:
+	var game_root := JCGameRoot.new()
+	game_root.hud_layer = CanvasLayer.new()
+	game_root.apply_sequencer_presentation(
+		{"sequence": {"active": true, "fade": {"active": true, "alpha": 0.5}}})
+	expect_true(game_root.sequence_fade_rect != null, "fade overlay created")
+	if game_root.sequence_fade_rect != null:
+		expect_true(game_root.sequence_fade_rect.visible, "fade overlay visible while active")
+		expect_true(absf(game_root.sequence_fade_rect.color.a - 0.5) < 0.0001,
+			"fade alpha follows the snapshot")
+	game_root.apply_sequencer_presentation(
+		{"sequence": {"active": false, "fade": {"active": true, "alpha": 1.0}}})
+	if game_root.sequence_fade_rect != null:
+		expect_false(game_root.sequence_fade_rect.visible, "fade overlay hides when inactive")
+	game_root.shutdown()
+	if game_root.hud_layer != null:
+		game_root.hud_layer.free()
+	game_root.free()
+
+
+## W5.4: the decoded Matrix4x3 camera override is applied as a Godot basis
+## (columns are right/up/forward; the third axis is -forward) with the fourth
+## row as the eye position.
+func test_sequence_camera_override_applies_matrix() -> void:
+	var game_root := JCGameRoot.new()
+	var camera := Camera3D.new()
+	scene_tree.root.add_child(camera)
+	game_root.camera = camera
+	var matrix := PackedFloat32Array([
+		1.0, 0.0, 0.0,
+		0.0, 1.0, 0.0,
+		0.0, 0.0, 1.0,
+		10.0, 20.0, 30.0,
+	])
+	game_root.apply_sequencer_presentation(
+		{"sequence": {"active": true, "camera": {"valid": true, "name": "wide", "matrix": matrix}}})
+	expect_true(camera.global_transform.origin.distance_to(Vector3(10.0, 20.0, 30.0)) < 0.0001,
+		"camera eye follows the matrix fourth row")
+	expect_true(camera.global_transform.basis.z.distance_to(Vector3(0.0, 0.0, -1.0)) < 0.0001,
+		"camera basis z is the negated forward column (Godot looks down -Z)")
+	scene_tree.root.remove_child(camera)
+	camera.free()
+	game_root.free()

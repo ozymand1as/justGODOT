@@ -313,6 +313,9 @@ JCResult<JCGameFlowState> JCGameSession::start_mission(MissionDefinition definit
             std::string("mission start requires the front_end flow state (current: ") +
                 jc_game_flow_state_name(flow_) + ")"));
     }
+    // W5.4: a new mission has new sequencer rows; drop the previous mission's
+    // players. Registered timelines stay (they are content-keyed by name).
+    sequence_players_.clear();
 
     // Move the definition into its home and build the spawn path when a
     // resolver is attached: the realizer binds the definition, the registry
@@ -374,6 +377,25 @@ JCResult<std::size_t> JCGameSession::process_token(const MissionToken &token) {
     const std::vector<WorldCommand> commands = mission_->process(token);
     drain_commands(commands);
     return JCResult<std::size_t>::ok(commands.size());
+}
+
+JCResult<std::size_t> JCGameSession::register_sequence(std::string name,
+                                                       std::span<const std::uint8_t> bytes) {
+    // Inputs: the mission's authored sequence_file name and the `.seq` bytes.
+    // Outputs: the parsed timeline's entry count. Errors: invalid_argument
+    // for an empty name; the parser's structured error for malformed bytes
+    // (nothing is stored then).
+    if (name.empty()) {
+        return JCResult<std::size_t>::err(
+            session_error(JCErrorCode::invalid_argument, "sequence name is empty"));
+    }
+    auto parsed = jc_parse_sequence(bytes, name);
+    if (!parsed.has_value()) {
+        return JCResult<std::size_t>::err(std::move(parsed.error()));
+    }
+    const std::size_t entry_count = parsed.value().entries.size();
+    sequences_[std::move(name)] = std::move(parsed.value());
+    return JCResult<std::size_t>::ok(entry_count);
 }
 
 JCResult<std::size_t>
@@ -711,6 +733,43 @@ void JCGameSession::apply_recorded_teleports() {
     last_teleport_entries_ = entries.size();
 }
 
+void JCGameSession::advance_sequences() {
+    // Phase 2 (W5.4): one fixed tick of every started .seq timeline player.
+    // The mission row's `started` flag is the only input from the VM; players
+    // never write back. Row order is the mission's sequencer order, so the
+    // per-tick order is deterministic.
+    if (!mission_.has_value()) {
+        return;
+    }
+    const std::vector<MissionSequencerState> &rows = mission_->sequencers();
+    if (sequence_players_.size() != rows.size()) {
+        sequence_players_.resize(rows.size());
+    }
+    const MissionDefinition &definition = mission_->definition();
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        if (!rows[i].started || sequence_players_[i].has_value()) {
+            continue;
+        }
+        if (rows[i].object_index >= definition.objects.size()) {
+            continue;
+        }
+        const MissionObject &object = definition.objects[rows[i].object_index];
+        if (!object.sequencer.has_value() || !object.sequencer->sequence_file.has_value()) {
+            continue;
+        }
+        const auto found = sequences_.find(*object.sequencer->sequence_file);
+        if (found == sequences_.end()) {
+            continue; // no registered timeline: the sequence stays inert
+        }
+        sequence_players_[i].emplace(found->second);
+    }
+    for (std::optional<SequencerPlayer> &player : sequence_players_) {
+        if (player.has_value()) {
+            player->advance(1);
+        }
+    }
+}
+
 void JCGameSession::drain_commands(const std::vector<WorldCommand> &commands) {
     // No consumer exists before start_mission; the drain is a no-op then
     // (no mission means no commands — defensive total path).
@@ -819,6 +878,10 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
                 drain_commands(mission_->process(token));
             }
         }
+        // W5.4: advance the .seq timeline players one fixed tick. The mission
+        // VM above owns the start; the players own the timeline and feed only
+        // presentation state (never the VM).
+        advance_sequences();
     }
 
     // World streaming update (labelled native placement: phase 2 world
@@ -1057,10 +1120,33 @@ std::uint64_t JCGameSession::compute_state_hash() const noexcept {
     // the same water engagement reproduces the same hash.
     hash = fnv_feed_u8(hash, water_.has_value() ? 1u : 0u);
     hash = fnv_feed_u64(hash, water_.has_value() ? jc_water_state_hash(*water_) : 0ull);
+    // W5.4 sequencer: appended ONLY while a sequence is active, so every
+    // session without a running sequence keeps its pre-W5.4 hash. Fixed
+    // order: marker, row count, then per row the active flag and the
+    // player's canonical state hash (inactive rows contribute only the flag).
+    bool sequencer_active = false;
+    for (const std::optional<SequencerPlayer> &player : sequence_players_) {
+        if (player.has_value() && player->active()) {
+            sequencer_active = true;
+            break;
+        }
+    }
+    if (sequencer_active) {
+        hash = fnv_feed_u8(hash, 1u);
+        hash = fnv_feed_u64(hash, sequence_players_.size());
+        for (const std::optional<SequencerPlayer> &player : sequence_players_) {
+            const bool active = player.has_value() && player->active();
+            hash = fnv_feed_u8(hash, active ? 1u : 0u);
+            if (active) {
+                hash = fnv_feed_u64(hash, player->state_hash());
+            }
+        }
+    }
     // W5.3 adds no new INDEPENDENT session state: the mission VM state feeds
     // mission_->state_hash(), and the HUD/status flags, movie queue and
     // enable_actor requests flow through the consumer/realizer hashes above.
-    // The tail order therefore stays: flight, water.
+    // The tail order therefore stays: flight, water (and the W5.4 sequencer
+    // fields only while a sequence is active).
     return hash;
 }
 
@@ -1139,6 +1225,29 @@ JCGameSnapshot JCGameSession::build_snapshot() const {
     if (consumer_.has_value()) {
         snapshot.movie_queue = consumer_->movies().size();
         snapshot.enable_actor_requests = consumer_->enable_actor().size();
+    }
+    // W5.4 sequencer (tail): aggregate counters over every started timeline,
+    // and the presentation of the newest ACTIVE player (row order: the last
+    // active row wins). Presentation-only; never read back by the VM.
+    for (const std::optional<SequencerPlayer> &player : sequence_players_) {
+        if (!player.has_value()) {
+            continue;
+        }
+        snapshot.sequencer_events += player->frame().emitted;
+        snapshot.sequencer_actions += player->action_events();
+        if (!player->active()) {
+            continue;
+        }
+        const SequencerFrame &frame = player->frame();
+        snapshot.sequencer_active = true;
+        snapshot.sequencer_entry_index = frame.next_entry;
+        snapshot.sequencer_tick = player->tick();
+        snapshot.sequencer_camera = frame.camera_valid;
+        snapshot.sequencer_camera_name = frame.camera_name;
+        snapshot.sequencer_camera_matrix = frame.camera_matrix;
+        snapshot.sequencer_fade = frame.fade_active;
+        snapshot.sequencer_fade_to_black = frame.fade_to_black;
+        snapshot.sequencer_fade_alpha = frame.fade_alpha;
     }
     return snapshot;
 }

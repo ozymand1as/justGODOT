@@ -487,6 +487,33 @@ Dictionary snapshot_dictionary(const JCGameSnapshot &snapshot) {
     command_state["movie_queue"] = static_cast<int64_t>(snapshot.movie_queue);
     command_state["enable_actor_requests"] = static_cast<int64_t>(snapshot.enable_actor_requests);
 
+    // W5.4 sequencer read-outs (presentation-only; the Godot driver applies
+    // the camera override and the fade). The camera matrix is the decoded
+    // Matrix4x3 as 12 floats (empty when no camera entry is active).
+    Dictionary sequence;
+    sequence["active"] = snapshot.sequencer_active;
+    sequence["entry_index"] = static_cast<int64_t>(snapshot.sequencer_entry_index);
+    sequence["tick"] = static_cast<int64_t>(snapshot.sequencer_tick);
+    sequence["events"] = static_cast<int64_t>(snapshot.sequencer_events);
+    sequence["actions"] = static_cast<int64_t>(snapshot.sequencer_actions);
+    Dictionary sequence_camera;
+    sequence_camera["valid"] = snapshot.sequencer_camera;
+    sequence_camera["name"] = string_from_view(snapshot.sequencer_camera_name);
+    PackedFloat32Array camera_matrix;
+    if (snapshot.sequencer_camera) {
+        camera_matrix.resize(12);
+        for (int i = 0; i < 12; ++i) {
+            camera_matrix[i] = snapshot.sequencer_camera_matrix[static_cast<std::size_t>(i)];
+        }
+    }
+    sequence_camera["matrix"] = camera_matrix;
+    sequence["camera"] = sequence_camera;
+    Dictionary sequence_fade;
+    sequence_fade["active"] = snapshot.sequencer_fade;
+    sequence_fade["to_black"] = snapshot.sequencer_fade_to_black;
+    sequence_fade["alpha"] = static_cast<double>(snapshot.sequencer_fade_alpha);
+    sequence["fade"] = sequence_fade;
+
     Dictionary result;
     result["tick"] = static_cast<int64_t>(snapshot.tick);
     result["flow"] = string_from_view(just_godot::jc_game_flow_state_name(snapshot.flow));
@@ -496,6 +523,7 @@ Dictionary snapshot_dictionary(const JCGameSnapshot &snapshot) {
     result["flight"] = flight;
     result["water"] = water;
     result["command_state"] = command_state;
+    result["sequence"] = sequence;
     result["mission_active"] = snapshot.mission_active;
     result["mission_state_hash"] = static_cast<int64_t>(snapshot.mission_state_hash);
     result["objectives_active"] = static_cast<int64_t>(snapshot.objectives_active);
@@ -931,6 +959,9 @@ Dictionary JCGameBridge::start_mission(const String &mission_id) {
         // total per the contract.
         return with_error(result, parsed.error());
     }
+    // W5.4: register the mission's .seq timelines before the session starts
+    // (the sequencer may start on the first mission tick).
+    const std::size_t sequences = register_mission_sequences(parsed.value());
     auto started = session_->start_mission(std::move(parsed.value()));
     if (!started.has_value()) {
         return with_error(result, started.error());
@@ -939,6 +970,7 @@ Dictionary JCGameBridge::start_mission(const String &mission_id) {
     // count restarts (realize_pending_spawns realizes the fresh report).
     realized_spawn_entries_ = 0;
     result["flow"] = string_from_view(just_godot::jc_game_flow_state_name(started.value()));
+    result["sequences"] = static_cast<int64_t>(sequences);
     result["disposition"] = String("ok");
     return result;
 }
@@ -952,6 +984,8 @@ Dictionary JCGameBridge::start_mission_bytes(const PackedByteArray &payload) {
     if (!parsed.has_value()) {
         return with_error(result, parsed.error());
     }
+    // W5.4: register the mission's .seq timelines before the session starts.
+    const std::size_t sequences = register_mission_sequences(parsed.value());
     auto started = session_->start_mission(std::move(parsed.value()));
     if (!started.has_value()) {
         return with_error(result, started.error());
@@ -959,8 +993,42 @@ Dictionary JCGameBridge::start_mission_bytes(const PackedByteArray &payload) {
     // W1.6: the new mission built a new spawn sink — see start_mission.
     realized_spawn_entries_ = 0;
     result["flow"] = string_from_view(just_godot::jc_game_flow_state_name(started.value()));
+    result["sequences"] = static_cast<int64_t>(sequences);
     result["disposition"] = String("ok");
     return result;
+}
+
+std::size_t JCGameBridge::register_mission_sequences(const just_godot::MissionDefinition &mission) {
+    if (content_ == nullptr || session_ == nullptr) {
+        return 0;
+    }
+    std::size_t registered = 0;
+    for (const just_godot::MissionObject &object : mission.objects) {
+        if (!object.sequencer.has_value() || !object.sequencer->sequence_file.has_value()) {
+            continue;
+        }
+        const std::string &name = *object.sequencer->sequence_file;
+        if (name.empty()) {
+            continue;
+        }
+        const auto attempt = [this, &name](const std::string &lookup) {
+            const auto resolved = content_->resolve(lookup);
+            if (!resolved.has_value() || !resolved.value().has_value() ||
+                resolved.value()->empty()) {
+                return false;
+            }
+            const std::vector<std::uint8_t> &data = *resolved.value();
+            return session_
+                ->register_sequence(name, std::span<const std::uint8_t>(data.data(), data.size()))
+                .has_value();
+        };
+        if (attempt(name)) {
+            ++registered;
+        } else if (!name.ends_with(".seq") && attempt(name + ".seq")) {
+            ++registered;
+        }
+    }
+    return registered;
 }
 
 Dictionary JCGameBridge::step_input(const Dictionary &frame) {

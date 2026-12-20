@@ -313,7 +313,9 @@ class JCSpawnBridge;
 //   {position: [x, y, z], velocity: [x, y, z], grounded, stepped_up,
 //   snapped_down, blocked}, anim: {...}, flight: {...}, water: {...},
 //   command_state: {hud_visible, rico_vulnerable, ai_sighted, movie_queue,
-//   enable_actor_requests}, mission_active: bool, mission_state_hash: int,
+//   enable_actor_requests}, sequence: {active, entry_index, tick, events,
+//   actions, camera: {valid, name, matrix}, fade: {active, to_black,
+//   alpha}}, mission_active: bool, mission_state_hash: int,
 //   objectives_active: int, objectives_satisfied: int,
 //   current_objective_key: String, actors: int, chunk_live: int,
 //   checkpoints_served: int, state_hash: int} — the JCGameSnapshot fields as
@@ -792,6 +794,14 @@ private:
     // plan, attaches it to the session and materializes the drawn mesh.
     // Main-thread only (creates Godot resources).
     Dictionary load_terrain_impl(const just_godot::MissionTerrainRect *rect);
+
+    // W5.4: resolves each CSequencerObject's authored `.seq` file through the
+    // content service and registers the timeline on the session. The shipped
+    // mission property omits the extension for some entries, so a miss on the
+    // verbatim name retries name + ".seq" (native resolution rule). Missing
+    // content, misses and malformed files are skipped, never fatal. Returns
+    // the number of timelines registered.
+    std::size_t register_mission_sequences(const just_godot::MissionDefinition &mission);
 
     // The W1.1 archive content service (nullptr until content_open() or
     // boot() with a resolvable root opens it). Declared BEFORE session_ so

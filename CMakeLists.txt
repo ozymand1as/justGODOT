@@ -138,6 +138,7 @@ add_library(jc_mission STATIC
     src/mission/token_coverage.cpp
     src/mission/mission_catalog.cpp
     src/mission/mission_world_map.cpp
+    src/mission/sequencer.cpp
 )
 target_include_directories(jc_mission PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(jc_mission PUBLIC jc_archive jc_assets)

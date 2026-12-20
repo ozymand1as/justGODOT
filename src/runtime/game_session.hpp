@@ -4,6 +4,7 @@
 #include "mission/mission_reader.hpp"
 #include "mission/mission_runtime.hpp"
 #include "mission/mission_tokens.hpp"
+#include "mission/sequencer.hpp"
 #include "mission/world_command_consumer.hpp"
 #include "physics/jc_physics_world.hpp"
 #include "runtime/anim_state.hpp"
@@ -24,8 +25,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -103,7 +106,9 @@ namespace just_godot {
 //       (world_command_realizer.hpp) fed back through MissionRuntime::process.
 //       Every emitted WorldCommand list drains through the consumer
 //       (classification) with the spawn sink (JCSpawnRealizer) and the
-//       command realizer wired as sinks. Chunk streaming advances here as a
+//       command realizer wired as sinks. W5.4: the started .seq timeline
+//       players advance one fixed tick here (presentation-only; they never
+//       feed the VM). Chunk streaming advances here as a
 //       labelled native placement (world update; not one of the twelve).
 //   3.  Player controller ......... WIRED: JCPlayerController::step with the
 //       filtered frame. W4.5: after the on-foot step (never while a flight is
@@ -349,6 +354,24 @@ struct JCGameSnapshot {
     std::size_t movie_queue = 0;
     std::size_t enable_actor_requests = 0;
 
+    // --- W5.4 sequencer state (tail) -------------------------------------------
+    // Presentation-only .seq timeline state (sequencer.hpp): the newest
+    // active sequence's cursor and the camera/fade presentation the Godot
+    // driver applies. Counters aggregate every started sequence. This never
+    // feeds mission state (the mission VM owns the start token; the player
+    // owns only the timeline).
+    bool sequencer_active = false;
+    std::size_t sequencer_entry_index = 0; // next unemitted entry
+    std::uint64_t sequencer_tick = 0;      // fixed ticks since the sequence started
+    std::size_t sequencer_events = 0;      // entries emitted (all sequences)
+    std::size_t sequencer_actions = 0;     // action-kind entries emitted
+    bool sequencer_camera = false;
+    std::string sequencer_camera_name;
+    std::array<float, 12> sequencer_camera_matrix{};
+    bool sequencer_fade = false;
+    bool sequencer_fade_to_black = true;
+    float sequencer_fade_alpha = 0.0f;
+
     // Value equality on all fields.
     friend bool operator==(const JCGameSnapshot &lhs, const JCGameSnapshot &rhs) noexcept {
         return lhs.tick == rhs.tick && lhs.flow == rhs.flow && lhs.substates == rhs.substates &&
@@ -375,7 +398,18 @@ struct JCGameSnapshot {
                lhs.water_state_hash == rhs.water_state_hash && lhs.hud_visible == rhs.hud_visible &&
                lhs.rico_vulnerable == rhs.rico_vulnerable && lhs.ai_sighted == rhs.ai_sighted &&
                lhs.movie_queue == rhs.movie_queue &&
-               lhs.enable_actor_requests == rhs.enable_actor_requests;
+               lhs.enable_actor_requests == rhs.enable_actor_requests &&
+               lhs.sequencer_active == rhs.sequencer_active &&
+               lhs.sequencer_entry_index == rhs.sequencer_entry_index &&
+               lhs.sequencer_tick == rhs.sequencer_tick &&
+               lhs.sequencer_events == rhs.sequencer_events &&
+               lhs.sequencer_actions == rhs.sequencer_actions &&
+               lhs.sequencer_camera == rhs.sequencer_camera &&
+               lhs.sequencer_camera_name == rhs.sequencer_camera_name &&
+               lhs.sequencer_camera_matrix == rhs.sequencer_camera_matrix &&
+               lhs.sequencer_fade == rhs.sequencer_fade &&
+               lhs.sequencer_fade_to_black == rhs.sequencer_fade_to_black &&
+               lhs.sequencer_fade_alpha == rhs.sequencer_fade_alpha;
     }
 };
 
@@ -405,7 +439,10 @@ struct JCGameSnapshot {
 // flight) at the END, so the field order stays stable without a flight.
 // W4.5 appends the water presence flag + the water state hash
 // (jc_water_state_hash; 0 when no water state exists) after the flight fields
-// — the tail order is: flight, water.
+// — the tail order is: flight, water. W5.4 appends the sequencer fields ONLY
+// while a sequence is active (one marker, then each started sequence's
+// active flag and SequencerPlayer state hash in row order), so an inactive
+// session keeps its pre-W5.4 hash.
 // The Jolt world's INTERNAL state has no public hash API, so it
 // contributes only the attached flag + body count (labelled limit; Jolt
 // determinism is gated by the jc_physics_world tests). Identical input
@@ -670,6 +707,17 @@ public:
     // commands the call emitted and drained.
     [[nodiscard]] JCResult<std::size_t> process_token(const MissionToken &token);
 
+    // Registers one decoded `.seq` timeline under `name` (the mission's
+    // authored sequence_file string, matched exactly when a sequencer starts).
+    // Parses with jc_parse_sequence; a malformed payload is rejected and
+    // nothing is stored (a duplicate name is replaced by the new timeline).
+    // The session never loads files itself: the caller (the Godot bridge from
+    // the archive content, or a C++ test) supplies the bytes. Errors:
+    // invalid_argument for an empty name; malformed/other from the parser.
+    // Outputs: the timeline's entry count.
+    [[nodiscard]] JCResult<std::size_t> register_sequence(std::string name,
+                                                          std::span<const std::uint8_t> bytes);
+
     // The mission runtime (nullptr when no mission is active; the pointed-to
     // runtime lives as long as the session).
     [[nodiscard]] const MissionRuntime *mission() const noexcept {
@@ -794,6 +842,13 @@ private:
     // without a command realizer.
     void apply_recorded_teleports();
 
+    // Advances the W5.4 sequencer players one fixed tick (phase 2, after the
+    // mission VM block). Starts one player per MissionSequencerState row that
+    // became started since the last call, resolving its authored
+    // sequence_file against the registered timelines. Presentation-only: it
+    // reads mission state and never feeds anything back into the VM.
+    void advance_sequences();
+
     // The canonical session hash (fixed field order; see the class comment).
     [[nodiscard]] std::uint64_t compute_state_hash() const noexcept;
 
@@ -913,6 +968,14 @@ private:
 
     JCDiagnostics diagnostics_;    // owned
     std::uint64_t state_hash_ = 0; // the most recent step's hash (0 before)
+
+    // W5.4 sequencer (sequencer.hpp): decoded `.seq` timelines keyed by the
+    // mission's authored sequence_file name (std::map: ordered lookup, no
+    // hash iteration) and one fixed-step player per MissionSequencerState
+    // row (row order; engaged when that row starts). Value state;
+    // replay-safe; presentation-only.
+    std::map<std::string, SequencerTimeline> sequences_;
+    std::vector<std::optional<SequencerPlayer>> sequence_players_;
 };
 
 } // namespace just_godot
