@@ -358,6 +358,35 @@ JCResult<ActorRecord> EntityRegistry::clear_vehicle_occupant(SpawnIndex spawn_in
     return JCResult<ActorRecord>::ok(slot->second);
 }
 
+JCResult<ActorRecord>
+EntityRegistry::set_vehicle_physics_state(SpawnIndex spawn_index,
+                                          const JCVehiclePhysicsState &state) {
+    const auto slot = records_.find(spawn_index);
+    if (slot == records_.end()) {
+        return JCResult<ActorRecord>::err(make_registry_error(
+            JCErrorCode::out_of_range, "spawn index was never registered; no vehicle physics"));
+    }
+    if (slot->second.kind != ActorKind::vehicle) {
+        return JCResult<ActorRecord>::err(
+            make_registry_error(JCErrorCode::invalid_argument, "the record is not a vehicle"));
+    }
+    const auto finite3 = [](const std::array<float, 3> &values) {
+        return std::isfinite(values[0]) && std::isfinite(values[1]) && std::isfinite(values[2]);
+    };
+    const auto finite4 = [](const std::array<float, 4> &values) {
+        return std::isfinite(values[0]) && std::isfinite(values[1]) && std::isfinite(values[2]) &&
+               std::isfinite(values[3]);
+    };
+    if (!finite3(state.position) || !finite4(state.rotation) || !finite3(state.linear_velocity) ||
+        !std::isfinite(state.engine_rpm) || !std::isfinite(state.clutch_slip_rpm) ||
+        !std::isfinite(state.clutch_transmitted_torque)) {
+        return JCResult<ActorRecord>::err(make_registry_error(
+            JCErrorCode::invalid_argument, "vehicle physics state is not finite"));
+    }
+    slot->second.vehicle_physics = state;
+    return JCResult<ActorRecord>::ok(slot->second);
+}
+
 std::vector<CheckpointReconcileEntry>
 EntityRegistry::reconcile_checkpoint(const std::vector<SpawnIndex> &snapshot_indices,
                                      std::uint64_t tick) {
@@ -468,6 +497,23 @@ std::uint64_t EntityRegistry::state_hash() const noexcept {
         mix_u32(hash, static_cast<std::uint32_t>(record.occupant_seat));
         mix_u64(hash, record.occupant_spawn_index);
         mix_bool(hash, record.occupant_player);
+        // W7.3 vehicle physics state (tail; always hashed after the
+        // occupancy): active flag, world handle, pose, velocity, engine state.
+        mix_bool(hash, record.vehicle_physics.active);
+        mix_u32(hash, record.vehicle_physics.world_handle);
+        for (const float value : record.vehicle_physics.position) {
+            mix_f32(hash, value);
+        }
+        for (const float value : record.vehicle_physics.rotation) {
+            mix_f32(hash, value);
+        }
+        for (const float value : record.vehicle_physics.linear_velocity) {
+            mix_f32(hash, value);
+        }
+        mix_f32(hash, record.vehicle_physics.engine_rpm);
+        mix_f32(hash, record.vehicle_physics.clutch_slip_rpm);
+        mix_f32(hash, record.vehicle_physics.clutch_transmitted_torque);
+        mix_u32(hash, static_cast<std::uint32_t>(record.vehicle_physics.current_gear));
     }
     return hash;
 }

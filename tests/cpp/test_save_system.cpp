@@ -635,6 +635,53 @@ TEST_CASE("Save system: the session-state record round-trips field-exact") {
     REQUIRE_FALSE(jc_serialize_state_records(broken).has_value());
 }
 
+TEST_CASE("Save system: the vehicle-physics record round-trips field-exact (W7.3)") {
+    JCStateRecord record;
+    record.kind = JCRecordKind::vehicle_physics_state;
+    record.stable_id = 0x80000005u;
+    JCVehiclePhysicsStateRecord payload;
+    payload.stable_index = 5;
+    payload.position = {10.5F, 1.25F, -3.0F};
+    payload.rotation = {0.0F, 0.3826834F, 0.0F, 0.9238795F}; // 45 deg yaw
+    payload.linear_velocity = {1.5F, -0.25F, 8.0F};
+    payload.engine_rpm = 3210.5F;
+    payload.clutch_slip_rpm = 810.25F;
+    payload.clutch_transmitted_torque = 175.5F;
+    payload.current_gear = 2;
+    record.payload = payload;
+    const JCStateRecordSet original{record};
+
+    const std::vector<std::uint8_t> bytes = serialize_or_fail(original);
+    const JCResult<JCStateRecordSet> decoded = jc_deserialize_state_records(bytes);
+    REQUIRE(decoded.has_value());
+    REQUIRE(decoded.value().size() == 1);
+    REQUIRE(decoded.value()[0].kind == JCRecordKind::vehicle_physics_state);
+    const auto &restored = std::get<JCVehiclePhysicsStateRecord>(decoded.value()[0].payload);
+    REQUIRE(restored.stable_index == payload.stable_index);
+    REQUIRE(restored.position == payload.position);
+    REQUIRE(restored.rotation == payload.rotation);
+    REQUIRE(restored.linear_velocity == payload.linear_velocity);
+    REQUIRE(restored.engine_rpm == payload.engine_rpm);
+    REQUIRE(restored.clutch_slip_rpm == payload.clutch_slip_rpm);
+    REQUIRE(restored.clutch_transmitted_torque == payload.clutch_transmitted_torque);
+    REQUIRE(restored.current_gear == payload.current_gear);
+    // Stable name + schema table entry (appended after session_state).
+    REQUIRE(std::string(jc_record_kind_name(JCRecordKind::vehicle_physics_state)) ==
+            "vehicle_physics_state");
+    REQUIRE(jc_record_kind_from_name("vehicle_physics_state") ==
+            JCRecordKind::vehicle_physics_state);
+    REQUIRE(jc_record_kind_latest_schema_version(JCRecordKind::vehicle_physics_state) == 1);
+    REQUIRE(jc_record_payload_size(JCRecordKind::vehicle_physics_state, 1) == 60);
+    // The record kind is appended: every earlier kind value is unchanged.
+    REQUIRE(static_cast<std::uint16_t>(JCRecordKind::vehicle_physics_state) ==
+            static_cast<std::uint16_t>(JCRecordKind::session_state) + 1);
+    // Non-finite floats are rejected before any bytes are produced.
+    JCStateRecordSet broken = original;
+    std::get<JCVehiclePhysicsStateRecord>(broken[0].payload).linear_velocity[2] =
+        std::numeric_limits<float>::quiet_NaN();
+    REQUIRE_FALSE(jc_serialize_state_records(broken).has_value());
+}
+
 TEST_CASE("Save slots: save/list/load/overwrite/delete round-trip") {
     const TempSlotDir dir;
     const JCSaveSlotStore store(dir.path());

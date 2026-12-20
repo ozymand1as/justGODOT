@@ -1341,6 +1341,7 @@ JCResult<JCPhysicsVehicleState> JCPhysicsWorld::get_vehicle_state(std::uint32_t 
     state.transform.position =
         from_jolt_rvec(body_interface.GetCenterOfMassPosition(record.chassis_id));
     state.transform.rotation = from_jolt_quat(body_interface.GetRotation(record.chassis_id));
+    state.linear_velocity = from_jolt_vec(body_interface.GetLinearVelocity(record.chassis_id));
     state.chassis_active = body_interface.IsActive(record.chassis_id);
 
     const JPH::VehicleConstraint &constraint = *record.constraint;
@@ -1365,6 +1366,32 @@ JCResult<JCPhysicsVehicleState> JCPhysicsWorld::get_vehicle_state(std::uint32_t 
     state.clutch_strength_derived = record.clutch_strength_derived;
     state.clutch_slip_rpm = record.clutch_slip_rpm;
     return JCResult<JCPhysicsVehicleState>::ok(std::move(state));
+}
+
+void JCPhysicsWorld::restore_vehicle_state(std::uint32_t handle,
+                                           const JCPhysicsBodyTransform &transform,
+                                           const std::array<float, 3> &linear_velocity,
+                                           const JCVehicleEngineState &engine_state) {
+    Impl &impl = *impl_;
+    if (handle >= impl.vehicles.size())
+        return; // documented no-op
+    VehicleRecord &record = impl.vehicles[handle];
+    JPH::BodyInterface &body_interface = impl.physics.GetBodyInterface();
+    bool pose_finite = true;
+    for (const float value : transform.position)
+        pose_finite = pose_finite && std::isfinite(value);
+    for (const float value : transform.rotation)
+        pose_finite = pose_finite && std::isfinite(value);
+    if (pose_finite) {
+        body_interface.SetPositionAndRotation(record.chassis_id, to_jolt_vec(transform.position),
+                                              to_jolt_quat(transform.rotation),
+                                              JPH::EActivation::Activate);
+    }
+    std::array<float, 3> safe_velocity{};
+    for (std::size_t i = 0; i < linear_velocity.size(); ++i)
+        safe_velocity[i] = std::isfinite(linear_velocity[i]) ? linear_velocity[i] : 0.0f;
+    body_interface.SetLinearVelocity(record.chassis_id, to_jolt_vec(safe_velocity));
+    record.engine_state = engine_state;
 }
 
 std::uint64_t jc_vehicle_state_hash(std::uint64_t seed,
@@ -1396,6 +1423,9 @@ std::uint64_t jc_vehicle_state_hash(std::uint64_t seed,
     hash = jc_vehicle_mix_float(hash, state.clutch_strength);
     hash = jc_vehicle_mix_float(hash, state.clutch_strength_derived);
     hash = jc_vehicle_mix_float(hash, state.clutch_slip_rpm);
+    // W7.3 additive tail: the chassis linear velocity.
+    for (const float value : state.linear_velocity)
+        hash = jc_vehicle_mix_float(hash, value);
     return hash;
 }
 
@@ -1783,6 +1813,26 @@ void JCPhysicsWorld::set_body_angular_velocity(std::uint32_t handle,
     for (std::size_t i = 0; i < velocity.size(); ++i)
         safe[i] = std::isfinite(velocity[i]) ? velocity[i] : 0.0f; // labelled policy
     impl.physics.GetBodyInterface().SetAngularVelocity(impl.handles[handle], to_jolt_vec(safe));
+}
+
+void JCPhysicsWorld::set_body_transform(std::uint32_t handle,
+                                        const JCPhysicsBodyTransform &transform) {
+    Impl &impl = *impl_;
+    if (handle >= impl.handles.size())
+        return; // documented no-op
+    for (const float value : transform.position)
+        if (!std::isfinite(value))
+            return; // documented no-op: a non-finite pose never reaches the solver
+    for (const float value : transform.rotation)
+        if (!std::isfinite(value))
+            return;
+    const JPH::BodyID body = impl.handles[handle];
+    JPH::BodyInterface &body_interface = impl.physics.GetBodyInterface();
+    // The same wake rule as the velocity setters: the pose of a sleeping body
+    // is ignored until it is activated.
+    body_interface.SetPositionAndRotation(body, to_jolt_vec(transform.position),
+                                          to_jolt_quat(transform.rotation),
+                                          JPH::EActivation::Activate);
 }
 
 } // namespace just_godot

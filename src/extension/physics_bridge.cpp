@@ -29,6 +29,28 @@ JCResult<JCPhysicsBodyTransform> JCPhysicsSession::get_transform(std::uint32_t h
     return world_.get_transform(handle);
 }
 
+JCResult<std::uint32_t> JCPhysicsSession::add_vehicle(const JCPhysicsVehicleDesc &desc) {
+    return world_.add_vehicle(desc);
+}
+
+void JCPhysicsSession::set_vehicle_input(std::uint32_t handle, const JCPhysicsVehicleInput &input) {
+    world_.set_vehicle_input(handle, input);
+}
+
+void JCPhysicsSession::set_vehicle_engine_state(std::uint32_t handle,
+                                                const JCVehicleEngineState &state) {
+    world_.set_vehicle_engine_state(handle, state);
+}
+
+void JCPhysicsSession::set_vehicle_engine_output(std::uint32_t handle,
+                                                 const JCPhysicsVehicleEngineOutput &output) {
+    world_.set_vehicle_engine_output(handle, output);
+}
+
+JCResult<JCPhysicsVehicleState> JCPhysicsSession::get_vehicle_state(std::uint32_t handle) const {
+    return world_.get_vehicle_state(handle);
+}
+
 bool JCPhysicsSession::set_gravity(const std::array<float, 3> &gravity) noexcept {
     // The world uses components verbatim (jc_physics_world.hpp contract:
     // callers must keep them finite), so the guard lives here; a rejected
@@ -213,6 +235,49 @@ public:
             return fail(key, "must be an integer in 0..4294967295");
         }
         out = static_cast<std::uint32_t>(number);
+        return true;
+    }
+
+    bool read_i32(const char *key, std::int32_t &out) {
+        const Variant value = dict_.get(StringName(key), Variant());
+        if (value.get_type() == Variant::NIL) {
+            return true;
+        }
+        if (value.get_type() != Variant::INT) {
+            return fail(key, "must be an integer");
+        }
+        const int64_t number = static_cast<int64_t>(value);
+        if (number < std::numeric_limits<std::int32_t>::min() ||
+            number > std::numeric_limits<std::int32_t>::max()) {
+            return fail(key, "must be an integer in -2147483648..2147483647");
+        }
+        out = static_cast<std::int32_t>(number);
+        return true;
+    }
+
+    // Reads an optional Array of numbers into `out` (at most `capacity`
+    // entries); `count` receives the number read. A longer Array, or a
+    // non-numeric element, is a structured rejection.
+    bool read_float_array(const char *key, float *out, std::size_t capacity, std::uint32_t &count) {
+        const Variant value = dict_.get(StringName(key), Variant());
+        if (value.get_type() == Variant::NIL) {
+            return true;
+        }
+        if (value.get_type() != Variant::ARRAY) {
+            return fail(key, "must be an Array of numbers");
+        }
+        const Array array = static_cast<Array>(value);
+        if (static_cast<std::size_t>(array.size()) > capacity) {
+            return fail(key, "has more entries than the engine supports");
+        }
+        for (int64_t i = 0; i < array.size(); ++i) {
+            const Variant element = array[i];
+            if (!is_numeric(element)) {
+                return fail(key, "must be an Array of numbers");
+            }
+            out[static_cast<std::size_t>(i)] = variant_to_float(element);
+        }
+        count = static_cast<std::uint32_t>(array.size());
         return true;
     }
 
@@ -445,6 +510,254 @@ just_godot::JCResult<just_godot::JCPhysicsBodyDesc> dict_to_body_desc(const Dict
     return just_godot::JCResult<just_godot::JCPhysicsBodyDesc>::ok(std::move(out));
 }
 
+// --- Vehicle description parsers (W7.3) ---------------------------------------
+
+// JCPhysicsVehicleWheelDesc <- Dictionary (absent keys keep the defaults; the
+// world validates the values).
+bool dict_to_vehicle_wheel(const Dictionary &dict, just_godot::JCPhysicsVehicleWheelDesc &out,
+                           std::string &reason) {
+    FieldReader reader(dict);
+    if (!reader.read_vector3("position", out.position) ||
+        !reader.read_vector3("suspension_direction", out.suspension_direction) ||
+        !reader.read_vector3("suspension_force_point_offset", out.suspension_force_point_offset) ||
+        !reader.read_float("radius", out.radius) || !reader.read_float("width", out.width) ||
+        !reader.read_float("suspension_min_length", out.suspension_min_length) ||
+        !reader.read_float("suspension_max_length", out.suspension_max_length) ||
+        !reader.read_float("suspension_strength_kn_per_m", out.suspension_strength_kn_per_m) ||
+        !reader.read_float("suspension_damping_kn_s_per_m", out.suspension_damping_kn_s_per_m) ||
+        !reader.read_bool("steerable", out.steerable) || !reader.read_bool("driven", out.driven) ||
+        !reader.read_bool("handbrake", out.handbrake) ||
+        !reader.read_float("brake_torque", out.brake_torque) ||
+        !reader.read_float("handbrake_torque", out.handbrake_torque) ||
+        !reader.read_float("max_steer_angle", out.max_steer_angle) ||
+        !reader.read_float("tire_friction", out.tire_friction) ||
+        !reader.read_float("tire_max_friction", out.tire_max_friction) ||
+        !reader.read_float("wheel_mass", out.wheel_mass) ||
+        !reader.read_float("wheel_angular_damping", out.wheel_angular_damping)) {
+        reason = reader.reason();
+        return false;
+    }
+    return true;
+}
+
+// JCPhysicsVehicleEngineDesc <- Dictionary. gear_ratios is an Array of at most
+// kJCVehicleMaxGears numbers (gear_count is a separate field; the world
+// validates the authored entries).
+bool dict_to_vehicle_engine(const Dictionary &dict, just_godot::JCPhysicsVehicleEngineDesc &out,
+                            std::string &reason) {
+    FieldReader reader(dict);
+    std::uint32_t gear_ratio_count = 0;
+    if (!reader.read_float("peak_torque", out.peak_torque) ||
+        !reader.read_float("torque_at_min", out.torque_at_min) ||
+        !reader.read_float("torque_at_max", out.torque_at_max) ||
+        !reader.read_float("resistance_at_min", out.resistance_at_min) ||
+        !reader.read_float("resistance_at_opt", out.resistance_at_opt) ||
+        !reader.read_float("resistance_at_max", out.resistance_at_max) ||
+        !reader.read_float("rpm_min", out.rpm_min) || !reader.read_float("rpm_opt", out.rpm_opt) ||
+        !reader.read_float("rpm_max", out.rpm_max) ||
+        !reader.read_float("clutch_slip_rpm", out.clutch_slip_rpm) ||
+        !reader.read_float("primary_ratio", out.primary_ratio) ||
+        !reader.read_float("reverse_ratio", out.reverse_ratio) ||
+        !reader.read_float("upshift_rpm", out.upshift_rpm) ||
+        !reader.read_float("downshift_rpm", out.downshift_rpm) ||
+        !reader.read_float("clutch_delay", out.clutch_delay) ||
+        !reader.read_uint32("gear_count", out.gear_count) ||
+        !reader.read_float_array("gear_ratios", out.gear_ratios.data(), out.gear_ratios.size(),
+                                 gear_ratio_count)) {
+        reason = reader.reason();
+        return false;
+    }
+    return true;
+}
+
+// Reads an optional Dictionary field; absent leaves `out` untouched.
+bool read_dict_field(const Dictionary &dict, const char *key, Dictionary &out) {
+    const Variant value = dict.get(StringName(key), Variant());
+    if (value.get_type() == Variant::NIL) {
+        return true;
+    }
+    if (value.get_type() != Variant::DICTIONARY) {
+        return false;
+    }
+    out = static_cast<Dictionary>(value);
+    return true;
+}
+
+// JCPhysicsVehicleDesc <- Dictionary. The chassis goes through the body
+// parser above; wheels must be exactly four Dictionaries when present.
+just_godot::JCResult<just_godot::JCPhysicsVehicleDesc>
+dict_to_vehicle_desc(const Dictionary &desc) {
+    using Res = just_godot::JCResult<just_godot::JCPhysicsVehicleDesc>;
+    just_godot::JCPhysicsVehicleDesc out;
+    FieldReader reader(desc);
+    std::string drive_mode = "native";
+    if (!reader.read_vector3("up", out.up) || !reader.read_vector3("forward", out.forward) ||
+        !reader.read_float("max_pitch_roll_angle", out.max_pitch_roll_angle) ||
+        !reader.read_string("drive_mode", drive_mode)) {
+        return bridge_error<just_godot::JCPhysicsVehicleDesc>(reader.reason());
+    }
+    if (drive_mode == "native") {
+        out.drive_mode = just_godot::JCPhysicsVehicleDriveMode::native;
+    } else if (drive_mode == "jolt_engine") {
+        out.drive_mode = just_godot::JCPhysicsVehicleDriveMode::jolt_engine;
+    } else {
+        return bridge_error<just_godot::JCPhysicsVehicleDesc>(
+            "vehicle description key 'drive_mode' must be one of native/jolt_engine (got '" +
+            drive_mode + "')");
+    }
+
+    Dictionary chassis;
+    if (!read_dict_field(desc, "chassis", chassis)) {
+        return bridge_error<just_godot::JCPhysicsVehicleDesc>(
+            "vehicle description key 'chassis' must be a Dictionary");
+    }
+    if (!chassis.is_empty()) {
+        auto parsed = dict_to_body_desc(chassis);
+        if (!parsed.has_value()) {
+            return Res::err(std::move(parsed.error()));
+        }
+        out.chassis = std::move(parsed.value());
+    }
+
+    Dictionary engine;
+    if (!read_dict_field(desc, "engine", engine)) {
+        return bridge_error<just_godot::JCPhysicsVehicleDesc>(
+            "vehicle description key 'engine' must be a Dictionary");
+    }
+    if (!engine.is_empty()) {
+        std::string reason;
+        if (!dict_to_vehicle_engine(engine, out.engine, reason)) {
+            return bridge_error<just_godot::JCPhysicsVehicleDesc>("engine: " + reason);
+        }
+    }
+
+    const Variant wheels_value = desc.get(StringName("wheels"), Variant());
+    if (wheels_value.get_type() != Variant::NIL) {
+        if (wheels_value.get_type() != Variant::ARRAY ||
+            static_cast<Array>(wheels_value).size() != 4) {
+            return bridge_error<just_godot::JCPhysicsVehicleDesc>(
+                "vehicle description key 'wheels' must be an Array of exactly 4 Dictionaries");
+        }
+        const Array wheels = static_cast<Array>(wheels_value);
+        for (int64_t i = 0; i < 4; ++i) {
+            const Variant wheel_value = wheels[i];
+            if (wheel_value.get_type() != Variant::DICTIONARY) {
+                return bridge_error<just_godot::JCPhysicsVehicleDesc>(
+                    "vehicle description key 'wheels' must be an Array of exactly 4 Dictionaries");
+            }
+            std::string reason;
+            if (!dict_to_vehicle_wheel(static_cast<Dictionary>(wheel_value),
+                                       out.wheels[static_cast<std::size_t>(i)], reason)) {
+                return bridge_error<just_godot::JCPhysicsVehicleDesc>(
+                    "wheels[" + std::to_string(i) + "]: " + reason);
+            }
+        }
+    }
+    return Res::ok(std::move(out));
+}
+
+// JCPhysicsVehicleInput <- Dictionary (absent keys keep the zero defaults).
+bool dict_to_vehicle_input(const Dictionary &input, just_godot::JCPhysicsVehicleInput &out,
+                           std::string &reason) {
+    FieldReader reader(input);
+    if (!reader.read_float("throttle", out.throttle) ||
+        !reader.read_float("steering", out.steering) || !reader.read_float("brake", out.brake) ||
+        !reader.read_bool("handbrake", out.handbrake)) {
+        reason = reader.reason();
+        return false;
+    }
+    return true;
+}
+
+// JCVehicleEngineState <- Dictionary (absent keys keep the zero defaults).
+bool dict_to_engine_state(const Dictionary &state, just_godot::JCVehicleEngineState &out,
+                          std::string &reason) {
+    FieldReader reader(state);
+    if (!reader.read_float("engine_rpm", out.engine_rpm) ||
+        !reader.read_float("clutch_slip_rpm", out.clutch_slip_rpm) ||
+        !reader.read_float("clutch_transmitted_torque", out.clutch_transmitted_torque) ||
+        !reader.read_i32("current_gear", out.current_gear)) {
+        reason = reader.reason();
+        return false;
+    }
+    return true;
+}
+
+// JCPhysicsVehicleEngineOutput <- Dictionary.
+bool dict_to_engine_output(const Dictionary &output, just_godot::JCPhysicsVehicleEngineOutput &out,
+                           std::string &reason) {
+    FieldReader reader(output);
+    if (!reader.read_float("axle_force", out.axle_force) ||
+        !reader.read_float("engine_omega", out.engine_omega)) {
+        reason = reader.reason();
+        return false;
+    }
+    return true;
+}
+
+Array float_array3(const std::array<float, 3> &values) {
+    Array array;
+    for (const float value : values) {
+        array.push_back(value);
+    }
+    return array;
+}
+
+Array float_array4(const std::array<float, 4> &values) {
+    Array array;
+    for (const float value : values) {
+        array.push_back(value);
+    }
+    return array;
+}
+
+Dictionary engine_state_to_dict(const just_godot::JCVehicleEngineState &state) {
+    Dictionary dict;
+    dict["engine_rpm"] = state.engine_rpm;
+    dict["clutch_slip_rpm"] = state.clutch_slip_rpm;
+    dict["clutch_transmitted_torque"] = state.clutch_transmitted_torque;
+    dict["current_gear"] = static_cast<int64_t>(state.current_gear);
+    return dict;
+}
+
+Dictionary engine_output_to_dict(const just_godot::JCPhysicsVehicleEngineOutput &output) {
+    Dictionary dict;
+    dict["axle_force"] = output.axle_force;
+    dict["engine_omega"] = output.engine_omega;
+    return dict;
+}
+
+// JCPhysicsVehicleState -> Dictionary (every field of the readback).
+Dictionary vehicle_state_to_dict(const just_godot::JCPhysicsVehicleState &state) {
+    Dictionary dict;
+    dict["position"] = float_array3(state.transform.position);
+    dict["rotation"] = float_array4(state.transform.rotation);
+    dict["linear_velocity"] = float_array3(state.linear_velocity);
+    Array wheels;
+    for (const just_godot::JCPhysicsVehicleWheelState &wheel : state.wheels) {
+        Dictionary entry;
+        entry["contact"] = wheel.contact;
+        entry["suspension_length"] = wheel.suspension_length;
+        entry["angular_velocity"] = wheel.angular_velocity;
+        entry["steer_angle"] = wheel.steer_angle;
+        wheels.push_back(entry);
+    }
+    dict["wheels"] = wheels;
+    dict["suspension_frequency_hz"] = float_array4(state.suspension_frequency_hz);
+    dict["suspension_damping_ratio"] = float_array4(state.suspension_damping_ratio);
+    dict["grounded_wheels"] = static_cast<int64_t>(state.grounded_wheels);
+    dict["chassis_active"] = state.chassis_active;
+    dict["engine_state"] = engine_state_to_dict(state.engine_state);
+    dict["engine_output"] = engine_output_to_dict(state.engine_output);
+    dict["drive_mode"] =
+        String(state.drive_mode == just_godot::JCPhysicsVehicleDriveMode::native ? "native"
+                                                                                 : "jolt_engine");
+    dict["clutch_strength"] = state.clutch_strength;
+    dict["clutch_strength_derived"] = state.clutch_strength_derived;
+    dict["clutch_slip_rpm"] = state.clutch_slip_rpm;
+    return dict;
+}
+
 // JCStaticBoxDesc <- Dictionary. All three fields default to the struct
 // defaults (zero centre/extents, identity rotation), which the world's
 // positivity checks then reject — a usable static box always supplies
@@ -542,6 +855,16 @@ void JCPhysicsBridge::_bind_methods() {
     ClassDB::bind_method(D_METHOD("body_count"), &JCPhysicsBridge::body_count);
     ClassDB::bind_method(D_METHOD("set_gravity", "gravity"), &JCPhysicsBridge::set_gravity);
     ClassDB::bind_method(D_METHOD("gravity"), &JCPhysicsBridge::gravity);
+    ClassDB::bind_method(D_METHOD("add_vehicle", "desc"), &JCPhysicsBridge::add_vehicle);
+    ClassDB::bind_method(D_METHOD("vehicle_count"), &JCPhysicsBridge::vehicle_count);
+    ClassDB::bind_method(D_METHOD("set_vehicle_input", "handle", "input"),
+                         &JCPhysicsBridge::set_vehicle_input);
+    ClassDB::bind_method(D_METHOD("set_vehicle_engine_state", "handle", "state"),
+                         &JCPhysicsBridge::set_vehicle_engine_state);
+    ClassDB::bind_method(D_METHOD("set_vehicle_engine_output", "handle", "output"),
+                         &JCPhysicsBridge::set_vehicle_engine_output);
+    ClassDB::bind_method(D_METHOD("get_vehicle_state", "handle"),
+                         &JCPhysicsBridge::get_vehicle_state);
     ClassDB::bind_method(D_METHOD("add_capsule_static_box", "desc"),
                          &JCPhysicsBridge::add_capsule_static_box);
     ClassDB::bind_method(D_METHOD("capsule_static_box_count"),
@@ -654,6 +977,139 @@ Array JCPhysicsBridge::gravity() const {
         array.push_back(value);
     }
     return array;
+}
+
+Dictionary JCPhysicsBridge::add_vehicle(const Dictionary &desc) {
+    Dictionary result;
+    result["handle"] = static_cast<int64_t>(-1);
+    result["error"] = Dictionary();
+    const auto parsed = dict_to_vehicle_desc(desc);
+    if (!parsed.has_value()) {
+        result["disposition"] = String("error");
+        result["error"] = make_error_dictionary(parsed.error());
+        return result;
+    }
+    const auto added = session_.add_vehicle(parsed.value());
+    if (!added.has_value()) {
+        result["disposition"] = String("error");
+        result["error"] = make_error_dictionary(added.error());
+        return result;
+    }
+    result["disposition"] = String("ok");
+    result["handle"] = static_cast<int64_t>(added.value());
+    return result;
+}
+
+int64_t JCPhysicsBridge::vehicle_count() const {
+    return static_cast<int64_t>(session_.vehicle_count());
+}
+
+Dictionary JCPhysicsBridge::set_vehicle_input(int64_t handle, const Dictionary &input) {
+    Dictionary result;
+    result["error"] = Dictionary();
+    if (!handle_in_range(handle)) {
+        result["disposition"] = String("error");
+        result["error"] = make_error_dictionary(
+            just_godot::JCError{just_godot::JCErrorCode::invalid_argument, "physics_bridge", 0,
+                                "vehicle handle must be in 0..4294967295"});
+        return result;
+    }
+    just_godot::JCPhysicsVehicleInput parsed{};
+    std::string reason;
+    if (!dict_to_vehicle_input(input, parsed, reason)) {
+        result["disposition"] = String("error");
+        result["error"] = make_error_dictionary(just_godot::JCError{
+            just_godot::JCErrorCode::invalid_argument, "physics_bridge", 0, reason});
+        return result;
+    }
+    session_.set_vehicle_input(static_cast<std::uint32_t>(handle), parsed);
+    result["disposition"] = String("ok");
+    return result;
+}
+
+Dictionary JCPhysicsBridge::set_vehicle_engine_state(int64_t handle, const Dictionary &state) {
+    Dictionary result;
+    result["error"] = Dictionary();
+    if (!handle_in_range(handle)) {
+        result["disposition"] = String("error");
+        result["error"] = make_error_dictionary(
+            just_godot::JCError{just_godot::JCErrorCode::invalid_argument, "physics_bridge", 0,
+                                "vehicle handle must be in 0..4294967295"});
+        return result;
+    }
+    just_godot::JCVehicleEngineState parsed{};
+    std::string reason;
+    if (!dict_to_engine_state(state, parsed, reason)) {
+        result["disposition"] = String("error");
+        result["error"] = make_error_dictionary(just_godot::JCError{
+            just_godot::JCErrorCode::invalid_argument, "physics_bridge", 0, reason});
+        return result;
+    }
+    session_.set_vehicle_engine_state(static_cast<std::uint32_t>(handle), parsed);
+    result["disposition"] = String("ok");
+    return result;
+}
+
+Dictionary JCPhysicsBridge::set_vehicle_engine_output(int64_t handle, const Dictionary &output) {
+    Dictionary result;
+    result["error"] = Dictionary();
+    if (!handle_in_range(handle)) {
+        result["disposition"] = String("error");
+        result["error"] = make_error_dictionary(
+            just_godot::JCError{just_godot::JCErrorCode::invalid_argument, "physics_bridge", 0,
+                                "vehicle handle must be in 0..4294967295"});
+        return result;
+    }
+    just_godot::JCPhysicsVehicleEngineOutput parsed{};
+    std::string reason;
+    if (!dict_to_engine_output(output, parsed, reason)) {
+        result["disposition"] = String("error");
+        result["error"] = make_error_dictionary(just_godot::JCError{
+            just_godot::JCErrorCode::invalid_argument, "physics_bridge", 0, reason});
+        return result;
+    }
+    session_.set_vehicle_engine_output(static_cast<std::uint32_t>(handle), parsed);
+    result["disposition"] = String("ok");
+    return result;
+}
+
+Dictionary JCPhysicsBridge::get_vehicle_state(int64_t handle) {
+    Dictionary result;
+    result["position"] = Array();
+    result["rotation"] = Array();
+    result["wheels"] = Array();
+    result["suspension_frequency_hz"] = Array();
+    result["suspension_damping_ratio"] = Array();
+    result["grounded_wheels"] = static_cast<int64_t>(0);
+    result["chassis_active"] = false;
+    result["engine_state"] = Dictionary();
+    result["engine_output"] = Dictionary();
+    result["drive_mode"] = String("native");
+    result["clutch_strength"] = 0.0f;
+    result["clutch_strength_derived"] = 0.0f;
+    result["clutch_slip_rpm"] = 0.0f;
+    result["error"] = Dictionary();
+    if (!handle_in_range(handle)) {
+        result["disposition"] = String("error");
+        result["error"] = make_error_dictionary(
+            just_godot::JCError{just_godot::JCErrorCode::invalid_argument, "physics_bridge", 0,
+                                "vehicle handle must be in 0..4294967295"});
+        return result;
+    }
+    const auto state = session_.get_vehicle_state(static_cast<std::uint32_t>(handle));
+    if (!state.has_value()) {
+        result["disposition"] = String("error");
+        result["error"] = make_error_dictionary(state.error());
+        return result;
+    }
+    result["disposition"] = String("ok");
+    const Dictionary values = vehicle_state_to_dict(state.value());
+    const Array keys = values.keys();
+    for (int64_t i = 0; i < keys.size(); ++i) {
+        const Variant key = keys[i];
+        result[key] = values[key];
+    }
+    return result;
 }
 
 Dictionary JCPhysicsBridge::add_capsule_static_box(const Dictionary &desc) {

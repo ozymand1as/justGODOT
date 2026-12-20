@@ -804,3 +804,53 @@ TEST_CASE("actor position writes the teleport translation only", "[runtime][enti
     REQUIRE_FALSE(unknown.has_value());
     CHECK(unknown.error().code == JCErrorCode::out_of_range);
 }
+
+TEST_CASE("vehicle physics state writes only vehicle records and joins the hash",
+          "[runtime][entity_registry]") {
+    EntityRegistry registry;
+    REQUIRE(registry.apply_spawn_command(make_spawn_command(WorldCommandKind::spawn_vehicle, 5))
+                .has_value());
+    REQUIRE(registry.apply_spawn_command(make_spawn_command(WorldCommandKind::spawn_agent, 2))
+                .has_value());
+    const std::uint64_t before = registry.state_hash();
+
+    JCVehiclePhysicsState state;
+    state.active = true;
+    state.world_handle = 3;
+    state.position = {1.0f, 2.0f, 3.0f};
+    state.rotation = {0.0f, 0.3826834f, 0.0f, 0.9238795f};
+    state.linear_velocity = {4.0f, 0.0f, -1.0f};
+    state.engine_rpm = 2500.0f;
+    state.clutch_slip_rpm = 500.0f;
+    state.clutch_transmitted_torque = 120.0f;
+    state.current_gear = 1;
+
+    const JCResult<ActorRecord> updated = registry.set_vehicle_physics_state(5, state);
+    REQUIRE(updated.has_value());
+    CHECK(updated.value().vehicle_physics.active);
+    CHECK(updated.value().vehicle_physics.world_handle == 3);
+    CHECK(updated.value().vehicle_physics.position == state.position);
+    CHECK(updated.value().vehicle_physics.rotation == state.rotation);
+    CHECK(updated.value().vehicle_physics.engine_rpm == state.engine_rpm);
+    CHECK(updated.value().vehicle_physics.current_gear == 1);
+    CHECK(registry.state_hash() != before);
+
+    // Idempotent identical write: the canonical hash is unchanged.
+    const std::uint64_t written = registry.state_hash();
+    REQUIRE(registry.set_vehicle_physics_state(5, state).has_value());
+    CHECK(registry.state_hash() == written);
+
+    // Non-finite: rejected, record untouched.
+    JCVehiclePhysicsState broken = state;
+    broken.engine_rpm = std::numeric_limits<float>::quiet_NaN();
+    const JCResult<ActorRecord> bad = registry.set_vehicle_physics_state(5, broken);
+    REQUIRE_FALSE(bad.has_value());
+    CHECK(bad.error().code == JCErrorCode::invalid_argument);
+    CHECK(registry.state_hash() == written);
+
+    // A non-vehicle record is rejected; an unknown spawn index is a miss.
+    REQUIRE_FALSE(registry.set_vehicle_physics_state(2, state).has_value());
+    const JCResult<ActorRecord> unknown = registry.set_vehicle_physics_state(99, state);
+    REQUIRE_FALSE(unknown.has_value());
+    CHECK(unknown.error().code == JCErrorCode::out_of_range);
+}

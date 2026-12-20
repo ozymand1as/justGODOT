@@ -606,6 +606,18 @@ Dictionary snapshot_dictionary(const JCGameSnapshot &snapshot) {
     vehicle["gunner_clip"] = String(snapshot.vehicle.gunner_clip.c_str());
     vehicle["enters"] = static_cast<int64_t>(snapshot.vehicle.enters);
     vehicle["exits"] = static_cast<int64_t>(snapshot.vehicle.exits);
+    // W7.3 drive read-out (tail): the attached Jolt vehicle handle, the
+    // chassis pose/velocity and the native engine state. speed is |v|.
+    vehicle["physics_active"] = snapshot.vehicle.physics.active;
+    vehicle["physics_handle"] = static_cast<int64_t>(snapshot.vehicle.physics.world_handle);
+    vehicle["chassis_position"] = float_array(snapshot.vehicle.physics.position);
+    vehicle["chassis_velocity"] = float_array(snapshot.vehicle.physics.linear_velocity);
+    vehicle["engine_rpm"] = static_cast<double>(snapshot.vehicle.physics.engine_rpm);
+    vehicle["gear"] = static_cast<int64_t>(snapshot.vehicle.physics.current_gear);
+    vehicle["speed"] = static_cast<double>(std::sqrt(
+        snapshot.vehicle.physics.linear_velocity[0] * snapshot.vehicle.physics.linear_velocity[0] +
+        snapshot.vehicle.physics.linear_velocity[1] * snapshot.vehicle.physics.linear_velocity[1] +
+        snapshot.vehicle.physics.linear_velocity[2] * snapshot.vehicle.physics.linear_velocity[2]));
     vehicle["state_hash"] = static_cast<int64_t>(snapshot.vehicle.state_hash);
 
     // W5.3/W5.6 command state (tail): transient HUD/status flags (restore =

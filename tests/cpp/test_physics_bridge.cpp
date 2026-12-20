@@ -735,3 +735,161 @@ TEST_CASE("physics bridge: populate_from_pfx creates, skips and rejects",
     REQUIRE(empty.value().skipped.empty());
     REQUIRE(empty_session.body_count() == 0);
 }
+
+// --- W7.3: vehicle constraint through the session seam ------------------------
+
+namespace {
+
+// A small flat four-wheeler: 1200 kg box chassis, four ray-cast wheels on the
+// reference layout (front steerable, rear driven). Synthetic fixture only.
+JCPhysicsVehicleDesc make_vehicle_desc() {
+    JCPhysicsVehicleDesc desc;
+    desc.chassis.shape = JCPhysicsShapeKind::box;
+    desc.chassis.motion = JCPhysicsMotionKind::dynamic;
+    desc.chassis.box_half_extents = {1.0f, 0.4f, 2.0f};
+    desc.chassis.position = {0.0f, 1.0f, 0.0f};
+    desc.chassis.mass = 1200.0f;
+    desc.chassis.stable_ordinal = 0x140000; // vehicle stable class base (section 7.9)
+    desc.drive_mode = JCPhysicsVehicleDriveMode::native;
+    const std::array<float, 3> positions[4] = {
+        {0.8f, -0.3f, 1.2f}, {-0.8f, -0.3f, 1.2f}, {0.8f, -0.3f, -1.2f}, {-0.8f, -0.3f, -1.2f}};
+    for (std::size_t i = 0; i < 4; ++i) {
+        JCPhysicsVehicleWheelDesc &wheel = desc.wheels[i];
+        wheel.position = positions[i];
+        wheel.radius = 0.51f;
+        wheel.width = 0.4f;
+        wheel.suspension_min_length = 0.04f;
+        wheel.suspension_max_length = 0.5f;
+        wheel.suspension_strength_kn_per_m = 30.0f;
+        wheel.suspension_damping_kn_s_per_m = 9.0f;
+        wheel.steerable = i < 2;
+        wheel.driven = i >= 2;
+        wheel.handbrake = i >= 2;
+        wheel.brake_torque = 1500.0f;
+        wheel.handbrake_torque = 1500.0f;
+        wheel.tire_friction = 0.55f;
+        wheel.wheel_mass = 20.0f;
+    }
+    JCPhysicsVehicleEngineDesc &engine = desc.engine;
+    engine.peak_torque = 700.0f;
+    engine.torque_at_min = 0.5f;
+    engine.torque_at_max = 0.5f;
+    engine.resistance_at_min = 0.25f;
+    engine.resistance_at_opt = 0.35f;
+    engine.resistance_at_max = 1.0f;
+    engine.rpm_min = 1000.0f;
+    engine.rpm_opt = 4800.0f;
+    engine.rpm_max = 9000.0f;
+    engine.clutch_slip_rpm = 2000.0f;
+    engine.primary_ratio = 8.236f;
+    engine.reverse_ratio = 3.375f;
+    engine.upshift_rpm = 7000.0f;
+    engine.downshift_rpm = 3200.0f;
+    const float gears[] = {3.375f, 2.25f, 1.5f, 1.3f};
+    for (std::size_t i = 0; i < 4; ++i)
+        engine.gear_ratios[i] = gears[i];
+    engine.gear_count = 4;
+    return desc;
+}
+
+} // namespace
+
+TEST_CASE("physics bridge: the vehicle constraint drives through the session",
+          "[physics][physics-bridge][vehicle]") {
+    JCPhysicsSession session;
+    REQUIRE(session.add_body(make_ground()).has_value());
+    const JCResult<std::uint32_t> added = session.add_vehicle(make_vehicle_desc());
+    REQUIRE(added.has_value());
+    CHECK(session.vehicle_count() == 1u);
+    // The chassis counts toward the body pool (ground + chassis).
+    CHECK(session.body_count() == 2u);
+
+    // Settle on the flat ground: four grounded wheels.
+    for (int i = 0; i < 240; ++i)
+        REQUIRE(session.step());
+    const JCResult<JCPhysicsVehicleState> resting = session.get_vehicle_state(added.value());
+    REQUIRE(resting.has_value());
+    CHECK(resting.value().grounded_wheels == 4u);
+    const float start_z = resting.value().transform.position[2];
+
+    // Forward: full throttle + the pure engine model's axle force.
+    session.set_vehicle_input(added.value(), JCPhysicsVehicleInput{1.0f, 0.0f, 0.0f, false});
+    session.set_vehicle_engine_output(added.value(), JCPhysicsVehicleEngineOutput{5000.0f, 0.0f});
+    session.set_vehicle_engine_state(added.value(),
+                                     JCVehicleEngineState{3000.0f, 800.0f, 150.0f, 1});
+    for (int i = 0; i < 360; ++i)
+        REQUIRE(session.step());
+    const JCResult<JCPhysicsVehicleState> forward = session.get_vehicle_state(added.value());
+    REQUIRE(forward.has_value());
+    CHECK(forward.value().transform.position[2] > start_z + 1.0f);
+    CHECK(forward.value().linear_velocity[2] > 0.5f);
+    // The engine state/output are carried as checkpoint state and reported.
+    CHECK(forward.value().engine_state.engine_rpm == 3000.0f);
+    CHECK(forward.value().engine_state.current_gear == 1);
+    CHECK(forward.value().engine_output.axle_force == 5000.0f);
+
+    // Reverse: brake to a stop, then a negative axle force moves the chassis
+    // back along -Z.
+    session.set_vehicle_engine_output(added.value(), JCPhysicsVehicleEngineOutput{});
+    session.set_vehicle_input(added.value(), JCPhysicsVehicleInput{0.0f, 0.0f, 1.0f, false});
+    for (int i = 0; i < 240; ++i)
+        REQUIRE(session.step());
+    const JCResult<JCPhysicsVehicleState> stopped = session.get_vehicle_state(added.value());
+    REQUIRE(stopped.has_value());
+    session.set_vehicle_input(added.value(), JCPhysicsVehicleInput{-1.0f, 0.0f, 0.0f, false});
+    session.set_vehicle_engine_output(added.value(), JCPhysicsVehicleEngineOutput{-5000.0f, 0.0f});
+    for (int i = 0; i < 360; ++i)
+        REQUIRE(session.step());
+    const JCResult<JCPhysicsVehicleState> reverse = session.get_vehicle_state(added.value());
+    REQUIRE(reverse.has_value());
+    CHECK(reverse.value().transform.position[2] < stopped.value().transform.position[2]);
+
+    // Steering: native +1 = right reaches the Jolt wheels (the world negates
+    // the sign at the Jolt call site only) and changes the chassis heading.
+    const std::array<float, 4> pre_steer_rotation = reverse.value().transform.rotation;
+    session.set_vehicle_input(added.value(), JCPhysicsVehicleInput{1.0f, 1.0f, 0.0f, false});
+    session.set_vehicle_engine_output(added.value(), JCPhysicsVehicleEngineOutput{5000.0f, 0.0f});
+    for (int i = 0; i < 240; ++i)
+        REQUIRE(session.step());
+    const JCResult<JCPhysicsVehicleState> steered = session.get_vehicle_state(added.value());
+    REQUIRE(steered.has_value());
+    bool any_steered = false;
+    for (const JCPhysicsVehicleWheelState &wheel : steered.value().wheels)
+        any_steered = any_steered || wheel.steer_angle != 0.0f;
+    CHECK(any_steered);
+    CHECK(steered.value().transform.rotation != pre_steer_rotation);
+
+    // Out-of-range readback is a structured error; the setters are the
+    // documented no-ops.
+    const JCResult<JCPhysicsVehicleState> missing = session.get_vehicle_state(9);
+    REQUIRE_FALSE(missing.has_value());
+    CHECK(missing.error().code == JCErrorCode::out_of_range);
+    session.set_vehicle_input(9, JCPhysicsVehicleInput{1.0f, 1.0f, 1.0f, true});
+    session.set_vehicle_engine_state(9, JCVehicleEngineState{});
+    session.set_vehicle_engine_output(9, JCPhysicsVehicleEngineOutput{1.0f, 1.0f});
+    CHECK(session.vehicle_count() == 1u);
+
+    // Determinism: an identical add/input/step sequence is bit-identical.
+    const auto run = []() {
+        JCPhysicsSession run_session;
+        REQUIRE(run_session.add_body(make_ground()).has_value());
+        const JCResult<std::uint32_t> vehicle = run_session.add_vehicle(make_vehicle_desc());
+        REQUIRE(vehicle.has_value());
+        for (int i = 0; i < 240; ++i)
+            REQUIRE(run_session.step());
+        run_session.set_vehicle_input(vehicle.value(),
+                                      JCPhysicsVehicleInput{0.75f, -0.5f, 0.0f, false});
+        run_session.set_vehicle_engine_output(vehicle.value(),
+                                              JCPhysicsVehicleEngineOutput{4000.0f, 10.0f});
+        for (int i = 0; i < 240; ++i)
+            REQUIRE(run_session.step());
+        const JCResult<JCPhysicsVehicleState> state =
+            run_session.get_vehicle_state(vehicle.value());
+        REQUIRE(state.has_value());
+        return state.value();
+    };
+    const JCPhysicsVehicleState first = run();
+    const JCPhysicsVehicleState second = run();
+    CHECK(transforms_bit_equal(first.transform, second.transform));
+    CHECK(jc_vehicle_state_hash(0u, first) == jc_vehicle_state_hash(0u, second));
+}

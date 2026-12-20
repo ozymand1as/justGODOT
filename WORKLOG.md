@@ -3017,3 +3017,38 @@ Legend for provenance of decisions:
   the /tmp/jg_cf wrapper lost its python module); Godot headless import +
   run_tests 212/212 + smoke + shaders 17/17; exported symbols unchanged.
 - NEXT: W7.3 vehicle physics wiring, W7.4 mounted gun, W7.5 route follow.
+
+### P4 Step 33 — W7.3 vehicle physics wiring
+- Bridge/session API: JCPhysicsSession + JCPhysicsBridge expose
+  add_vehicle, vehicle_count, set_vehicle_input, set_vehicle_engine_state,
+  set_vehicle_engine_output, get_vehicle_state (Dictionary mapping of
+  every JCPhysicsVehicle* field; malformed keys reject structurally;
+  linear_velocity added to the readback + hash tail). World gains
+  restore_vehicle_state (pose + velocity + engine) and set_body_transform.
+- Session drive: driver-seat mount lazily creates the Jolt chassis
+  (native box proxy 1.0/0.4/2.0, 1200 kg, four wheels front-steer/
+  rear-drive), steps the pure RPM/clutch model each 1/120 s tick, feeds
+  SetDriverInput + half-per-wheel axle torque. move_z throttle, move_x
+  steering, crouch brake, jump handbrake. Mount solve reads the chassis
+  pose (root = COM - R*(0,lift,0)); occupant pinned to it; exit keeps the
+  body and momentum.
+- Determinism boundary documented: pure engine model is the authority
+  (RPM/clutch/gear/axle force); Jolt integrates the chassis (labelled
+  native). Fixed dt, no wall clock.
+- Checkpoint: appended record kind vehicle_physics_state (60 B: stable
+  index, pose, velocity, RPM/slip/torque/gear), captured and restored
+  into registry + attached world. Registry has an additive
+  JCVehiclePhysicsState tail field (finite-checked, hashed).
+- Deviations (labelled): chassis uses a native box proxy (no decoded
+  hull/mass in the registry; the bridge accepts any body dictionary so a
+  decoded hull can be supplied); engine curves = decoded Sheldon section
+  7.12 row as a native placeholder application; one Jolt vehicle per
+  world (decoded single-slot rule); restore into a fresh session
+  re-creates the Jolt body on next mount.
+- Tests: +6 C++ (1141 -> 1147), +2 GDScript (212 -> 214).
+- Verification: ctest 1147/1147; hygiene 0/0 (356 files); clang-format
+  clean; Godot headless import + run_tests 214/214 + smoke + shaders
+  17/17; exported symbols unchanged.
+- NEXT: W7.4 mounted gun (M60: limits, aim, fire, muzzle/impact, gunner
+  pose; sheldons_car), W7.5 vehicle route follow (autopilot sheldons_car
+  to roadblock/safehouse while the player mans the gun).

@@ -515,6 +515,54 @@ struct JCRagdollSnapshot {
     }
 };
 
+// W7.3 native drive configuration for one registry vehicle. Until a
+// per-vehicle powertrain is decoded into the registry, the session uses these
+// documented placeholders: the chassis is a native box proxy (the same
+// 1.0/0.4/2.0 half extents as the Jolt backend fixture), the wheels follow
+// the reference four-wheel layout (front pair steerable at +z, rear pair
+// driven at -z) and the engine curves are the decoded section 7.12 Sheldon
+// row applied as a placeholder powertrain (the VALUES are decoded; applying
+// them to every vehicle is a labelled NATIVE choice). Every field is
+// overridable per vehicle through JCGameSession::set_vehicle_drive_config.
+//
+// Determinism boundary (labelled): the drive step uses the fixed 1/120 s
+// session dt and no wall clock. The PURE engine model
+// (src/physics/vehicle_engine.hpp: RPM/clutch/gear and the axle force) is the
+// deterministic authority and hashes exactly its state fields. Jolt
+// integrates the chassis (the NATIVE substrate of plan section 7.1 option B):
+// deterministic within one build and platform, not guaranteed bit-identical
+// across platforms. Checkpoint state carries the pure model fields plus the
+// chassis pose/velocity readback; a restore never replays Jolt's solver.
+struct JCVehicleDriveConfig {
+    float chassis_mass = 1200.0f; // section 7.12 lave_028 default mass
+    std::array<float, 3> chassis_half_extents{1.0f, 0.4f, 2.0f}; // NATIVE box proxy
+    float chassis_lift = 1.0f;      // NATIVE: COM height above the spawn root
+    JCVehicleEngineCurves engine{}; // jc_default_vehicle_engine_curves()
+    float wheel_radius = 0.51f;     // section 7.12 authored wheel radius
+    std::array<std::array<float, 3>, 4> wheel_positions{
+        std::array<float, 3>{0.8f, -0.3f, 1.2f}, std::array<float, 3>{-0.8f, -0.3f, 1.2f},
+        std::array<float, 3>{0.8f, -0.3f, -1.2f}, std::array<float, 3>{-0.8f, -0.3f, -1.2f}};
+    float suspension_min_length = 0.04f;
+    float suspension_max_length = 0.5f;
+    float suspension_strength_kn_per_m = 30.0f; // section 7.12 lave_028 30 kN/m
+    float suspension_damping_kn_s_per_m = 9.0f; // section 7.12 lave_028 9 kN·s/m
+    float tire_friction = 0.55f;                // section 7.12 lave_028 friction
+    float brake_torque = 1500.0f;
+    float handbrake_torque = 1500.0f;
+    float max_steer_angle = 0.6f; // section 7.12 lave_028 steering
+    float wheel_mass = 20.0f;     // NATIVE wheel inertia input
+};
+
+// The decoded Sheldon powertrain row (docs/decoding-reference.md section
+// 7.12) used as the placeholder engine for every vehicle. Provenance: the
+// curve VALUES are decoded; applying this row when no per-vehicle powertrain
+// is selected is a labelled NATIVE placeholder.
+[[nodiscard]] JCVehicleEngineCurves jc_default_vehicle_engine_curves() noexcept;
+
+// The documented native drive defaults above (engine filled from
+// jc_default_vehicle_engine_curves).
+[[nodiscard]] JCVehicleDriveConfig jc_default_vehicle_drive_config() noexcept;
+
 // W7.2 vehicle seat read-out (one block on the phase-12 snapshot): the
 // mounted seat, its world placement, the seat camera the Godot rig applies
 // and the mounted-gun read-out. `state_hash` is the canonical mount state hash
@@ -542,6 +590,10 @@ struct JCVehicleMountSnapshot {
     std::string gunner_clip;
     std::uint64_t enters = 0;
     std::uint64_t exits = 0;
+    // W7.3 drive read-out (inert unless the driver seat is mounted and the
+    // vehicle physics is active): the chassis pose/velocity and native engine
+    // state from the attached physics world.
+    JCVehiclePhysicsState physics;
     std::uint64_t state_hash = 0;
 
     friend bool operator==(const JCVehicleMountSnapshot &lhs,
@@ -556,6 +608,15 @@ struct JCVehicleMountSnapshot {
                lhs.gun_max_yaw == rhs.gun_max_yaw && lhs.gun_pitch_rate == rhs.gun_pitch_rate &&
                lhs.gun_yaw_rate == rhs.gun_yaw_rate && lhs.gunner_clip == rhs.gunner_clip &&
                lhs.enters == rhs.enters && lhs.exits == rhs.exits &&
+               lhs.physics.active == rhs.physics.active &&
+               lhs.physics.world_handle == rhs.physics.world_handle &&
+               lhs.physics.position == rhs.physics.position &&
+               lhs.physics.rotation == rhs.physics.rotation &&
+               lhs.physics.linear_velocity == rhs.physics.linear_velocity &&
+               lhs.physics.engine_rpm == rhs.physics.engine_rpm &&
+               lhs.physics.clutch_slip_rpm == rhs.physics.clutch_slip_rpm &&
+               lhs.physics.clutch_transmitted_torque == rhs.physics.clutch_transmitted_torque &&
+               lhs.physics.current_gear == rhs.physics.current_gear &&
                lhs.state_hash == rhs.state_hash;
     }
 };
@@ -578,6 +639,9 @@ struct JCVehicleMountState {
     JcSeatCamera camera{};
     std::uint64_t enters = 0;
     std::uint64_t exits = 0;
+    // W7.3: the mounted vehicle's physics readback (inert until the drive loop
+    // creates the Jolt vehicle). Mirrored into the snapshot and the hash tail.
+    JCVehiclePhysicsState physics;
 
     // Canonical hash in fixed field order (mounted flag, vehicle, seat, seat
     // kind, the gun state hash, the F edge tracker, the world placements and
@@ -1082,6 +1146,24 @@ public:
     // applied (mounted in a gunner seat), false otherwise.
     [[nodiscard]] JCResult<bool> aim_mounted_gun(float world_yaw, float pitch);
 
+    // --- vehicle drive (W7.3) ----------------------------------------------------
+
+    // Overrides one registry vehicle's drive configuration (chassis mass/box/
+    // lift, engine curves, wheels). Only meaningful before the vehicle's Jolt
+    // constraint is created (the first driver-seat mount); later calls store
+    // the config but do not rebuild the existing body. Errors: out_of_range
+    // (unknown spawn index) or invalid_argument (not a vehicle). Outputs: true.
+    [[nodiscard]] JCResult<bool> set_vehicle_drive_config(SpawnIndex vehicle,
+                                                          const JCVehicleDriveConfig &config);
+
+    // The stored drive configuration of one vehicle (nullptr when none was
+    // stored: the defaults apply). Diagnostics/test surface.
+    [[nodiscard]] const JCVehicleDriveConfig *vehicle_drive_config(SpawnIndex vehicle) const;
+
+    // The drive readback of one vehicle (the registry record's W7.3 physics
+    // state; nullptr for an unknown spawn index). Diagnostics/test surface.
+    [[nodiscard]] const JCVehiclePhysicsState *vehicle_physics_state(SpawnIndex vehicle) const;
+
     // --- combat (W6.2/W6.3) ------------------------------------------------------
 
     // Attaches the decoded weapon table (W6.1) the player combat resolves rows
@@ -1530,6 +1612,28 @@ private:
     // tick.
     void apply_vehicle_mount_player_state();
 
+    // --- W7.3 vehicle drive helpers ----------------------------------------------
+    // Creates the Jolt vehicle on the first driver mount (or re-attaches a
+    // restored pending state), using the stored config or the defaults.
+    // Returns false when no physics world is attached.
+    bool ensure_vehicle_drive(SpawnIndex vehicle);
+    // Steps the native RPM/clutch model for the mounted driver and feeds the
+    // driver input + axle force into the attached world.
+    void step_vehicle_drive(const JCInputFrame &frame);
+    // Reads the chassis pose/velocity/engine state back after the physics
+    // step and writes it into the registry record + the live mount state.
+    void sync_vehicle_drive();
+    // Copies the mounted vehicle's registry physics state into vehicle_mount_.
+    void refresh_vehicle_mount_physics();
+    // W7.3 checkpoint records (save_system.hpp vehicle_physics_state kind):
+    // appended at the tail of a capture set, one per driven vehicle, and
+    // applied on restore (registry state + the attached world when the
+    // vehicle is still live there).
+    void append_vehicle_physics_capture_records(JCStateRecordSet &records) const;
+    bool apply_vehicle_physics_records(const JCStateRecordSet &records);
+    // The stored config or the defaults (inserts the defaults on first use).
+    const JCVehicleDriveConfig &drive_config_for(SpawnIndex vehicle);
+
     // --- W6 combat helpers -------------------------------------------------------
     // The trace world assembled from the capsule collision world (terrain +
     // the copied static box descriptions) and the entity registry (live,
@@ -1745,6 +1849,15 @@ private:
     // and the transition counters. Value state; replay-safe; hashed at the
     // session hash tail after the ragdoll fields.
     JCVehicleMountState vehicle_mount_;
+
+    // W7.3 vehicle drive: per-vehicle configuration (the registry record
+    // carries the dynamic state) and the single Jolt vehicle the attached
+    // world currently holds. The decoded stable-ordering rule makes the
+    // vehicle chassis class a SINGLE slot (stable_order.hpp), so at most one
+    // Jolt vehicle is created per world; mounting a different vehicle while
+    // one exists keeps the W7.2 static mount path (documented bound).
+    std::map<SpawnIndex, JCVehicleDriveConfig> vehicle_drive_configs_;
+    SpawnIndex vehicle_drive_index_ = kInvalidSpawnIndex;
 
     // W6 combat (combat.hpp + damageable.hpp): the borrowed weapon table, the
     // player combat state (loadout/ammo/timers/aim/RNG), the player damageable

@@ -2299,3 +2299,160 @@ TEST_CASE("game session: vehicle mount state is deterministic and hashed",
     CHECK(first[0] != first[1]);
     CHECK(first[2] != first[3]);
 }
+
+// --- W7.3: the drive loop over the attached physics world --------------------
+
+TEST_CASE("game session: a mounted driver drives the physics chassis and checkpoints it",
+          "[game_session][vehicle][drive]") {
+    JCInMemoryAssetResolver resolver;
+    resolver.add("jeep.epe", make_session_vehicle_epe());
+    resolver.add("jeep_body.lod", lod_text("JEEP_BODY.RBM\n"));
+    resolver.add("jeep_body.rbm", make_rbm_diffuse());
+    resolver.add("jeep_tire.lod", lod_text("JEEP_TIRE.RBM\n"));
+    resolver.add("jeep_tire.rbm", make_rbm_diffuse());
+
+    // The attached rigid-body world with a flat ground box (top at y = 0).
+    JCPhysicsWorld world;
+    JCPhysicsBodyDesc ground;
+    ground.shape = JCPhysicsShapeKind::box;
+    ground.motion = JCPhysicsMotionKind::static_;
+    ground.box_half_extents = {64.0f, 0.5f, 64.0f};
+    ground.position = {0.0f, -0.5f, 0.0f};
+    ground.friction = 0.8f;
+    REQUIRE(world.add_body(ground).has_value());
+
+    auto session = create_session();
+    session->attach_physics_world(&world);
+    REQUIRE(session->transition(JCGameEvent::boot_complete).has_value());
+    session->attach_asset_resolver(resolver);
+    REQUIRE(session
+                ->start_mission(
+                    make_definition({make_vehicle_spawn_object(0, "JEEP.EE", {1.5f, 0.0f, 0.0f})}))
+                .has_value());
+    REQUIRE(session->transition(JCGameEvent::loading_complete).has_value());
+
+    const auto drive_frame = [](int move_x, int move_z, std::uint32_t actions = 0) {
+        JCInputFrame frame;
+        frame.move_x = static_cast<std::int8_t>(move_x);
+        frame.move_z = static_cast<std::int8_t>(move_z);
+        frame.actions = actions;
+        return frame;
+    };
+
+    // F mounts the driver seat: the drive loop creates the Jolt chassis.
+    REQUIRE(session->step(frame_with_actions(kJCInputActionEnterExit)).has_value());
+    REQUIRE(session->vehicle_mounted());
+    REQUIRE(session->vehicle_mount()->seat_data.kind == JcVehicleSeatKind::Driver);
+    const JCVehiclePhysicsState *initial = session->vehicle_physics_state(0);
+    REQUIRE(initial != nullptr);
+    REQUIRE(initial->active);
+    REQUIRE(initial->world_handle != kInvalidVehicleWorldHandle);
+    const float start_x = initial->position[0];
+    const float start_seat_x = session->vehicle_mount()->seat_world[0];
+
+    // Forward: full throttle for 2 s. The native RPM/clutch model drives the
+    // rear axle. The identity mission basis is read as forward = +X (the
+    // shipped Matrix4x3 first column, docs sections 2.8/7.12), so the mount
+    // yaw is pi/2 and the chassis travels along +X.
+    for (int i = 0; i < 240; ++i) {
+        REQUIRE(session->step(drive_frame(0, 127)).has_value());
+    }
+    const JCVehiclePhysicsState *forward = session->vehicle_physics_state(0);
+    REQUIRE(forward != nullptr);
+    CHECK(forward->position[0] > start_x + 0.5f);
+    CHECK(forward->engine_rpm >= jc_default_vehicle_engine_curves().rpm_min);
+    CHECK(forward->engine_rpm <= jc_default_vehicle_engine_curves().rpm_max);
+    // The mount solved from the physics pose, not the spawn transform.
+    CHECK(session->vehicle_mount()->seat_world[0] > start_seat_x + 0.5f);
+
+    // Reverse: brake to a stop first, then negative throttle selects reverse
+    // in the engine model and the negative axle force moves the chassis back.
+    for (int i = 0; i < 180; ++i) {
+        REQUIRE(session->step(drive_frame(0, 0, kJCInputActionCrouch)).has_value());
+    }
+    const JCVehiclePhysicsState *braked = session->vehicle_physics_state(0);
+    REQUIRE(braked != nullptr);
+    const float braked_x = braked->position[0];
+    for (int i = 0; i < 360; ++i) {
+        REQUIRE(session->step(drive_frame(0, -127)).has_value());
+    }
+    const JCVehiclePhysicsState *reverse = session->vehicle_physics_state(0);
+    REQUIRE(reverse != nullptr);
+    CHECK(reverse->position[0] < braked_x);
+
+    // Steering: native +1 = right turns the chassis (its rotation leaves the
+    // spawn yaw).
+    const std::array<float, 4> before_steer_rotation = reverse->rotation;
+    for (int i = 0; i < 240; ++i) {
+        REQUIRE(session->step(drive_frame(127, 127)).has_value());
+    }
+    const JCVehiclePhysicsState *steered = session->vehicle_physics_state(0);
+    REQUIRE(steered != nullptr);
+    CHECK(steered->rotation != before_steer_rotation);
+
+    // Checkpoint round-trip: capture the session record set, disturb the
+    // drive, restore, and the vehicle state comes back.
+    const float captured_rpm = steered->engine_rpm;
+    const std::array<float, 3> captured_position = steered->position;
+    const JCStateRecordSet capture = session->capture_save_state();
+    bool carries_vehicle = false;
+    for (const JCStateRecord &record : capture) {
+        carries_vehicle = carries_vehicle || record.kind == JCRecordKind::vehicle_physics_state;
+    }
+    CHECK(carries_vehicle);
+    const JCResult<std::vector<std::uint8_t>> bytes = jc_serialize_state_records(capture);
+    REQUIRE(bytes.has_value());
+    for (int i = 0; i < 60; ++i) {
+        REQUIRE(session->step(drive_frame(0, 127)).has_value());
+    }
+    JCStateRestoreGate gate;
+    gate.restore_enabled = true;
+    gate.expected_backend = kSaveBackendNative;
+    REQUIRE(session->restore_save_state(bytes.value(), gate).has_value());
+    const JCVehiclePhysicsState *restored = session->vehicle_physics_state(0);
+    REQUIRE(restored != nullptr);
+    CHECK(restored->engine_rpm == captured_rpm);
+    CHECK(restored->position[0] == Approx(captured_position[0]).margin(1.0e-4f));
+    CHECK(restored->position[2] == Approx(captured_position[2]).margin(1.0e-4f));
+
+    // Exit keeps the chassis (momentum) in the world: the vehicle count does
+    // not drop and the record stays active.
+    REQUIRE(session->step(frame_with_actions(kJCInputActionEnterExit)).has_value());
+    CHECK_FALSE(session->vehicle_mounted());
+    CHECK(world.vehicle_count() == 1u);
+    CHECK(session->vehicle_physics_state(0)->active);
+}
+
+TEST_CASE("game session: the mount solve reads the vehicle physics pose (W7.3)",
+          "[game_session][vehicle][drive]") {
+    JCInMemoryAssetResolver resolver;
+    resolver.add("jeep.epe", make_session_vehicle_epe());
+    resolver.add("jeep_body.lod", lod_text("JEEP_BODY.RBM\n"));
+    resolver.add("jeep_body.rbm", make_rbm_diffuse());
+    resolver.add("jeep_tire.lod", lod_text("JEEP_TIRE.RBM\n"));
+    resolver.add("jeep_tire.rbm", make_rbm_diffuse());
+    auto session = create_playing_session(
+        make_definition({make_vehicle_spawn_object(0, "JEEP.EE", {1.5f, 0.0f, 0.0f})}), &resolver);
+
+    // Inject a chassis pose: the registry record is the authoritative
+    // readback the mount solve consumes once vehicle physics is active.
+    JCVehiclePhysicsState state;
+    state.active = true;
+    state.position = {10.0f, 2.0f, 5.0f}; // chassis COM
+    state.rotation = {0.0f, 0.0f, 0.0f, 1.0f};
+    REQUIRE(session->entity_registry().set_vehicle_physics_state(0, state).has_value());
+
+    REQUIRE(session->enter_vehicle_seat(0, 0).has_value());
+    const JCVehicleMountState *mount = session->vehicle_mount();
+    REQUIRE(mount != nullptr);
+    // The default drive config lifts the COM 1.0 m above the vehicle root, so
+    // the root is (10, 1, 5); the driver seat matrix is diag(-1,1,-1) with
+    // translation (-0.4, 0.63, -0.44) (docs section 2.8).
+    CHECK(mount->seat_world[0] == Approx(9.6f).margin(1.0e-4f));
+    CHECK(mount->seat_world[1] == Approx(1.63f).margin(1.0e-4f));
+    CHECK(mount->seat_world[2] == Approx(4.56f).margin(1.0e-4f));
+    // The driver pelvis is zero, so the occupant anchor is the seat origin.
+    CHECK(mount->occupant_position == mount->seat_world);
+    // The spawn transform (1.5, 0, 0) is NOT the source any more.
+    CHECK(mount->seat_world[0] != Approx(1.1f).margin(1.0e-4f));
+}

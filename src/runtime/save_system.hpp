@@ -142,6 +142,14 @@ enum class JCRecordKind : std::uint16_t {
     // are NOT carried (documented restore bounds: a restore drops them; the
     // mission flow blob restores the VM state that re-engages sequences).
     session_state,
+    // W7.3 vehicle physics state: one record per driven vehicle. APPENDED
+    // after every earlier kind, so existing kind values and serialized sets
+    // are unchanged. Schema v1 is the field list of
+    // JCVehiclePhysicsStateRecord (chassis COM pose, linear velocity and the
+    // native RPM/clutch/gear checkpoint state). The Jolt body itself is not
+    // serialized (never Jolt IDs/SaveState streams): a restore re-creates the
+    // constraint on the next mount and applies this state.
+    vehicle_physics_state,
 };
 // Returns the stable lowercase name of a record kind; out-of-range values
 // return "unknown". Deterministic and allocation-free.
@@ -271,10 +279,28 @@ struct JCSessionStateRecord {
     std::uint8_t water_submerged = 0;
     std::uint64_t water_ticks = 0;
 };
+// Vehicle physics state record (W7.3): one driven vehicle's dynamic state.
+// Field order is the serialization order (fixed little-endian; floats by
+// IEEE-754 bits): stable_index u32, position f32 x3, rotation f32 x4 (x/y/z/w),
+// linear_velocity f32 x3, engine_rpm f32, clutch_slip_rpm f32,
+// clutch_transmitted_torque f32, current_gear i32. The Jolt body is not
+// serialized; a restore applies the pose/velocity/engine state to the
+// re-created vehicle.
+struct JCVehiclePhysicsStateRecord {
+    std::uint32_t stable_index = 0;
+    std::array<float, 3> position{};
+    std::array<float, 4> rotation{0.0F, 0.0F, 0.0F, 1.0F};
+    std::array<float, 3> linear_velocity{};
+    float engine_rpm = 0.0F;
+    float clutch_slip_rpm = 0.0F;
+    float clutch_transmitted_torque = 0.0F;
+    std::int32_t current_gear = 0;
+};
 using JCStateRecordPayload =
     std::variant<JCMissionCursorRecord, JCPlayerStateRecord, JCSpawnMaskRecord, JCAgentStateRecord,
                  JCVehicleStateRecord, JCRngStateRecord, JCCheckpointRecord,
-                 JCRagdollWarmStateRecord, JCMissionFlowRecord, JCSessionStateRecord>;
+                 JCRagdollWarmStateRecord, JCMissionFlowRecord, JCSessionStateRecord,
+                 JCVehiclePhysicsStateRecord>;
 // One record: kind, a stable identity unique within the set (agents/
 // vehicles/missions are addressed by stable index/id), and the typed payload.
 struct JCStateRecord {

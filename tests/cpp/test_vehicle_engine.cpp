@@ -36,8 +36,10 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <tuple>
 #include <vector>
 
 using Catch::Approx;
@@ -712,6 +714,105 @@ TEST_CASE("vehicle backend: steering sign is negated at the Jolt call site") {
     for (const JCPhysicsVehicleWheelState &wheel : state.value().wheels)
         any_steered = any_steered || wheel.steer_angle != 0.0f;
     CHECK(any_steered);
+}
+
+TEST_CASE("vehicle drive step: throttle -> RPM/clutch -> axle force -> chassis") {
+    // The W7.3 drive wiring in pure form: each fixed tick reads the chassis
+    // state, steps the native RPM/clutch model, and feeds the model's axle
+    // force + the driver input back into the Jolt vehicle. Forward, reverse
+    // and determinism are gated end to end (the headless drive test).
+    const auto run = [](float throttle, int ticks) {
+        JCPhysicsWorld world;
+        add_ground(world);
+        const JCResult<std::uint32_t> vehicle =
+            world.add_vehicle(vehicle_desc(JCPhysicsVehicleDriveMode::native));
+        REQUIRE(vehicle.has_value());
+        for (int i = 0; i < 240; ++i)
+            REQUIRE(world.step());
+        const JCVehicleEngineCurves curves = sheldon_curves();
+        JCVehicleEngineState engine = jc_vehicle_engine_initial_state(curves);
+        float peak_axle = 0.0f;
+        bool saw_reverse_gear = false;
+        for (int i = 0; i < ticks; ++i) {
+            const JCResult<JCPhysicsVehicleState> read = world.get_vehicle_state(vehicle.value());
+            REQUIRE(read.has_value());
+            const float x = read.value().transform.rotation[0];
+            const float y = read.value().transform.rotation[1];
+            const float z = read.value().transform.rotation[2];
+            const float w = read.value().transform.rotation[3];
+            const float forward[3] = {2.0f * (x * z + w * y), 2.0f * (y * z - w * x),
+                                      1.0f - 2.0f * (x * x + y * y)};
+            const float forward_speed = forward[0] * read.value().linear_velocity[0] +
+                                        forward[1] * read.value().linear_velocity[1] +
+                                        forward[2] * read.value().linear_velocity[2];
+            JCVehicleEngineInput input;
+            input.throttle = throttle;
+            input.forward_speed = forward_speed;
+            input.dt = 1.0f / 120.0f;
+            const JCResult<JCVehicleEngineStepResult> stepped =
+                jc_vehicle_engine_step(curves, engine, input);
+            REQUIRE(stepped.has_value());
+            engine = stepped.value().state;
+            peak_axle = std::max(peak_axle, std::abs(stepped.value().derived.axle_force));
+            saw_reverse_gear = saw_reverse_gear || engine.current_gear == -1;
+            world.set_vehicle_input(vehicle.value(),
+                                    JCPhysicsVehicleInput{throttle, 0.0f, 0.0f, false});
+            world.set_vehicle_engine_output(
+                vehicle.value(), JCPhysicsVehicleEngineOutput{stepped.value().derived.axle_force,
+                                                              stepped.value().derived.omega});
+            world.set_vehicle_engine_state(vehicle.value(), engine);
+            REQUIRE(world.step());
+        }
+        const JCResult<JCPhysicsVehicleState> final = world.get_vehicle_state(vehicle.value());
+        REQUIRE(final.has_value());
+        return std::make_tuple(final.value(), engine, peak_axle, saw_reverse_gear);
+    };
+
+    const auto forward = run(1.0f, 480);
+    // Forward = +Z; the engine model produced a positive axle force and the
+    // chassis moved.
+    CHECK(std::get<0>(forward).transform.position[2] > 1.0f);
+    CHECK(std::get<2>(forward) > 1000.0f);
+    CHECK(std::get<1>(forward).engine_rpm > sheldon_curves().rpm_min);
+    CHECK(std::get<1>(forward).current_gear >= 0);
+
+    const auto reverse = run(-1.0f, 480);
+    CHECK(std::get<0>(reverse).transform.position[2] < -1.0f);
+    CHECK(std::get<3>(reverse)); // the negative throttle selected gear -1
+
+    // Determinism: identical input sequences -> bit-identical chassis state
+    // and engine state (the pure model is the authority).
+    const auto forward_again = run(1.0f, 480);
+    CHECK(same_floats(std::get<0>(forward).transform.position.data(),
+                      std::get<0>(forward_again).transform.position.data(), 3));
+    CHECK(same_floats(&std::get<1>(forward).engine_rpm, &std::get<1>(forward_again).engine_rpm, 1));
+    CHECK(jc_vehicle_state_hash(0u, std::get<0>(forward)) ==
+          jc_vehicle_state_hash(0u, std::get<0>(forward_again)));
+
+    // Braking: after the chassis moves, full brake with no drive torque slows
+    // it down (the Jolt brake path through the driver input).
+    {
+        JCPhysicsWorld world;
+        add_ground(world);
+        const JCResult<std::uint32_t> vehicle =
+            world.add_vehicle(vehicle_desc(JCPhysicsVehicleDriveMode::native));
+        REQUIRE(vehicle.has_value());
+        for (int i = 0; i < 240; ++i)
+            REQUIRE(world.step());
+        world.set_vehicle_input(vehicle.value(), JCPhysicsVehicleInput{1.0f, 0.0f, 0.0f, false});
+        world.set_vehicle_engine_output(vehicle.value(),
+                                        JCPhysicsVehicleEngineOutput{6000.0f, 0.0f});
+        for (int i = 0; i < 240; ++i)
+            REQUIRE(world.step());
+        const float moving = world.get_vehicle_state(vehicle.value()).value().linear_velocity[2];
+        REQUIRE(moving > 0.5f);
+        world.set_vehicle_input(vehicle.value(), JCPhysicsVehicleInput{0.0f, 0.0f, 1.0f, false});
+        world.set_vehicle_engine_output(vehicle.value(), JCPhysicsVehicleEngineOutput{});
+        for (int i = 0; i < 120; ++i)
+            REQUIRE(world.step());
+        const float braked = world.get_vehicle_state(vehicle.value()).value().linear_velocity[2];
+        CHECK(braked < moving);
+    }
 }
 
 TEST_CASE("vehicle backend: a nonzero input wakes a sleeping chassis") {

@@ -113,6 +113,33 @@ public:
     // Number of bodies added so far (handles 0..body_count()-1 are valid).
     [[nodiscard]] std::size_t body_count() const noexcept { return world_.body_count(); }
 
+    // --- Vehicle constraint (W7.3; forwards to JCPhysicsWorld) --------------
+
+    // Adds one land vehicle per the JCPhysicsVehicleDesc contract and returns
+    // its vehicle handle. The chassis goes through add_body (it counts toward
+    // the body pool); errors are the world's (invalid_argument/unsupported).
+    [[nodiscard]] JCResult<std::uint32_t> add_vehicle(const JCPhysicsVehicleDesc &desc);
+
+    // Number of vehicles added so far (handles 0..vehicle_count()-1 valid).
+    [[nodiscard]] std::size_t vehicle_count() const noexcept { return world_.vehicle_count(); }
+
+    // Sets one driver input frame (the native +1 = right steering convention;
+    // the world negates it at the Jolt call site only). An out-of-range handle
+    // is the world's documented no-op.
+    void set_vehicle_input(std::uint32_t handle, const JCPhysicsVehicleInput &input);
+
+    // Carries the native engine model's checkpoint state (RPM/gear/clutch
+    // slip/torque). Out-of-range handle: documented no-op.
+    void set_vehicle_engine_state(std::uint32_t handle, const JCVehicleEngineState &state);
+
+    // Wires the native engine model's axle force/omega into the vehicle.
+    // Out-of-range handle: documented no-op.
+    void set_vehicle_engine_output(std::uint32_t handle,
+                                   const JCPhysicsVehicleEngineOutput &output);
+
+    // Full vehicle readback. Errors (out_of_range): handle >= vehicle_count().
+    [[nodiscard]] JCResult<JCPhysicsVehicleState> get_vehicle_state(std::uint32_t handle) const;
+
     // Overrides the gravity vector (m/s^2). The world uses components
     // verbatim with no validation, so the session checks finiteness here and
     // returns false (no mutation) for a non-finite component. Default:
@@ -274,6 +301,62 @@ public:
 
     // The current gravity vector as Array[3] (m/s^2).
     Array gravity() const;
+
+    // Adds one land vehicle (W7.3) and returns {disposition, handle, error}.
+    // "desc" carries exactly the JCPhysicsVehicleDesc fields:
+    //   "chassis": the body-description Dictionary above;
+    //   "up" (Array[3]), "forward" (Array[3]), "max_pitch_roll_angle";
+    //   "wheels": Array of exactly four wheel Dictionaries with the
+    //     JCPhysicsVehicleWheelDesc fields ("position" Array[3],
+    //     "suspension_direction" Array[3], "suspension_force_point_offset"
+    //     Array[3], "radius", "width", "suspension_min_length",
+    //     "suspension_max_length", "suspension_strength_kn_per_m",
+    //     "suspension_damping_kn_s_per_m", "steerable", "driven",
+    //     "handbrake", "brake_torque", "handbrake_torque", "max_steer_angle",
+    //     "tire_friction", "tire_max_friction", "wheel_mass",
+    //     "wheel_angular_damping");
+    //   "engine": the JCPhysicsVehicleEngineDesc fields ("peak_torque",
+    //     "torque_at_min", "torque_at_max", "resistance_at_min",
+    //     "resistance_at_opt", "resistance_at_max", "rpm_min", "rpm_opt",
+    //     "rpm_max", "clutch_slip_rpm", "primary_ratio", "reverse_ratio",
+    //     "upshift_rpm", "downshift_rpm", "clutch_delay",
+    //     "gear_ratios" Array, "gear_count");
+    //   "drive_mode": "native" (default) or "jolt_engine".
+    // A missing key reads as the struct default; a present key with a wrong
+    // type/size is a structured rejection (never coerced). Value validation
+    // stays with the world, whose errors are surfaced verbatim.
+    Dictionary add_vehicle(const Dictionary &desc);
+
+    // Number of vehicles added so far.
+    int64_t vehicle_count() const;
+
+    // Sets one driver input frame and returns {disposition, error}. "input"
+    // carries the JCPhysicsVehicleInput fields ("throttle", "steering" with
+    // +1 = right, "brake", "handbrake" bool); missing keys read as the struct
+    // defaults. Out-of-range handle: the world's documented no-op (still
+    // "ok" — the setter has no error path).
+    Dictionary set_vehicle_input(int64_t handle, const Dictionary &input);
+
+    // Carries one vehicle's native engine checkpoint state and returns
+    // {disposition, error}. "state" carries the JCVehicleEngineState fields
+    // ("engine_rpm", "clutch_slip_rpm", "clutch_transmitted_torque",
+    // "current_gear" int).
+    Dictionary set_vehicle_engine_state(int64_t handle, const Dictionary &state);
+
+    // Wires the native engine model's outputs and returns {disposition,
+    // error}. "output" carries "axle_force" and "engine_omega".
+    Dictionary set_vehicle_engine_output(int64_t handle, const Dictionary &output);
+
+    // Returns the JCPhysicsVehicleState readback as {disposition, position:
+    // Array[3], rotation: Array[4], linear_velocity: Array[3], wheels: Array of
+    // four {contact, suspension_length, angular_velocity, steer_angle},
+    // suspension_frequency_hz: Array[4], suspension_damping_ratio: Array[4],
+    // grounded_wheels, chassis_active, engine_state: Dictionary,
+    // engine_output: Dictionary, drive_mode: String, clutch_strength,
+    // clutch_strength_derived, clutch_slip_rpm, error}. On error (out-of-range
+    // handle, including negative) the payload keys are empty/default and
+    // "error" is set.
+    Dictionary get_vehicle_state(int64_t handle);
 
     // Adds one static box/OBB proxy to the capsule collision world and
     // returns {disposition, handle, error}. "desc" carries exactly the

@@ -120,6 +120,27 @@ inline bool operator==(const ActorHandle &lhs, const ActorHandle &rhs) {
            lhs.generation == rhs.generation;
 }
 
+// W7.3 vehicle physics state carried by a vehicle record (plain data: no Jolt
+// or physics-header types, so jc_runtime keeps its layering). `world_handle`
+// is the attached physics world's vehicle handle, or kInvalidVehicleWorldHandle
+// when the chassis body is not (re)attached yet (a restored save carries no
+// world handle: the drive loop re-creates the Jolt vehicle on the next mount).
+// position/rotation are the chassis center-of-mass pose (the JCPhysicsWorld
+// readback layout); linear_velocity is m/s. The engine fields are the native
+// RPM/clutch model checkpoint state (vehicle_engine.hpp).
+inline constexpr std::uint32_t kInvalidVehicleWorldHandle = 0xFFFFFFFFu;
+struct JCVehiclePhysicsState {
+    bool active = false;
+    std::uint32_t world_handle = kInvalidVehicleWorldHandle;
+    std::array<float, 3> position{};
+    std::array<float, 4> rotation{0.0f, 0.0f, 0.0f, 1.0f}; // (x, y, z, w)
+    std::array<float, 3> linear_velocity{};
+    float engine_rpm = 0.0f;
+    float clutch_slip_rpm = 0.0f;
+    float clutch_transmitted_torque = 0.0f;
+    std::int32_t current_gear = 0;
+};
+
 // One actor record (plan 6.4): the logical actor state the registry stores
 // and hands out. No engine state — the integration seam for visuals/physics/
 // animation is documented on jc_create_actor_record.
@@ -171,6 +192,11 @@ struct ActorRecord {
     std::int32_t occupant_seat = -1;
     SpawnIndex occupant_spawn_index = kInvalidSpawnIndex;
     bool occupant_player = false;
+    // W7.3 vehicle physics state (the chassis pose/velocity and the native
+    // engine checkpoint state driven by the game session). Inactive for
+    // agents/objects and for vehicles that never mounted. Additive tail
+    // field, hashed after the occupant fields.
+    JCVehiclePhysicsState vehicle_physics;
 };
 
 // Actor-factory input (plan 6.4): everything one lifetime needs. The
@@ -369,6 +395,15 @@ public:
     // Errors: out_of_range (unknown spawn index). Outputs: the updated
     // record.
     JCResult<ActorRecord> clear_vehicle_occupant(SpawnIndex spawn_index);
+
+    // W7.3 vehicle physics state: replaces the record's chassis pose/velocity
+    // and native engine checkpoint fields (the drive loop writes them after
+    // every physics step; a restore seeds them from a save record). Errors:
+    // out_of_range (unknown spawn index); invalid_argument (the record is not
+    // a vehicle, or a float is non-finite) with nothing mutated. Outputs: the
+    // updated record.
+    JCResult<ActorRecord> set_vehicle_physics_state(SpawnIndex spawn_index,
+                                                    const JCVehiclePhysicsState &state);
 
     // Checkpoint-restore reconciliation (plan 9.2): `snapshot_indices` is the
     // set of spawn indices the restored checkpoint carries. Every registered

@@ -526,6 +526,10 @@ struct JCPhysicsVehicleWheelState {
 // mapped spring (the kN/m + gravity-scale derivation of section 7.12).
 struct JCPhysicsVehicleState {
     JCPhysicsBodyTransform transform{};
+    // W7.3 additive: the chassis linear velocity (m/s) at readback. The
+    // driving loop needs it for the engine model's wheel RPM (forward speed);
+    // it is appended to the canonical hash at the tail.
+    std::array<float, 3> linear_velocity{};
     std::array<JCPhysicsVehicleWheelState, 4> wheels{};
     std::array<float, 4> suspension_frequency_hz{};
     std::array<float, 4> suspension_damping_ratio{};
@@ -687,6 +691,18 @@ public:
     // simulation state -> identical snapshot bits.
     [[nodiscard]] JCResult<JCPhysicsVehicleState> get_vehicle_state(std::uint32_t handle) const;
 
+    // Restores one vehicle's dynamic state (W7.3 checkpoint restore): the
+    // chassis world transform and linear velocity through the pinned Jolt
+    // public API (the body is woken), plus the native engine checkpoint state.
+    // Non-finite components are ignored as a whole (the pose is restored only
+    // when every float of it is finite; a non-finite velocity component is
+    // zeroed, the same labelled policy as set_body_linear_velocity) and an
+    // out-of-range handle is a documented no-op. The rotation must be a unit
+    // quaternion (a captured pose is).
+    void restore_vehicle_state(std::uint32_t handle, const JCPhysicsBodyTransform &transform,
+                               const std::array<float, 3> &linear_velocity,
+                               const JCVehicleEngineState &engine_state);
+
     // --- Step 4 remainder: the ragdoll piece (docs/next-steps.md step 4
     // "Ragdolls"; docs/decoding-reference.md section 7.11) -------------------
     //
@@ -783,6 +799,15 @@ public:
     // Sets one body's angular velocity (rad/s); the same contracts as
     // set_body_linear_velocity.
     void set_body_angular_velocity(std::uint32_t handle, const std::array<float, 3> &velocity);
+
+    // Sets one body's world transform (position + rotation, the
+    // JCPhysicsBodyTransform layout) through the pinned Jolt public API and
+    // wakes the body. W7.3 uses it to restore a checkpointed vehicle chassis.
+    // Non-finite components are a documented no-op (never reach the solver);
+    // the rotation must already be a unit quaternion (the caller restores a
+    // captured pose, which is). An out-of-range handle is a no-op (the same
+    // void-input path as the velocity setters).
+    void set_body_transform(std::uint32_t handle, const JCPhysicsBodyTransform &transform);
 
 private:
     struct Impl;

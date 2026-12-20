@@ -573,6 +573,8 @@ JCStateRecordSet JCGameSession::capture_save_state() const {
     // W6.6: every live death ragdoll contributes its versioned warm state
     // (the pure pose authority).
     append_ragdoll_capture_records(records);
+    // W7.3: every driven vehicle contributes its chassis/engine state.
+    append_vehicle_physics_capture_records(records);
     return records;
 }
 
@@ -700,6 +702,12 @@ JCResult<std::size_t> JCGameSession::restore_save_state(std::span<const std::uin
         } else {
             water_.reset();
         }
+    }
+    // W7.3: restore the driven-vehicle records (registry state always; the
+    // attached Jolt vehicle too when this session still owns it).
+    if (!apply_vehicle_physics_records(target)) {
+        return JCResult<std::size_t>::err(
+            session_error(JCErrorCode::invalid_argument, "vehicle physics record rejected"));
     }
     // W6.6: a save carrying the session state is authoritative for the
     // ragdoll runtime (the pure pose authority): the runtime is replaced and
@@ -1078,6 +1086,135 @@ bool JCGameSession::build_water_reading(JcWaterReading &reading) const noexcept 
     return true;
 }
 
+// --- W7.3 vehicle drive (vehicle_engine.hpp; docs section 7.12) --------------
+
+JCVehicleEngineCurves jc_default_vehicle_engine_curves() noexcept {
+    // The decoded Sheldon `lave_006_sheldon` row (docs/decoding-reference.md
+    // section 7.12): peak 700 Nm, torque 0.5/0.5, resistance 0.25/0.35/1.0,
+    // slip 2000, RPM 1000/4800/9000, primary 8.236, gears
+    // 3.375/2.25/1.5/1.3, down/up 3200/7000, wheel radius 0.51.
+    // The VALUES are decoded; using this row as the placeholder powertrain for
+    // every vehicle is a labelled NATIVE choice until per-vehicle engine
+    // selection is decoded into the registry.
+    JCVehicleEngineCurves curves{};
+    curves.peak_torque = 700.0f;
+    curves.torque_at_min = 0.5f;
+    curves.torque_at_max = 0.5f;
+    curves.resistance_at_min = 0.25f;
+    curves.resistance_at_opt = 0.35f;
+    curves.resistance_at_max = 1.0f;
+    curves.rpm_min = 1000.0f;
+    curves.rpm_opt = 4800.0f;
+    curves.rpm_max = 9000.0f;
+    curves.clutch_slip_rpm = 2000.0f;
+    curves.primary_ratio = 8.236f;
+    curves.reverse_ratio = 3.375f;
+    curves.upshift_rpm = 7000.0f;
+    curves.downshift_rpm = 3200.0f;
+    curves.clutch_delay = 0.1f;
+    curves.wheel_radius = 0.51f;
+    const float gears[] = {3.375f, 2.25f, 1.5f, 1.3f};
+    for (std::size_t i = 0; i < 4; ++i) {
+        curves.gear_ratios[i] = gears[i];
+    }
+    curves.gear_count = 4;
+    return curves;
+}
+
+JCVehicleDriveConfig jc_default_vehicle_drive_config() noexcept {
+    JCVehicleDriveConfig config;
+    config.engine = jc_default_vehicle_engine_curves();
+    return config;
+}
+
+namespace {
+
+// The native input mapping while mounted in a driver seat (labelled NATIVE:
+// the decoded data carries no in-vehicle input table). The movement axes are
+// the analog drive axes (+z throttle forward/back, +x steer with +1 = right);
+// the existing crouch bit is the brake and the jump bit is the handbrake, so
+// no new InputMap action is invented.
+constexpr std::uint32_t kJCVehicleBrakeAction = kJCInputActionCrouch;
+constexpr std::uint32_t kJCVehicleHandbrakeAction = kJCInputActionJump;
+
+// Rotates one vector by a unit quaternion (x, y, z, w):
+// v' = v + 2w(q x v) + 2 q x (q x v).
+std::array<float, 3> rotate_by_quaternion(const std::array<float, 4> &q,
+                                          const std::array<float, 3> &v) noexcept {
+    const std::array<float, 3> u{q[0], q[1], q[2]};
+    const float w = q[3];
+    const std::array<float, 3> uv{u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2],
+                                  u[0] * v[1] - u[1] * v[0]};
+    const std::array<float, 3> uuv{u[1] * uv[2] - u[2] * uv[1], u[2] * uv[0] - u[0] * uv[2],
+                                   u[0] * uv[1] - u[1] * uv[0]};
+    return {v[0] + 2.0f * (w * uv[0] + uuv[0]), v[1] + 2.0f * (w * uv[1] + uuv[1]),
+            v[2] + 2.0f * (w * uv[2] + uuv[2])};
+}
+
+// Yaw-only unit quaternion (the spawn transform carries yaw only).
+std::array<float, 4> yaw_quaternion(float yaw) noexcept {
+    const float half = yaw * 0.5f;
+    return {0.0f, std::sin(half), 0.0f, std::cos(half)};
+}
+
+// The vehicle ROOT pose (the frame the seat table is authored against) from
+// the chassis COM pose: root = COM - R * (0, lift, 0). Column-major matrix,
+// translation at values[12..14] (the JcTransform4x4 layout).
+JcTransform4x4 vehicle_pose_from_chassis(const JCVehiclePhysicsState &state, float lift) noexcept {
+    const float x = state.rotation[0];
+    const float y = state.rotation[1];
+    const float z = state.rotation[2];
+    const float w = state.rotation[3];
+    const float m00 = 1.0f - 2.0f * (y * y + z * z);
+    const float m10 = 2.0f * (x * y + w * z);
+    const float m20 = 2.0f * (x * z - w * y);
+    const float m01 = 2.0f * (x * y - w * z);
+    const float m11 = 1.0f - 2.0f * (x * x + z * z);
+    const float m21 = 2.0f * (y * z + w * x);
+    const float m02 = 2.0f * (x * z + w * y);
+    const float m12 = 2.0f * (y * z - w * x);
+    const float m22 = 1.0f - 2.0f * (x * x + y * y);
+    JcTransform4x4 out = jc_transform_identity();
+    out.values[0] = m00;
+    out.values[1] = m10;
+    out.values[2] = m20;
+    out.values[4] = m01;
+    out.values[5] = m11;
+    out.values[6] = m21;
+    out.values[8] = m02;
+    out.values[9] = m12;
+    out.values[10] = m22;
+    // The second column is the rotated up axis; the COM sits `lift` above the
+    // root along it.
+    out.values[12] = state.position[0] - lift * m01;
+    out.values[13] = state.position[1] - lift * m11;
+    out.values[14] = state.position[2] - lift * m21;
+    return out;
+}
+
+JCVehicleEngineState engine_state_of(const JCVehiclePhysicsState &state) noexcept {
+    JCVehicleEngineState engine;
+    engine.engine_rpm = state.engine_rpm;
+    engine.clutch_slip_rpm = state.clutch_slip_rpm;
+    engine.clutch_transmitted_torque = state.clutch_transmitted_torque;
+    engine.current_gear = state.current_gear;
+    return engine;
+}
+
+void write_engine_state(JCVehiclePhysicsState &state, const JCVehicleEngineState &engine) noexcept {
+    state.engine_rpm = engine.engine_rpm;
+    state.clutch_slip_rpm = engine.clutch_slip_rpm;
+    state.clutch_transmitted_torque = engine.clutch_transmitted_torque;
+    state.current_gear = engine.current_gear;
+}
+
+// The stable identity of a vehicle-physics save record: a namespace above the
+// small spawn indices other record kinds use (duplicate identities are
+// rejected across the whole set).
+constexpr std::uint32_t kJCVehiclePhysicsRecordIdBase = 0x80000000u;
+
+} // namespace
+
 // --- W7.2 vehicle seats (vehicle_seat.hpp; docs sections 2.6, 2.8 and 7.14) ---
 
 std::uint64_t JCVehicleMountState::state_hash() const noexcept {
@@ -1096,6 +1233,20 @@ std::uint64_t JCVehicleMountState::state_hash() const noexcept {
     hash = fnv_feed_u64(hash, jc_seat_camera_hash(camera));
     hash = fnv_feed_u64(hash, enters);
     hash = fnv_feed_u64(hash, exits);
+    // W7.3 drive readback (tail): active flag, world handle, chassis pose,
+    // velocity and the native engine state.
+    hash = fnv_feed_u8(hash, physics.active ? 1u : 0u);
+    hash = fnv_feed_u64(hash, physics.world_handle);
+    hash = fnv_feed(hash, physics.position.data(), physics.position.size() * sizeof(float));
+    hash = fnv_feed(hash, physics.rotation.data(), physics.rotation.size() * sizeof(float));
+    hash = fnv_feed(hash, physics.linear_velocity.data(),
+                    physics.linear_velocity.size() * sizeof(float));
+    hash = fnv_feed(hash, &physics.engine_rpm, sizeof(physics.engine_rpm));
+    hash = fnv_feed(hash, &physics.clutch_slip_rpm, sizeof(physics.clutch_slip_rpm));
+    hash = fnv_feed(hash, &physics.clutch_transmitted_torque,
+                    sizeof(physics.clutch_transmitted_torque));
+    hash = fnv_feed_u64(
+        hash, static_cast<std::uint64_t>(static_cast<std::int64_t>(physics.current_gear)));
     return hash;
 }
 
@@ -1153,11 +1304,18 @@ JCResult<bool> JCGameSession::enter_vehicle_seat(SpawnIndex vehicle, std::int32_
     // Occupancy on the vehicle record (the player is not a registry actor, so
     // occupant_spawn_index stays kInvalidSpawnIndex with occupant_player set).
     (void)registry_.set_vehicle_occupant(vehicle, seat_index, kInvalidSpawnIndex, true);
+    refresh_vehicle_mount_physics();
     if (seat->kind == JcVehicleSeatKind::Gunner) {
-        const float vehicle_yaw =
-            record->transform.authored
-                ? std::atan2(record->transform.values[0], record->transform.values[2])
-                : 0.0f;
+        float vehicle_yaw = 0.0f;
+        if (record->vehicle_physics.active) {
+            const auto config = vehicle_drive_configs_.find(vehicle);
+            const float lift =
+                config != vehicle_drive_configs_.end() ? config->second.chassis_lift : 1.0f;
+            vehicle_yaw =
+                jc_transform_facing_yaw(vehicle_pose_from_chassis(record->vehicle_physics, lift));
+        } else if (record->transform.authored) {
+            vehicle_yaw = std::atan2(record->transform.values[0], record->transform.values[2]);
+        }
         (void)jc_mounted_gun_enter(
             vehicle_mount_.gun, vehicle_mount_.seat_data, vehicle_yaw,
             jc_mounted_gun_neutral_yaw(vehicle_mount_.seat_data, vehicle_yaw), 0.0f);
@@ -1239,10 +1397,16 @@ JCResult<bool> JCGameSession::aim_mounted_gun(float world_yaw, float pitch) {
             session_error(JCErrorCode::invalid_argument, "mounted gun aim is non-finite"));
     }
     const std::optional<ActorRecord> record = registry_.lookup(vehicle_mount_.vehicle);
-    const float vehicle_yaw =
-        record.has_value() && record->transform.authored
-            ? std::atan2(record->transform.values[0], record->transform.values[2])
-            : 0.0f;
+    float vehicle_yaw = 0.0f;
+    if (record.has_value() && record->vehicle_physics.active) {
+        const auto config = vehicle_drive_configs_.find(vehicle_mount_.vehicle);
+        const float lift =
+            config != vehicle_drive_configs_.end() ? config->second.chassis_lift : 1.0f;
+        vehicle_yaw =
+            jc_transform_facing_yaw(vehicle_pose_from_chassis(record->vehicle_physics, lift));
+    } else if (record.has_value() && record->transform.authored) {
+        vehicle_yaw = std::atan2(record->transform.values[0], record->transform.values[2]);
+    }
     (void)jc_mounted_gun_aim(vehicle_mount_.gun, vehicle_mount_.seat_data, vehicle_yaw, world_yaw,
                              pitch, static_cast<float>(kJCGameFixedDt));
     solve_vehicle_mount();
@@ -1315,12 +1479,26 @@ void JCGameSession::solve_vehicle_mount() {
     if (!record.has_value()) {
         return;
     }
-    const std::array<float, 3> position{record->transform.values[9], record->transform.values[10],
-                                        record->transform.values[11]};
-    const float vehicle_yaw = record->transform.authored ? std::atan2(record->transform.values[0],
-                                                                      record->transform.values[2])
-                                                         : 0.0f;
-    const JcTransform4x4 pose = jc_vehicle_pose(position, vehicle_yaw);
+    // W7.3: once the drive loop has a chassis body, its readback pose is the
+    // mount source; before that (no attached physics world) the W7.2 spawn
+    // transform stays authoritative.
+    JcTransform4x4 pose;
+    float vehicle_yaw = 0.0f;
+    if (record->vehicle_physics.active) {
+        const auto config = vehicle_drive_configs_.find(vehicle_mount_.vehicle);
+        const float lift =
+            config != vehicle_drive_configs_.end() ? config->second.chassis_lift : 1.0f;
+        pose = vehicle_pose_from_chassis(record->vehicle_physics, lift);
+        vehicle_yaw = jc_transform_facing_yaw(pose);
+    } else {
+        const std::array<float, 3> position{record->transform.values[9],
+                                            record->transform.values[10],
+                                            record->transform.values[11]};
+        vehicle_yaw = record->transform.authored
+                          ? std::atan2(record->transform.values[0], record->transform.values[2])
+                          : 0.0f;
+        pose = jc_vehicle_pose(position, vehicle_yaw);
+    }
     const JcTransform4x4 seat_world = jc_vehicle_seat_world(vehicle_mount_.seat_data, pose);
     const JcTransform4x4 occupant =
         jc_vehicle_occupant_transform(seat_world, vehicle_mount_.seat_data.pelvis_local);
@@ -1364,6 +1542,309 @@ void JCGameSession::apply_vehicle_mount_player_state() {
     state.snapped_down = false;
     state.blocked = false;
     player_->set_state(state);
+}
+
+// --- W7.3 vehicle drive (the Jolt chassis + native RPM/clutch model) ---------
+
+JCResult<bool> JCGameSession::set_vehicle_drive_config(SpawnIndex vehicle,
+                                                       const JCVehicleDriveConfig &config) {
+    const std::optional<ActorRecord> record = registry_.lookup(vehicle);
+    if (!record.has_value()) {
+        return JCResult<bool>::err(session_error(
+            JCErrorCode::out_of_range, "spawn index was never registered; no vehicle drive"));
+    }
+    if (record->kind != ActorKind::vehicle) {
+        return JCResult<bool>::err(
+            session_error(JCErrorCode::invalid_argument, "the record is not a vehicle"));
+    }
+    vehicle_drive_configs_[vehicle] = config;
+    return JCResult<bool>::ok(true);
+}
+
+const JCVehicleDriveConfig *JCGameSession::vehicle_drive_config(SpawnIndex vehicle) const {
+    const auto it = vehicle_drive_configs_.find(vehicle);
+    return it != vehicle_drive_configs_.end() ? &it->second : nullptr;
+}
+
+const JCVehiclePhysicsState *JCGameSession::vehicle_physics_state(SpawnIndex vehicle) const {
+    const auto it = registry_.records().find(vehicle);
+    return it != registry_.records().end() ? &it->second.vehicle_physics : nullptr;
+}
+
+const JCVehicleDriveConfig &JCGameSession::drive_config_for(SpawnIndex vehicle) {
+    const auto it = vehicle_drive_configs_.find(vehicle);
+    if (it != vehicle_drive_configs_.end()) {
+        return it->second;
+    }
+    return vehicle_drive_configs_.emplace(vehicle, jc_default_vehicle_drive_config()).first->second;
+}
+
+bool JCGameSession::ensure_vehicle_drive(SpawnIndex vehicle) {
+    if (physics_ == nullptr) {
+        return false; // the W7.2 static mount path stays without a physics world
+    }
+    const std::optional<ActorRecord> record = registry_.lookup(vehicle);
+    if (!record.has_value() || record->kind != ActorKind::vehicle) {
+        return false;
+    }
+    JCVehiclePhysicsState state = record->vehicle_physics;
+    if (state.active && state.world_handle != kInvalidVehicleWorldHandle &&
+        vehicle_drive_index_ == vehicle) {
+        return true; // already attached in this world
+    }
+    // The decoded stable-ordering rule makes the vehicle chassis class a
+    // SINGLE slot (stable_order.hpp): at most one Jolt vehicle per world. A
+    // second mounted vehicle keeps the W7.2 static mount path.
+    if (vehicle_drive_index_ != kInvalidSpawnIndex && vehicle_drive_index_ != vehicle) {
+        return false;
+    }
+    const JCVehicleDriveConfig &config = drive_config_for(vehicle);
+    const bool restored = state.active; // a checkpointed state waiting for its body
+
+    JCPhysicsVehicleDesc desc;
+    desc.chassis.shape = JCPhysicsShapeKind::box;
+    desc.chassis.motion = JCPhysicsMotionKind::dynamic;
+    desc.chassis.box_half_extents = config.chassis_half_extents;
+    desc.chassis.mass = config.chassis_mass;
+    desc.chassis.friction = 0.8f;
+    desc.chassis.stable_ordinal = jc_stable_ordinal(JCPhysicsBodyClass::vehicle, 0).value();
+    desc.chassis.linear_damping = 0.05f;
+    desc.chassis.angular_damping = 0.5f;
+    if (restored) {
+        desc.chassis.position = state.position;
+        desc.chassis.rotation = state.rotation;
+        desc.chassis.linear_velocity = state.linear_velocity;
+    } else {
+        const std::array<float, 3> root{record->transform.values[9], record->transform.values[10],
+                                        record->transform.values[11]};
+        const float yaw = record->transform.authored
+                              ? std::atan2(record->transform.values[0], record->transform.values[2])
+                              : 0.0f;
+        desc.chassis.position = {root[0], root[1] + config.chassis_lift, root[2]};
+        desc.chassis.rotation = yaw_quaternion(yaw);
+    }
+    desc.up = {0.0f, 1.0f, 0.0f};
+    desc.forward = {0.0f, 0.0f, 1.0f};
+    desc.drive_mode = JCPhysicsVehicleDriveMode::native;
+    for (std::size_t i = 0; i < 4; ++i) {
+        JCPhysicsVehicleWheelDesc &wheel = desc.wheels[i];
+        wheel.position = config.wheel_positions[i];
+        wheel.radius = config.wheel_radius;
+        wheel.width = 0.4f;
+        wheel.suspension_min_length = config.suspension_min_length;
+        wheel.suspension_max_length = config.suspension_max_length;
+        wheel.suspension_strength_kn_per_m = config.suspension_strength_kn_per_m;
+        wheel.suspension_damping_kn_s_per_m = config.suspension_damping_kn_s_per_m;
+        wheel.steerable = i < 2; // reference layout: front pair steers
+        wheel.driven = i >= 2;   // reference layout: rear pair drives
+        wheel.handbrake = i >= 2;
+        wheel.brake_torque = config.brake_torque;
+        wheel.handbrake_torque = config.handbrake_torque;
+        wheel.max_steer_angle = config.max_steer_angle;
+        wheel.tire_friction = config.tire_friction;
+        wheel.wheel_mass = config.wheel_mass;
+    }
+    JCPhysicsVehicleEngineDesc &engine_desc = desc.engine;
+    const JCVehicleEngineCurves &curves = config.engine;
+    engine_desc.peak_torque = curves.peak_torque;
+    engine_desc.torque_at_min = curves.torque_at_min;
+    engine_desc.torque_at_max = curves.torque_at_max;
+    engine_desc.resistance_at_min = curves.resistance_at_min;
+    engine_desc.resistance_at_opt = curves.resistance_at_opt;
+    engine_desc.resistance_at_max = curves.resistance_at_max;
+    engine_desc.rpm_min = curves.rpm_min;
+    engine_desc.rpm_opt = curves.rpm_opt;
+    engine_desc.rpm_max = curves.rpm_max;
+    engine_desc.clutch_slip_rpm = curves.clutch_slip_rpm;
+    engine_desc.primary_ratio = curves.primary_ratio;
+    engine_desc.reverse_ratio = curves.reverse_ratio;
+    engine_desc.upshift_rpm = curves.upshift_rpm;
+    engine_desc.downshift_rpm = curves.downshift_rpm;
+    engine_desc.clutch_delay = curves.clutch_delay;
+    engine_desc.gear_ratios = curves.gear_ratios;
+    engine_desc.gear_count = curves.gear_count;
+
+    const JCResult<std::uint32_t> added = physics_->add_vehicle(desc);
+    if (!added.has_value()) {
+        return false; // structured world rejection; the mount stays static
+    }
+    state.active = true;
+    state.world_handle = added.value();
+    if (!restored) {
+        state.position = desc.chassis.position;
+        state.rotation = desc.chassis.rotation;
+        state.linear_velocity = {0.0f, 0.0f, 0.0f};
+        write_engine_state(state, jc_vehicle_engine_initial_state(curves));
+    }
+    if (restored) {
+        physics_->restore_vehicle_state(state.world_handle,
+                                        JCPhysicsBodyTransform{state.position, state.rotation},
+                                        state.linear_velocity, engine_state_of(state));
+    } else {
+        physics_->set_vehicle_engine_state(state.world_handle, engine_state_of(state));
+    }
+    (void)registry_.set_vehicle_physics_state(vehicle, state);
+    vehicle_drive_index_ = vehicle;
+    return true;
+}
+
+void JCGameSession::step_vehicle_drive(const JCInputFrame &frame) {
+    if (!vehicle_mount_.mounted || vehicle_mount_.seat_data.kind != JcVehicleSeatKind::Driver) {
+        return;
+    }
+    const SpawnIndex index = vehicle_mount_.vehicle;
+    if (!ensure_vehicle_drive(index)) {
+        return;
+    }
+    const std::optional<ActorRecord> record = registry_.lookup(index);
+    if (!record.has_value() || record->vehicle_physics.world_handle == kInvalidVehicleWorldHandle) {
+        return;
+    }
+    const JCVehicleDriveConfig &config = drive_config_for(index);
+    JCVehiclePhysicsState state = record->vehicle_physics;
+
+    JCPhysicsVehicleInput input;
+    input.throttle = std::clamp(static_cast<float>(frame.move_z) / 127.0f, -1.0f, 1.0f);
+    input.steering = std::clamp(static_cast<float>(frame.move_x) / 127.0f, -1.0f, 1.0f);
+    input.brake = (frame.actions & kJCVehicleBrakeAction) != 0 ? 1.0f : 0.0f;
+    input.handbrake = (frame.actions & kJCVehicleHandbrakeAction) != 0;
+
+    const std::array<float, 3> forward =
+        rotate_by_quaternion(state.rotation, std::array<float, 3>{0.0f, 0.0f, 1.0f});
+    const float forward_speed = forward[0] * state.linear_velocity[0] +
+                                forward[1] * state.linear_velocity[1] +
+                                forward[2] * state.linear_velocity[2];
+
+    // The pure RPM/clutch model is the deterministic authority; Jolt only
+    // integrates the chassis.
+    JCVehicleEngineInput engine_input;
+    engine_input.throttle = input.throttle;
+    engine_input.forward_speed = forward_speed;
+    engine_input.dt = static_cast<float>(kJCGameFixedDt);
+    JCVehicleEngineState engine = engine_state_of(state);
+    JCPhysicsVehicleEngineOutput output;
+    const JCResult<JCVehicleEngineStepResult> stepped =
+        jc_vehicle_engine_step(config.engine, engine, engine_input);
+    if (stepped.has_value()) {
+        engine = stepped.value().state;
+        output.axle_force = stepped.value().derived.axle_force;
+        output.engine_omega = stepped.value().derived.omega;
+    }
+    physics_->set_vehicle_input(state.world_handle, input);
+    physics_->set_vehicle_engine_state(state.world_handle, engine);
+    physics_->set_vehicle_engine_output(state.world_handle, output);
+    write_engine_state(state, engine);
+    (void)registry_.set_vehicle_physics_state(index, state);
+    vehicle_mount_.physics = state;
+}
+
+void JCGameSession::sync_vehicle_drive() {
+    if (physics_ == nullptr) {
+        return;
+    }
+    for (const auto &[index, config] : vehicle_drive_configs_) {
+        (void)config;
+        const std::optional<ActorRecord> record = registry_.lookup(index);
+        if (!record.has_value() || !record->vehicle_physics.active ||
+            record->vehicle_physics.world_handle == kInvalidVehicleWorldHandle) {
+            continue;
+        }
+        const JCResult<JCPhysicsVehicleState> readback =
+            physics_->get_vehicle_state(record->vehicle_physics.world_handle);
+        if (!readback.has_value()) {
+            continue;
+        }
+        JCVehiclePhysicsState state = record->vehicle_physics;
+        state.position = readback.value().transform.position;
+        state.rotation = readback.value().transform.rotation;
+        state.linear_velocity = readback.value().linear_velocity;
+        write_engine_state(state, readback.value().engine_state);
+        (void)registry_.set_vehicle_physics_state(index, state);
+    }
+    refresh_vehicle_mount_physics();
+}
+
+void JCGameSession::refresh_vehicle_mount_physics() {
+    vehicle_mount_.physics = JCVehiclePhysicsState{};
+    if (!vehicle_mount_.mounted) {
+        return;
+    }
+    const std::optional<ActorRecord> record = registry_.lookup(vehicle_mount_.vehicle);
+    if (record.has_value()) {
+        vehicle_mount_.physics = record->vehicle_physics;
+    }
+}
+
+void JCGameSession::append_vehicle_physics_capture_records(JCStateRecordSet &records) const {
+    for (const auto &[index, actor] : registry_.records()) {
+        if (actor.kind != ActorKind::vehicle || !actor.vehicle_physics.active) {
+            continue;
+        }
+        JCVehiclePhysicsStateRecord payload;
+        payload.stable_index = static_cast<std::uint32_t>(index);
+        payload.position = actor.vehicle_physics.position;
+        payload.rotation = actor.vehicle_physics.rotation;
+        payload.linear_velocity = actor.vehicle_physics.linear_velocity;
+        payload.engine_rpm = actor.vehicle_physics.engine_rpm;
+        payload.clutch_slip_rpm = actor.vehicle_physics.clutch_slip_rpm;
+        payload.clutch_transmitted_torque = actor.vehicle_physics.clutch_transmitted_torque;
+        payload.current_gear = actor.vehicle_physics.current_gear;
+        JCStateRecord record;
+        record.kind = JCRecordKind::vehicle_physics_state;
+        record.stable_id =
+            kJCVehiclePhysicsRecordIdBase | (static_cast<std::uint32_t>(index) & 0x7FFFFFFFu);
+        record.payload = payload;
+        // The live state replaces any caller-captured record of the same
+        // identity (never duplicated in the set).
+        records.erase(std::remove_if(records.begin(), records.end(),
+                                     [&record](const JCStateRecord &existing) {
+            return existing.kind == record.kind && existing.stable_id == record.stable_id;
+        }),
+                      records.end());
+        records.push_back(std::move(record));
+    }
+}
+
+bool JCGameSession::apply_vehicle_physics_records(const JCStateRecordSet &records) {
+    for (const JCStateRecord &record : records) {
+        if (record.kind != JCRecordKind::vehicle_physics_state) {
+            continue;
+        }
+        const auto *payload = std::get_if<JCVehiclePhysicsStateRecord>(&record.payload);
+        if (payload == nullptr) {
+            continue; // the save gate rejects a foreign payload before this
+        }
+        const SpawnIndex index = payload->stable_index;
+        const std::optional<ActorRecord> existing = registry_.lookup(index);
+        if (!existing.has_value() || existing->kind != ActorKind::vehicle) {
+            continue; // never fabricated: an unknown slot is ignored
+        }
+        JCVehiclePhysicsState state = existing->vehicle_physics;
+        state.active = true;
+        state.position = payload->position;
+        state.rotation = payload->rotation;
+        state.linear_velocity = payload->linear_velocity;
+        state.engine_rpm = payload->engine_rpm;
+        state.clutch_slip_rpm = payload->clutch_slip_rpm;
+        state.clutch_transmitted_torque = payload->clutch_transmitted_torque;
+        state.current_gear = payload->current_gear;
+        // The world handle is only valid in the session that created it; a
+        // fresh session re-creates the Jolt vehicle on the next mount.
+        if (physics_ == nullptr || vehicle_drive_index_ != index) {
+            state.world_handle = kInvalidVehicleWorldHandle;
+        }
+        (void)registry_.set_vehicle_physics_state(index, state);
+        if (physics_ != nullptr && state.world_handle != kInvalidVehicleWorldHandle) {
+            physics_->restore_vehicle_state(state.world_handle,
+                                            JCPhysicsBodyTransform{state.position, state.rotation},
+                                            state.linear_velocity, engine_state_of(state));
+        }
+        if (vehicle_mount_.mounted && vehicle_mount_.vehicle == index) {
+            refresh_vehicle_mount_physics();
+            solve_vehicle_mount();
+        }
+    }
+    return true;
 }
 
 // --- W6 combat (W6.2 player combat over the W6.3 damageable core) ------------
@@ -2463,6 +2944,7 @@ JCStateRecordSet JCGameSession::checkpoint_capture_for_service() const {
     // actually being serviced -- the same bounded-work rule as the flow blob.
     if (servicing) {
         append_ragdoll_capture_records(records);
+        append_vehicle_physics_capture_records(records);
     }
     return records;
 }
@@ -2583,11 +3065,10 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
     // Agent controllers: NO-OP seam (owner: W6/W5).
     if (player_.has_value()) {
         if (vehicle_mount_.mounted) {
-            // W7.2: the seat suspends the capsule controller. The player state
-            // is pinned to the occupant anchor every tick (the vehicle pose is
-            // static in this increment; re-solving keeps the rule in one
-            // place for the W7.3 physics pose).
-            apply_vehicle_mount_player_state();
+            // W7.2/W7.3: the seat suspends the capsule controller. The drive
+            // loop steps the native engine model and feeds the Jolt vehicle;
+            // the mount pin runs after the physics step below.
+            step_vehicle_drive(consumed);
         } else if (flight_.has_value() && flight_->phase != JcFlightPhase::Grounded) {
             const JcFlightWorld world = build_flight_world();
             JCPlayerState state = player_->state();
@@ -2681,6 +3162,12 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
     if (physics_ != nullptr) {
         physics_->step();
         physics_stepped = true;
+        // W7.3: the chassis pose/velocity/engine readback is the mount source
+        // for the next solve; the occupant pin happens after it.
+        sync_vehicle_drive();
+    }
+    if (vehicle_mount_.mounted) {
+        apply_vehicle_mount_player_state();
     }
 
     // Phase 8: apply outcomes (bounded) — bridge the consumer's
@@ -2997,6 +3484,7 @@ JCGameSnapshot JCGameSession::build_snapshot() const {
         snapshot.vehicle.gunner_clip = vehicle_mount_.seat_data.gunner_clip;
         snapshot.vehicle.enters = vehicle_mount_.enters;
         snapshot.vehicle.exits = vehicle_mount_.exits;
+        snapshot.vehicle.physics = vehicle_mount_.physics;
     }
     // W5.3/W5.6 command state: the realizer's transient flags and presentation
     // labels, the deferred movie queue (-> W11 FMV) and the enable_actor
