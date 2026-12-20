@@ -779,6 +779,24 @@ public:
     // Loads no shaders. Pure and deterministic.
     static Dictionary sky_setup_report();
 
+    // --- W9.1 HUD data/art exposure ---------------------------------------------
+
+    // The HUD data/art plan report (src/runtime/hud_plan.hpp and
+    // src/extension/hud_art_bridge.hpp): the element table with per-field
+    // provenance, the decoded gui_pc.bl records (minimap layout, 25
+    // CGuiMapIconType rows, GUI object asset references), the parsed `.abc`
+    // font metrics and the art resolution dispositions (present/missing,
+    // placeholder policy) plus the canonical plan hash. Works without content:
+    // the pure table is reported with every art reference missing.
+    Dictionary hud_plan();
+
+    // The HUD art resources Dictionary: decodes every referenced texture and
+    // both bitmap fonts from the opened content service into ImageTextures and
+    // FontFiles; a missing or undecodable entry becomes a labelled placeholder
+    // texture. "skipped" without content. Creates Godot resources: MAIN
+    // THREAD ONLY, headless-safe.
+    Dictionary hud_art();
+
     // The W2.4 water render report as a Dictionary for tests/UI
     // (JCMaterialBuilder::water_render_report; docs/decoding-reference.md
     // section 5.5 evidence): "geometry" (the §5.5 captured grid + clipmap

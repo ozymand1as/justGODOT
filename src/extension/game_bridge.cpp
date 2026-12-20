@@ -4,6 +4,7 @@
 #include "assets/blo_reader.hpp"
 #include "assets/lod_reader.hpp"
 #include "extension/game_content.hpp"
+#include "extension/hud_art_bridge.hpp"
 #include "extension/material_builder.hpp"
 #include "extension/spawn_bridge.hpp"
 #include "extension/terrain_bridge.hpp"
@@ -2259,6 +2260,18 @@ Dictionary JCGameBridge::water_render_report() {
     return JCMaterialBuilder::water_render_report();
 }
 
+Dictionary JCGameBridge::hud_plan() {
+    // W9.1: the HUD data/art plan over the opened content service (pure table
+    // plus decoded gui_pc.bl records, .abc metrics and art dispositions).
+    return jc_hud_plan_report(content_.get());
+}
+
+Dictionary JCGameBridge::hud_art() {
+    // W9.1: decoded HUD textures and bitmap fonts (placeholders on a miss).
+    // Main-thread resource creation at this boundary only.
+    return jc_hud_art_report(content_.get());
+}
+
 void JCGameBridge::_bind_methods() {
     ClassDB::bind_method(D_METHOD("boot", "install_root"), &JCGameBridge::boot);
     ClassDB::bind_method(D_METHOD("register_mission", "mission_id", "payload"),
@@ -2323,6 +2336,8 @@ void JCGameBridge::_bind_methods() {
                                 &JCGameBridge::sky_setup_report);
     ClassDB::bind_static_method("JCGameBridge", D_METHOD("water_render_report"),
                                 &JCGameBridge::water_render_report);
+    ClassDB::bind_method(D_METHOD("hud_plan"), &JCGameBridge::hud_plan);
+    ClassDB::bind_method(D_METHOD("hud_art"), &JCGameBridge::hud_art);
 }
 
 } // namespace godot

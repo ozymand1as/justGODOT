@@ -526,6 +526,19 @@ target_link_libraries(jc_hud_layout_tests PRIVATE jc_runtime Catch2::Catch2WithM
 
 catch_discover_tests(jc_hud_layout_tests)
 
+# HUD data/art plan tests (docs/playability-plan.md W9.1;
+# src/runtime/hud_plan.hpp): synthetic .abc metrics and gui_pc.bl Raw
+# Property bytes, the fixed element table coverage/provenance gates, art
+# resolution and plan determinism. The corpus census at the end of the file is
+# opt-in via JC_GAME_ROOT and skips itself when unset.
+add_executable(jc_hud_plan_tests
+    test_hud_plan.cpp
+)
+jc_enable_warnings(jc_hud_plan_tests)
+target_link_libraries(jc_hud_plan_tests PRIVATE jc_runtime Catch2::Catch2WithMain)
+
+catch_discover_tests(jc_hud_plan_tests)
+
 # World-command realizer tests (docs/next-steps.md step 2, WORLD COMMAND
 # CONSUMER -> REAL SIDE EFFECTS, the remaining sinks;
 # src/runtime/world_command_realizer.cpp): synthetic sound providers (injected

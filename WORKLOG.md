@@ -2600,3 +2600,41 @@ Legend for provenance of decisions:
   135/135 + smoke + shaders 17/17; exported symbols unchanged.
 - NEXT: W9 HUD (data/art, nodes, state), W10 audio playback, W11 basics
   (FMV, loading, save/checkpoint integration), then P3 combat.
+
+### P2 Step 22 — W9.1 HUD data/art
+- Pure HUD plan src/runtime/hud_plan.{hpp,cpp} (397+1014): 20 elements
+  (minimap, minimap_background, minimap_raster, map_icon, compass,
+  altimeter, objective_panel, combat_panel, action_panel, subtitle,
+  info_text, relations, safehouse_info, equip_panel, aim, zone_text,
+  hit_indicator, mission_banner, flight_telemetry, blackscreen); 9
+  decoded rect sources (minimap/altitude normalized rects, panel rects,
+  compass factors, icon half extents, fade), 11 native with no stored
+  numbers; 34 art refs (33 decoded); fonts font_hud_medium (8 rows),
+  font_pda_small (3), 10 fontless. Every field carries provenance +
+  evidence (decoded rows cite section or gui_pc.bl property id).
+- gui_pc.bl parser: CGuiMiniMap (0.874, 0.00995, 0.112, 0.16, padding
+  0.035), 25 CGuiMapIconType records (indices 160..179), GUI object
+  class/display/asset refs. .abc parser: v5 header, sparse code table,
+  n+1 records, atlas size, overflow count (pen/advance rules native).
+- Godot bridge src/extension/hud_art_bridge.{hpp,cpp} (103+713): plan ->
+  Texture2D/AtlasTexture/FontFile; missing art -> pink placeholder with
+  meta provenance=fallback, never crash. game_root loads art only
+  (_load_hud_art, hud_texture, hud_font) — nodes are W9.2.
+- Corpus census (reference install): 199,902 SARC entries / 17,027 unique
+  basenames; gui_pc.bl 43,400 B, 210 roots, 25 icon types, 24 textures
+  all present; 82 GUI asset paths 55 present / 27 missing; element art
+  25/34 present; font_hud_medium.abc 294 glyphs 256x512 DXT3 (4 authored
+  UV rows past v=1.0), font_pda_small.abc 290 glyphs 256x256; hud_art()
+  = 60 textures + 2 FontFiles + 9 placeholders + 0 failures.
+- Deviations: icons ship as individual DDS files keyed by icon-type
+  records (no packed atlas decoded; AtlasTexture supported but unused);
+  .abc advance/baseline native (no advance word); content lookup via
+  one-pass basename index (same first-match semantics; load 92 s -> 2.5 s);
+  mission_banner has no shipped GUI object/texture (native, no art).
+- Tests: +12 C++ (1013 -> 1025), +11 GDScript (135 -> 146), +1 smoke.
+- Verification: ctest 1025/1025; corpus green; hygiene 0/0 (312 files);
+  clang-format clean; Godot headless import + run_tests 146/146 (with and
+  without JC_GAME_ROOT) + smoke + shaders 17/17; exported symbols
+  unchanged.
+- NEXT: W9.2 HUD nodes (HudLayer controls), W9.3 HUD state, W10 audio,
+  W11 basics.

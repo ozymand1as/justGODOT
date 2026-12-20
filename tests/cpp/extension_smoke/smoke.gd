@@ -1561,6 +1561,66 @@ func _test_texture_bridge() -> bool:
 	return true
 
 
+# --- HUD data/art (W9.1; synthetic, no installation) ---------------------------
+
+func _test_hud_art() -> bool:
+	var report: Dictionary = JCHudArt.plan_report()
+	if not _check(int(report.get("element_count", 0)) == 20
+			and (report.get("elements", []) as Array).size() == 20,
+			"hud: element table"):
+		return false
+	if not _check(int(report.get("census", {}).get("art_refs", 0)) == 34
+			and int(report.get("hash", 0)) != 0,
+			"hud: art refs + hash"):
+		return false
+	var placeholder: Variant = JCHudArt.placeholder_texture(8, 8, Color(1, 0, 1, 1))
+	if not _check(placeholder != null and placeholder is ImageTexture
+			and placeholder.get_width() == 8 and placeholder.get_height() == 8
+			and str(placeholder.get_meta("provenance")) == "fallback",
+			"hud: placeholder texture"):
+		return false
+	var sub: Variant = JCHudArt.atlas_texture(placeholder, Rect2(0, 0, 4, 4))
+	if not _check(sub != null and sub is AtlasTexture,
+			"hud: atlas texture"):
+		return false
+	# Synthetic .abc metrics + atlas -> bitmap FontFile.
+	var atlas_image := Image.create(64, 64, false, Image.FORMAT_RGBA8)
+	atlas_image.fill(Color(1, 1, 1, 1))
+	var atlas := ImageTexture.create_from_image(atlas_image)
+	var metrics := PackedByteArray()
+	_put_u32(metrics, 5)  # version
+	_put_f32(metrics, 16.0)  # line height
+	_put_f32(metrics, 0.0)
+	_put_f32(metrics, 0.0)
+	_put_f32(metrics, 16.0)
+	_put_u32(metrics, 1)  # glyph count
+	_put_u16(metrics, 65)  # 'A'
+	_put_u32(metrics, 2)  # record count (sentinel + 1)
+	for record in 2:
+		_put_f32(metrics, 0.0 if record == 0 else 0.0)
+		_put_f32(metrics, 0.0 if record == 0 else 0.0)
+		_put_f32(metrics, 0.0 if record == 0 else 0.5)
+		_put_f32(metrics, 0.0 if record == 0 else 0.5)
+		_put_u16(metrics, 0)
+		_put_u16(metrics, 0 if record == 0 else 8)
+		_put_u16(metrics, 0 if record == 0 else 8)
+		_put_u16(metrics, 38 if record == 0 else 0)
+	var font_result: Dictionary = JCHudArt.font_from_metrics(atlas, metrics, "smoke.abc")
+	if not _check(str(font_result.get("disposition", "")) == "ok"
+			and font_result.get("font", null) is FontFile
+			and int(font_result.get("glyphs", 0)) == 1,
+			"hud: bitmap font %s" % [font_result.get("error", "")]):
+		return false
+	# A bad metrics table is a structured error, never a crash.
+	var bad: Dictionary = JCHudArt.font_from_metrics(atlas, PackedByteArray(), "bad.abc")
+	if not _check(str(bad.get("disposition", "")) == "error"
+			and bad.get("font", null) == null
+			and not str(bad.get("error", "")).is_empty(),
+			"hud: bad metrics"):
+		return false
+	return true
+
+
 # --- world texture assignment (synthetic; docs 4.3) ----------------------------
 
 # The synthetic RBM material (_put_material_prefix) names "a.dds" as its first
@@ -3955,6 +4015,8 @@ func _initialize() -> void:
 	if not _test_mission_world_assembler():
 		return
 	if not _test_texture_bridge():
+		return
+	if not _test_hud_art():
 		return
 	if not _test_world_textures():
 		return

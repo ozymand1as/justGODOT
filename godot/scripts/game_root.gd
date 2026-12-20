@@ -269,6 +269,11 @@ var mission_hud: Label = null
 ## Null until the first command-state snapshot or without a HUD layer; W9/W10/
 ## W11 replace the placeholder.
 var command_hud: Label = null
+## The W9.1 HUD art resources from JCGameBridge.hud_art(): {textures: {name:
+## Texture2D}, fonts: {family: FontFile}, ...}. Empty without the extension, an
+## installation or a successful art build. W9.2 consumes these to build nodes;
+## this step only loads them.
+var hud_art: Dictionary = {}
 ## W5.4 sequencer fade overlay (full-rect ColorRect under HudLayer). Null
 ## until the first fade request or without a HUD layer.
 var sequence_fade_rect: ColorRect = null
@@ -389,6 +394,9 @@ func initialize(root_path: String = "") -> void:
 	_create_game_bridge(resolved_root)
 	_create_input_bridge()
 	_resolve_scene_nodes()
+	# W9.1: the HUD art/font resources (guarded: without the extension or an
+	# installation the dictionary stays empty and every consumer null-checks).
+	_load_hud_art()
 	_create_camera_rig()
 	_load_terrain()
 	# W2.3/W2.4: the sky/atmosphere + the water surface (guarded; without the
@@ -542,6 +550,7 @@ func shutdown() -> void:
 	_free_sequence_visuals()
 	_free_sky()
 	_free_water()
+	hud_art = {}
 	game_bridge = null
 	if input_bridge != null:
 		input_bridge.free()
@@ -1751,6 +1760,37 @@ func streaming_stats() -> Dictionary:
 	if streaming_bridge == null:
 		return {}
 	return streaming_bridge.stats()
+
+
+## --- W9.1: HUD art/font resources -----------------------------------------------
+## Loads the decoded HUD textures and bitmap fonts through
+## JCGameBridge.hud_art() (placeholders on a miss). Data only: W9.2 builds the
+## HudLayer nodes from these resources. Guarded: without the extension or an
+## installation the dictionary stays empty.
+func _load_hud_art() -> void:
+	hud_art = {}
+	if game_bridge == null:
+		return
+	if not game_bridge.has_method("hud_art"):
+		return
+	var result: Dictionary = game_bridge.hud_art()
+	if String(result.get("disposition", "skipped")) == "skipped":
+		return
+	hud_art = result
+
+
+## The decoded HUD texture for an authored art name, or null (W9.2 consumers
+## fall back to a labelled placeholder themselves).
+func hud_texture(art_name: String) -> Texture2D:
+	var textures: Dictionary = hud_art.get("textures", {})
+	return textures.get(art_name, null) as Texture2D
+
+
+## The decoded bitmap font for a family ("font_hud_medium"/"font_pda_small"),
+## or null (Godot's default font is the documented fallback).
+func hud_font(family: String) -> Font:
+	var fonts: Dictionary = hud_art.get("fonts", {})
+	return fonts.get(family, null) as Font
 
 
 ## Resolves the main.tscn scene-node references (playability plan W0.3).
