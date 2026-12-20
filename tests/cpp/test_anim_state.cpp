@@ -68,9 +68,12 @@ JcAnimInput with_actions(std::uint32_t bits) {
 // --- the transition table ----------------------------------------------------
 
 TEST_CASE("anim state: names and counts are stable", "[anim_state]") {
-    REQUIRE(kJcAnimStateCount == 15);
+    // W4.5: Swim is appended at the end (16 states); every pre-W4.5 ordinal
+    // keeps its value.
+    REQUIRE(kJcAnimStateCount == 16);
     CHECK(std::string(jc_anim_state_name(JcAnimState::Idle)) == "idle");
     CHECK(std::string(jc_anim_state_name(JcAnimState::Dead)) == "dead");
+    CHECK(std::string(jc_anim_state_name(JcAnimState::Swim)) == "swim");
     CHECK(std::string(jc_anim_state_name(static_cast<JcAnimState>(200))) == "unknown");
     CHECK(std::string(jc_anim_seek_policy_name(JcAnimSeekPolicy::Restart)) == "restart");
     CHECK(std::string(jc_anim_seek_policy_name(JcAnimSeekPolicy::Continue)) == "continue");
@@ -279,6 +282,9 @@ TEST_CASE("anim state: every state is reachable from Idle (no gaps)", "[anim_sta
         JcAnimInput canopy = with_actions(0);
         canopy.parachute = true;
         push(from, canopy, airborne_player(-30.0f)); // -> Parachute
+        JcAnimInput water = with_actions(0);
+        water.in_water = true;
+        push(from, water, walking); // -> Swim (W4.5)
         JcAnimInput seated = with_actions(0);
         seated.in_vehicle = true;
         push(from, seated, idle); // -> Drive

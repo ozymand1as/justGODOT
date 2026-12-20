@@ -155,7 +155,8 @@ func test_flight_snapshot_shape_via_bridge() -> void:
 		return
 	var dictionary: Dictionary = flight
 	for key: String in ["active", "phase", "phase_name", "altitude_agl", "speed",
-			"deploy_prompt", "canopy_open", "state_hash"]:
+			"deploy_prompt", "canopy_open", "phase_time", "turn", "braking",
+			"state_hash"]:
 		expect_true(dictionary.has(key), "flight snapshot carries %s" % key)
 	expect_eq(dictionary.get("active", true), false, "no flight is inactive")
 	expect_eq(dictionary.get("phase", -1), 0, "the resting phase is Grounded (0)")

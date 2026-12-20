@@ -17,8 +17,9 @@ namespace just_godot {
 // physics-free. jc_game (the session) links it transitively.
 //
 // Provenance: the STATE SET is the plan's W3.3 list (idle/walk/run/jump/fall/
-// land/crouch/aim/fire/enter/exit/drive/freefall/parachute/dead) — a native
-// selection over the deferred decoded animation sets (decoding-reference
+// land/crouch/aim/fire/enter/exit/drive/freefall/parachute/dead) plus W4.5's
+// Swim (appended at the end of the enum so every existing ordinal keeps its
+// value) — a native selection over the deferred decoded animation sets (decoding-reference
 // section 3.4: the `.as` set decode is deferred, so no decoded state names,
 // transition table or clip mapping exists yet; everything here is labelled
 // native). The TRANSITION THRESHOLDS reuse the decoded capsule constants
@@ -52,10 +53,13 @@ enum class JcAnimState : std::uint8_t {
     Freefall,
     Parachute,
     Dead,
+    Swim, // W4.5: appended at the END so every existing ordinal keeps its
+          // value (native label; no decoded animation-set evidence exists —
+          // decoding-reference section 3.4 deferred).
 };
 
 // The state count (table bounds; the enum must stay dense 0..count-1).
-inline constexpr std::size_t kJcAnimStateCount = 15;
+inline constexpr std::size_t kJcAnimStateCount = 16;
 
 // Stable lowercase name; out-of-range values read "unknown" (never crashes).
 const char *jc_anim_state_name(JcAnimState state) noexcept;
@@ -95,6 +99,8 @@ struct JcAnimInput {
     bool dead = false;          // W6 outcome producer; explicit until then
     bool in_vehicle = false;    // W7 vehicle producer; explicit until then
     bool parachute = false;     // W4.4 deploy producer; explicit until then
+    bool in_water = false;      // W4.5 water producer (the session's water
+                                // state Wading/Swimming); explicit until then
 };
 
 // One transition outcome: the next state and the seek policy the driver
@@ -119,24 +125,36 @@ struct JcAnimTransition {
 //                                        Drive (Enter/Exit are entered only
 //                                        on foot).
 //   3. extra.parachute && !grounded   -> Parachute (canopy flight; W4.4).
-//   4. enter/exit action held, on foot, grounded, current in the ground set
+//      Flight wins over water: a canopy flight that lands in water reads
+//      Parachute until it grounds (the session then engages the water state).
+//   4. extra.in_water (W4.5)          -> Swim (from Fall/Land/Jump entering
+//                                        the water, held while in water; the
+//                                        producer is the session's water state
+//                                        Wading/Swimming, never set while a
+//                                        flight is in progress).
+//   5. current == Swim && !extra.in_water && grounded
+//                                     -> Idle (the exit-to-ground handback;
+//                                        an airborne Swim falls through to the
+//                                        airborne ladder below instead — e.g.
+//                                        Jump when leaping out of the water).
+//   6. enter/exit action held, on foot, grounded, current in the ground set
 //      {Idle, Walk, Run, Crouch, Aim} -> Enter (seat-entry beat).
-//   5. current == Enter               -> Enter while the action is held, else
+//   7. current == Enter               -> Enter while the action is held, else
 //                                        Idle (input-paced one-shot).
-//   6. current == Exit                -> Idle (one-shot end).
-//   7. airborne (!grounded): rising (velocity.y > 0) -> Jump; at or below
+//   8. current == Exit                -> Idle (one-shot end).
+//   9. airborne (!grounded): rising (velocity.y > 0) -> Jump; at or below
 //      kJcAnimFreefallVy -> Freefall; else -> Fall.
-//   8. grounded && current airborne ({Jump, Fall, Freefall, Parachute})
+//  10. grounded && current airborne ({Jump, Fall, Freefall, Parachute})
 //                                    -> Land (the landing beat; the one-shot
 //                                       minimum below paces the settle).
-//   9. grounded: current == Land && time_in_state < kJcAnimLandMinTime
+//  11. grounded: current == Land && time_in_state < kJcAnimLandMinTime
 //                                    -> Land (one-shot minimum).
-//  10. grounded && attack action      -> Fire (held: stays; released: falls
+//  12. grounded && attack action      -> Fire (held: stays; released: falls
 //                                        through to the ground ladder).
-//  11. grounded && current == Aim && aim held -> Aim (release falls through).
-//  12. grounded && aim action         -> Aim.
-//  13. grounded && crouch action      -> Crouch.
-//  14. grounded locomotion: horizontal speed <= kJcAnimSpeedEpsilon -> Idle;
+//  13. grounded && current == Aim && aim held -> Aim (release falls through).
+//  14. grounded && aim action         -> Aim.
+//  15. grounded && crouch action      -> Crouch.
+//  16. grounded locomotion: horizontal speed <= kJcAnimSpeedEpsilon -> Idle;
 //      run action held -> Run; else Walk (the decoded walk/run speeds are
 //      discrete — capsule_controller.hpp — so the run BIT, not a speed
 //      threshold, selects Run; labelled native).

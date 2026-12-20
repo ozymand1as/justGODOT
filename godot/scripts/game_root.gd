@@ -41,19 +41,32 @@ const JCAnimState = preload("res://scripts/anim_state.gd")
 ##
 ## W4.4 parachute presentation: last_snapshot["flight"] (the phase-12 flight
 ## read-outs: active/phase/phase_name/altitude_agl/speed/deploy_prompt/
-## canopy_open/state_hash) drives the canopy mesh and the flight HUD label —
-## presentation only, never mutates simulation. The canopy RBMDL resolves from
-## archive record 3863906151 (decoded: 646 verts / 1368 indices, one
-## DiffuseAlpha material); its cloth texture is a deterministic PROCEDURAL
-## pattern — the original equi_10_parachute_1.dds pixels are NOT decoded
-## (labelled texture_pixels=procedural). Clip playback wiring is DEFERRED to
-## W4.5 as a labelled seam: the clip SARC is record 3684687211 (decoded census,
-## variant 2, 286 entries) holding the 12 flight clip names (mhfreefall.anim
-## 2.200 s, freefall_trn_lft/rgt 1.000 s, freefall_pullcord 0.467 s,
-## chute_unfolding 1.767 s, chute_fwd 2.200 s, chute_trn_lft/rgt 1.000 s,
-## chute_brake 1.667 s, land_chute 0.833 s, mhchute 2.200 s, chute_detach
-## 1.400 s); JCGameBridge.content_resolve_sarc_entry resolves them once the
-## playback wiring lands.
+## canopy_open/phase_time/state_hash) drives the canopy mesh, the flight HUD
+## label and the flight clip playback — presentation only, never mutates
+## simulation. The canopy RBMDL resolves from archive record 3863906151
+## (decoded: 646 verts / 1368 indices, one DiffuseAlpha material); its cloth
+## texture is a deterministic PROCEDURAL pattern — the original
+## equi_10_parachute_1.dds pixels are NOT decoded (labelled
+## texture_pixels=procedural). W4.5 clip playback (landed): the clip SARC is
+## record 3684687211 (decoded census, variant 2, 286 entries) holding the 12
+## flight clip names (mhfreefall.anim 2.200 s, freefall_trn_lft/rgt 1.000 s,
+## freefall_pullcord 0.467 s, chute_unfolding 1.767 s, chute_fwd 2.200 s,
+## chute_trn_lft/rgt 1.000 s, chute_brake 1.667 s, land_chute 0.833 s,
+## mhchute 2.200 s, chute_detach 1.400 s); JCGameBridge.
+## content_resolve_sarc_entry(3684687211, "<name>.anim") resolves them into
+## the player character at build time. The phase -> clip mapping and the loop
+## policy are NATIVE (ANIM v2 carries no loop flags — the W3.1 report): one
+## documented table (FLIGHT_CLIP_BY_PHASE + FLIGHT_LOOPING_CLIPS). The seek
+## time is the snapshot's flight.phase_time (already inside the canonical
+## flight hash), wrapped or clamped per the loop policy — the same
+## deterministic contract as apply_anim_cursor. Under the open canopy the
+## held-action clips take over from chute_fwd (native precedence: braking >
+## steering > glide, driven by the snapshot's flight.turn/flight.braking
+## read-outs, both already inside the canonical flight hash). The remaining
+## census clips (freefall_trn_*, mhchute, chute_detach) resolve but stay
+## UNREACHABLE: the snapshot carries no freefall-steering/mhchute/detach
+## read-outs yet (W5 exposes them); an unresolved clip is a labelled skip,
+## never a crash.
 ##
 ## Replay (W0.5/W4.1): replay_frames() reads a packed JCInputFrame file (8
 ## bytes per frame, the JCGameBridge layout) into the step_input() Dictionary
@@ -83,6 +96,48 @@ const CANOPY_COLOR := Color(0.82, 0.16, 0.16, 0.92)
 const CANOPY_HEIGHT_OFFSET: float = 3.0  # m above the snapshot player position
 const CANOPY_NODE_NAME: String = "ParachuteCanopy"
 const FLIGHT_HUD_NODE_NAME: String = "FlightHUD"
+
+## W4.5 flight clip playback: the clip SARC record id (DECODED census: variant
+## 2, 286 entries, the 12 flight clip names below). Entry names carry the
+## ".anim" extension (content_resolve_sarc_entry convention).
+const FLIGHT_CLIP_SARC_RECORD_ID: int = 3684687211
+const FLIGHT_CLIP_NAMES: Array[String] = [
+	"mhfreefall", "freefall_trn_lft", "freefall_trn_rgt", "freefall_pullcord",
+	"chute_unfolding", "chute_fwd", "chute_trn_lft", "chute_trn_rgt",
+	"chute_brake", "land_chute", "mhchute", "chute_detach",
+]
+
+## The native phase -> clip mapping (LABELLED native: ANIM v2 carries no loop
+## flags and no shipped state->clip evidence for flight — the W3.1 report).
+## Keys are the snapshot's flight.phase_name values; "gliding" splits on
+## canopy_open (still unfolding vs. flying under the canopy — under the open
+## canopy the held-action clips below take over; see flight_clip_for).
+const FLIGHT_CLIP_BY_PHASE: Dictionary = {
+	"freefall": "mhfreefall",
+	"deploying": "freefall_pullcord",
+	"gliding": "chute_unfolding",
+	"landing": "land_chute",
+}
+const FLIGHT_GLIDE_OPEN_CLIP: String = "chute_fwd"
+## The W4.5 held-action canopy clips (LABELLED native): steering left/right
+## and braking under the open canopy, driven by the snapshot's flight.turn /
+## flight.braking read-outs (native precedence: braking > steering > glide).
+const FLIGHT_STEER_LEFT_CLIP: String = "chute_trn_lft"
+const FLIGHT_STEER_RIGHT_CLIP: String = "chute_trn_rgt"
+const FLIGHT_BRAKE_CLIP: String = "chute_brake"
+
+## The native loop policy (LABELLED native; one documented table because ANIM
+## v2 has no loop flags): looping clips wrap phase_time by the clip duration;
+## every other clip clamps to the duration and holds the last frame. The
+## held-action clips loop while held (native: a one-shot steering clip would
+## freeze on its last frame for the whole held input).
+const FLIGHT_LOOPING_CLIPS: Dictionary = {
+	"mhfreefall": true,
+	"chute_fwd": true,
+	"chute_trn_lft": true,
+	"chute_trn_rgt": true,
+	"chute_brake": true,
+}
 
 @export var installation_root: String = ""
 
@@ -171,6 +226,13 @@ var player_character_report: Dictionary = {}
 ## (JCAnimState.STATE_CLIPS, labelled native). Driven from last_snapshot in
 ## step_once().
 var _applied_anim_state: int = -1
+
+## The W4.5 flight clip driver state: the last flight clip the character was
+## posed with ("" = none yet) and the once-per-run skip note (an unresolved
+## clip is reported once, never per tick, never crashes). Reset with the
+## character (the clip list belongs to the built character).
+var _applied_flight_clip: String = ""
+var _flight_clip_skip_noted: bool = false
 
 ## W4.4 parachute visuals: the canopy MeshInstance3D built from the canopy
 ## RBMDL record and the flight HUD label under HudLayer. Null until built —
@@ -561,7 +623,26 @@ func build_player_character(skl_bytes: PackedByteArray = PackedByteArray(),
 	if resolved_skl.is_empty():
 		return {"disposition": "skipped", "reason": "no character bytes (no content / no corpus)"}
 
+	var flight_clip_fallback := false
 	var built: Dictionary = character_bridge.build_character(resolved_skl, resolved_clips, resolved_rbm)
+	if built.get("disposition", "") != "ok":
+		# W4.5: one malformed flight clip must not take the whole character
+		# down — retry with the non-flight clips only, labelled (a skipped
+		# flight animation is presentation; a missing body is not).
+		var without_flight: Array = []
+		for entry: Variant in resolved_clips:
+			if entry is Dictionary:
+				var entry_name := str((entry as Dictionary).get("name", ""))
+				if not FLIGHT_CLIP_NAMES.has(entry_name):
+					without_flight.append(entry)
+		if without_flight.size() != resolved_clips.size():
+			var retried: Dictionary = character_bridge.build_character(resolved_skl, without_flight, resolved_rbm)
+			if retried.get("disposition", "") == "ok":
+				if debug_log != null:
+					debug_log.warn("player character rebuilt without the flight clips "
+							+ "(a flight clip parse rejected the combined build)")
+				built = retried
+				flight_clip_fallback = true
 	if built.get("disposition", "") != "ok":
 		var error: Dictionary = built.get("error", {})
 		if debug_log != null:
@@ -573,11 +654,15 @@ func build_player_character(skl_bytes: PackedByteArray = PackedByteArray(),
 	player_character = skeleton
 	skeleton.name = "PlayerCharacter"
 	player_rig.add_child(skeleton)
+	_apply_flight_loop_policy(built.get("player") as AnimationPlayer)
 	player_character_report = built.get("report", {})
 	player_character_report["resolution"] = (
 		"explicit bytes (synthetic/tests)" if not skl_bytes.is_empty()
 		else str(pair_source)
 	)
+	if flight_clip_fallback:
+		player_character_report["flight_clip_fallback"] = (
+			"flight clips dropped: a flight clip parse rejected the combined build")
 	_weapon_socket_attach()
 	if debug_log != null:
 		debug_log.info("player character attached (%s)" % str(player_character_report.get("resolution", "")))
@@ -605,7 +690,7 @@ func _resolve_player_character_bytes() -> Dictionary:
 		for candidate: String in RICO_BODY_CANDIDATES:
 			var body: PackedByteArray = game_bridge.content_resolve(candidate)
 			if not body.is_empty():
-				return {"skl": rico_skl, "clips": [], "rbm": body,
+				return {"skl": rico_skl, "clips": _flight_clip_bytes(), "rbm": body,
 					"source": "rico_pc.skl (record 0x1a769b65) + %s" % candidate}
 	# Stand-in: the W3.2-verified pair (KC_001.skl is ALSO a raw pc.tab
 	# record — 0x35e3e18b; the rbm + clips resolve by name).
@@ -620,9 +705,29 @@ func _resolve_player_character_bytes() -> Dictionary:
 		var clip_bytes: PackedByteArray = game_bridge.content_resolve(clip_name + ".anim")
 		if not clip_bytes.is_empty():
 			clips.append({"name": clip_name, "bytes": clip_bytes})
+	clips.append_array(_flight_clip_bytes())
 	return {"skl": standin_skl, "clips": clips, "rbm": standin_rbm,
 		"source": "player visual stand-in until the Rico body reference resolves "
 		+ "(KC_001.skl record 0x35e3e18b + kc_003_lod1.rbm)"}
+
+
+## The W4.5 flight clip bytes (LABELLED native playback wiring): the 12 decoded
+## census clip names resolved from the clip SARC record 3684687211 via
+## content_resolve_sarc_entry("<name>.anim"). A miss is dropped (the driver
+## labels an unresolved clip at playback time); never a crash. Returns
+## [{name, bytes}] pairs for build_character. Empty without the bridge/content.
+func _flight_clip_bytes() -> Array:
+	var resolved: Array = []
+	if game_bridge == null or not game_bridge.has_method("content_resolve_sarc_entry"):
+		return resolved
+	if not game_bridge.content_ready():
+		return resolved
+	for clip_name: String in FLIGHT_CLIP_NAMES:
+		var clip_bytes: PackedByteArray = game_bridge.content_resolve_sarc_entry(
+				FLIGHT_CLIP_SARC_RECORD_ID, clip_name + ".anim")
+		if not clip_bytes.is_empty():
+			resolved.append({"name": clip_name, "bytes": clip_bytes})
+	return resolved
 
 
 ## The hand bone for the weapon socket: the rig's named attach bone when
@@ -670,6 +775,8 @@ func _free_player_character() -> void:
 	player_character = null
 	player_character_report = {}
 	_applied_anim_state = -1
+	_applied_flight_clip = ""
+	_flight_clip_skip_noted = false
 	if character_bridge != null:
 		character_bridge = null
 
@@ -728,6 +835,101 @@ func _clip_duration(clip_name: String) -> float:
 		if index >= 0 and index < (durations as PackedFloat64Array).size():
 			return float((durations as PackedFloat64Array)[index])
 	return 0.0
+
+
+## --- W4.5: flight clip playback --------------------------------------------------
+
+## The clip the snapshot's flight phase maps to (the native FLIGHT_CLIP_BY_PHASE
+## table; "gliding" splits on canopy_open — still unfolding vs. flying under
+## the canopy, where the held-action clips braking > steering > glide take
+## over from flight.braking/flight.turn). "ground"/unknown phases map to ""
+## (the on-foot driver owns those ticks). Public seam (tests drive it directly
+## with synthetic cursors).
+func flight_clip_for(flight: Dictionary) -> String:
+	var phase_name := str(flight.get("phase_name", ""))
+	if phase_name == "gliding" and bool(flight.get("canopy_open", false)):
+		# Under the open canopy the held-action clips take over (native
+		# precedence: braking > steering > glide; the read-outs are the
+		# snapshot's flight.braking / flight.turn, both inside the canonical
+		# flight hash). Missing keys default to no action -> the glide clip.
+		if bool(flight.get("braking", false)):
+			return FLIGHT_BRAKE_CLIP
+		var turn := int(flight.get("turn", 0))
+		if turn < 0:
+			return FLIGHT_STEER_LEFT_CLIP
+		if turn > 0:
+			return FLIGHT_STEER_RIGHT_CLIP
+		return FLIGHT_GLIDE_OPEN_CLIP
+	var clip: Variant = FLIGHT_CLIP_BY_PHASE.get(phase_name, "")
+	return "" if clip == null else str(clip)
+
+
+## W4.5: applies the native loop policy to the flight clips on the built
+## character. ANIM v2 carries no loop flags (the W3.1 report) and
+## build_character gives every clip the decoded LINEAR loop mode; Godot's
+## seek() WRAPS at the duration boundary under LINEAR (measured headless:
+## seek(1.0) on a 1.0 s clip lands at 0.0), so the one-shot clips switch to
+## LOOP_NONE — under LOOP_NONE seek clamps and holds the last frame
+## (measured: seek(1.5) on a 1.0 s clip lands at 1.0). LABELLED native: the
+## policy is the FLIGHT_LOOPING_CLIPS table, not shipped evidence. Clips the
+## character does not carry (the fallback build) are simply not found.
+func _apply_flight_loop_policy(player: AnimationPlayer) -> void:
+	if player == null:
+		return
+	var library: AnimationLibrary = player.get_animation_library(StringName(""))
+	if library == null:
+		return
+	for clip_name: String in FLIGHT_CLIP_NAMES:
+		if bool(FLIGHT_LOOPING_CLIPS.get(clip_name, false)):
+			continue  # looping clips keep the decoded LINEAR loop mode
+		var animation: Animation = library.get_animation(StringName(clip_name))
+		if animation != null:
+			animation.set_loop_mode(Animation.LOOP_NONE)
+
+
+## The W4.5 flight clip driver: maps the snapshot's flight phase to the shipped
+## clip and poses the character with the SAME deterministic contract as
+## apply_anim_cursor (play on clip change, advance by FIXED_DT, then seek). The
+## seek time is flight.phase_time (already inside the canonical flight hash):
+## looping clips WRAP it by the clip duration, one-shot clips CLAMP to the
+## duration and hold the last frame (the native FLIGHT_LOOPING_CLIPS table —
+## ANIM v2 carries no loop flags, the W3.1 report). An unresolved clip is a
+## labelled once-per-run skip, never a crash; without a character this is a
+## no-op. Called from _drive_flight_visuals; presentation only — never mutates
+## simulation. Public seam (tests drive it directly with synthetic cursors).
+func apply_flight_clip(flight: Dictionary) -> void:
+	if not bool(flight.get("active", false)):
+		_applied_flight_clip = ""
+		return
+	if character_bridge == null or player_character == null or flight.is_empty():
+		return
+	var clip_name := flight_clip_for(flight)
+	if clip_name.is_empty():
+		return
+	if clip_name != _applied_flight_clip:
+		var played: Dictionary = character_bridge.play(clip_name)
+		if played.get("disposition", "") != "ok":
+			# unknown clip (not resolved into the character): labelled skip.
+			if not _flight_clip_skip_noted:
+				_flight_clip_skip_noted = true
+				if debug_log != null:
+					debug_log.info("flight clip %s unresolved on the player character "
+							+ "(clip SARC record %d); flight animation skipped" % [clip_name, FLIGHT_CLIP_SARC_RECORD_ID])
+			return
+		_applied_flight_clip = clip_name
+	var advanced: Dictionary = character_bridge.advance(FIXED_DT)
+	if advanced.get("disposition", "") != "ok":
+		return
+	var duration: float = _clip_duration(clip_name)
+	var phase_time: float = float(flight.get("phase_time", 0.0))
+	var seek_time: float
+	if bool(FLIGHT_LOOPING_CLIPS.get(clip_name, false)):
+		seek_time = JCAnimState.wrap_time(phase_time, duration)
+	else:
+		seek_time = min(phase_time, duration)
+	var seek_result: Dictionary = character_bridge.seek(seek_time)
+	if seek_result.get("disposition", "") != "ok":
+		return
 
 
 ## --- W4.4: parachute canopy + flight HUD -----------------------------------------
@@ -855,6 +1057,7 @@ func update_flight_hud(flight: Dictionary) -> void:
 
 
 ## W4.4 flight driver: reads last_snapshot["flight"] (render reads only) and
+##   - drives the flight clip playback (W4.5 apply_flight_clip, phase -> clip),
 ##   - hides/shows the canopy from flight.canopy_open (the snapshot bool),
 ##   - places it CANOPY_HEIGHT_OFFSET above the snapshot player position,
 ##   - builds the canopy lazily once (a failed build is never retried per
@@ -867,6 +1070,7 @@ func _drive_flight_visuals() -> void:
 	var flight: Variant = last_snapshot.get("flight", null)
 	if not (flight is Dictionary):
 		return
+	apply_flight_clip(flight)
 	if not bool(flight.get("active", false)):
 		if canopy_instance != null:
 			canopy_instance.visible = false

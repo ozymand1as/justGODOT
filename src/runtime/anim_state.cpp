@@ -62,7 +62,7 @@ float horizontal_speed(const JCPlayerState &player) noexcept {
 const char *jc_anim_state_name(JcAnimState state) noexcept {
     static constexpr std::array<const char *, kJcAnimStateCount> kNames = {
         "idle", "walk",  "run",  "jump",  "fall",     "land",      "crouch", "aim",
-        "fire", "enter", "exit", "drive", "freefall", "parachute", "dead",
+        "fire", "enter", "exit", "drive", "freefall", "parachute", "dead",   "swim",
     };
     const auto index = static_cast<std::size_t>(state);
     return index < kNames.size() ? kNames[index] : "unknown";
@@ -110,9 +110,24 @@ JcAnimTransition jc_anim_next(JcAnimState current, const JCPlayerState &player,
         return decide(JcAnimState::Drive);
     }
 
-    // Rule 3: canopy flight (W4.4 producer).
+    // Rule 3: canopy flight (W4.4 producer). Flight wins over water: a flight
+    // that lands in water reads Parachute until it grounds.
     if (extra.parachute && !player.grounded) {
         return decide(JcAnimState::Parachute);
+    }
+
+    // Rule 4: in water (W4.5 producer — the session's water state
+    // Wading/Swimming; never set while a flight is in progress). Swim covers
+    // Fall/Land/Jump entering the water and holds while in water.
+    if (extra.in_water) {
+        return decide(JcAnimState::Swim);
+    }
+
+    // Rule 5: the exit-to-ground handback (Swim -> Idle when the water state
+    // ends and the feet are on ground). An airborne Swim falls through to the
+    // airborne ladder below (e.g. Jump when leaping out of the water).
+    if (current == JcAnimState::Swim && player.grounded) {
+        return decide(JcAnimState::Idle);
     }
 
     // Rule 4: seat-entry request from the on-foot ground set.

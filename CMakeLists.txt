@@ -530,9 +530,18 @@ add_library(jc_player_controller STATIC
     # anim_state: physics-consuming sim seam (JCCapsuleCollisionWorld terrain
     # sampling + capsule constants), jc_runtime stays physics-free.
     src/runtime/parachute.cpp
+    # W4.5: the water locomotion controller (water_locomotion.hpp — wade/swim
+    # state, capsule-as-sphere buoyancy/drag over the decoded buoyancy math,
+    # horizontal speed limits). Same precedent: physics-consuming sim seam,
+    # jc_runtime stays physics-free.
+    src/runtime/water_locomotion.cpp
 )
 target_include_directories(jc_player_controller PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(jc_player_controller PUBLIC jc_capsule_controller)
+# W4.5: the water controller reuses the DECODED buoyancy math (sphere cap,
+# lift, drag split, integrate order — src/physics/buoyancy.cpp). jc_buoyancy
+# is a pure headless lib (jc_core only, no Godot/Jolt), so linking it here
+# keeps jc_player_controller physics-math-complete without new dependencies.
+target_link_libraries(jc_player_controller PUBLIC jc_capsule_controller jc_buoyancy)
 jc_enable_warnings(jc_player_controller)
 
 # Game session shell (docs/playability-plan.md W0.1/W0.6/W0.7): the

@@ -24,9 +24,11 @@ extends RefCounted
 ## clip/seek sequences.
 
 ## The JcAnimState ordinals (sim side: enum class JcAnimState : uint8_t).
+## W4.5: Swim is appended at the END (ordinal 15) so every pre-W4.5 ordinal
+## keeps its value (mirrors jc_anim_state_name; count 16).
 const STATE_NAMES: Array[String] = [
 	"idle", "walk", "run", "jump", "fall", "land", "crouch", "aim", "fire",
-	"enter", "exit", "drive", "freefall", "parachute", "dead",
+	"enter", "exit", "drive", "freefall", "parachute", "dead", "swim",
 ]
 
 ## The native state -> clip table (one place; labelled native until the 3.4
@@ -49,6 +51,8 @@ const STATE_CLIPS: Dictionary = {
 	"freefall": "mhstd",
 	"parachute": "mhstd",
 	"dead": "mhstd",
+	"swim": "mhstd",  # W4.5 native stand-in: no decoded swim clip evidence
+	# exists (decoding-reference 3.4 deferred); W8.2 refines wade/swim rows.
 }
 
 ## The stand-in's default clip (one row per state above; every state maps).
@@ -62,7 +66,7 @@ const SEEK_RESTART: String = "restart"
 const SEEK_CONTINUE: String = "continue"
 
 ## The number of sim states (bounds-check for ordinal -> name).
-const STATE_COUNT: int = 15
+const STATE_COUNT: int = 16
 
 
 ## The stable name of a sim state ordinal; "unknown" out of range (mirrors

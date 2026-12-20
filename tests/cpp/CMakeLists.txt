@@ -609,6 +609,27 @@ target_link_libraries(jc_parachute_tests PRIVATE
 
 catch_discover_tests(jc_parachute_tests)
 
+# Water locomotion tests (docs/playability-plan.md W4.5): the pure
+# jc_player_controller controller (src/runtime/water_locomotion.hpp — wade/
+# swim state evaluation, capsule-as-sphere buoyancy/drag over the decoded
+# buoyancy formulas, horizontal speed limits, exit handback, non-finite dt
+# rejection, hash determinism) + the Swim anim-state transition rows + the
+# session integration (synthetic terrain: water state in the snapshot and the
+# hash tail; exit handback; baseline untouched without water) + the opt-in
+# A1M1 corpus drop (shore-water landing engages the water state; self-skips
+# unless JC_GAME_ROOT is set). Synthetic heightfields only — no Godot, no
+# wall clock, no randomness.
+add_executable(jc_water_tests
+    test_water_locomotion.cpp
+)
+jc_enable_warnings(jc_water_tests)
+target_link_libraries(jc_water_tests PRIVATE
+    jc_game
+    Catch2::Catch2WithMain
+)
+
+catch_discover_tests(jc_water_tests)
+
 # Game bridge pure-seam tests (docs/playability-plan.md W0.2/W0.4/W0.5 +
 # W4.2): the input quantization contract, the W0.6 menu-action name mapping,
 # the W0.5 replay packer/unpacker + replay-equality gate (two sessions from

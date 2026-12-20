@@ -30,11 +30,14 @@ const QUAD_INDICES := [0, 1, 2, 0, 2, 3]
 
 func test_state_names_are_stable() -> void:
 	begin_test("state_names_are_stable")
-	expect_eq(JCAnimState.STATE_COUNT, 15, "the state set has 15 members")
+	# W4.5: Swim appended at ordinal 15 (count 16); every pre-W4.5 ordinal
+	# keeps its value.
+	expect_eq(JCAnimState.STATE_COUNT, 16, "the state set has 16 members")
 	expect_eq(JCAnimState.state_name(0), "idle", "state 0 is idle")
 	expect_eq(JCAnimState.state_name(14), "dead", "state 14 is dead")
+	expect_eq(JCAnimState.state_name(15), "swim", "state 15 is swim")
 	expect_eq(JCAnimState.state_name(-1), "unknown", "negative ordinals read unknown")
-	expect_eq(JCAnimState.state_name(15), "unknown", "ordinals above the set read unknown")
+	expect_eq(JCAnimState.state_name(16), "unknown", "ordinals above the set read unknown")
 
 
 func test_state_clips_cover_every_state() -> void:

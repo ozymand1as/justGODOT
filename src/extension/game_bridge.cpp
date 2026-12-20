@@ -458,7 +458,21 @@ Dictionary snapshot_dictionary(const JCGameSnapshot &snapshot) {
     flight["speed"] = static_cast<double>(snapshot.flight_speed);
     flight["deploy_prompt"] = snapshot.flight_deploy_prompt;
     flight["canopy_open"] = snapshot.flight_canopy_open;
+    flight["phase_time"] = static_cast<double>(snapshot.flight_phase_time);
+    // W4.5: the canopy steering/brake read-outs the clip driver maps.
+    flight["turn"] = static_cast<int64_t>(snapshot.flight_turn);
+    flight["braking"] = snapshot.flight_braking;
     flight["state_hash"] = static_cast<int64_t>(snapshot.flight_state_hash);
+
+    // W4.5 water read-outs (the driver maps these; fixed order).
+    Dictionary water;
+    water["active"] = snapshot.water_active;
+    water["state"] = static_cast<int64_t>(snapshot.water_state);
+    water["state_name"] = string_from_view(just_godot::jc_water_state_name(
+        static_cast<just_godot::JcWaterState>(snapshot.water_state)));
+    water["depth"] = static_cast<double>(snapshot.water_depth);
+    water["submerged"] = snapshot.water_submerged;
+    water["state_hash"] = static_cast<int64_t>(snapshot.water_state_hash);
 
     Dictionary result;
     result["tick"] = static_cast<int64_t>(snapshot.tick);
@@ -467,6 +481,7 @@ Dictionary snapshot_dictionary(const JCGameSnapshot &snapshot) {
     result["player"] = player;
     result["anim"] = anim;
     result["flight"] = flight;
+    result["water"] = water;
     result["mission_active"] = snapshot.mission_active;
     result["mission_state_hash"] = static_cast<int64_t>(snapshot.mission_state_hash);
     result["objectives_active"] = static_cast<int64_t>(snapshot.objectives_active);

@@ -2312,3 +2312,37 @@ Legend for provenance of decisions:
   unchanged.
 - NEXT: W4.5 water locomotion (also picks up canopy clip playback), then
   W2.2-2.4 terrain/sky/water rendering.
+
+### P1 Step 14 — W4.5 water locomotion (+ W4.4 canopy clip playback)
+- Pure water controller src/runtime/water_locomotion.{hpp,cpp} (197+232,
+  jc_player_controller): JcWaterState None/Wading/Swimming (native labels);
+  jc_water_evaluate (no terrain / terrain >= plane / feet above plane+band
+  -> None; depth < 1.0 m -> Wading else Swimming — native fits); jc_water_
+  step REUSES decoded 7.15/7.16 buoyancy formulas (jc_buoyancy_sphere_cap/
+  lift/drag split, jc_integrate_linear order); per-state speed clamps
+  (wade 2.5 / swim 3.0 m/s); non-finite dt rejected; jc_water_state_hash
+  FNV-1a.
+- Session: phase-3 water tick after on-foot step (skipped while flight
+  active); set_water_locomotion override; bilinear terrain sample under
+  feet; None -> handback; hash TAIL order: flight, then water (presence
+  u8 + hash each); snapshot water dict + flight turn/braking read-outs
+  (already inside the flight hash — no hash change).
+- Anim: Swim appended at ordinal 15 (16 states; pre-existing ordinals
+  unchanged); in_water -> Swim, Swim+grounded -> Idle, flight wins.
+- Canopy clip playback (W4.4 seam closed): all 12 census clips resolve
+  via content_resolve_sarc_entry(3684687211); FLIGHT_CLIP_BY_PHASE table
+  (native); loop policy table (mhfreefall/chute_fwd + held steer/brake
+  clips loop; one-shots pullcord/unfolding/land); precedence braking >
+  steering > glide; seek from flight.phase_time (wrap/clamp per policy);
+  unresolved clip -> once-per-run labelled skip. freefall_trn_*/mhchute/
+  chute_detach unreachable until W5 exposes read-outs (documented).
+- Corpus: A1M1 drop lands (14683.9, 70, -13800.5) landed_on_water, water
+  state swimming, depth 1.118 m — 6584 assertions.
+- Tests: +26 C++ (14 controller, 4 anim rows, 7 session, 1 corpus),
+  +7 GDScript. test_player_movement: 4 water disables (fixture terrain
+  7 m < 70 m plane would clamp pinned speeds).
+- Verification: ctest 939/939 (913 + 26); corpus green; hygiene 0/0
+  (289 files); clang-format clean; Godot headless import + run_tests
+  110/110 (with and without JC_GAME_ROOT) + smoke + shaders 17/17;
+  exported symbols unchanged.
+- NEXT: W2.2-2.4 terrain/sky/water rendering — closes P1.

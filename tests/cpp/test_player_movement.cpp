@@ -218,6 +218,10 @@ TEST_CASE("player movement: attach_terrain feeds the capsule world the D1 byte f
     auto session = create_playing_session(ground);
     auto body = session->attach_terrain(plan.value());
     REQUIRE(body.has_value());
+    // The fixture terrain (7 m) sits below the 70 m water plane, so the W4.5
+    // water tick would engage Swimming on this surface; this test pins the
+    // pure capsule behaviour, so water locomotion is disabled here.
+    REQUIRE(session->set_water_locomotion(false, 0.0f).has_value());
 
     // The session-owned capsule world got the field on the Physics slot.
     const JCCapsuleCollisionWorld &world = session->collision_world();
@@ -242,10 +246,14 @@ TEST_CASE("player movement: attach_terrain feeds the capsule world the D1 byte f
 
 TEST_CASE("player movement: walk and run cover the decoded speeds on byte terrain") {
     const float ground = byte_ground_height(256);
+    // The fixture terrain (7 m) sits below the 70 m water plane: the W4.5
+    // water tick would clamp the speed, so water locomotion is disabled to
+    // pin the pure decoded capsule speeds.
 
     // Walk: 120 ticks at full +x -> 6.5 m (kJCCapsuleWalkSpeed), grounded.
     {
         auto session = create_terrain_session(256);
+        REQUIRE(session->set_water_locomotion(false, 0.0f).has_value());
         for (std::uint64_t i = 0; i < 120; ++i) {
             auto stepped = session->step(make_frame(0, 127));
             REQUIRE(stepped.has_value());
@@ -261,6 +269,7 @@ TEST_CASE("player movement: walk and run cover the decoded speeds on byte terrai
     // Run: the x1.75 multiplier (kJCCapsuleRunMultiplier) -> 11.375 m.
     {
         auto session = create_terrain_session(256);
+        REQUIRE(session->set_water_locomotion(false, 0.0f).has_value());
         const std::uint32_t run = kJCInputActionRun;
         for (std::uint64_t i = 0; i < 120; ++i) {
             REQUIRE(session->step(make_frame(run, 127)).has_value());
@@ -276,6 +285,9 @@ TEST_CASE("player movement: walk and run cover the decoded speeds on byte terrai
 TEST_CASE("player movement: jump is the discrete ballistic arc on byte terrain") {
     const float ground = byte_ground_height(256);
     auto session = create_terrain_session(256);
+    // Below the 70 m water plane: water locomotion off (W4.5) to pin the
+    // pure ballistic arc.
+    REQUIRE(session->set_water_locomotion(false, 0.0f).has_value());
 
     // The jump tick: +7.5 m/s, airborne (the decoded rule: jump takes
     // effect while grounded only).

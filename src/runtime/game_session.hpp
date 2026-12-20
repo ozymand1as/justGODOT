@@ -17,6 +17,7 @@
 #include "runtime/save_system.hpp"
 #include "runtime/spawn_realizer.hpp"
 #include "runtime/spawn_sink.hpp"
+#include "runtime/water_locomotion.hpp"
 #include "runtime/world_command_realizer.hpp"
 #include "runtime/world_terrain.hpp"
 
@@ -105,7 +106,12 @@ namespace just_godot {
 //       command realizer wired as sinks. Chunk streaming advances here as a
 //       labelled native placement (world update; not one of the twelve).
 //   3.  Player controller ......... WIRED: JCPlayerController::step with the
-//       filtered frame. Agent controllers: NO-OP seam (owner: W6/W5).
+//       filtered frame. W4.5: after the on-foot step (never while a flight is
+//       in progress), the water locomotion tick (water_locomotion.hpp) samples
+//       the terrain under the feet and applies buoyancy/drag + horizontal
+//       speed limits when the water state engages; a None tick hands the
+//       player back to the plain on-foot controller. Agent controllers:
+//       NO-OP seam (owner: W6/W5).
 //   4.  AI decisions/spawns ....... NO-OP seam (owner: W6/W5). Spawn
 //       realization of VM-emitted spawns already ran through the phase-2
 //       sinks; autonomous AI spawn decisions are not wired yet.
@@ -135,7 +141,9 @@ namespace just_godot {
 //       JcAnimCursor advances one fixed tick through
 //       jc_anim_cursor_advance (anim_state.hpp; dt = the fixed 1/120 s
 //       clock), reading the post-step player state + the filtered frame's
-//       action bits. The cursor joins the canonical hash (phase 11) and the
+//       action bits. W4.5: the cursor's in_water input is the water
+//       runtime's state (Wading/Swimming), set only while no flight is in
+//       progress. The cursor joins the canonical hash (phase 11) and the
 //       phase-12 snapshot; the Godot driver maps it to clip name + seek
 //       (game_root.gd — the state->clip table is labelled native until the
 //       decoded animation-set evidence lands, decoding-reference 3.4).
@@ -298,7 +306,28 @@ struct JCGameSnapshot {
     float flight_speed = 0.0f;           // m/s player speed (|velocity|)
     bool flight_deploy_prompt = false;   // freefall & canopy not yet deployed
     bool flight_canopy_open = false;     // canopy_open > 0 (canopy visible)
+    float flight_phase_time = 0.0f;      // s within the current flight phase (the
+                                         // W4.5 clip driver wraps it into the
+                                         // phase clip's duration; already inside
+                                         // the canonical flight hash)
+    int flight_turn = 0;                 // canopy steering (-1 left, +1 right, 0;
+                                         // the W4.5 steering clip driver; already
+                                         // inside the canonical flight hash)
+    bool flight_braking = false;         // brake held (the W4.5 brake clip driver;
+                                         // already inside the canonical flight hash)
     std::uint64_t flight_state_hash = 0; // canonical flight hash (0 when none)
+
+    // --- water (W4.5) ----------------------------------------------------------
+    // The water locomotion state (water_locomotion.hpp). `water_active` is
+    // true only while the water state is Wading/Swimming (a None tick reads
+    // inactive; the plain on-foot controller resumes the next tick). The
+    // remaining fields are the presentation read-outs the Godot driver maps
+    // (game_root.gd); `water_state_hash` is 0 when no water state exists.
+    bool water_active = false;
+    std::uint8_t water_state = 0;       // JcWaterState as u8 (0 = None)
+    float water_depth = 0.0f;           // m of water at the feet location
+    bool water_submerged = false;       // feet strictly below the water plane
+    std::uint64_t water_state_hash = 0; // canonical water hash (0 when none)
 
     // Value equality on all fields.
     friend bool operator==(const JCGameSnapshot &lhs, const JCGameSnapshot &rhs) noexcept {
@@ -318,7 +347,12 @@ struct JCGameSnapshot {
                lhs.flight_speed == rhs.flight_speed &&
                lhs.flight_deploy_prompt == rhs.flight_deploy_prompt &&
                lhs.flight_canopy_open == rhs.flight_canopy_open &&
-               lhs.flight_state_hash == rhs.flight_state_hash;
+               lhs.flight_phase_time == rhs.flight_phase_time &&
+               lhs.flight_turn == rhs.flight_turn && lhs.flight_braking == rhs.flight_braking &&
+               lhs.flight_state_hash == rhs.flight_state_hash &&
+               lhs.water_active == rhs.water_active && lhs.water_state == rhs.water_state &&
+               lhs.water_depth == rhs.water_depth && lhs.water_submerged == rhs.water_submerged &&
+               lhs.water_state_hash == rhs.water_state_hash;
     }
 };
 
@@ -346,6 +380,9 @@ struct JCGameSnapshot {
 // a session change (documented on anim_state.hpp). W4.4 appends the flight
 // presence flag + the flight state hash (jc_flight_state_hash; 0 when no
 // flight) at the END, so the field order stays stable without a flight.
+// W4.5 appends the water presence flag + the water state hash
+// (jc_water_state_hash; 0 when no water state exists) after the flight fields
+// — the tail order is: flight, water.
 // The Jolt world's INTERNAL state has no public hash API, so it
 // contributes only the attached flag + body count (labelled limit; Jolt
 // determinism is gated by the jc_physics_world tests). Identical input
@@ -547,6 +584,29 @@ public:
         return flight_.has_value() ? &*flight_ : nullptr;
     }
 
+    // --- water (W4.5) ----------------------------------------------------------
+
+    // Overrides the water locomotion plane (has_water=false disables water).
+    // When never called, the water plane is the terrain plan's water level
+    // (kJCTerrainWaterLevelMeters) when terrain is attached, else no water.
+    // The phase-3 water tick needs a terrain sample under the feet to engage
+    // (no terrain -> the state stays None); the override only moves the plane.
+    // Errors (invalid_argument): a non-finite level with water enabled
+    // (nothing changes). Outputs: true.
+    [[nodiscard]] JCResult<bool> set_water_locomotion(bool has_water, float level);
+
+    // True only while the water state is Wading/Swimming (a None tick clears
+    // the runtime; the plain on-foot controller resumes).
+    [[nodiscard]] bool water_active() const noexcept {
+        return water_.has_value() && water_->state != JcWaterState::None;
+    }
+
+    // The live water runtime (nullptr when no water state exists). Read-only;
+    // the session owns it. Diagnostics/test surface.
+    [[nodiscard]] const JcWaterRuntimeState *water_runtime() const noexcept {
+        return water_.has_value() ? &*water_ : nullptr;
+    }
+
     // --- flow (W0.6) ----------------------------------------------------------
 
     [[nodiscard]] JCGameFlowState flow_state() const noexcept { return flow_; }
@@ -721,6 +781,16 @@ private:
     // when the guidance arm from begin_flight is set AND a target is stored).
     [[nodiscard]] JcFlightWorld build_flight_world() const noexcept;
 
+    // Builds the JcWaterReading the phase-3 water tick evaluates through
+    // (W4.5): the player's feet reference (capsule centre - feet offset), the
+    // terrain height under the feet (the same bilinear sample the capsule
+    // controller uses; has_terrain false when no terrain is attached or the
+    // point is unsampleable) and the effective water plane (explicit override
+    // when set, else the terrain plan's water level when terrain is attached).
+    // Returns false when no water plane is defined (the phase-3 water tick
+    // stays skipped).
+    [[nodiscard]] bool build_water_reading(JcWaterReading &reading) const noexcept;
+
     // Member declaration order matters (destruction is the reverse of
     // declaration, so every borrower outlives its referent):
     //  - collision_world_ precedes player_ (the controller borrows the world);
@@ -802,6 +872,18 @@ private:
     bool flight_start_over_water_ = false;       // terrain under start < water
     bool flight_guided_armed_ = false;           // terrain attached && start over water
     JcFlightConfig flight_config_{};             // native defaults
+
+    // Water (W4.5; water_locomotion.hpp): the live water runtime (engaged by
+    // the phase-3 water tick while the state is Wading/Swimming, cleared on a
+    // None tick and handed back to the plain on-foot controller). The water
+    // override is the session-side policy input build_water_reading uses.
+    // `water_config_` is the native default config (tests do not override it
+    // through the session). Value state; replay-safe; no allocation.
+    std::optional<JcWaterRuntimeState> water_;
+    bool water_override_ = false; // an explicit set_water_locomotion was made
+    bool water_has_ = false;
+    float water_level_ = 0.0f;
+    JcWaterConfig water_config_{}; // native defaults
 
     JCDiagnostics diagnostics_;    // owned
     std::uint64_t state_hash_ = 0; // the most recent step's hash (0 before)

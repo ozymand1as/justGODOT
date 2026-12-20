@@ -623,6 +623,57 @@ JcFlightWorld JCGameSession::build_flight_world() const noexcept {
     return world;
 }
 
+JCResult<bool> JCGameSession::set_water_locomotion(bool has_water, float level) {
+    // Overrides the water locomotion plane (the same policy shape as
+    // set_flight_water). When never called, the water plane is the terrain
+    // plan's water level when terrain is attached, else no water. The phase-3
+    // water tick still needs a terrain sample under the feet to engage; the
+    // override only moves the plane.
+    if (has_water && !std::isfinite(level)) {
+        return JCResult<bool>::err(
+            session_error(JCErrorCode::invalid_argument, "water locomotion level is non-finite"));
+    }
+    water_override_ = true;
+    water_has_ = has_water;
+    water_level_ = level;
+    return JCResult<bool>::ok(true);
+}
+
+bool JCGameSession::build_water_reading(JcWaterReading &reading) const noexcept {
+    // The water reading the phase-3 tick evaluates through: the player's feet
+    // reference (capsule centre - feet offset), the terrain height under the
+    // feet (the same bilinear sample the capsule controller uses) and the
+    // effective water plane. False when no water plane is defined (the tick
+    // stays skipped and any water runtime is handed back).
+    if (!player_.has_value()) {
+        return false;
+    }
+    if (water_override_) {
+        if (!water_has_) {
+            return false;
+        }
+        reading.water_level = water_level_;
+    } else if (terrain_.has_value()) {
+        reading.water_level = terrain_->water_level;
+    } else {
+        return false;
+    }
+    const JCPlayerState &player = player_->state();
+    reading.feet_y = player.position[1] - player_->feet_offset();
+    reading.has_terrain = false;
+    reading.terrain_y = 0.0f;
+    if (collision_world_.terrain() != nullptr) {
+        const auto ground =
+            jc_terrain_sample_bilinear(*collision_world_.terrain(), player.position[0],
+                                       player.position[2], collision_world_.terrain_slot());
+        if (ground.has_value()) {
+            reading.has_terrain = true;
+            reading.terrain_y = ground.value();
+        }
+    }
+    return true;
+}
+
 void JCGameSession::apply_recorded_teleports() {
     // Phase 8 (W4.3): apply the teleport requests the command realizer
     // recorded since the last call. Resolved entries apply through
@@ -803,6 +854,31 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
                 // totality — nothing advances on a rejected step.
                 return JCResult<JCGameSnapshot>::err(stepped.error());
             }
+            // W4.5 water locomotion: evaluate + apply on top of the stepped
+            // on-foot state (never while a flight is in progress — the flight
+            // branch above skips water). The reading needs an effective water
+            // plane (override or terrain plan); without one the runtime is
+            // handed back. A None tick resets the runtime (the plain on-foot
+            // controller resumes the next tick). Errors are forwarded for
+            // totality (unreachable after the step() pre-validation).
+            JcWaterReading reading;
+            if (build_water_reading(reading)) {
+                JcWaterRuntimeState scratch = water_.value_or(JcWaterRuntimeState{});
+                JCPlayerState watered = player_->state();
+                auto applied = jc_water_step(watered, scratch, reading, water_config_,
+                                             static_cast<float>(kJCGameFixedDt));
+                if (!applied.has_value()) {
+                    return JCResult<JCGameSnapshot>::err(applied.error());
+                }
+                player_->set_state(watered);
+                if (scratch.state == JcWaterState::None) {
+                    water_.reset();
+                } else {
+                    water_ = scratch;
+                }
+            } else {
+                water_.reset();
+            }
         }
     }
 
@@ -850,6 +926,11 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
         // W4.4: the canopy-deployed flag drives the Parachute anim state (the
         // cursor's priority rule: extra.parachute && !grounded -> Parachute).
         anim_input.parachute = flight_.has_value() && flight_->canopy_deployed;
+        // W4.5: the water cursor input (rule 4: in_water -> Swim). The water
+        // runtime engages only when phase 3 ran the on-foot path (a flight
+        // skips water), and a Grounded flight is cleared in phase 3, so the
+        // flight gate keeps a flight in progress out of the Swim state.
+        anim_input.in_water = water_.has_value() && !flight_.has_value();
         anim_cursor_ = jc_anim_cursor_advance(anim_cursor_, player_->state(), anim_input,
                                               static_cast<float>(kJCGameFixedDt));
     }
@@ -954,6 +1035,13 @@ std::uint64_t JCGameSession::compute_state_hash() const noexcept {
     // a restored run that reproduces the same flight reproduces the same hash.
     hash = fnv_feed_u8(hash, flight_.has_value() ? 1u : 0u);
     hash = fnv_feed_u64(hash, flight_.has_value() ? jc_flight_state_hash(*flight_) : 0ull);
+    // Water (W4.5): the water-presence flag + the water runtime's canonical
+    // hash (jc_water_state_hash; 0 when no water state exists). Fed AFTER the
+    // flight fields — the tail order is: flight, water — so the field order
+    // stays stable for sessions without water; a restored run that reproduces
+    // the same water engagement reproduces the same hash.
+    hash = fnv_feed_u8(hash, water_.has_value() ? 1u : 0u);
+    hash = fnv_feed_u64(hash, water_.has_value() ? jc_water_state_hash(*water_) : 0ull);
     return hash;
 }
 
@@ -1000,12 +1088,27 @@ JCGameSnapshot JCGameSession::build_snapshot() const {
         snapshot.flight_deploy_prompt =
             flight_->phase == JcFlightPhase::Freefall && !flight_->canopy_deployed;
         snapshot.flight_canopy_open = flight_->canopy_open > 0.0f;
+        snapshot.flight_phase_time = flight_->phase_time;
+        // W4.5: the canopy steering/brake inputs the clip driver maps (both are
+        // already inside the canonical flight hash — jc_flight_state_hash).
+        snapshot.flight_turn = flight_->turn;
+        snapshot.flight_braking = flight_->braking;
         snapshot.flight_state_hash = jc_flight_state_hash(*flight_);
         if (player_.has_value()) {
             const JCPlayerState &player = player_->state();
             snapshot.flight_speed =
                 std::hypot(player.velocity[0], std::hypot(player.velocity[1], player.velocity[2]));
         }
+    }
+    // Water (W4.5): the presentation read-outs the Godot driver maps.
+    // `water_active` mirrors water_active() (the runtime exists only while the
+    // state is Wading/Swimming; a None tick resets it).
+    if (water_.has_value()) {
+        snapshot.water_active = water_->state != JcWaterState::None;
+        snapshot.water_state = static_cast<std::uint8_t>(water_->state);
+        snapshot.water_depth = water_->depth;
+        snapshot.water_submerged = water_->submerged;
+        snapshot.water_state_hash = jc_water_state_hash(*water_);
     }
     return snapshot;
 }
