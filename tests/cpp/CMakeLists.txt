@@ -451,6 +451,20 @@ add_executable(jc_spawn_sink_tests
 jc_enable_warnings(jc_spawn_sink_tests)
 target_link_libraries(jc_spawn_sink_tests PRIVATE jc_runtime Catch2::Catch2WithMain)
 catch_discover_tests(jc_spawn_sink_tests)
+# W7.1/W7.2 vehicle seat/mount tests (docs/playability-plan.md W7.1/W7.2):
+# the seat-table decode from a synthetic VehiclePrototype, the documented
+# seat/occupant matrix composition (sections 2.6/7.14), mounted-gun limits/
+# rates, the seat camera and the canonical table hash. The A1M1 corpus census
+# (vehicle prototype count, driver/gun seat counts, gun limits, the
+# sheldons_jeep driver-seat pin) is an opt-in TEST_CASE that skips itself when
+# JC_GAME_ROOT is unset.
+add_executable(jc_vehicle_seat_tests
+    test_vehicle_seat.cpp
+)
+jc_enable_warnings(jc_vehicle_seat_tests)
+target_link_libraries(jc_vehicle_seat_tests PRIVATE jc_runtime Catch2::Catch2WithMain)
+
+catch_discover_tests(jc_vehicle_seat_tests)
 # Save system tests (docs/next-steps.md step 11, SAVES + CHECKPOINTS M12):
 # the versioned native save/checkpoint format + capture/serialize/validate/
 # restore seam (src/runtime/save_system.hpp). Synthetic record sets only —

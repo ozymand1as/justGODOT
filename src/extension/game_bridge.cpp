@@ -577,6 +577,37 @@ Dictionary snapshot_dictionary(const JCGameSnapshot &snapshot) {
     water["submerged"] = snapshot.water_submerged;
     water["state_hash"] = static_cast<int64_t>(snapshot.water_state_hash);
 
+    // W7.2 vehicle seat read-out (fixed order): the mounted seat, its world
+    // placement and occupant anchor, the seat camera the rig applies and the
+    // mounted-gun limits/rates/clip. seat_kind_name is the stable label;
+    // state_hash is the mount's canonical hash. Inert (mounted false, seat -1)
+    // when not mounted.
+    Dictionary vehicle;
+    vehicle["mounted"] = snapshot.vehicle.mounted;
+    vehicle["spawn_index"] = static_cast<int64_t>(snapshot.vehicle.vehicle);
+    vehicle["seat"] = static_cast<int64_t>(snapshot.vehicle.seat);
+    vehicle["seat_kind"] = static_cast<int64_t>(snapshot.vehicle.seat_kind);
+    vehicle["seat_kind_name"] =
+        string_from_view(just_godot::jc_vehicle_seat_kind_name(snapshot.vehicle.seat_kind));
+    vehicle["seat_world"] = float_array(snapshot.vehicle.seat_world);
+    vehicle["seat_yaw"] = static_cast<double>(snapshot.vehicle.seat_yaw);
+    vehicle["occupant_position"] = float_array(snapshot.vehicle.occupant_position);
+    vehicle["camera_position"] = float_array(snapshot.vehicle.camera_position);
+    vehicle["camera_yaw"] = static_cast<double>(snapshot.vehicle.camera_yaw);
+    vehicle["camera_pitch"] = static_cast<double>(snapshot.vehicle.camera_pitch);
+    vehicle["gun_available"] = snapshot.vehicle.gun_available;
+    vehicle["gun_has_limits"] = snapshot.vehicle.gun_has_limits;
+    vehicle["gun_min_pitch"] = static_cast<double>(snapshot.vehicle.gun_min_pitch);
+    vehicle["gun_max_pitch"] = static_cast<double>(snapshot.vehicle.gun_max_pitch);
+    vehicle["gun_min_yaw"] = static_cast<double>(snapshot.vehicle.gun_min_yaw);
+    vehicle["gun_max_yaw"] = static_cast<double>(snapshot.vehicle.gun_max_yaw);
+    vehicle["gun_pitch_rate"] = static_cast<double>(snapshot.vehicle.gun_pitch_rate);
+    vehicle["gun_yaw_rate"] = static_cast<double>(snapshot.vehicle.gun_yaw_rate);
+    vehicle["gunner_clip"] = String(snapshot.vehicle.gunner_clip.c_str());
+    vehicle["enters"] = static_cast<int64_t>(snapshot.vehicle.enters);
+    vehicle["exits"] = static_cast<int64_t>(snapshot.vehicle.exits);
+    vehicle["state_hash"] = static_cast<int64_t>(snapshot.vehicle.state_hash);
+
     // W5.3/W5.6 command state (tail): transient HUD/status flags (restore =
     // visible/vulnerable/sighted), the HUD subject, the FMV movie queue state
     // (W11 plays it) and the enable_actor application census.
@@ -761,6 +792,7 @@ Dictionary snapshot_dictionary(const JCGameSnapshot &snapshot) {
     result["anim"] = anim;
     result["flight"] = flight;
     result["water"] = water;
+    result["vehicle"] = vehicle;
     result["command_state"] = command_state;
     result["sequence"] = sequence;
     result["combat"] = combat;

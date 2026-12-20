@@ -753,6 +753,59 @@ TEST_CASE("vehicle spawn carries mount, seat and mounted-weapon references", "[s
     REQUIRE(registry.lookup(7).has_value());
 }
 
+TEST_CASE("vehicle spawn resolves the tire .lod and labels a miss", "[spawn_realizer]") {
+    // W7.1: the tire `.lod` is an optional child visual. A resolvable one
+    // lands on the result; a miss keeps the vehicle spawn and labels why.
+    const Bytes epe = hashed_prototype_file({
+        {0xef911d14u, var_str("CCarJeep")},
+        {0xdfe26313u, var_str("JEEP_BODY.LOD")},
+        {0xe2cfbec7u, var_str("JEEP_TIRE.LOD")},
+    });
+    const auto definition = [] {
+        return make_definition({make_spawn_object(7, "CVehicleSpawnPoint", "JEEP.EE", {}, true)});
+    };
+
+    {
+        JCInMemoryAssetResolver resolver;
+        resolver.add("jeep.epe", epe);
+        resolver.add("jeep_body.lod", lod_text("JEEP_BODY.RBM\n"));
+        resolver.add("jeep_body.rbm", make_rbm_diffuse());
+        resolver.add("jeep_tire.lod", lod_text("JEEP_TIRE.RBM\n"));
+        resolver.add("jeep_tire.rbm", make_rbm_diffuse());
+        EntityRegistry registry;
+        JCSpawnRealizer realizer(definition(), registry, resolver);
+        const JCResult<JCSpawnReport> report = realizer.spawn_level_load(3);
+        REQUIRE(report.has_value());
+        REQUIRE(report.value().spawned == 1);
+        const JCSpawnResult &result = *report.value().outcomes[0].result;
+        REQUIRE(result.vehicle.has_value());
+        REQUIRE(result.vehicle->tire_lod == "JEEP_TIRE.LOD");
+        INFO("tire skip: " << jc_spawn_skip_reason_name(result.tire_skip));
+        REQUIRE(result.tires.has_value());
+        REQUIRE(result.tires->lod_reference == "JEEP_TIRE.LOD");
+        REQUIRE_FALSE(result.tires->rbm_bytes.empty());
+        REQUIRE(result.tire_skip == JCSpawnSkipReason::none);
+    }
+    {
+        JCInMemoryAssetResolver resolver;
+        resolver.add("jeep.epe", epe);
+        resolver.add("jeep_body.lod", lod_text("JEEP_BODY.RBM\n"));
+        resolver.add("jeep_body.rbm", make_rbm_diffuse());
+        // The tire `.lod` is absent: the body spawn stands, the tire is a
+        // labelled skip.
+        EntityRegistry registry;
+        JCSpawnRealizer realizer(definition(), registry, resolver);
+        const JCResult<JCSpawnReport> report = realizer.spawn_level_load(3);
+        REQUIRE(report.has_value());
+        REQUIRE(report.value().spawned == 1);
+        const JCSpawnResult &result = *report.value().outcomes[0].result;
+        REQUIRE_FALSE(result.tires.has_value());
+        REQUIRE(result.tire_skip == JCSpawnSkipReason::body_lod_not_found);
+        REQUIRE(result.tire_error.has_value());
+        REQUIRE(result.seats.empty());
+    }
+}
+
 TEST_CASE("spawn realization is deterministic across identical inputs", "[spawn_realizer]") {
     auto build = [](std::uint64_t *hash_out) {
         MissionDefinition definition = make_definition({

@@ -2983,3 +2983,37 @@ Legend for provenance of decisions:
   clean; Godot headless import + run_tests 210/210 + smoke + shaders
   17/17; exported symbols unchanged.
 - NEXT: P4 vehicles (W7.x) and P5 water (W8.x); W6 combat/AI set done.
+
+### P4 Step 32 — W7.1 vehicle spawn/visuals + W7.2 seats/mounts
+- src/runtime/vehicle_seat.{hpp,cpp} (253+449): JcVehicleSeatTable with
+  fixed order driver (0x5796b6e7), gunner (0x316ec15e), back (back_seat).
+  Per seat: authored Matrix4x3, translation, yaw = atan2(v[2], v[8]);
+  gunner adds gun availability (has_mg gate 0x2f61d80e), authored limits
+  (0x9b92cd11/0x29ae9b9d/0x71b9da94/0x9fcd3bc1), named rates, gunner
+  clip, pelvis_local. Occupant: seat_world = vehicle_pose x seat;
+  occupant = seat_world x translate(-posed_pelvis_local) (gunner pelvis
+  0.490 m, docs 7.14). Aim: yaw offset, authored clamp (native fallback
+  +/-1.75, +/-0.42..0.70), rate-limited 2.2/1.6 rad/s (authored rates
+  win). Canonical hashes.
+- Spawn: vehicle records get the seat table + tire .lod child (optional;
+  miss labelled, body spawn stands); JCSpawnResult tires/seats; result
+  hash covers them; spawn_bridge reports tire/seat/mount data.
+- Session: JCVehicleMountState (F-edge toggle, capsule suspension,
+  occupant pinning, seat camera, gun aim seam); snapshot vehicle block;
+  hash tail. game_root decorates vehicle actors (TireModel child,
+  Seat_<i>_<kind> markers); camera_rig seat branch + FOV.
+- Corpus census: 100 vehicle prototypes, 100 driver seats, 100 gun
+  seats, 27 authored limits, 3 named rates, 24 has_mg; sheldons_jeep
+  driver seat translation (-0.4, 0.63, -0.44), basis diag(-1,1,-1).
+- Deviations (labelled): exit position native (no decoded exit position —
+  seat basis +X x 1.2 m; capsule drops); gunner clip = shipped binding
+  using_mtd_gun.anim (not a vehicle .epe field; .as decode deferred 3.4);
+  gun rates named-only (rad/s assumption; hashed prototypes keep native
+  1.6/2.2); tire .lod is one wheel model unplaced (hardpoints = W7.3);
+  driver camera uses vehicle yaw (seat basis is a mirrored seated frame).
+- Tests: +15 C++ (1126 -> 1141), +2 GDScript (210 -> 212).
+- Verification: ctest 1141/1141; corpus green (A1M1 command stream 6691
+  assertions); hygiene 0/0 (355 files); clang-format clean (18.1.8 binary;
+  the /tmp/jg_cf wrapper lost its python module); Godot headless import +
+  run_tests 212/212 + smoke + shaders 17/17; exported symbols unchanged.
+- NEXT: W7.3 vehicle physics wiring, W7.4 mounted gun, W7.5 route follow.

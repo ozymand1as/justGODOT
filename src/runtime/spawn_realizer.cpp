@@ -343,30 +343,59 @@ JCSpawnRealizer::ResolvedVisuals JCSpawnRealizer::resolve_visuals(const JCSpawnP
         return visuals;
     }
 
-    // `.lod` resolve + parse.
+    // `.lod` resolve + parse, then the first parseable `.rbm` level (the
+    // body/tire shared path).
+    resolve_lod_mesh(lod_ref, visuals.mesh, visuals.skip, visuals.error);
+    if (visuals.skip != JCSpawnSkipReason::none) {
+        return visuals;
+    }
+
+    if (point.kind == ActorKind::vehicle && visuals.vehicle.has_value()) {
+        // W7.1/W7.2: the decoded seat/mount table attaches to the vehicle
+        // record (spawn identity -> registry). No seat fields -> empty table.
+        visuals.seats = jc_vehicle_seat_table(*visuals.vehicle);
+        // W7.1: the tire `.lod` is an optional child visual. Its failure is a
+        // labelled skip on the result, never a failed vehicle spawn (the body
+        // is the primary visual).
+        if (!visuals.vehicle->tire_lod.empty()) {
+            JCSpawnMeshData tires;
+            resolve_lod_mesh(visuals.vehicle->tire_lod, tires, visuals.tire_skip,
+                             visuals.tire_error);
+            if (visuals.tire_skip == JCSpawnSkipReason::none) {
+                visuals.tires = std::move(tires);
+            }
+        }
+    }
+    return visuals;
+}
+
+void JCSpawnRealizer::resolve_lod_mesh(std::string_view lod_ref, JCSpawnMeshData &mesh,
+                                       JCSpawnSkipReason &skip, std::optional<JCError> &error) {
+    skip = JCSpawnSkipReason::none;
+    error.reset();
     JCResult<std::optional<std::vector<std::uint8_t>>> lod_result =
         resolve_asset(lod_ref, /*basename_first=*/false);
     if (!lod_result.has_value()) {
-        visuals.skip = JCSpawnSkipReason::resolver_error;
-        visuals.error = std::make_optional(std::move(lod_result.error()));
-        return visuals;
+        skip = JCSpawnSkipReason::resolver_error;
+        error = std::make_optional(std::move(lod_result.error()));
+        return;
     }
     if (!lod_result.value().has_value()) {
-        visuals.skip = JCSpawnSkipReason::body_lod_not_found;
-        visuals.error =
-            make_error(JCErrorCode::invalid_argument, lod_ref, "asset not found in resolver");
-        return visuals;
+        skip = JCSpawnSkipReason::body_lod_not_found;
+        error = make_error(JCErrorCode::invalid_argument, std::string(lod_ref),
+                           "asset not found in resolver");
+        return;
     }
     const JCResult<LodFile> lod = jc_parse_lod(*lod_result.value(), lod_ref);
     if (!lod.has_value()) {
-        visuals.skip = JCSpawnSkipReason::lod_parse_error;
-        visuals.error = std::make_optional(std::move(lod.error()));
-        return visuals;
+        skip = JCSpawnSkipReason::lod_parse_error;
+        error = std::make_optional(std::move(lod.error()));
+        return;
     }
 
     // First parseable level's `.rbm` (docs section 2.3: the first resolved
     // level is the synchronous base mesh; placeholders never resolve).
-    visuals.mesh.lod_reference = lod_ref;
+    mesh.lod_reference = std::string(lod_ref);
     bool any_level_found = false;
     bool have_parse_error = false;
     JCError first_parse_error;
@@ -377,9 +406,9 @@ JCSpawnRealizer::ResolvedVisuals JCSpawnRealizer::resolve_visuals(const JCSpawnP
         JCResult<std::optional<std::vector<std::uint8_t>>> rbm_result =
             resolve_asset(level.reference, /*basename_first=*/true);
         if (!rbm_result.has_value()) {
-            visuals.skip = JCSpawnSkipReason::resolver_error;
-            visuals.error = std::make_optional(std::move(rbm_result.error()));
-            return visuals;
+            skip = JCSpawnSkipReason::resolver_error;
+            error = std::make_optional(std::move(rbm_result.error()));
+            return;
         }
         if (!rbm_result.value().has_value()) {
             continue;
@@ -388,13 +417,13 @@ JCSpawnRealizer::ResolvedVisuals JCSpawnRealizer::resolve_visuals(const JCSpawnP
         const std::string rbm_name = std::string(jc_lod_basename(level.reference));
         const JCResult<RbmModel> model = jc_parse_rbm(*rbm_result.value(), rbm_name, rbm_options_);
         if (model.has_value()) {
-            visuals.mesh.rbm_reference = level.reference;
+            mesh.rbm_reference = level.reference;
             // The .rbm-bytes seam: store the exact resolved entry bytes (the
             // resolver payload verbatim) so the Godot wiring feeds JCActorBridge
             // the same bytes that parsed, without re-resolving or re-reading.
-            visuals.mesh.rbm_bytes = std::move(*rbm_result.value());
-            visuals.mesh.model = std::move(model.value());
-            return visuals;
+            mesh.rbm_bytes = std::move(*rbm_result.value());
+            mesh.model = std::move(model.value());
+            return;
         }
         if (!have_parse_error) {
             first_parse_error = std::move(model.error());
@@ -403,14 +432,13 @@ JCSpawnRealizer::ResolvedVisuals JCSpawnRealizer::resolve_visuals(const JCSpawnP
     }
 
     if (any_level_found) {
-        visuals.skip = JCSpawnSkipReason::rbm_parse_error;
-        visuals.error = std::make_optional(std::move(first_parse_error));
+        skip = JCSpawnSkipReason::rbm_parse_error;
+        error = std::make_optional(std::move(first_parse_error));
     } else {
-        visuals.skip = JCSpawnSkipReason::rbm_not_found;
-        visuals.error = make_error(JCErrorCode::invalid_argument, lod_ref,
-                                   "no listed `.rbm` level exists in the resolver");
+        skip = JCSpawnSkipReason::rbm_not_found;
+        error = make_error(JCErrorCode::invalid_argument, std::string(lod_ref),
+                           "no listed `.rbm` level exists in the resolver");
     }
-    return visuals;
 }
 
 JCResult<JCSpawnOutcome> JCSpawnRealizer::attempt_spawn(std::size_t point_index, std::uint64_t tick,
@@ -428,7 +456,7 @@ JCResult<JCSpawnOutcome> JCSpawnRealizer::attempt_spawn(std::size_t point_index,
     const std::string template_ref =
         template_override.empty() ? point.template_reference : std::string(template_override);
 
-    const ResolvedVisuals visuals = resolve_visuals(point, template_ref);
+    ResolvedVisuals visuals = resolve_visuals(point, template_ref);
     if (visuals.skip != JCSpawnSkipReason::none) {
         outcome.skip_reason = visuals.skip;
         outcome.error = std::move(visuals.error);
@@ -466,6 +494,11 @@ JCResult<JCSpawnOutcome> JCSpawnRealizer::attempt_spawn(std::size_t point_index,
     if (visuals.agent.has_value()) {
         (void)registry_.set_actor_faction(point.spawn_index, visuals.agent->faction);
     }
+    // W7.1: attach the decoded vehicle seat/mount table to the record before
+    // it is copied into the result. Non-vehicles keep the empty default.
+    if (point.kind == ActorKind::vehicle) {
+        (void)registry_.set_actor_vehicle_seats(point.spawn_index, visuals.seats);
+    }
     const std::optional<ActorRecord> record = registry_.lookup(point.spawn_index);
     result.record = record.value_or(ActorRecord{});
     result.kind = point.kind;
@@ -480,6 +513,10 @@ JCResult<JCSpawnOutcome> JCSpawnRealizer::attempt_spawn(std::size_t point_index,
     result.epe_name = std::move(visuals.epe_name);
     result.agent = std::move(visuals.agent);
     result.vehicle = std::move(visuals.vehicle);
+    result.tires = std::move(visuals.tires);
+    result.tire_skip = visuals.tire_skip;
+    result.tire_error = std::move(visuals.tire_error);
+    result.seats = std::move(visuals.seats);
     result.template_reference = template_ref;
     result.source_object = point.object_index;
     result.tick = tick;

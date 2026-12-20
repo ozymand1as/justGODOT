@@ -3,6 +3,7 @@
 #include "core/jc_error.hpp"
 #include "mission/mission_tokens.hpp"
 #include "runtime/damageable.hpp"
+#include "runtime/vehicle_seat.hpp"
 
 #include <array>
 #include <cstddef>
@@ -155,6 +156,21 @@ struct ActorRecord {
     // policy reads it. Hashed at the tail of each record after the
     // damageable.
     std::int32_t faction = -1;
+    // W7.1 vehicle seat/mount table decoded from the vehicle prototype
+    // (vehicle_seat.hpp: driver seat, gun mount, gun limits/rates, back seat
+    // and the authored references). Empty for agents/objects and for
+    // prototypes with no authored seat fields. Additive tail field, hashed
+    // after the faction.
+    JcVehicleSeatTable vehicle_seats;
+    // W7.2 seat occupancy of this vehicle record: the occupied seat index
+    // (-1 = none), the occupant identity (a registry spawn index, or
+    // kInvalidSpawnIndex for the session player) and whether the occupant is
+    // the player. The player's mount state itself lives in the game session;
+    // these fields make the vehicle record report its occupancy. Additive
+    // tail fields, hashed after the seat table.
+    std::int32_t occupant_seat = -1;
+    SpawnIndex occupant_spawn_index = kInvalidSpawnIndex;
+    bool occupant_player = false;
 };
 
 // Actor-factory input (plan 6.4): everything one lifetime needs. The
@@ -334,6 +350,26 @@ public:
     // out_of_range (unknown spawn index). Outputs: the updated record.
     JCResult<ActorRecord> set_actor_position(SpawnIndex spawn_index, float x, float y, float z);
 
+    // W7.1 vehicle seats: replaces one slot's decoded seat/mount table (the
+    // spawn path writes it when a vehicle prototype is realized). Works on
+    // live and tombstoned slots like the other record setters. Errors:
+    // out_of_range (unknown spawn index). Outputs: the updated record.
+    JCResult<ActorRecord> set_actor_vehicle_seats(SpawnIndex spawn_index,
+                                                  const JcVehicleSeatTable &seats);
+
+    // W7.2 seat occupancy: marks one seat of one vehicle record occupied by
+    // `occupant` (kInvalidSpawnIndex + player=true for the session player).
+    // `seat` must index the record's seat table. Errors: out_of_range
+    // (unknown spawn index or seat out of range). Outputs: the updated
+    // record.
+    JCResult<ActorRecord> set_vehicle_occupant(SpawnIndex spawn_index, std::int32_t seat,
+                                               SpawnIndex occupant, bool player);
+
+    // W7.2 seat occupancy: clears the record's occupant fields (idempotent).
+    // Errors: out_of_range (unknown spawn index). Outputs: the updated
+    // record.
+    JCResult<ActorRecord> clear_vehicle_occupant(SpawnIndex spawn_index);
+
     // Checkpoint-restore reconciliation (plan 9.2): `snapshot_indices` is the
     // set of spawn indices the restored checkpoint carries. Every registered
     // slot whose index is NOT in the snapshot is tombstoned at `tick`; slots
@@ -382,7 +418,9 @@ public:
     // appended the damageable hash after it, so every registry hash changed
     // (a legitimate state extension: the fields are always hashed); the
     // determinism tests compare hashes relative to each other, not to pinned
-    // literals. W6.4 appends the faction id after the damageable.
+    // literals. W6.4 appends the faction id after the damageable; W7.1/W7.2
+    // append the vehicle seat table hash, the occupant seat, the occupant
+    // spawn index and the occupant-player flag after the faction.
     std::uint64_t state_hash() const noexcept;
 
 private:

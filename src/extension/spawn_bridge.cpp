@@ -3,6 +3,7 @@
 #include "core/jc_error.hpp"
 #include "extension/character_bridge.hpp"
 #include "extension/game_content.hpp"
+#include "extension/mesh_bridge.hpp"
 #include "runtime/entity_registry.hpp"
 
 #include <godot_cpp/classes/node.hpp>
@@ -132,6 +133,53 @@ void fill_result_fields(Dictionary &entry, const just_godot::JCSpawnResult &resu
     entry["rbm_reference"] = string_from_view(result.mesh.rbm_reference);
     entry["epe_name"] = string_from_view(result.epe_name);
     entry["rbm_byte_count"] = static_cast<int64_t>(result.mesh.rbm_bytes.size());
+
+    // W7.1 vehicle child visuals and seat/mount table. The tire mesh itself is
+    // built on the success path (it needs the mesh bridge); here the
+    // references and the labelled skip are reported, plus the fixed-order seat
+    // entries the presentation turns into attachment markers.
+    entry["tire_lod_reference"] =
+        string_from_view(result.tires.has_value() ? result.tires->lod_reference : std::string());
+    entry["tire_rbm_reference"] =
+        string_from_view(result.tires.has_value() ? result.tires->rbm_reference : std::string());
+    entry["tire_skip"] = string_from_view(just_godot::jc_spawn_skip_reason_name(result.tire_skip));
+    entry["mount_lod"] = string_from_view(result.seats.mount_lod);
+    entry["mounted_weapon"] = string_from_view(result.seats.mounted_weapon);
+    Array seat_entries;
+    for (const just_godot::JcVehicleSeat &seat : result.seats.seats) {
+        Dictionary seat_entry;
+        seat_entry["kind"] = static_cast<int64_t>(seat.kind);
+        seat_entry["kind_name"] =
+            string_from_view(just_godot::jc_vehicle_seat_kind_name(seat.kind));
+        PackedFloat32Array matrix;
+        matrix.resize(12);
+        for (int i = 0; i < 12; ++i) {
+            matrix[i] = seat.matrix[static_cast<std::size_t>(i)];
+        }
+        seat_entry["matrix"] = matrix;
+        Array translation;
+        for (const float value : seat.translation) {
+            translation.push_back(value);
+        }
+        seat_entry["translation"] = translation;
+        seat_entry["yaw"] = static_cast<double>(seat.yaw);
+        seat_entry["gun_available"] = seat.gun_available;
+        seat_entry["has_gun_limits"] = seat.has_gun_limits;
+        seat_entry["gun_min_pitch"] = static_cast<double>(seat.gun_min_pitch);
+        seat_entry["gun_max_pitch"] = static_cast<double>(seat.gun_max_pitch);
+        seat_entry["gun_min_yaw"] = static_cast<double>(seat.gun_min_yaw);
+        seat_entry["gun_max_yaw"] = static_cast<double>(seat.gun_max_yaw);
+        seat_entry["gun_pitch_rate"] = static_cast<double>(seat.gun_pitch_rate);
+        seat_entry["gun_yaw_rate"] = static_cast<double>(seat.gun_yaw_rate);
+        seat_entry["gunner_clip"] = string_from_view(seat.gunner_clip);
+        Array pelvis;
+        for (const float value : seat.pelvis_local) {
+            pelvis.push_back(value);
+        }
+        seat_entry["pelvis_local"] = pelvis;
+        seat_entries.push_back(seat_entry);
+    }
+    entry["seats"] = seat_entries;
 }
 
 } // namespace
@@ -292,6 +340,23 @@ Dictionary JCSpawnBridge::realize_spawn(const just_godot::JCSpawnResult &result,
     entry["disposition"] = String("ok");
     entry["handle"] = unified;
     entry["node"] = spawned.get(StringName("node"), Variant());
+
+    // W7.1 tires: build the tire `.lod`'s resolved RBMDL into an ArrayMesh the
+    // presentation can parent under the actor node. The mesh is one wheel
+    // model; per-wheel placement comes from the W7.3 physics wheel hardpoints,
+    // so no wheel position is invented here. A tire build failure is a
+    // labelled skip on the entry, never a failed vehicle spawn.
+    entry["tire_mesh"] = Variant();
+    if (result.tires.has_value() && !result.tires->rbm_bytes.empty()) {
+        const Dictionary built = JCMeshBridge::build_from_rbm_bytes(
+            packed_from_bytes(result.tires->rbm_bytes), /*allow_skinned=*/false);
+        const Variant tire_mesh = built.get(StringName("mesh"), Variant());
+        if (tire_mesh.get_type() != Variant::NIL) {
+            entry["tire_mesh"] = tire_mesh;
+        } else {
+            entry["tire_skip"] = String("tire rbm built no surface");
+        }
+    }
     return entry;
 }
 

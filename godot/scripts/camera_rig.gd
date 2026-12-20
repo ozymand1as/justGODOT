@@ -150,6 +150,15 @@ func _update_playing(snapshot: Dictionary, delta: float) -> void:
 	var weight: float = clampf(1.0 - exp(-SMOOTH_RATE * maxf(delta, 0.0)), 0.0, 1.0)
 	player_rig.global_position = player_rig.global_position.lerp(target, weight)
 
+	# W7.2 seat camera: while the snapshot reports a mounted vehicle seat the
+	# rig follows the seat camera read-out (position/yaw/pitch solved in the
+	# C++ mount state) instead of the third-person orbit. Presentation only.
+	var vehicle: Dictionary = snapshot.get("vehicle", {})
+	if bool(vehicle.get("mounted", false)):
+		_apply_seat_camera(vehicle, weight)
+		_update_fov(true)
+		return
+
 	# Third-person pose: the bridge helper single-sources the constants; the
 	# fallback mirrors the decoded base pose (pitch-less, labelled native).
 	var reference := player_rig.global_position
@@ -158,6 +167,30 @@ func _update_playing(snapshot: Dictionary, delta: float) -> void:
 	camera.global_position = camera.global_position.lerp(desired, weight)
 	_look_at_player()
 	_update_fov()
+
+
+## Applies one seat camera read-out (snapshot["vehicle"]): the smoothed camera
+## position and the aim orientation (yaw around +Y, pitch up-positive; the
+## camera looks along that direction). Guarded: a malformed block leaves the
+## camera untouched.
+func _apply_seat_camera(vehicle: Dictionary, weight: float) -> void:
+	var position_value: Array = vehicle.get("camera_position", [])
+	if position_value.size() != 3:
+		return
+	var target := Vector3(
+		float(position_value[0]), float(position_value[1]), float(position_value[2])
+	)
+	if not target.is_finite():
+		return
+	camera.global_position = camera.global_position.lerp(target, weight)
+	var yaw := float(vehicle.get("camera_yaw", 0.0))
+	var pitch := float(vehicle.get("camera_pitch", 0.0))
+	var forward := Vector3(
+		sin(yaw) * cos(pitch), sin(pitch), cos(yaw) * cos(pitch)
+	)
+	if forward.length_squared() < 0.000001:
+		return
+	camera.look_at(camera.global_position + forward, Vector3.UP)
 
 
 func _update_menu() -> void:
@@ -244,9 +277,10 @@ func _look_at_player() -> void:
 	camera.look_at(player_rig.global_position, Vector3.UP)
 
 
-func _update_fov() -> void:
-	# Priority: seated (W7) > freefall (W4.4) > aiming > default.
-	if seated:
+func _update_fov(seat_mounted: bool = false) -> void:
+	# Priority: seated (W7: a mounted vehicle seat or the manual seam flag) >
+	# freefall (W4.4) > aiming > default.
+	if seat_mounted or seated:
 		camera.fov = FOV_SEAT
 	elif freefall:
 		camera.fov = FOV_FREEFALL

@@ -137,6 +137,49 @@ func test_fov_variants_switch_with_state() -> void:
 	_free_rig(parts)
 
 
+func test_seat_camera_follows_the_snapshot() -> void:
+	var parts := _make_rig()
+	var rig: JCCameraRig = parts["rig"]
+	var camera: Camera3D = parts["camera"]
+
+	var snapshot := _snapshot(Vector3.ZERO)
+	snapshot["vehicle"] = {
+		"mounted": true,
+		"camera_position": [1.0, 2.0, 3.0],
+		"camera_yaw": 0.0,
+		"camera_pitch": 0.0,
+		"gunner_clip": "using_mtd_gun.anim",
+	}
+	for _frame: int in range(120):
+		rig.update_frame(snapshot, "playing", 1.0 / 60.0)
+	expect_true(
+		camera.global_position.distance_to(Vector3(1.0, 2.0, 3.0)) < 0.01,
+		"seat camera converges on the snapshot position"
+	)
+	expect_eq(camera.fov, JCCameraRig.FOV_SEAT, "seat FOV while mounted")
+	# Yaw 0 faces +z; the camera looks down its local -z, so -basis.z is +z.
+	var forward: Vector3 = -camera.global_basis.z
+	expect_true(forward.dot(Vector3(0.0, 0.0, 1.0)) > 0.99, "camera looks along the seat aim")
+
+	# A pitched seat camera raises the look direction.
+	snapshot["vehicle"] = {
+		"mounted": true,
+		"camera_position": [0.0, 0.0, 0.0],
+		"camera_yaw": 0.0,
+		"camera_pitch": 0.5,
+	}
+	for _frame: int in range(120):
+		rig.update_frame(snapshot, "playing", 1.0 / 60.0)
+	expect_true((-camera.global_basis.z).y > 0.4, "pitch raises the look direction")
+
+	# Unmounted: back to the third-person orbit and the default FOV.
+	snapshot["vehicle"] = {"mounted": false}
+	for _frame: int in range(120):
+		rig.update_frame(snapshot, "playing", 1.0 / 60.0)
+	expect_eq(camera.fov, JCCameraRig.FOV_DEFAULT, "FOV returns to default after unmount")
+	_free_rig(parts)
+
+
 func test_menu_mode_does_not_crash() -> void:
 	var parts := _make_rig()
 	var rig: JCCameraRig = parts["rig"]

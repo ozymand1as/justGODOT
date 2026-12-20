@@ -18,6 +18,7 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -72,6 +73,20 @@ Bytes var_str(std::string_view text) {
     Bytes out{3};
     append_u16(out, static_cast<std::uint16_t>(text.size()));
     append_text(out, text);
+    return out;
+}
+// Matrix4x3 variant (docs section 1.3): 12 little-endian floats, shipped order
+// (basis columns 0..8 then translation 9..11).
+Bytes var_mat4x3(const std::array<float, 12> &values) {
+    Bytes out{8}; // type 8 = 12 floats
+    for (const float value : values) {
+        append_f32(out, value);
+    }
+    return out;
+}
+Bytes var_f32(float value) {
+    Bytes out{2};
+    append_f32(out, value);
     return out;
 }
 struct HashedVariant {
@@ -2083,4 +2098,204 @@ TEST_CASE("game session: cross-process restore continues exactly like the uninte
     // checkpoint service store and diagnostics counters are documented
     // restore bounds (they differ in a fresh session).
     CHECK(jc_state_set_hash(run_b->capture_save_state()) == reference_set_hash);
+}
+
+// --- W7.2: vehicle seats in the session -------------------------------------
+
+namespace {
+
+// Vehicle prototype with a body + tire `.lod`, a translated mount with the mg
+// gate and gun limits, and a translated driver seat (docs section 2.6 ids).
+Bytes make_session_vehicle_epe() {
+    const std::array<float, 12> driver_seat{-1.0f, 0.0f, 0.0f,  0.0f,  1.0f,  0.0f,
+                                            0.0f,  0.0f, -1.0f, -0.4f, 0.63f, -0.44f};
+    const std::array<float, 12> mount{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f,
+                                      0.0f, 0.0f, 1.0f, 0.3f, 2.3f, 1.05f};
+    return hashed_prototype_file({
+        {0xef911d14u, var_str("CCarJeep")},
+        {0xdfe26313u, var_str("JEEP_BODY.LOD")},
+        {0xe2cfbec7u, var_str("JEEP_TIRE.LOD")},
+        {0x274e57fbu, var_str("Mounted M60")},
+        {0x316ec15eu, var_mat4x3(mount)},
+        {0x2f61d80eu, var_i32(1)}, // has_mg gate
+        {0x5796b6e7u, var_mat4x3(driver_seat)},
+        {0x9b92cd11u, var_f32(-0.37f)}, // min pitch
+        {0x29ae9b9du, var_f32(0.65f)},  // max pitch
+        {0x71b9da94u, var_f32(-1.0f)},  // min yaw
+        {0x9fcd3bc1u, var_f32(1.0f)},   // max yaw
+    });
+}
+
+MissionObject make_vehicle_spawn_object(std::size_t index, std::string_view template_reference,
+                                        MissionVec3 position) {
+    MissionObject object = make_object(index, "CVehicleSpawnPoint");
+    MissionSpawnFields fields;
+    fields.template_reference = std::string(template_reference);
+    object.spawn = std::move(fields);
+    MissionTransform transform;
+    transform.values[0] = 1.0f;
+    transform.values[5] = 1.0f;
+    transform.values[8] = 1.0f;
+    transform.values[9] = position.x;
+    transform.values[10] = position.y;
+    transform.values[11] = position.z;
+    transform.position = position;
+    object.transform = transform;
+    return object;
+}
+
+JCInputFrame frame_with_actions(std::uint32_t actions) {
+    JCInputFrame frame;
+    frame.actions = actions;
+    return frame;
+}
+
+} // namespace
+
+TEST_CASE("game session: F mounts the nearest seat, suspends the player and exits",
+          "[game_session][vehicle]") {
+    JCInMemoryAssetResolver resolver;
+    resolver.add("jeep.epe", make_session_vehicle_epe());
+    resolver.add("jeep_body.lod", lod_text("JEEP_BODY.RBM\n"));
+    resolver.add("jeep_body.rbm", make_rbm_diffuse());
+    resolver.add("jeep_tire.lod", lod_text("JEEP_TIRE.RBM\n"));
+    resolver.add("jeep_tire.rbm", make_rbm_diffuse());
+    MissionDefinition definition =
+        make_definition({make_vehicle_spawn_object(0, "JEEP.EE", {1.5f, 0.0f, 0.0f})});
+    auto session = create_playing_session(std::move(definition), &resolver);
+
+    // The CVehicleSpawnPoint realized through the VM -> consumer -> sink ->
+    // realizer path: a vehicle record with the decoded seat table.
+    const std::optional<ActorRecord> record = session->entity_registry().lookup(0);
+    REQUIRE(record.has_value());
+    REQUIRE(record->kind == ActorKind::vehicle);
+    REQUIRE(record->vehicle_seats.size() == 2);
+    REQUIRE(record->vehicle_seats.seat(0)->kind == JcVehicleSeatKind::Driver);
+    REQUIRE(record->vehicle_seats.seat(1)->kind == JcVehicleSeatKind::Gunner);
+
+    // W7.1: the tire `.lod` resolved as a child visual on the spawn result.
+    REQUIRE(session->spawn_report() != nullptr);
+    REQUIRE(session->spawn_report()->entries.size() == 1);
+    const JCSpawnResult &spawned = *session->spawn_report()->entries[0].result;
+    REQUIRE(spawned.tires.has_value());
+    CHECK(spawned.tires->lod_reference == "JEEP_TIRE.LOD");
+    CHECK(spawned.tire_skip == JCSpawnSkipReason::none);
+
+    // F rising edge: mount the driver seat (the nearest), suspend the capsule.
+    auto entered = session->step(frame_with_actions(kJCInputActionEnterExit));
+    REQUIRE(entered.has_value());
+    REQUIRE(session->vehicle_mounted());
+    CHECK(entered.value().vehicle.mounted);
+    CHECK(entered.value().vehicle.seat == 0);
+    CHECK(entered.value().vehicle.seat_kind == JcVehicleSeatKind::Driver);
+    CHECK(entered.value().vehicle.state_hash != 0);
+    // Rule 2 of the animation table: in a vehicle with the enter/exit action
+    // held is the Exit beat.
+    CHECK(entered.value().anim_cursor.state == JcAnimState::Exit);
+    // The player state is pinned to the occupant anchor (the seat with a zero
+    // driver pelvis), not stepped by the capsule.
+    const JCVehicleMountState *mount = session->vehicle_mount();
+    REQUIRE(mount != nullptr);
+    CHECK(session->player_state().position == mount->occupant_position);
+    CHECK(session->player_state().velocity == std::array<float, 3>{0.0f, 0.0f, 0.0f});
+    // Occupancy on the vehicle record.
+    CHECK(session->entity_registry().lookup(0)->occupant_seat == 0);
+    CHECK(session->entity_registry().lookup(0)->occupant_player);
+
+    // Released: Drive.
+    auto driving = session->step(frame_with_actions(0));
+    REQUIRE(driving.has_value());
+    CHECK(driving.value().anim_cursor.state == JcAnimState::Drive);
+
+    // F again: exit, the player is placed at the recorded exit position and
+    // the capsule controller resumes.
+    const std::array<float, 3> seat_world = mount->seat_world;
+    auto exited = session->step(frame_with_actions(kJCInputActionEnterExit));
+    REQUIRE(exited.has_value());
+    CHECK_FALSE(session->vehicle_mounted());
+    CHECK(exited.value().anim_cursor.state != JcAnimState::Drive);
+    CHECK(session->entity_registry().lookup(0)->occupant_seat == -1);
+    CHECK_FALSE(session->entity_registry().lookup(0)->occupant_player);
+    // The exit position is the seat origin offset along the seat's local +X
+    // (labelled native clearance; no decoded exit position exists). The
+    // driver seat basis is diag(-1,1,-1), so local +X is world -X.
+    const std::array<float, 3> expected_exit{seat_world[0] - 1.2f, seat_world[1], seat_world[2]};
+    CHECK(mount->exit_position == expected_exit);
+    // The same tick resumes the capsule, so the snapshot position is the exit
+    // placement after one gravity tick: x/z exact, y at or below the seat.
+    CHECK(exited.value().player.position[0] == Approx(expected_exit[0]).margin(1e-4f));
+    CHECK(exited.value().player.position[1] <= expected_exit[1] + 1e-4f);
+    CHECK(exited.value().player.position[2] == Approx(expected_exit[2]).margin(1e-4f));
+}
+
+TEST_CASE("game session: gunner seat carries limits, rates and the gunner clip",
+          "[game_session][vehicle]") {
+    JCInMemoryAssetResolver resolver;
+    resolver.add("jeep.epe", make_session_vehicle_epe());
+    resolver.add("jeep_body.lod", lod_text("JEEP_BODY.RBM\n"));
+    resolver.add("jeep_body.rbm", make_rbm_diffuse());
+    resolver.add("jeep_tire.lod", lod_text("JEEP_TIRE.RBM\n"));
+    resolver.add("jeep_tire.rbm", make_rbm_diffuse());
+    auto session = create_playing_session(
+        make_definition({make_vehicle_spawn_object(0, "JEEP.EE", {1.5f, 0.0f, 0.0f})}), &resolver);
+
+    REQUIRE(session->enter_vehicle_seat(0, 1).has_value());
+    REQUIRE(session->vehicle_mounted());
+    const JCVehicleMountState *mount = session->vehicle_mount();
+    REQUIRE(mount != nullptr);
+    CHECK(mount->seat_data.kind == JcVehicleSeatKind::Gunner);
+    CHECK(mount->seat_data.gunner_clip == "using_mtd_gun.anim");
+    CHECK(mount->seat_data.has_gun_limits);
+    CHECK(mount->gun.entered);
+    // The authored pelvis lowers the occupant anchor below the mount.
+    CHECK(mount->occupant_position[1] == Approx(mount->seat_world[1] - 0.49f).margin(1e-4f));
+
+    // An aim request outside the authored interval clamps (yaw max 1.0).
+    REQUIRE(session->aim_mounted_gun(3.0f, 5.0f).has_value());
+    CHECK(session->vehicle_mount()->gun.yaw_clamps >= 1);
+    CHECK(session->vehicle_mount()->gun.pitch_clamps >= 1);
+
+    // The snapshot carries the seat camera and the gun read-out.
+    const JCGameSnapshot snapshot = session->current_snapshot();
+    CHECK(snapshot.vehicle.mounted);
+    CHECK(snapshot.vehicle.gun_available);
+    CHECK(snapshot.vehicle.gun_has_limits);
+    CHECK(snapshot.vehicle.gunner_clip == "using_mtd_gun.anim");
+    CHECK(std::isfinite(snapshot.vehicle.camera_position[0]));
+    CHECK(std::isfinite(snapshot.vehicle.camera_position[1]));
+    CHECK(std::isfinite(snapshot.vehicle.camera_position[2]));
+
+    // A non-gunner seat ignores the aim request.
+    REQUIRE(session->exit_vehicle_seat().has_value());
+    REQUIRE(session->enter_vehicle_seat(0, 0).has_value());
+    REQUIRE(session->aim_mounted_gun(0.5f, 0.5f).has_value());
+    CHECK(session->vehicle_mount()->seat_data.kind == JcVehicleSeatKind::Driver);
+}
+
+TEST_CASE("game session: vehicle mount state is deterministic and hashed",
+          "[game_session][vehicle]") {
+    const auto run = []() {
+        JCInMemoryAssetResolver resolver;
+        resolver.add("jeep.epe", make_session_vehicle_epe());
+        resolver.add("jeep_body.lod", lod_text("JEEP_BODY.RBM\n"));
+        resolver.add("jeep_body.rbm", make_rbm_diffuse());
+        resolver.add("jeep_tire.lod", lod_text("JEEP_TIRE.RBM\n"));
+        resolver.add("jeep_tire.rbm", make_rbm_diffuse());
+        auto session = create_playing_session(
+            make_definition({make_vehicle_spawn_object(0, "JEEP.EE", {1.5f, 0.0f, 0.0f})}),
+            &resolver);
+        std::vector<std::uint64_t> hashes;
+        const std::uint32_t actions[] = {kJCInputActionEnterExit, 0, 0, kJCInputActionEnterExit, 0};
+        for (const std::uint32_t action : actions) {
+            REQUIRE(session->step(frame_with_actions(action)).has_value());
+            hashes.push_back(session->state_hash());
+        }
+        return hashes;
+    };
+    const std::vector<std::uint64_t> first = run();
+    const std::vector<std::uint64_t> second = run();
+    REQUIRE(first == second);
+    // Mount and exit change the hash (the mount state is in the tail).
+    CHECK(first[0] != first[1]);
+    CHECK(first[2] != first[3]);
 }

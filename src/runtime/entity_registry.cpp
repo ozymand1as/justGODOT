@@ -317,6 +317,47 @@ JCResult<ActorRecord> EntityRegistry::set_actor_faction(SpawnIndex spawn_index,
     return JCResult<ActorRecord>::ok(slot->second);
 }
 
+JCResult<ActorRecord> EntityRegistry::set_actor_vehicle_seats(SpawnIndex spawn_index,
+                                                              const JcVehicleSeatTable &seats) {
+    const auto slot = records_.find(spawn_index);
+    if (slot == records_.end()) {
+        return JCResult<ActorRecord>::err(make_registry_error(
+            JCErrorCode::out_of_range, "spawn index was never registered; no vehicle seats"));
+    }
+    slot->second.vehicle_seats = seats;
+    return JCResult<ActorRecord>::ok(slot->second);
+}
+
+JCResult<ActorRecord> EntityRegistry::set_vehicle_occupant(SpawnIndex spawn_index,
+                                                           std::int32_t seat, SpawnIndex occupant,
+                                                           bool player) {
+    const auto slot = records_.find(spawn_index);
+    if (slot == records_.end()) {
+        return JCResult<ActorRecord>::err(make_registry_error(
+            JCErrorCode::out_of_range, "spawn index was never registered; no occupant"));
+    }
+    if (seat < 0 || static_cast<std::size_t>(seat) >= slot->second.vehicle_seats.size()) {
+        return JCResult<ActorRecord>::err(
+            make_registry_error(JCErrorCode::out_of_range, "seat index outside the seat table"));
+    }
+    slot->second.occupant_seat = seat;
+    slot->second.occupant_spawn_index = occupant;
+    slot->second.occupant_player = player;
+    return JCResult<ActorRecord>::ok(slot->second);
+}
+
+JCResult<ActorRecord> EntityRegistry::clear_vehicle_occupant(SpawnIndex spawn_index) {
+    const auto slot = records_.find(spawn_index);
+    if (slot == records_.end()) {
+        return JCResult<ActorRecord>::err(make_registry_error(
+            JCErrorCode::out_of_range, "spawn index was never registered; no occupant"));
+    }
+    slot->second.occupant_seat = -1;
+    slot->second.occupant_spawn_index = kInvalidSpawnIndex;
+    slot->second.occupant_player = false;
+    return JCResult<ActorRecord>::ok(slot->second);
+}
+
 std::vector<CheckpointReconcileEntry>
 EntityRegistry::reconcile_checkpoint(const std::vector<SpawnIndex> &snapshot_indices,
                                      std::uint64_t tick) {
@@ -419,6 +460,14 @@ std::uint64_t EntityRegistry::state_hash() const noexcept {
         // W6.4 faction (tail of the record; always hashed after the
         // damageable). Signed id fed as its two's-complement u32.
         mix_u32(hash, static_cast<std::uint32_t>(record.faction));
+        // W7.1/W7.2 vehicle seats and occupancy (tail of the record; always
+        // hashed after the faction): the seat table's own canonical hash
+        // folded as one u64, then the occupant seat (two's-complement i32),
+        // the occupant spawn index and the occupant-player flag.
+        mix_u64(hash, record.vehicle_seats.state_hash());
+        mix_u32(hash, static_cast<std::uint32_t>(record.occupant_seat));
+        mix_u64(hash, record.occupant_spawn_index);
+        mix_bool(hash, record.occupant_player);
     }
     return hash;
 }

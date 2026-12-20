@@ -167,6 +167,20 @@ public:
     //   "transform_authored": the result's authored flag;
     //   "lod_reference", "rbm_reference", "epe_name": the resolved refs;
     //   "rbm_byte_count":     the `.rbm` entry byte count;
+    //   "tire_lod_reference", "tire_rbm_reference", "tire_skip": the W7.1 tire
+    //                         child visual references and its labelled skip
+    //                         ("" / "none" when the prototype carries no tire
+    //                         or it resolved);
+    //   "tire_mesh":          the tire ArrayMesh (null when unresolved or the
+    //                         build failed); one wheel model, unplaced (the
+    //                         W7.3 wheel hardpoints own per-wheel placement);
+    //   "mount_lod", "mounted_weapon": the authored mount references;
+    //   "seats":              one Dictionary per decoded seat in table order
+    //                         (kind, kind_name, matrix as 12 column-major
+    //                         floats, translation, yaw, gun_available,
+    //                         has_gun_limits, gun_min/max_pitch, gun_min/
+    //                         max_yaw, gun_pitch/yaw_rate, gunner_clip,
+    //                         pelvis_local);
     //   "error":              empty Dictionary on success, otherwise
     //                         {code, source, offset, reason, formatted} —
     //                         a JCActorBridge/JCMeshBridge failure passes

@@ -261,6 +261,21 @@ void hash_result(std::uint64_t &hash, const JCSpawnResult &result) noexcept {
     if (result.vehicle.has_value()) {
         hash_vehicle(hash, *result.vehicle);
     }
+    // W7.1 vehicle child visuals (tire mesh) and the decoded seat/mount table
+    // (its own canonical hash folded as one u64 field). Tail of the result
+    // section: appended after the prototype summaries.
+    mix_bool(hash, result.tires.has_value());
+    if (result.tires.has_value()) {
+        mix_text(hash, result.tires->lod_reference);
+        mix_text(hash, result.tires->rbm_reference);
+        hash_model(hash, result.tires->model);
+    }
+    mix_u32(hash, static_cast<std::uint32_t>(result.tire_skip));
+    mix_bool(hash, result.tire_error.has_value());
+    if (result.tire_error.has_value()) {
+        hash_error(hash, *result.tire_error);
+    }
+    mix_u64(hash, result.seats.state_hash());
     // Spawn-cue provenance.
     mix_text(hash, result.epe_name);
     mix_text(hash, result.template_reference);

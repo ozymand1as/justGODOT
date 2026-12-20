@@ -1078,6 +1078,294 @@ bool JCGameSession::build_water_reading(JcWaterReading &reading) const noexcept 
     return true;
 }
 
+// --- W7.2 vehicle seats (vehicle_seat.hpp; docs sections 2.6, 2.8 and 7.14) ---
+
+std::uint64_t JCVehicleMountState::state_hash() const noexcept {
+    // Fixed field order; floats by IEEE-754 bits through fnv_feed.
+    std::uint64_t hash = kFnvOffsetBasis;
+    hash = fnv_feed_u8(hash, mounted ? 1u : 0u);
+    hash = fnv_feed_u64(hash, vehicle);
+    hash = fnv_feed_u64(hash, static_cast<std::uint64_t>(static_cast<std::int64_t>(seat)));
+    hash = fnv_feed_u8(hash, static_cast<std::uint8_t>(seat_data.kind));
+    hash = fnv_feed_u64(hash, jc_mounted_gun_state_hash(gun));
+    hash = fnv_feed_u8(hash, action_held ? 1u : 0u);
+    hash = fnv_feed(hash, seat_world.data(), seat_world.size() * sizeof(float));
+    hash = fnv_feed(hash, &seat_yaw, sizeof(seat_yaw));
+    hash = fnv_feed(hash, occupant_position.data(), occupant_position.size() * sizeof(float));
+    hash = fnv_feed(hash, exit_position.data(), exit_position.size() * sizeof(float));
+    hash = fnv_feed_u64(hash, jc_seat_camera_hash(camera));
+    hash = fnv_feed_u64(hash, enters);
+    hash = fnv_feed_u64(hash, exits);
+    return hash;
+}
+
+JCResult<bool> JCGameSession::enter_vehicle_seat(SpawnIndex vehicle, std::int32_t seat_index) {
+    using Res = JCResult<bool>;
+    if (!player_.has_value()) {
+        return Res::err(
+            session_error(JCErrorCode::invalid_argument, "no player controller; cannot mount"));
+    }
+    if (vehicle_mount_.mounted) {
+        return Res::err(session_error(JCErrorCode::invalid_argument,
+                                      "already mounted; exit the current seat first"));
+    }
+    if (!player_damageable_.health.alive) {
+        return Res::err(
+            session_error(JCErrorCode::invalid_argument, "a dead player cannot enter a vehicle"));
+    }
+    if (flight_.has_value() && flight_->phase != JcFlightPhase::Grounded) {
+        return Res::err(
+            session_error(JCErrorCode::invalid_argument, "cannot enter a vehicle during a flight"));
+    }
+    const std::optional<ActorRecord> record = registry_.lookup(vehicle);
+    if (!record.has_value()) {
+        return Res::err(session_error(JCErrorCode::out_of_range,
+                                      "spawn index was never registered; no vehicle to mount"));
+    }
+    if (record->kind != ActorKind::vehicle) {
+        return Res::err(
+            session_error(JCErrorCode::invalid_argument, "the record is not a vehicle"));
+    }
+    if (seat_index < 0 || static_cast<std::size_t>(seat_index) >= record->vehicle_seats.size()) {
+        return Res::err(
+            session_error(JCErrorCode::out_of_range, "seat index outside the seat table"));
+    }
+    const JcVehicleSeat *seat = record->vehicle_seats.seat(static_cast<std::size_t>(seat_index));
+    if (seat == nullptr || !seat->decoded) {
+        return Res::err(
+            session_error(JCErrorCode::invalid_argument, "the seat carries no decoded placement"));
+    }
+    if (record->occupant_seat >= 0) {
+        return Res::err(
+            session_error(JCErrorCode::invalid_argument, "the vehicle seat is occupied"));
+    }
+
+    vehicle_mount_.mounted = true;
+    vehicle_mount_.vehicle = vehicle;
+    vehicle_mount_.seat = seat_index;
+    vehicle_mount_.seat_data = *seat;
+    vehicle_mount_.gun = JcMountedGunState{};
+    ++vehicle_mount_.enters;
+    // A seat is not a water or flight state: both runtimes are handed back.
+    water_.reset();
+    flight_.reset();
+
+    // Occupancy on the vehicle record (the player is not a registry actor, so
+    // occupant_spawn_index stays kInvalidSpawnIndex with occupant_player set).
+    (void)registry_.set_vehicle_occupant(vehicle, seat_index, kInvalidSpawnIndex, true);
+    if (seat->kind == JcVehicleSeatKind::Gunner) {
+        const float vehicle_yaw =
+            record->transform.authored
+                ? std::atan2(record->transform.values[0], record->transform.values[2])
+                : 0.0f;
+        (void)jc_mounted_gun_enter(
+            vehicle_mount_.gun, vehicle_mount_.seat_data, vehicle_yaw,
+            jc_mounted_gun_neutral_yaw(vehicle_mount_.seat_data, vehicle_yaw), 0.0f);
+    }
+    solve_vehicle_mount();
+    apply_vehicle_mount_player_state();
+    return Res::ok(true);
+}
+
+JCResult<bool> JCGameSession::enter_nearest_vehicle_seat() {
+    using Res = JCResult<bool>;
+    SpawnIndex vehicle = kInvalidSpawnIndex;
+    std::int32_t seat = -1;
+    if (!find_nearest_vehicle_seat(vehicle, seat)) {
+        return Res::ok(false);
+    }
+    JCResult<bool> entered = enter_vehicle_seat(vehicle, seat);
+    if (!entered.has_value()) {
+        return Res::err(std::move(entered.error()));
+    }
+    return Res::ok(true);
+}
+
+JCResult<bool> JCGameSession::exit_vehicle_seat() {
+    using Res = JCResult<bool>;
+    if (!vehicle_mount_.mounted) {
+        return Res::ok(false);
+    }
+    // Exit placement policy (labelled NATIVE): the decoded data carries no
+    // exit position (the spawn point's enter/exit seat lists 0x080a47a4/
+    // 0x2a748f45/0x5408f582/0xe6420790/0xe86cc05c are not decoded, docs
+    // section 2.8), so the seat's own world origin offset along its local +X
+    // (the seat basis' first column) by kJCVehicleExitLateral is used, and the
+    // capsule controller drops the player to the ground on the following
+    // ticks. The seat matrix and its basis are decoded; only the clearance is
+    // native.
+    constexpr float kJCVehicleExitLateral = 1.2f;
+    const JcTransform4x4 seat_local = jc_transform_from_matrix4x3(vehicle_mount_.seat_data.matrix);
+    const std::array<float, 3> right{seat_local.values[0], seat_local.values[1],
+                                     seat_local.values[2]};
+    const float length = std::sqrt(right[0] * right[0] + right[1] * right[1] + right[2] * right[2]);
+    const float scale = length > 1e-6f ? kJCVehicleExitLateral / length : 0.0f;
+    vehicle_mount_.exit_position = {
+        vehicle_mount_.seat_world[0] + right[0] * scale,
+        vehicle_mount_.seat_world[1],
+        vehicle_mount_.seat_world[2] + right[2] * scale,
+    };
+
+    (void)registry_.clear_vehicle_occupant(vehicle_mount_.vehicle);
+    jc_mounted_gun_exit(vehicle_mount_.gun);
+    ++vehicle_mount_.exits;
+
+    JCPlayerState state = player_->state();
+    state.position = vehicle_mount_.exit_position;
+    state.velocity = {0.0f, 0.0f, 0.0f};
+    state.grounded = false;
+    state.stepped_up = false;
+    state.snapped_down = false;
+    state.blocked = false;
+    player_->set_state(state);
+    vehicle_mount_.mounted = false;
+    return Res::ok(true);
+}
+
+JCResult<bool> JCGameSession::toggle_vehicle_seat() {
+    if (vehicle_mount_.mounted) {
+        return exit_vehicle_seat();
+    }
+    return enter_nearest_vehicle_seat();
+}
+
+JCResult<bool> JCGameSession::aim_mounted_gun(float world_yaw, float pitch) {
+    using Res = JCResult<bool>;
+    if (!vehicle_mount_.mounted || vehicle_mount_.seat_data.kind != JcVehicleSeatKind::Gunner) {
+        return Res::ok(false);
+    }
+    if (!std::isfinite(world_yaw) || !std::isfinite(pitch)) {
+        return Res::err(
+            session_error(JCErrorCode::invalid_argument, "mounted gun aim is non-finite"));
+    }
+    const std::optional<ActorRecord> record = registry_.lookup(vehicle_mount_.vehicle);
+    const float vehicle_yaw =
+        record.has_value() && record->transform.authored
+            ? std::atan2(record->transform.values[0], record->transform.values[2])
+            : 0.0f;
+    (void)jc_mounted_gun_aim(vehicle_mount_.gun, vehicle_mount_.seat_data, vehicle_yaw, world_yaw,
+                             pitch, static_cast<float>(kJCGameFixedDt));
+    solve_vehicle_mount();
+    return Res::ok(true);
+}
+
+void JCGameSession::update_vehicle_mount(std::uint32_t actions) {
+    const bool held = (actions & kJCInputActionEnterExit) != 0;
+    const bool rising = held && !vehicle_mount_.action_held;
+    vehicle_mount_.action_held = held;
+    if (!rising) {
+        return;
+    }
+    // The toggle's errors are impossible on this path (the nearest-seat search
+    // only returns registered vehicle slots and free decoded seats); a
+    // failure leaves the mount unchanged, never a partially entered seat.
+    (void)toggle_vehicle_seat();
+}
+
+bool JCGameSession::find_nearest_vehicle_seat(SpawnIndex &vehicle, std::int32_t &seat) const {
+    if (!player_.has_value()) {
+        return false;
+    }
+    const JCPlayerState &player = player_->state();
+    const std::array<float, 3> player_position = player.position;
+    bool found = false;
+    float best_distance = kJCVehicleEnterRadius;
+    // Ascending spawn index (std::map): the documented deterministic order.
+    for (const auto &[index, record] : registry_.records()) {
+        if (record.kind != ActorKind::vehicle || record.vehicle_seats.empty()) {
+            continue;
+        }
+        const std::array<float, 3> position{record.transform.values[9], record.transform.values[10],
+                                            record.transform.values[11]};
+        const float yaw = record.transform.authored
+                              ? std::atan2(record.transform.values[0], record.transform.values[2])
+                              : 0.0f;
+        const JcTransform4x4 pose = jc_vehicle_pose(position, yaw);
+        for (std::size_t i = 0; i < record.vehicle_seats.size(); ++i) {
+            const JcVehicleSeat *entry = record.vehicle_seats.seat(i);
+            if (entry == nullptr || !entry->decoded) {
+                continue;
+            }
+            if (record.occupant_seat == static_cast<std::int32_t>(i)) {
+                continue; // occupied
+            }
+            const JcTransform4x4 world = jc_vehicle_seat_world(*entry, pose);
+            const std::array<float, 3> translation = jc_transform_translation_of(world);
+            const float dx = translation[0] - player_position[0];
+            const float dy = translation[1] - player_position[1];
+            const float dz = translation[2] - player_position[2];
+            const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (distance <= best_distance) {
+                // Strict `<` keeps the first on ties (ascending index, seat
+                // order); `<=` on the initial radius admits the boundary.
+                if (!found || distance < best_distance) {
+                    best_distance = distance;
+                    vehicle = index;
+                    seat = static_cast<std::int32_t>(i);
+                    found = true;
+                }
+            }
+        }
+    }
+    return found;
+}
+
+void JCGameSession::solve_vehicle_mount() {
+    const std::optional<ActorRecord> record = registry_.lookup(vehicle_mount_.vehicle);
+    if (!record.has_value()) {
+        return;
+    }
+    const std::array<float, 3> position{record->transform.values[9], record->transform.values[10],
+                                        record->transform.values[11]};
+    const float vehicle_yaw = record->transform.authored ? std::atan2(record->transform.values[0],
+                                                                      record->transform.values[2])
+                                                         : 0.0f;
+    const JcTransform4x4 pose = jc_vehicle_pose(position, vehicle_yaw);
+    const JcTransform4x4 seat_world = jc_vehicle_seat_world(vehicle_mount_.seat_data, pose);
+    const JcTransform4x4 occupant =
+        jc_vehicle_occupant_transform(seat_world, vehicle_mount_.seat_data.pelvis_local);
+    vehicle_mount_.seat_world = jc_transform_translation_of(seat_world);
+    vehicle_mount_.occupant_position = jc_transform_translation_of(occupant);
+    vehicle_mount_.seat_yaw = jc_transform_facing_yaw(seat_world);
+
+    // Seat camera (labelled native composition over the decoded camera
+    // constants, section 7.14): third person is the documented default. The
+    // driver looks where the vehicle points (native: the seat basis is a
+    // mirrored seated-animation frame, not the character forward); the gunner
+    // looks along the mount's neutral yaw, or the clamped gun aim once the gun
+    // is entered.
+    float view_yaw = vehicle_yaw;
+    float view_pitch = 0.0f;
+    if (vehicle_mount_.seat_data.kind == JcVehicleSeatKind::Gunner) {
+        view_yaw = vehicle_mount_.gun.entered
+                       ? jc_mounted_gun_world_yaw(vehicle_mount_.gun, vehicle_mount_.seat_data,
+                                                  vehicle_yaw)
+                       : jc_mounted_gun_neutral_yaw(vehicle_mount_.seat_data, vehicle_yaw);
+        view_pitch = vehicle_mount_.gun.entered
+                         ? vehicle_mount_.gun.pitch + vehicle_mount_.gun.recoil
+                         : 0.0f;
+    }
+    vehicle_mount_.camera = jc_vehicle_seat_camera(
+        seat_world, view_yaw, view_pitch, /*third_person=*/true, kJCCameraThirdPersonUp,
+        kJCCameraThirdPersonBack, kJCCameraThirdPersonSide);
+}
+
+void JCGameSession::apply_vehicle_mount_player_state() {
+    if (!vehicle_mount_.mounted || !player_.has_value()) {
+        return;
+    }
+    jc_mounted_gun_update_recoil(vehicle_mount_.gun, static_cast<float>(kJCGameFixedDt));
+    solve_vehicle_mount();
+    JCPlayerState state = player_->state();
+    state.position = vehicle_mount_.occupant_position;
+    state.velocity = {0.0f, 0.0f, 0.0f};
+    state.grounded = false;
+    state.stepped_up = false;
+    state.snapped_down = false;
+    state.blocked = false;
+    player_->set_state(state);
+}
+
 // --- W6 combat (W6.2 player combat over the W6.3 damageable core) ------------
 
 namespace {
@@ -2225,6 +2513,11 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
 
     const JCInputFrame consumed = jc_game_filter_frame(flow_, substates_, frame);
 
+    // Phase 1b (W7.2): the enter/exit (F) rising edge toggles the vehicle seat
+    // before the phase-3 player tick, so the entering tick already suspends
+    // the capsule controller and the exiting tick already resumes it.
+    update_vehicle_mount(consumed.actions);
+
     // Phase 2: mission VM boundary. Order (labelled native): (a) the VM
     // advances one tick and fires due timers; (b) every enabled trigger with
     // a decoded transform is volume-sampled at the player position (once per
@@ -2289,7 +2582,13 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
     // is cleared HERE and the on-foot controller resumes on the NEXT tick.
     // Agent controllers: NO-OP seam (owner: W6/W5).
     if (player_.has_value()) {
-        if (flight_.has_value() && flight_->phase != JcFlightPhase::Grounded) {
+        if (vehicle_mount_.mounted) {
+            // W7.2: the seat suspends the capsule controller. The player state
+            // is pinned to the occupant anchor every tick (the vehicle pose is
+            // static in this increment; re-solving keeps the rule in one
+            // place for the W7.3 physics pose).
+            apply_vehicle_mount_player_state();
+        } else if (flight_.has_value() && flight_->phase != JcFlightPhase::Grounded) {
             const JcFlightWorld world = build_flight_world();
             JCPlayerState state = player_->state();
             auto stepped = jc_flight_step(state, *flight_, consumed, world, flight_config_,
@@ -2423,6 +2722,9 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
         // skips water), and a Grounded flight is cleared in phase 3, so the
         // flight gate keeps a flight in progress out of the Swim state.
         anim_input.in_water = water_.has_value() && !flight_.has_value();
+        // W7.2: the vehicle mount producer (rule 2: in_vehicle -> Exit while
+        // the enter/exit action is held, else Drive).
+        anim_input.in_vehicle = vehicle_mount_.mounted;
         // W6.3: the damageable core owns death; the cursor's Dead rule is
         // absorbing, so a dead player stays Dead.
         anim_input.dead = !player_damageable_.health.alive;
@@ -2594,6 +2896,12 @@ std::uint64_t JCGameSession::compute_state_hash() const noexcept {
     // always appended after the agent runtime (documented tail order).
     hash = fnv_feed_u64(hash, jc_projectile_manager_hash(projectiles_));
     hash = fnv_feed_u64(hash, ragdoll_runtime_hash());
+    // W7.2 vehicle seat mount: the mount state's canonical hash, always
+    // appended after the ragdoll runtime (the documented tail). The inert
+    // state hashes too: the F edge tracker is state (the rising edge depends
+    // on the previous tick's held bit), so a mount/exit sequence reproduces
+    // exactly.
+    hash = fnv_feed_u64(hash, vehicle_mount_.state_hash());
     return hash;
 }
 
@@ -2661,6 +2969,34 @@ JCGameSnapshot JCGameSession::build_snapshot() const {
         snapshot.water_depth = water_->depth;
         snapshot.water_submerged = water_->submerged;
         snapshot.water_state_hash = jc_water_state_hash(*water_);
+    }
+    // Vehicle seat (W7.2): the mount read-out the Godot driver maps (seat
+    // placement, occupant anchor, seat camera and the mounted-gun limits/
+    // rates/clip). The state hash is the mount's canonical hash; it is
+    // reported even unmounted (the F edge tracker is state).
+    snapshot.vehicle.state_hash = vehicle_mount_.state_hash();
+    if (vehicle_mount_.mounted) {
+        snapshot.vehicle.mounted = true;
+        snapshot.vehicle.vehicle = vehicle_mount_.vehicle;
+        snapshot.vehicle.seat = vehicle_mount_.seat;
+        snapshot.vehicle.seat_kind = vehicle_mount_.seat_data.kind;
+        snapshot.vehicle.seat_world = vehicle_mount_.seat_world;
+        snapshot.vehicle.seat_yaw = vehicle_mount_.seat_yaw;
+        snapshot.vehicle.occupant_position = vehicle_mount_.occupant_position;
+        snapshot.vehicle.camera_position = vehicle_mount_.camera.position;
+        snapshot.vehicle.camera_yaw = vehicle_mount_.camera.yaw;
+        snapshot.vehicle.camera_pitch = vehicle_mount_.camera.pitch;
+        snapshot.vehicle.gun_available = vehicle_mount_.seat_data.gun_available;
+        snapshot.vehicle.gun_has_limits = vehicle_mount_.seat_data.has_gun_limits;
+        snapshot.vehicle.gun_min_pitch = vehicle_mount_.seat_data.gun_min_pitch;
+        snapshot.vehicle.gun_max_pitch = vehicle_mount_.seat_data.gun_max_pitch;
+        snapshot.vehicle.gun_min_yaw = vehicle_mount_.seat_data.gun_min_yaw;
+        snapshot.vehicle.gun_max_yaw = vehicle_mount_.seat_data.gun_max_yaw;
+        snapshot.vehicle.gun_pitch_rate = vehicle_mount_.seat_data.gun_pitch_rate;
+        snapshot.vehicle.gun_yaw_rate = vehicle_mount_.seat_data.gun_yaw_rate;
+        snapshot.vehicle.gunner_clip = vehicle_mount_.seat_data.gunner_clip;
+        snapshot.vehicle.enters = vehicle_mount_.enters;
+        snapshot.vehicle.exits = vehicle_mount_.exits;
     }
     // W5.3/W5.6 command state: the realizer's transient flags and presentation
     // labels, the deferred movie queue (-> W11 FMV) and the enable_actor

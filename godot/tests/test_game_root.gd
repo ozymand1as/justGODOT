@@ -320,3 +320,61 @@ func test_command_hud_consumes_snapshot_flags() -> void:
 	if game_root.hud_layer != null:
 		game_root.hud_layer.free()
 	game_root.free()
+
+
+## W7.1: the realized vehicle actor node gets its tire model and one seat
+## attachment marker per decoded seat (presentation only; the body mesh is the
+## actor node itself).
+func test_vehicle_actor_node_structure() -> void:
+	var game_root := JCGameRoot.new()
+	var actor := MeshInstance3D.new()
+	actor.mesh = BoxMesh.new()
+	var driver_matrix := PackedFloat32Array([
+		-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -1.0, -0.4, 0.63, -0.44,
+	])
+	var gunner_matrix := PackedFloat32Array([
+		1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.3, 2.3, 1.05,
+	])
+	var outcome := {
+		"kind": "vehicle",
+		"tire_mesh": BoxMesh.new(),
+		"seats": [
+			{"kind_name": "driver", "matrix": driver_matrix, "gun_available": false,
+				"gunner_clip": ""},
+			{"kind_name": "gunner", "matrix": gunner_matrix, "gun_available": true,
+				"gunner_clip": "using_mtd_gun.anim"},
+		],
+	}
+	var added: int = game_root._decorate_vehicle_actor(actor, outcome)
+	expect_eq(added, 3, "tire + two seat markers")
+	var tire := actor.get_node_or_null("TireModel")
+	expect_true(tire is MeshInstance3D, "tire child is a MeshInstance3D")
+	if tire is MeshInstance3D:
+		expect_true((tire as MeshInstance3D).mesh != null, "tire carries the decoded mesh")
+		expect_eq(str((tire as MeshInstance3D).get_meta("provenance", "")), "decoded",
+			"tire provenance is decoded")
+	var driver := actor.get_node_or_null("Seat_0_driver")
+	expect_true(driver is Marker3D, "driver seat marker")
+	if driver is Marker3D:
+		var marker := driver as Marker3D
+		expect_true(marker.position.distance_to(Vector3(-0.4, 0.63, -0.44)) < 0.0001,
+			"seat origin is the authored translation")
+		expect_true(marker.basis.x.distance_to(Vector3(-1.0, 0.0, 0.0)) < 0.0001,
+			"seat basis keeps the authored -x column")
+	var gunner := actor.get_node_or_null("Seat_1_gunner")
+	expect_true(gunner is Marker3D, "gunner seat marker")
+	if gunner is Marker3D:
+		expect_eq(str((gunner as Marker3D).get_meta("gunner_clip", "")), "using_mtd_gun.anim",
+			"gunner clip metadata")
+		expect_true(bool((gunner as Marker3D).get_meta("gun_available", false)),
+			"gun availability metadata")
+	# A non-vehicle outcome adds nothing.
+	var plain := MeshInstance3D.new()
+	expect_eq(game_root._decorate_vehicle_actor(plain, {"kind": "agent"}), 0,
+		"no decoration without vehicle data")
+	# The pure transform helper: a short array is identity, never a crash.
+	expect_true(game_root.vehicle_seat_transform(PackedFloat32Array()).is_equal_approx(
+		Transform3D.IDENTITY), "short matrix is identity")
+	plain.free()
+	actor.free()
+	game_root.free()

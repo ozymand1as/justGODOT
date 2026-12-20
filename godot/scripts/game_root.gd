@@ -1852,6 +1852,64 @@ func _index_realized_actors(spawns: Dictionary) -> void:
 		var node: Variant = entry.get("node", null)
 		if node is Node and is_instance_valid(node):
 			_actor_nodes_by_spawn[int(entry.get("spawn_index", -1))] = node
+			# W7.1: decorate realized vehicle actors with the tire model and
+			# the decoded seat attachment markers (presentation only).
+			if node is Node3D and str(entry.get("kind", "")) == "vehicle":
+				_decorate_vehicle_actor(node as Node3D, entry)
+
+
+## --- W7.1: vehicle actor node structure -------------------------------------
+## Presentation only: the C++ spawn path carries the vehicle's body mesh (the
+## actor node itself), the tire `.lod`'s built ArrayMesh and the decoded seat
+## table; this decorates the actor node with one "TireModel" MeshInstance3D
+## (no wheel placement is invented: the W7.3 physics wheel hardpoints own it)
+## and one Marker3D per decoded seat, transformed by the authored Matrix4x3
+## (basis columns + translation, docs section 2.6). Returns the child count.
+
+## Authored Matrix4x3 (12 column-major floats: basis columns 0..8, translation
+## 9..11) -> Godot Transform3D. Pure; a short/invalid array yields identity.
+func vehicle_seat_transform(matrix: PackedFloat32Array) -> Transform3D:
+	if matrix.size() < 12:
+		return Transform3D.IDENTITY
+	var x_axis := Vector3(matrix[0], matrix[1], matrix[2])
+	var y_axis := Vector3(matrix[3], matrix[4], matrix[5])
+	var z_axis := Vector3(matrix[6], matrix[7], matrix[8])
+	var origin := Vector3(matrix[9], matrix[10], matrix[11])
+	return Transform3D(Basis(x_axis, y_axis, z_axis), origin)
+
+
+## Decorates one realized vehicle actor node with its tire model and seat
+## markers. `outcome` is the realize_spawn Dictionary (tire_mesh, seats). The
+## node keeps its body mesh; children are added in fixed order (tire first,
+## then seats in table order: driver, gunner, back). Headless-safe: a missing
+## tire or an empty seat list is a no-op part, never an error.
+func _decorate_vehicle_actor(node: Node3D, outcome: Dictionary) -> int:
+	var added := 0
+	var tire_mesh: Variant = outcome.get("tire_mesh", null)
+	if tire_mesh is Mesh:
+		var tire := MeshInstance3D.new()
+		tire.name = "TireModel"
+		tire.mesh = tire_mesh as Mesh
+		tire.set_meta("provenance", "decoded")
+		tire.set_meta("placement", "unplaced: W7.3 wheel hardpoints own it")
+		node.add_child(tire)
+		added += 1
+	var seats: Variant = outcome.get("seats", [])
+	if seats is Array:
+		for index: int in range((seats as Array).size()):
+			var seat: Variant = seats[index]
+			if not (seat is Dictionary):
+				continue
+			var seat_data := seat as Dictionary
+			var marker := Marker3D.new()
+			marker.name = "Seat_%d_%s" % [index, str(seat_data.get("kind_name", "unknown"))]
+			marker.transform = vehicle_seat_transform(seat_data.get("matrix", PackedFloat32Array()))
+			marker.set_meta("seat_kind", str(seat_data.get("kind_name", "unknown")))
+			marker.set_meta("gun_available", bool(seat_data.get("gun_available", false)))
+			marker.set_meta("gunner_clip", str(seat_data.get("gunner_clip", "")))
+			node.add_child(marker)
+			added += 1
+	return added
 
 
 ## --- W6.4: agent AI presentation -------------------------------------------

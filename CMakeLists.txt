@@ -262,6 +262,8 @@ add_library(jc_runtime STATIC
     # seams; the ragdoll module borrows the W4 model tables (jc_ragdoll).
     src/runtime/projectiles.cpp
     src/runtime/ragdoll_death.cpp
+    # W7.1/W7.2: vehicle seat/mount table decode + seat/occupant/aim math.
+    src/runtime/vehicle_seat.cpp
 )
 target_include_directories(jc_runtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 # Step 4 remainder: the save system carries the versioned ragdoll warm-state

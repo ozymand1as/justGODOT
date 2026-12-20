@@ -135,7 +135,9 @@ struct JCSpawnSinkReport {
     // the registry identity (handle + record), the spawn transform, the mesh
     // references and the decoded mesh content (header, per-material
     // descriptors, layout, positions/normals/uvs/vertex colours/basis
-    // vectors, indices) and both prototype summaries. Excluded by design
+    // vectors, indices), both prototype summaries, the W7.1 tire child mesh
+    // (when present, with its labelled skip) and the vehicle seat/mount table
+    // hash. Excluded by design
     // (byte-preserved input copies and parse positions — deterministic given
     // the same input bytes, not spawn-path content): the raw preserved word
     // vectors and tail bytes of RbmMaterial, the opt-in skin data and the

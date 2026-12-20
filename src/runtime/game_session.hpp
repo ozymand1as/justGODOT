@@ -122,12 +122,16 @@ namespace just_godot {
 //       in progress), the water locomotion tick (water_locomotion.hpp) samples
 //       the terrain under the feet and applies buoyancy/drag + horizontal
 //       speed limits when the water state engages; a None tick hands the
-//       player back to the plain on-foot controller. Agent controllers:
+//       player back to the plain on-foot controller. W7.2: while mounted in a
+//       vehicle seat the capsule controller is SUSPENDED and the player state
+//       is pinned to the occupant anchor instead. Agent controllers:
 //       NO-OP seam (owner: W6/W5).
 //   4.  AI decisions/spawns ....... NO-OP seam (owner: W6/W5). Spawn
 //       realization of VM-emitted spawns already ran through the phase-2
 //       sinks; autonomous AI spawn decisions are not wired yet.
-//   5.  Vehicles .................. NO-OP seam (owner: W7).
+//   5.  Vehicles .................. W7.2 WIRED (seat enter/exit on the F edge,
+//       occupant anchor, seat camera, mounted-gun aim seam); vehicle physics,
+//       driving and route state remain NO-OP seams (owner: W7.3/W7.5).
 //   6.  Projectiles/effects ....... NO-OP seam (owner: W6.5). The W6.2 shot
 //       resolution steps a projectile deterministically at fire time (one
 //       bounded path, no persistent projectile entity); the full projectile/
@@ -165,7 +169,8 @@ namespace just_godot {
 //       phase-12 snapshot; the Godot driver maps it to clip name + seek
 //       (game_root.gd — the state->clip table is labelled native until the
 //       decoded animation-set evidence lands, decoding-reference 3.4).
-//       Agent/vehicle cursors: NO-OP seam (owner: W6/W7).
+//       W7.2 feeds the vehicle-mount producer (in_vehicle: Drive/Enter/Exit).
+//       Agent cursors: NO-OP seam (owner: W6).
 //  10. Checkpoint service ......... WIRED: JCCheckpointService::service_due
 //       at the post-step tick against the session capture record set
 //       (set_checkpoint_capture validates eagerly, so servicing cannot fail
@@ -510,6 +515,76 @@ struct JCRagdollSnapshot {
     }
 };
 
+// W7.2 vehicle seat read-out (one block on the phase-12 snapshot): the
+// mounted seat, its world placement, the seat camera the Godot rig applies
+// and the mounted-gun read-out. `state_hash` is the canonical mount state hash
+// (also appended to the session hash tail). Inert (mounted false) before the
+// first mount and after the last exit.
+struct JCVehicleMountSnapshot {
+    bool mounted = false;
+    SpawnIndex vehicle = kInvalidSpawnIndex;
+    std::int32_t seat = -1; // index into the vehicle's seat table
+    JcVehicleSeatKind seat_kind = JcVehicleSeatKind::Driver;
+    std::array<float, 3> seat_world{};        // world seat origin
+    float seat_yaw = 0.0f;                    // seat facing yaw (radians)
+    std::array<float, 3> occupant_position{}; // seat_world * translate(-pelvis)
+    std::array<float, 3> camera_position{};
+    float camera_yaw = 0.0f;
+    float camera_pitch = 0.0f;
+    bool gun_available = false;
+    bool gun_has_limits = false;
+    float gun_min_pitch = 0.0f;
+    float gun_max_pitch = 0.0f;
+    float gun_min_yaw = 0.0f;
+    float gun_max_yaw = 0.0f;
+    float gun_pitch_rate = 0.0f;
+    float gun_yaw_rate = 0.0f;
+    std::string gunner_clip;
+    std::uint64_t enters = 0;
+    std::uint64_t exits = 0;
+    std::uint64_t state_hash = 0;
+
+    friend bool operator==(const JCVehicleMountSnapshot &lhs,
+                           const JCVehicleMountSnapshot &rhs) noexcept {
+        return lhs.mounted == rhs.mounted && lhs.vehicle == rhs.vehicle && lhs.seat == rhs.seat &&
+               lhs.seat_kind == rhs.seat_kind && lhs.seat_world == rhs.seat_world &&
+               lhs.seat_yaw == rhs.seat_yaw && lhs.occupant_position == rhs.occupant_position &&
+               lhs.camera_position == rhs.camera_position && lhs.camera_yaw == rhs.camera_yaw &&
+               lhs.camera_pitch == rhs.camera_pitch && lhs.gun_available == rhs.gun_available &&
+               lhs.gun_has_limits == rhs.gun_has_limits && lhs.gun_min_pitch == rhs.gun_min_pitch &&
+               lhs.gun_max_pitch == rhs.gun_max_pitch && lhs.gun_min_yaw == rhs.gun_min_yaw &&
+               lhs.gun_max_yaw == rhs.gun_max_yaw && lhs.gun_pitch_rate == rhs.gun_pitch_rate &&
+               lhs.gun_yaw_rate == rhs.gun_yaw_rate && lhs.gunner_clip == rhs.gunner_clip &&
+               lhs.enters == rhs.enters && lhs.exits == rhs.exits &&
+               lhs.state_hash == rhs.state_hash;
+    }
+};
+
+// W7.2 live mount state (the session's vehicle seat controller). Marked/pure
+// data: the seat table entry the player occupies, the mounted-gun aim state,
+// the F edge tracker, the last solved world placements and the transition
+// counters. Hashed at the session hash tail (after the ragdoll fields).
+struct JCVehicleMountState {
+    bool mounted = false;
+    SpawnIndex vehicle = kInvalidSpawnIndex;
+    std::int32_t seat = -1;
+    JcVehicleSeat seat_data{};
+    JcMountedGunState gun{};
+    bool action_held = false; // filtered F bit of the previous tick (edge)
+    std::array<float, 3> seat_world{};
+    float seat_yaw = 0.0f;
+    std::array<float, 3> occupant_position{};
+    std::array<float, 3> exit_position{};
+    JcSeatCamera camera{};
+    std::uint64_t enters = 0;
+    std::uint64_t exits = 0;
+
+    // Canonical hash in fixed field order (mounted flag, vehicle, seat, seat
+    // kind, the gun state hash, the F edge tracker, the world placements and
+    // the counters). Identical states hash identically.
+    std::uint64_t state_hash() const noexcept;
+};
+
 // One read-only session snapshot (W0.1 phase 12; the JCGameStepResult
 // analogue at session level). Rendering interpolates from it; it never
 // mutates simulation. `current_objective_key` is the CObjective key of the
@@ -638,6 +713,11 @@ struct JCGameSnapshot {
     // hash.
     JCRagdollSnapshot ragdolls;
 
+    // --- W7.2 vehicle seat state (tail) ------------------------------------------
+    // The mounted seat read-out (seat world placement, occupant anchor, seat
+    // camera, mounted-gun limits/rates/clip and the canonical mount hash).
+    JCVehicleMountSnapshot vehicle;
+
     // Value equality on all fields.
     friend bool operator==(const JCGameSnapshot &lhs, const JCGameSnapshot &rhs) noexcept {
         return lhs.tick == rhs.tick && lhs.flow == rhs.flow && lhs.substates == rhs.substates &&
@@ -684,7 +764,7 @@ struct JCGameSnapshot {
                lhs.sequencer_fade_alpha == rhs.sequencer_fade_alpha &&
                lhs.mission_hud == rhs.mission_hud && lhs.combat == rhs.combat &&
                lhs.agents == rhs.agents && lhs.projectiles == rhs.projectiles &&
-               lhs.ragdolls == rhs.ragdolls;
+               lhs.ragdolls == rhs.ragdolls && lhs.vehicle == rhs.vehicle;
     }
 };
 
@@ -728,7 +808,9 @@ struct JCGameSnapshot {
 // W6.4 appends the agent AI runtime hash after the combat fields (always), so
 // the tail order is combat, agents. W6.5 appends the projectile manager hash
 // after the agent runtime and W6.6 the ragdoll runtime hash after it (both
-// always), so the final tail order is combat, agents, projectiles, ragdolls.
+// always). W7.2 appends the vehicle mount state hash after the ragdoll runtime
+// (always), so the final tail order is combat, agents, projectiles, ragdolls,
+// vehicle mount.
 // The Jolt world's INTERNAL state has no public hash API, so it contributes
 // only the attached flag + body count (labelled limit; Jolt determinism is
 // gated by the jc_physics_world tests). Identical input sequences produce
@@ -953,6 +1035,53 @@ public:
         return water_.has_value() ? &*water_ : nullptr;
     }
 
+    // --- vehicle seats (W7.2) ----------------------------------------------------
+
+    // Enters one vehicle seat explicitly. `vehicle` must name a live registry
+    // vehicle record whose decoded seat table has `seat`, and the seat must be
+    // free (the record's occupant fields). While mounted the capsule
+    // controller is suspended: the player state is pinned to the occupant
+    // anchor (seat_world * translate(-posed_pelvis_local), docs section 7.14)
+    // and the Drive/Enter/Exit animation states follow the F input. A gunner
+    // seat also enters the mounted-gun aim state. Errors: out_of_range
+    // (unknown spawn index or seat outside the table), invalid_argument (the
+    // record is not a vehicle, the seat is occupied, or the seat has no
+    // decoded matrix). Outputs: true.
+    [[nodiscard]] JCResult<bool> enter_vehicle_seat(SpawnIndex vehicle, std::int32_t seat);
+
+    // Enters the nearest free seat within kJCVehicleEnterRadius of the player
+    // capsule centre (registry order ascending; the nearest seat wins, ties by
+    // ascending spawn index then seat order). Outputs: true when mounted;
+    // false (an ok no-op) when no seat is in range.
+    [[nodiscard]] JCResult<bool> enter_nearest_vehicle_seat();
+
+    // Exits the current seat: clears the record's occupant fields and places
+    // the player at the recorded exit position (see the native exit policy in
+    // the .cpp: the decoded data carries no exit position, docs section 2.8
+    // seat lists are undecoded), velocity zeroed, not grounded. Outputs: true
+    // when a seat was left; false when not mounted.
+    [[nodiscard]] JCResult<bool> exit_vehicle_seat();
+
+    // F toggle: exits when mounted, else enters the nearest seat. This is
+    // what step() runs on the rising edge of kJCInputActionEnterExit.
+    [[nodiscard]] JCResult<bool> toggle_vehicle_seat();
+
+    [[nodiscard]] bool vehicle_mounted() const noexcept { return vehicle_mount_.mounted; }
+
+    // The live mount state (nullptr when not mounted). Read-only; the session
+    // owns it. Diagnostics/test surface.
+    [[nodiscard]] const JCVehicleMountState *vehicle_mount() const noexcept {
+        return vehicle_mount_.mounted ? &vehicle_mount_ : nullptr;
+    }
+
+    // Requests a mounted-gun aim (world yaw + pitch). In a gunner seat the
+    // request is clamped to the decoded limits (or the labelled native
+    // fallback) and rate-limited per fixed tick; other seats ignore it.
+    // Errors (invalid_argument): a non-finite request while mounted in a
+    // gunner seat (nothing changes). Outputs: true when the request was
+    // applied (mounted in a gunner seat), false otherwise.
+    [[nodiscard]] JCResult<bool> aim_mounted_gun(float world_yaw, float pitch);
+
     // --- combat (W6.2/W6.3) ------------------------------------------------------
 
     // Attaches the decoded weapon table (W6.1) the player combat resolves rows
@@ -1168,7 +1297,8 @@ public:
     // checkpoint capture records, the live mission-flow record (flow outcome
     // + full VM snapshot; replaces any caller-provided mission_flow record)
     // when a mission is active, and one session_state record (tick, flow,
-    // sub-states, player capsule state, animation cursor, water runtime).
+    // sub-states, player capsule state, animation cursor, water runtime; the
+    // W7.2 vehicle mount is not captured — a documented restore bound).
     // Session-owned records use the reserved stable ids 0 (mission_flow) and
     // 0xFFFFFFFF (session_state); caller capture records keep their ids.
     // Deterministic: no wall clock, no map iteration; identical session
@@ -1185,9 +1315,10 @@ public:
     // restores the fixed tick, flow/sub-state bytes, player capsule state,
     // animation cursor and water runtime. NOT restored (documented bounds):
     // an in-progress flight, the W5.4 sequence players, the checkpoint
-    // service store/pending requests, the diagnostics counters and the W6
-    // combat state. The synthetic player_state record (health/armour/ammo/
-    // weapon) stays in the set but is not applied: applying it to the W6
+    // service store/pending requests, the diagnostics counters, the W6
+    // combat state and the W7.2 vehicle mount state. The synthetic
+    // player_state record (health/armour/ammo/weapon) stays in the set but is
+    // not applied: applying it to the W6
     // combat/damageable state is a follow-up. Errors: the save system's gate/format reasons,
     // invalid_argument when the set carries mission state without an active
     // mission or a record's values are out of range (nothing is applied).
@@ -1377,6 +1508,27 @@ private:
     // Returns false when no water plane is defined (the phase-3 water tick
     // stays skipped).
     [[nodiscard]] bool build_water_reading(JcWaterReading &reading) const noexcept;
+
+    // --- W7.2 vehicle seat helpers ------------------------------------------------
+    // Applies the F edge (rising edge of kJCInputActionEnterExit on the
+    // filtered frame): toggles the mount. Runs before the phase-3 player tick,
+    // so the entering tick already suspends the capsule controller. Cannot
+    // fail on valid session state (the registry errors are impossible for a
+    // slot it just looked up); a failed toggle leaves the mount unchanged.
+    void update_vehicle_mount(std::uint32_t actions);
+    // Finds the nearest free seat within kJCVehicleEnterRadius (registry
+    // order ascending; nearest wins, ties by spawn index then seat order).
+    // Fills vehicle/seat and returns true on success.
+    [[nodiscard]] bool find_nearest_vehicle_seat(SpawnIndex &vehicle, std::int32_t &seat) const;
+    // Re-solves the mount placement from the vehicle record's transform and
+    // the seat entry: the seat world matrix, the occupant anchor and the seat
+    // camera (the documented camera constants; view follows the gun aim on a
+    // gunner seat, the seat facing otherwise).
+    void solve_vehicle_mount();
+    // Pins the suspended player state to the occupant anchor (position) with
+    // zero velocity. Called every tick while mounted instead of the capsule
+    // tick.
+    void apply_vehicle_mount_player_state();
 
     // --- W6 combat helpers -------------------------------------------------------
     // The trace world assembled from the capsule collision world (terrain +
@@ -1587,6 +1739,12 @@ private:
     bool water_has_ = false;
     float water_level_ = 0.0f;
     JcWaterConfig water_config_{}; // native defaults
+
+    // W7.2 vehicle seat mount (vehicle_seat.hpp): the occupied seat entry, the
+    // F edge tracker, the mounted-gun aim state, the last solved placements
+    // and the transition counters. Value state; replay-safe; hashed at the
+    // session hash tail after the ragdoll fields.
+    JCVehicleMountState vehicle_mount_;
 
     // W6 combat (combat.hpp + damageable.hpp): the borrowed weapon table, the
     // player combat state (loadout/ammo/timers/aim/RNG), the player damageable

@@ -8,6 +8,7 @@
 #include "mission/mission_reader.hpp"
 #include "mission/world_command_consumer.hpp"
 #include "runtime/entity_registry.hpp"
+#include "runtime/vehicle_seat.hpp"
 
 #include <array>
 #include <cstddef>
@@ -242,6 +243,21 @@ struct JCSpawnResult {
     std::optional<AgentPrototype> agent;
     std::optional<VehiclePrototype> vehicle;
 
+    // W7.1 vehicle child visuals: the tire `.lod` resolved to its first
+    // parseable `.rbm`, exactly like the body mesh. A tire reference that
+    // does not resolve never fails the spawn (the body is the primary
+    // visual): `tires` stays empty and `tire_skip` labels why (the shared
+    // resolution labels; body_lod_not_found covers the tire `.lod` miss too).
+    // Empty with tire_skip none means the prototype carried no tire reference.
+    std::optional<JCSpawnMeshData> tires;
+    JCSpawnSkipReason tire_skip = JCSpawnSkipReason::none;
+    std::optional<JCError> tire_error;
+
+    // W7.1/W7.2 seat/mount table decoded from the vehicle prototype
+    // (vehicle_seat.hpp). Empty for agents, objects and vehicles with no
+    // authored seat fields.
+    JcVehicleSeatTable seats;
+
     // Provenance of the spawn cue.
     std::string template_reference; // verbatim `.ee` reference, "" when absent
     std::uint64_t source_object = 0;
@@ -377,9 +393,21 @@ private:
         JCSpawnMeshData mesh;
         std::optional<AgentPrototype> agent;
         std::optional<VehiclePrototype> vehicle;
+        // W7.1 vehicle child visuals and seat table (see JCSpawnResult).
+        std::optional<JCSpawnMeshData> tires;
+        JCSpawnSkipReason tire_skip = JCSpawnSkipReason::none;
+        std::optional<JCError> tire_error;
+        JcVehicleSeatTable seats;
     };
     ResolvedVisuals resolve_visuals(const JCSpawnPointRef &point,
                                     std::string_view template_reference);
+
+    // Resolves one `.lod` reference to its first parseable `.rbm` level (the
+    // body/tire shared path, docs section 2.3). On success fills `mesh` and
+    // leaves `skip` none; on a labelled failure sets `skip` + `error`. Never
+    // throws and never fabricates a level.
+    void resolve_lod_mesh(std::string_view lod_reference, JCSpawnMeshData &mesh,
+                          JCSpawnSkipReason &skip, std::optional<JCError> &error);
 
     // Collects the spawn points once (first public call); deterministic
     // root order.
