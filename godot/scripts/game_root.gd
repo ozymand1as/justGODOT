@@ -7,6 +7,13 @@ const JCCameraRig = preload("res://scripts/camera_rig.gd")
 const JCAnimState = preload("res://scripts/anim_state.gd")
 const JCHudLayer = preload("res://scripts/hud_layer.gd")
 const JCMovieLayer = preload("res://scripts/movie_layer.gd")
+const JCLoadingLayer = preload("res://scripts/loading_layer.gd")
+const JCPauseMenu = preload("res://scripts/pause_menu.gd")
+const JCTransitionFade = preload("res://scripts/transition_fade.gd")
+
+## Emitted when the pause menu's Quit-to-desktop action runs (before the tree
+## actually quits). Tests observe it without a tree; a real run then quits.
+signal quit_requested
 
 ## Composition root for the justGODOT runtime (implementation plan 3.3;
 ## playability plan W0.2/W0.3/W0.5).
@@ -120,6 +127,21 @@ const SEQUENCE_FADE_NODE_NAME: String = "SequenceFade"
 ## CanvasLayer (main.tscn keeps the CanvasLayer; the Control tree is built
 ## lazily on the first HUD update so bare-root runs stay untouched).
 const HUD_ROOT_NODE_NAME: String = "HudRoot"
+## W11.3 overlay node names (under MenuLayer, else HudLayer, else this root).
+const LOADING_NODE_NAME: String = "LoadingLayer"
+const PAUSE_MENU_NODE_NAME: String = "PauseMenu"
+## W11.3: the pause action bit (kJCInputActionPause; mirrors input_bridge.gd
+## ACTION_BITS["jc_pause"] and player_controller.hpp).
+const PAUSE_ACTION_BIT: int = 256
+## W11.3: the pause sub-state bit of the native snapshot (kJCGameSubstatePaused,
+## game_session.hpp).
+const SESSION_SUBSTATE_PAUSED: int = 2
+## W11.3 native transition fade duration in fixed ticks: 24 ticks = 0.2 s at
+## 120 Hz. No fade duration is decoded (docs/decoding-reference.md is silent).
+const TRANSITION_FADE_TICKS: int = 24
+## W11.3 native music duck while paused (no decoded pause-audio rule exists;
+## the W10 audio bridge owns playback, this only lowers the Music bus player).
+const PAUSE_MUSIC_DUCK_DB: float = -12.0
 
 ## W4.5 flight clip playback: the clip SARC record id (DECODED census: variant
 ## 2, 286 entries, the 12 flight clip names below). Entry names carry the
@@ -198,6 +220,26 @@ var menu_layer: Node = null
 ## this root when the scene has none). It observes the snapshot command-state
 ## and reports finishes; it never feeds the mission token itself.
 var movie_control: JCMovieLayer = null
+## W11.3 loading overlay (loading_layer.gd) under HudLayer/MenuLayer/the root.
+## Lazily created by begin_loading(); null until then and after a re-init.
+var loading_layer: JCLoadingLayer = null
+## W11.3 pause menu (pause_menu.gd) under the same parent. Lazily created by
+## the first pause state change; never sets SceneTree.paused (the session keeps
+## ticking; pause gates input only).
+var pause_menu: JCPauseMenu = null
+## W11.3 deterministic transition fade controller (transition_fade.gd) driving
+## the W9.2 blackscreen element from ticks. Null until the first fade request.
+var transition_fade: JCTransitionFade = null
+## W11.3 pause state: the input gate flag (not a clock stop). _pause_held_last
+## is the raw pause-bit edge tracker; _pause_toggle_pulse sends exactly one
+## pause bit on the next frame after a menu-driven pause/resume (the native
+## session toggles its pause sub-state on the rising edge).
+var paused: bool = false
+var _pause_held_last: bool = false
+var _pause_toggle_pulse: bool = false
+## W11.3 native music duck bookkeeping: the volume saved when the duck lands.
+var _music_ducked: bool = false
+var _music_volume_before_pause: float = 0.0
 var audio_node: Node = null
 var music_player: AudioStreamPlayer = null
 var sfx_player: AudioStreamPlayer = null
@@ -437,6 +479,12 @@ func initialize(root_path: String = "") -> void:
 	_free_command_hud()
 	# W11.1: drop the FMV node (its players) from a previous run.
 	_free_movie_layer()
+	# W11.3: drop the loading/pause overlays and the pause gate from a
+	# previous run (re-initialize is a fresh composition).
+	_free_loading_layer()
+	_free_pause_menu()
+	_reset_pause_state()
+	transition_fade = null
 	# W5.4: drop the sequencer fade overlay from a previous run.
 	_free_sequence_visuals()
 	# W2.3/W2.4: drop any sky/water from a previous run (re-initialize is a
@@ -501,17 +549,33 @@ func initialize(root_path: String = "") -> void:
 ## simulation input is sent (menus consume their own events via the bridge
 ## menu_action path, W0.6) — before Playing the tick still advances (the M0
 ## clock) but no simulation call is made. Mouse capture follows the flow state
-## (CAPTURED while playing, VISIBLE otherwise; headless runs skip the write).
+## (CAPTURED while playing and not paused, VISIBLE otherwise; headless runs
+## skip the write).
+##
+## W11.3 loading/transition/pause: every tick also advances the tick-driven
+## overlay fades (loading fade-out, transition fade on the W9.2 blackscreen).
+## While playing, the sampled frame passes the deterministic pause gate:
+## the pause action toggles `paused` on its rising edge, the input bridge gates
+## the axes/actions while paused, and the session keeps stepping (pause is an
+## input gate, NOT a clock stop: src/runtime/game_session.hpp W0.4/W0.6).
 func step_once(dt: float) -> void:
 	if not initialized:
 		initialize()
 	tick += 1
 	last_step_dt = dt
-	_update_mouse_capture()
+	_drive_overlays()
 	if game_bridge != null and game_bridge.flow_state() == "playing":
 		var frame: Dictionary = {}
 		if input_bridge != null:
 			frame = input_bridge.sample_frame()
+		# W11.3: if the native pause sub-state outlived a menu-flow detour
+		# (it is session state, never reset by a flow transition), send one
+		# pulse to clear it so the gate and the session stay in lockstep.
+		if not paused and not _pause_toggle_pulse and _session_paused():
+			_pause_toggle_pulse = true
+		# W11.3: gate the frame and keep the session pause sub-state in sync.
+		frame = apply_pause_input(frame)
+		_update_mouse_capture()
 		var result: Dictionary = game_bridge.step_input_dict(frame)
 		if result.get("disposition", "") == "ok":
 			last_snapshot = result.get("snapshot", {})
@@ -529,19 +593,21 @@ func step_once(dt: float) -> void:
 		# W11.1: the FMV layer observes the same command state and advances on
 		# the fixed tick (presentation only; finishes are reported, not fed).
 		_drive_movie_layer()
+	else:
+		_update_mouse_capture()
 
 
 ## Mouse capture policy (W0.4 frontend): CAPTURED while the session flow is
-## "playing", VISIBLE in every menu/flow state. Headless runs skip the write
-## entirely (guard: mouse_mode has no headless meaning and the frontend is
-## never under test there).
+## "playing" and not paused, VISIBLE in every menu/flow state (the pause menu
+## needs the pointer). Headless runs skip the write entirely (guard: mouse_mode
+## has no headless meaning and the frontend is never under test there).
 func _update_mouse_capture() -> void:
 	if DisplayServer.get_name() == "headless":
 		return
 	if game_bridge == null:
 		return
 	var want: int = Input.MOUSE_MODE_VISIBLE
-	if game_bridge.flow_state() == "playing":
+	if game_bridge.flow_state() == "playing" and not paused:
 		want = Input.MOUSE_MODE_CAPTURED
 	if Input.mouse_mode != want:
 		Input.mouse_mode = want
@@ -624,6 +690,10 @@ func shutdown() -> void:
 	_free_mission_hud()
 	_free_command_hud()
 	_free_movie_layer()
+	_free_loading_layer()
+	_free_pause_menu()
+	_reset_pause_state()
+	transition_fade = null
 	_free_sequence_visuals()
 	_free_sky()
 	_free_water()
@@ -1631,6 +1701,289 @@ func _on_movie_finished(subject: String, skipped: bool) -> void:
 				[subject, str(result.get("error", {}))])
 
 
+## --- W11.3: loading screen, transition fade, pause menu -------------------------
+## Presentation/input-gate only. Every transition is tick-driven (no wall
+## clock) and headless-safe (plain Control nodes, no DisplayServer calls).
+## Pause follows the project's decoded-adjacent rule "pause = input gate, not
+## clock stop": the fixed tick keeps running while the menu is open
+## (src/runtime/game_session.hpp W0.4/W0.6; docs/decoding-reference.md is
+## silent on pause, so the policy stays labelled native).
+
+## The node that owns the W11.3 overlays: HudLayer when the scene has one
+## (its CanvasLayer draws above the default layer, and later siblings draw
+## above the HUD Control), else MenuLayer, else this root (bare-root tests).
+func _overlay_parent() -> Node:
+	if hud_layer != null:
+		return hud_layer
+	if menu_layer != null:
+		return menu_layer
+	return self
+
+
+## The loading overlay, created lazily (loading_layer.gd).
+func _ensure_loading_layer() -> JCLoadingLayer:
+	if loading_layer != null and is_instance_valid(loading_layer):
+		return loading_layer
+	var layer := JCLoadingLayer.new()
+	layer.name = LOADING_NODE_NAME
+	_overlay_parent().add_child(layer)
+	layer.ensure_built()
+	loading_layer = layer
+	return loading_layer
+
+
+## Frees the loading overlay. Safe when none exists.
+func _free_loading_layer() -> void:
+	if loading_layer != null and is_instance_valid(loading_layer):
+		loading_layer.free()
+	loading_layer = null
+
+
+## Shows the loading overlay at full opacity for a new load. total_steps <= 0
+## is an indeterminate load. Guarded: never a crash without a scene.
+func begin_loading(subject: String, total_steps: int = 0) -> void:
+	var layer := _ensure_loading_layer()
+	if layer != null:
+		var parent := layer.get_parent()
+		if parent != null:
+			parent.move_child(layer, parent.get_child_count() - 1)
+		layer.begin_loading(subject, total_steps)
+
+
+## Reports load progress to the overlay (no-op without one).
+func set_loading_progress(done: int, total: int) -> void:
+	if loading_layer != null and is_instance_valid(loading_layer):
+		loading_layer.set_progress(done, total)
+
+
+## Starts the overlay's tick-driven fade-out (fade_ticks < 0 uses the native
+## default). The overlay hides once the fade completes in step_once.
+func finish_loading(fade_ticks: int = -1) -> void:
+	if loading_layer == null or not is_instance_valid(loading_layer):
+		return
+	if fade_ticks < 0:
+		fade_ticks = JCLoadingLayer.FADE_TICKS
+	loading_layer.finish_loading(fade_ticks)
+
+
+## True while the loading overlay is shown or still fading out.
+func is_loading() -> bool:
+	return loading_layer != null and is_instance_valid(loading_layer) and loading_layer.loading
+
+
+## The pause menu, created lazily (pause_menu.gd).
+func _ensure_pause_menu() -> JCPauseMenu:
+	if pause_menu != null and is_instance_valid(pause_menu):
+		return pause_menu
+	var menu := JCPauseMenu.new()
+	menu.name = PAUSE_MENU_NODE_NAME
+	_overlay_parent().add_child(menu)
+	menu.ensure_built()
+	menu.resume_requested.connect(_on_pause_resume_requested)
+	menu.quit_requested.connect(_on_pause_quit_requested)
+	pause_menu = menu
+	return pause_menu
+
+
+## Frees the pause menu. Safe when none exists.
+func _free_pause_menu() -> void:
+	if pause_menu != null and is_instance_valid(pause_menu):
+		pause_menu.free()
+	pause_menu = null
+
+
+## Sets the pause state (the input gate flag). Presentation-only regarding the
+## session: the pause bit sent by apply_pause_input keeps the native session
+## sub-state in sync. The caller may be a key edge or the menu.
+func set_paused(value: bool) -> void:
+	if paused == value:
+		_sync_pause_presentation()
+		return
+	paused = value
+	if input_bridge != null:
+		input_bridge.gated = value
+	_sync_pause_presentation()
+	_apply_pause_audio()
+
+
+## Requests a pause (the next applied frame carries exactly one pause bit so
+## the native session toggles its sub-state). Pairs with resume_game().
+func pause_game() -> void:
+	if paused:
+		return
+	_pause_toggle_pulse = true
+	set_paused(true)
+
+
+## Requests a resume (one pause bit on the next frame clears the native
+## session sub-state). Pairs with pause_game() or a key-driven pause.
+func resume_game() -> void:
+	if not paused:
+		return
+	_pause_toggle_pulse = true
+	set_paused(false)
+
+
+## The deterministic pause gate applied to one sampled frame. The pause bit's
+## rising edge toggles `paused`; while paused the bridge has already zeroed the
+## axes/actions (jc_pause survives as the session control bit). The returned
+## frame carries the pause bit on exactly the toggle tick so the native
+## session's edge detector flips in lockstep with this gate.
+func apply_pause_input(frame: Dictionary) -> Dictionary:
+	var actions: int = int(frame.get("actions", 0))
+	var pause_held: bool = (actions & PAUSE_ACTION_BIT) != 0
+	var edge: bool = pause_held and not _pause_held_last
+	_pause_held_last = pause_held
+	var toggle: bool = false
+	if _pause_toggle_pulse:
+		_pause_toggle_pulse = false
+		toggle = true
+	elif edge:
+		toggle = true
+		set_paused(not paused)
+	var result: Dictionary = frame.duplicate()
+	var result_actions: int = actions
+	if paused:
+		result["move_x"] = 0.0
+		result["move_z"] = 0.0
+		result["look_pitch"] = 0.0
+		result["look_yaw"] = 0.0
+		result_actions = actions & PAUSE_ACTION_BIT
+	if toggle:
+		result_actions |= PAUSE_ACTION_BIT
+	else:
+		result_actions &= ~PAUSE_ACTION_BIT
+	result["actions"] = result_actions
+	return result
+
+
+## True when the last phase-12 snapshot reports the native pause sub-state.
+func _session_paused() -> bool:
+	return (int(last_snapshot.get("substates", 0)) & SESSION_SUBSTATE_PAUSED) != 0
+
+
+## Presents the current pause state on the menu (built lazily).
+func _sync_pause_presentation() -> void:
+	var menu := _ensure_pause_menu()
+	if menu != null:
+		menu.set_paused(paused)
+
+
+## Native optional audio duck: lowers the W10 Music bus while paused and
+## restores the saved volume on resume (no decoded pause-audio rule exists).
+func _apply_pause_audio() -> void:
+	var index: int = AudioServer.get_bus_index("Music")
+	if paused and not _music_ducked:
+		if index < 0:
+			return
+		_music_volume_before_pause = AudioServer.get_bus_volume_db(index)
+		AudioServer.set_bus_volume_db(index, _music_volume_before_pause + PAUSE_MUSIC_DUCK_DB)
+		_music_ducked = true
+	elif not paused and _music_ducked:
+		if index >= 0:
+			AudioServer.set_bus_volume_db(index, _music_volume_before_pause)
+		_music_ducked = false
+
+
+## Clears the pause gate state (re-initialize / shutdown). Restores the duck.
+func _reset_pause_state() -> void:
+	if _music_ducked:
+		var index: int = AudioServer.get_bus_index("Music")
+		if index >= 0:
+			AudioServer.set_bus_volume_db(index, _music_volume_before_pause)
+	_music_ducked = false
+	paused = false
+	_pause_held_last = false
+	_pause_toggle_pulse = false
+	if input_bridge != null:
+		input_bridge.gated = false
+
+
+func _on_pause_resume_requested() -> void:
+	resume_game()
+
+
+## Quit-to-desktop from the pause menu (the only in-game quit). Emits the
+## report first; a real run in the tree then quits.
+func _on_pause_quit_requested() -> void:
+	request_quit_to_desktop()
+
+
+## Emits quit_requested and quits the tree when inside one. Returns whether a
+## tree quit was issued (false in headless tests that are not in a tree).
+func request_quit_to_desktop() -> bool:
+	quit_requested.emit()
+	if is_inside_tree():
+		get_tree().quit()
+		return true
+	return false
+
+
+## The shared transition fade controller (created on first request).
+func _ensure_transition_fade() -> JCTransitionFade:
+	if transition_fade == null:
+		transition_fade = JCTransitionFade.new()
+	return transition_fade
+
+
+## Starts a fade to black over `ticks` fixed ticks (0 = instant cut).
+func fade_to_black(ticks: int = TRANSITION_FADE_TICKS) -> void:
+	_ensure_transition_fade().fade_in(ticks)
+
+
+## Starts a fade from black over `ticks` fixed ticks (0 = instant clear).
+func fade_from_black(ticks: int = TRANSITION_FADE_TICKS) -> void:
+	_ensure_transition_fade().fade_out(ticks)
+
+
+## Current transition alpha (0 clear .. 1 black; 0 without a controller).
+func transition_fade_alpha() -> float:
+	return transition_fade.alpha if transition_fade != null else 0.0
+
+
+## True while a transition fade still has ticks to consume.
+func _transition_fade_active() -> bool:
+	return transition_fade != null and transition_fade.active()
+
+
+## True while the snapshot carries an active sequencer fade (that overlay wins
+## over the transition fade while it runs).
+func _sequence_fade_active() -> bool:
+	var sequence: Variant = last_snapshot.get("sequence", null)
+	if not (sequence is Dictionary):
+		return false
+	var fade: Variant = (sequence as Dictionary).get("fade", null)
+	return bool((sequence as Dictionary).get("active", false)) \
+			and fade is Dictionary and bool((fade as Dictionary).get("active", false))
+
+
+## One fixed tick of the W11.3 overlays: transition fade, then loading fade.
+func _drive_overlays() -> void:
+	_drive_transition_fade()
+	if loading_layer != null and is_instance_valid(loading_layer):
+		loading_layer.advance(1)
+
+
+## Advances the transition fade one tick and applies it to the W9.2 blackscreen
+## element (the decoded full-screen rect). The sequencer fade wins while it is
+## active (its own timeline is authoritative then).
+func _drive_transition_fade() -> void:
+	if transition_fade == null:
+		return
+	if _sequence_fade_active():
+		return
+	if transition_fade.active():
+		transition_fade.advance(1)
+	_apply_transition_fade()
+
+
+func _apply_transition_fade() -> void:
+	var hud := _ensure_hud()
+	if hud == null:
+		return
+	hud.set_fade(transition_fade.alpha, transition_fade.alpha > 0.0)
+
+
 ## --- W5.4: sequencer camera override + screen fade -------------------------------
 ## Presentation only: reads the phase-12 snapshot, never mutates simulation.
 ## The .seq timeline itself runs in the session (C++); this driver only applies
@@ -1656,7 +2009,9 @@ func apply_sequencer_presentation(snapshot: Dictionary) -> void:
 func _apply_sequence_fade(fade: Dictionary, sequence_active: bool) -> void:
 	var active: bool = sequence_active and bool(fade.get("active", false))
 	if not active:
-		if sequence_fade_rect != null:
+		# The W11.3 transition fade may own the same blackscreen rect; the
+		# sequencer only clears it when no transition is running.
+		if sequence_fade_rect != null and not _transition_fade_active():
 			sequence_fade_rect.visible = false
 		return
 	var hud := _ensure_hud()
@@ -1765,23 +2120,33 @@ func build_mission_world(mission_id: String) -> Dictionary:
 ## (the session's spawn sink report tail) under the mission world root.
 ## Every step is guarded: a rejection stops the sequence with the bridge's
 ## structured Dictionary (never a crash, never a partial silent state).
+## W11.3: the loading overlay brackets the load (fades out on later ticks).
 func begin_mission(mission_id: String) -> Dictionary:
+	# W11.3: the loading overlay covers the synchronous load; it fades out on
+	# the following fixed ticks once the mission world is attached.
+	begin_loading("Mission %s" % mission_id, 4)
 	var failure := {"disposition": "error", "error": {"reason": "mission start unavailable"}}
 	if game_bridge == null:
 		if debug_log != null:
 			debug_log.warn("mission start skipped: bridge unavailable (mission %s)" % mission_id)
+		finish_loading()
 		return failure
+	set_loading_progress(1, 4)
 	var started: Dictionary = game_bridge.start_mission(mission_id)
 	if started.get("disposition", "") != "ok":
 		if debug_log != null:
 			debug_log.warn("mission start rejected: %s" % str(started.get("error", {})))
+		finish_loading()
 		return started
+	set_loading_progress(2, 4)
 	var entered: Dictionary = game_bridge.menu_action("loading_complete")
 	if entered.get("disposition", "") != "ok":
 		if debug_log != null:
 			debug_log.warn("mission flow entering playing rejected: %s" % str(entered.get("error", {})))
+		finish_loading()
 		return entered
 	var world: Dictionary = build_mission_world(mission_id)
+	set_loading_progress(3, 4)
 	# W1.6: realize the session's pending spawn outcomes (present spawns from
 	# start_mission; deferred spawns grow the report and the same call
 	# realizes only the new tail). Actors ride under the mission world root
@@ -1794,6 +2159,8 @@ func begin_mission(mission_id: String) -> Dictionary:
 			debug_log.warn("spawn realization rejected: %s" % str(spawns.get("error", {})))
 	elif debug_log != null:
 		debug_log.warn("spawn realization skipped: bridge lacks realize_pending_spawns")
+	set_loading_progress(4, 4)
+	finish_loading()
 	return {"disposition": "ok", "start": started, "world": world, "spawns": spawns}
 
 

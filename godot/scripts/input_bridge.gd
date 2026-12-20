@@ -41,6 +41,13 @@ const ACTION_BITS: Dictionary = {
 ## quantized frame is what the simulation sees (labelled native).
 const LOOK_SENSITIVITY: float = 0.05
 
+## The pause input gate (W0.6/W11.3). While true, sample_frame() zeroes the
+## analog axes and every action bit EXCEPT the pause bit (the session control
+## bit; the native pause policy in game_session.hpp consumes it before the
+## allowed-inputs filter so a paused session can still unpause). The root sets
+## this from its deterministic pause state; it is not a clock stop.
+var gated: bool = false
+
 ## Mouse motion accumulated since the last sample_frame() (consumed once per
 ## physics tick; see the header comment for the determinism note).
 var _look_accum_x: float = 0.0
@@ -55,7 +62,8 @@ func _unhandled_input(event: InputEvent) -> void:
 
 ## Builds this tick's frame Dictionary (the step_input_dict shape). Neutral
 ## (all zeros / 0 bits) when nothing is held; the accumulated mouse motion is
-## consumed (reset to zero) on every call.
+## consumed (reset to zero) on every call. While `gated` (paused), the axes and
+## every action bit except jc_pause are dropped (the W0.6 pause gate).
 func sample_frame() -> Dictionary:
 	var move_x: float = Input.get_action_strength("jc_move_right") \
 			- Input.get_action_strength("jc_move_left")
@@ -69,6 +77,12 @@ func sample_frame() -> Dictionary:
 	for action_name: String in ACTION_BITS:
 		if Input.is_action_pressed(action_name):
 			action_bits |= ACTION_BITS[action_name]
+	if gated:
+		move_x = 0.0
+		move_z = 0.0
+		look_yaw = 0.0
+		look_pitch = 0.0
+		action_bits &= ACTION_BITS["jc_pause"]
 	return {
 		"move_x": move_x,
 		"move_z": move_z,

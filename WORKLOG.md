@@ -2744,3 +2744,29 @@ Legend for provenance of decisions:
   + smoke + shaders 17/17; exported symbols unchanged.
 - NEXT: W11.3 loading/transition, W11.6 save/load/checkpoint (basic) ->
   P2 exit, then P3 combat (W6).
+
+### P2 Step 26 — W11.3 loading/transition
+- loading_layer.gd (180): full-rect overlay (opaque backdrop, LOADING
+  title, progress label + bar); begin_loading/set_progress/finish_loading;
+  tick-driven fade-out (24 ticks = 0.2 s at 120 Hz, native); begin_mission
+  brackets the synchronous load with 4 progress steps and finishes on
+  every return path (including rejection). Layout native (no decoded
+  loading art exists in the HUD plan).
+- transition_fade.gd (76): linear tick fade from current alpha to target,
+  exact snap on the last tick, no wall clock; drives the W9.2 blackscreen
+  element; the W5.4 sequence fade wins while active. 24-tick default native.
+- pause_menu.gd (118) + game_root: Escape (jc_pause) rising edge toggles
+  pause; input_bridge.gated drops axes and all action bits except the
+  pause bit; one pause bit sent per toggle so the native session sub-state
+  flips in lockstep. SESSION KEEPS STEPPING (pause = input gate, not clock
+  stop — cited from game_session.hpp W0.4/W0.6 + WORKLOG W0.6; docs have
+  no pause entry). SceneTree.paused is never set. Resume/Quit buttons;
+  music duck -12 dB native, restored on resume/shutdown.
+- Deviations: jc_pause bound to Escape only (project.godot out of scope);
+  loading overlay cannot render mid-call (begin_mission is synchronous) —
+  shown from load start, fades after; overlay parent prefers HudLayer
+  (CanvasLayer) over MenuLayer (plain Node).
+- Tests: +8 GDScript (179 -> 187). ctest unchanged 1033/1033.
+- Verification: ctest 1033/1033; hygiene 0/0 (322 files); Godot headless
+  import + run_tests 187/187 + smoke + shaders 17/17.
+- NEXT: W11.6 save/load/checkpoint (basic) -> P2 exit, then P3 combat.
