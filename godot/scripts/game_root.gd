@@ -374,6 +374,14 @@ var _actor_nodes_by_spawn: Dictionary = {}
 var _destroyed_labels: Dictionary = {}
 ## Fixed ticks the muzzle quad stays visible after a shot (presentation).
 const MUZZLE_FLASH_TICKS: int = 3
+## W7.4 mounted-gun presentation: the mount muzzle quad (parented to the world
+## at the gun muzzle), its remaining fixed-tick lifetime, the last presented
+## shot count (edge detection) and the labelled audio skip counter.
+## Presentation only; never feeds the simulation.
+var mounted_muzzle_flash: MeshInstance3D = null
+var mounted_muzzle_flash_ticks_left: int = 0
+var _last_mounted_gun_shots: int = 0
+var mounted_gun_audio_skips: int = 0
 ## W6.5/W6.6 presentation read-outs: the projectile/ragdoll rows of the last
 ## snapshot, the last material impact token, the impact-edge counter and the
 ## fixed-tick flash lifetime. Minimal native visuals only (the shared muzzle
@@ -656,6 +664,8 @@ func step_once(dt: float) -> void:
 		_drive_command_state()
 		# W6.2/W6.3: combat HUD, muzzle flash, weapon audio and destroyed swap.
 		_drive_combat_state()
+		# W7.4: mounted-gun muzzle/audio presentation from the vehicle read-out.
+		_drive_mounted_gun()
 		# W6.4: agent AI presentation (activity/facing/animation vocabulary).
 		_drive_agent_ai()
 		# W6.5/W6.6: projectile impacts and ragdoll pose read-outs.
@@ -1910,6 +1920,121 @@ func _decorate_vehicle_actor(node: Node3D, outcome: Dictionary) -> int:
 			node.add_child(marker)
 			added += 1
 	return added
+
+
+## --- W7.4: mounted gun presentation -----------------------------------------
+## Presentation only: reads the snapshot's vehicle gun read-out, never mutates
+## the simulation. The decoded effect/sound ids resolve natively (the same
+## bridge mapping the on-foot combat uses); the muzzle quad is a minimal
+## native visual at the decoded mount pivot.
+
+## Public seam (tests drive it with synthetic dictionaries): the presentation
+## row of a mounted gunner read-out, or {} outside a mounted, entered gunner
+## seat. Pure.
+func mounted_gun_presentation(vehicle: Dictionary) -> Dictionary:
+	if not bool(vehicle.get("mounted", false)) \
+			or int(vehicle.get("seat_kind", -1)) != 1 \
+			or not bool(vehicle.get("gun_entered", false)):
+		return {}
+	var muzzle: Variant = vehicle.get("gun_muzzle", PackedFloat32Array())
+	var position := Vector3.ZERO
+	if muzzle is Array and (muzzle as Array).size() == 3:
+		position = Vector3(float(muzzle[0]), float(muzzle[1]), float(muzzle[2]))
+	elif muzzle is PackedFloat32Array and (muzzle as PackedFloat32Array).size() == 3:
+		position = Vector3(muzzle[0], muzzle[1], muzzle[2])
+	return {
+		"weapon_id": int(vehicle.get("gun_weapon_id", -1)),
+		"weapon_name": str(vehicle.get("gun_weapon_name", "")),
+		"yaw": float(vehicle.get("gun_yaw", 0.0)),
+		"pitch": float(vehicle.get("gun_pitch", 0.0)) + float(vehicle.get("gun_recoil", 0.0)),
+		"recoil": float(vehicle.get("gun_recoil", 0.0)),
+		"muzzle": position,
+		"shots": int(vehicle.get("gun_shots", 0)),
+		"ammo": int(vehicle.get("gun_ammo", 0)),
+		"cooldown_ticks": int(vehicle.get("gun_cooldown_ticks", 0)),
+		"muzzle_effect": str(vehicle.get("gun_muzzle_effect", "")),
+		"fire_sound_id": int(vehicle.get("gun_fire_sound_id", -1)),
+		"impact_effect": str(vehicle.get("gun_impact_effect", "")),
+		"impact_sound_id": int(vehicle.get("gun_impact_sound_id", -1)),
+		"impact_material": str(vehicle.get("gun_impact_material_name", "unknown")),
+	}
+
+
+## W7.4 driver: reads last_snapshot["vehicle"] and presents the mounted gun.
+func _drive_mounted_gun() -> void:
+	var vehicle: Variant = last_snapshot.get("vehicle", null)
+	if not (vehicle is Dictionary):
+		return
+	var row := mounted_gun_presentation(vehicle as Dictionary)
+	if row.is_empty():
+		return
+	var shots := int(row.get("shots", 0))
+	if shots == _last_mounted_gun_shots:
+		if mounted_muzzle_flash_ticks_left > 0:
+			mounted_muzzle_flash_ticks_left -= 1
+			if mounted_muzzle_flash_ticks_left == 0 and mounted_muzzle_flash != null \
+					and is_instance_valid(mounted_muzzle_flash):
+				mounted_muzzle_flash.visible = false
+		return
+	if shots < _last_mounted_gun_shots:
+		# A new seat session restarted the census: re-arm the edge silently.
+		_last_mounted_gun_shots = shots
+		return
+	_last_mounted_gun_shots = shots
+	mounted_muzzle_flash_ticks_left = MUZZLE_FLASH_TICKS
+	var muzzle: Vector3 = row.get("muzzle", Vector3.ZERO)
+	var flash := _ensure_mounted_muzzle_flash()
+	if flash != null:
+		flash.global_position = muzzle
+		flash.visible = true
+	_play_mounted_gun_audio(int(row.get("fire_sound_id", -1)), muzzle)
+
+
+## The mount muzzle quad, parented to the world (null in bare-root runs).
+func _ensure_mounted_muzzle_flash() -> MeshInstance3D:
+	if mounted_muzzle_flash != null and is_instance_valid(mounted_muzzle_flash):
+		return mounted_muzzle_flash
+	if world_3d == null or not is_instance_valid(world_3d):
+		return null
+	var flash := MeshInstance3D.new()
+	flash.name = "MountedMuzzleFlash"
+	var quad := QuadMesh.new()
+	quad.size = Vector2(0.3, 0.3)
+	flash.mesh = quad
+	var material := StandardMaterial3D.new()
+	material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	material.albedo_color = Color(1.0, 0.85, 0.35, 0.9)
+	material.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	material.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
+	flash.material_override = material
+	flash.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	world_3d.add_child(flash)
+	mounted_muzzle_flash = flash
+	return flash
+
+
+## The mounted gun's fire sound: the decoded id maps to a shipped one-shot
+## family through the native bridge mapping (same rule as the on-foot combat).
+## No mapping, no bridge or no bank = a counted labelled skip.
+func _play_mounted_gun_audio(sound_id: int, position: Vector3) -> void:
+	if sound_id < 0:
+		return
+	var family := ""
+	if game_bridge != null and game_bridge.has_method("weapon_fire_sound_name"):
+		family = str(game_bridge.weapon_fire_sound_name(sound_id))
+	if family.is_empty() or game_bridge == null or not game_bridge.has_method("audio_play"):
+		mounted_gun_audio_skips += 1
+		return
+	var request := {
+		"name": family,
+		"bus": "sfx",
+		"dimension": "world_3d",
+		"priority": 5,
+		"position": position,
+	}
+	var played: Dictionary = game_bridge.audio_play(request)
+	if played.get("disposition", "") != "ok":
+		mounted_gun_audio_skips += 1
 
 
 ## --- W6.4: agent AI presentation -------------------------------------------

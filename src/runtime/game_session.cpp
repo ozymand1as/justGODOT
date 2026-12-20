@@ -1247,6 +1247,10 @@ std::uint64_t JCVehicleMountState::state_hash() const noexcept {
                     sizeof(physics.clutch_transmitted_torque));
     hash = fnv_feed_u64(
         hash, static_cast<std::uint64_t>(static_cast<std::int64_t>(physics.current_gear)));
+    // W7.4 mounted-gun combat state (tail): trigger/cooldown/magazine/spread
+    // RNG and the last muzzle/sound/hit read-outs. The aim/recoil/shots and the
+    // last impact read-out are already in jc_mounted_gun_state_hash above.
+    hash = fnv_feed_u64(hash, jc_combat_state_hash(gun_combat));
     return hash;
 }
 
@@ -1296,6 +1300,8 @@ JCResult<bool> JCGameSession::enter_vehicle_seat(SpawnIndex vehicle, std::int32_
     vehicle_mount_.seat = seat_index;
     vehicle_mount_.seat_data = *seat;
     vehicle_mount_.gun = JcMountedGunState{};
+    vehicle_mount_.gun_combat = JcPlayerCombat{};
+    vehicle_mount_.mounted_weapon = nullptr;
     ++vehicle_mount_.enters;
     // A seat is not a water or flight state: both runtimes are handed back.
     water_.reset();
@@ -1306,19 +1312,12 @@ JCResult<bool> JCGameSession::enter_vehicle_seat(SpawnIndex vehicle, std::int32_
     (void)registry_.set_vehicle_occupant(vehicle, seat_index, kInvalidSpawnIndex, true);
     refresh_vehicle_mount_physics();
     if (seat->kind == JcVehicleSeatKind::Gunner) {
-        float vehicle_yaw = 0.0f;
-        if (record->vehicle_physics.active) {
-            const auto config = vehicle_drive_configs_.find(vehicle);
-            const float lift =
-                config != vehicle_drive_configs_.end() ? config->second.chassis_lift : 1.0f;
-            vehicle_yaw =
-                jc_transform_facing_yaw(vehicle_pose_from_chassis(record->vehicle_physics, lift));
-        } else if (record->transform.authored) {
-            vehicle_yaw = std::atan2(record->transform.values[0], record->transform.values[2]);
-        }
+        const float vehicle_yaw = vehicle_mount_yaw();
         (void)jc_mounted_gun_enter(
             vehicle_mount_.gun, vehicle_mount_.seat_data, vehicle_yaw,
             jc_mounted_gun_neutral_yaw(vehicle_mount_.seat_data, vehicle_yaw), 0.0f);
+        // W7.4: resolve the mounted weapon row and configure its fire state.
+        resolve_mounted_weapon();
     }
     solve_vehicle_mount();
     apply_vehicle_mount_player_state();
@@ -1396,34 +1395,159 @@ JCResult<bool> JCGameSession::aim_mounted_gun(float world_yaw, float pitch) {
         return Res::err(
             session_error(JCErrorCode::invalid_argument, "mounted gun aim is non-finite"));
     }
-    const std::optional<ActorRecord> record = registry_.lookup(vehicle_mount_.vehicle);
-    float vehicle_yaw = 0.0f;
-    if (record.has_value() && record->vehicle_physics.active) {
-        const auto config = vehicle_drive_configs_.find(vehicle_mount_.vehicle);
-        const float lift =
-            config != vehicle_drive_configs_.end() ? config->second.chassis_lift : 1.0f;
-        vehicle_yaw =
-            jc_transform_facing_yaw(vehicle_pose_from_chassis(record->vehicle_physics, lift));
-    } else if (record.has_value() && record->transform.authored) {
-        vehicle_yaw = std::atan2(record->transform.values[0], record->transform.values[2]);
-    }
-    (void)jc_mounted_gun_aim(vehicle_mount_.gun, vehicle_mount_.seat_data, vehicle_yaw, world_yaw,
-                             pitch, static_cast<float>(kJCGameFixedDt));
+    (void)jc_mounted_gun_aim(vehicle_mount_.gun, vehicle_mount_.seat_data, vehicle_mount_yaw(),
+                             world_yaw, pitch, static_cast<float>(kJCGameFixedDt));
     solve_vehicle_mount();
     return Res::ok(true);
 }
 
-void JCGameSession::update_vehicle_mount(std::uint32_t actions) {
-    const bool held = (actions & kJCInputActionEnterExit) != 0;
-    const bool rising = held && !vehicle_mount_.action_held;
-    vehicle_mount_.action_held = held;
-    if (!rising) {
+float JCGameSession::vehicle_mount_yaw() const {
+    const std::optional<ActorRecord> record = registry_.lookup(vehicle_mount_.vehicle);
+    if (!record.has_value()) {
+        return 0.0f;
+    }
+    if (record->vehicle_physics.active) {
+        const auto config = vehicle_drive_configs_.find(vehicle_mount_.vehicle);
+        const float lift =
+            config != vehicle_drive_configs_.end() ? config->second.chassis_lift : 1.0f;
+        return jc_transform_facing_yaw(vehicle_pose_from_chassis(record->vehicle_physics, lift));
+    }
+    if (!record->transform.authored) {
+        return 0.0f;
+    }
+    return std::atan2(record->transform.values[0], record->transform.values[2]);
+}
+
+void JCGameSession::resolve_mounted_weapon() {
+    vehicle_mount_.mounted_weapon = nullptr;
+    if (!vehicle_mount_.mounted || vehicle_mount_.seat_data.kind != JcVehicleSeatKind::Gunner ||
+        weapon_table_ == nullptr) {
         return;
     }
-    // The toggle's errors are impossible on this path (the nearest-seat search
-    // only returns registered vehicle slots and free decoded seats); a
-    // failure leaves the mount unchanged, never a partially entered seat.
-    (void)toggle_vehicle_seat();
+    const std::optional<ActorRecord> record = registry_.lookup(vehicle_mount_.vehicle);
+    if (!record.has_value()) {
+        return;
+    }
+    // The prototype's authored mounted-weapon name (section 2.6) resolves the
+    // shipped weapon row. Every M60 row ships `usableinvehicle` false, so the
+    // flag is NOT a gate here (the mount wiring is original-code owned).
+    const JcWeaponRecord *weapon = nullptr;
+    if (!record->vehicle_seats.mounted_weapon.empty()) {
+        weapon = weapon_table_->by_name(record->vehicle_seats.mounted_weapon);
+    }
+    if (weapon == nullptr) {
+        // Labelled native fallback: the documented M60 row (section 7.14).
+        weapon = weapon_table_->by_id(5);
+    }
+    if (weapon == nullptr) {
+        return;
+    }
+    vehicle_mount_.mounted_weapon = weapon;
+    (void)jc_combat_configure(vehicle_mount_.gun_combat, weapon_table_, {weapon->id});
+}
+
+void JCGameSession::record_mounted_gun_impact(const JcShotResult &shot) {
+    if (!shot.nearest.hit) {
+        return;
+    }
+    const JcMaterialHit material =
+        jc_material_hit_mapping(shot.nearest.kind, shot.nearest.material);
+    vehicle_mount_.gun.last_impact_material = static_cast<std::uint8_t>(material.material);
+    vehicle_mount_.gun.last_impact_effect = std::string(material.effect_id);
+    vehicle_mount_.gun.last_impact_sound_id = material.sound_id;
+}
+
+void JCGameSession::update_mounted_gun(const JCInputFrame &frame, std::uint64_t post_tick) {
+    if (!vehicle_mount_.mounted || vehicle_mount_.seat_data.kind != JcVehicleSeatKind::Gunner) {
+        return;
+    }
+    // The trigger is the attack bit; the look mapping is the same native
+    // sensitivity the on-foot combat uses (0.01 rad per quantized unit).
+    const float dt = static_cast<float>(kJCGameFixedDt);
+    jc_mounted_gun_update_recoil(vehicle_mount_.gun, dt);
+    const float vehicle_yaw = vehicle_mount_yaw();
+    const float current_yaw =
+        jc_mounted_gun_world_yaw(vehicle_mount_.gun, vehicle_mount_.seat_data, vehicle_yaw);
+    (void)jc_mounted_gun_aim(
+        vehicle_mount_.gun, vehicle_mount_.seat_data, vehicle_yaw,
+        current_yaw + static_cast<float>(frame.look_yaw) * kJcCombatLookSensitivity,
+        vehicle_mount_.gun.pitch + static_cast<float>(frame.look_pitch) * kJcCombatLookSensitivity,
+        dt);
+
+    if (vehicle_mount_.mounted_weapon == nullptr) {
+        resolve_mounted_weapon(); // the table may be attached after the mount
+    }
+    if (vehicle_mount_.mounted_weapon == nullptr) {
+        return;
+    }
+    // The combat state owns the trigger rules (automatic while held, cooldown,
+    // magazine, spread RNG, muzzle/sound read-outs). Only attack/reload pass
+    // through: the look axes above already drove the clamped mount aim.
+    JcPlayerCombat &gun = vehicle_mount_.gun_combat;
+    gun.yaw = jc_mounted_gun_world_yaw(vehicle_mount_.gun, vehicle_mount_.seat_data, vehicle_yaw);
+    gun.pitch = jc_mounted_gun_aim_pitch(vehicle_mount_.gun, vehicle_mount_.seat_data);
+    JCInputFrame gun_frame;
+    gun_frame.actions = frame.actions & (kJCInputActionAttack | kJCInputActionReload);
+    const JcCombatTick tick = jc_combat_step(gun, gun_frame);
+    const JcWeaponRecord &weapon = *vehicle_mount_.mounted_weapon;
+    if (tick.fired) {
+        // The shot leaves along the aim at trigger time; the kick then moves
+        // the camera for the next frames.
+        const std::array<float, 3> muzzle = vehicle_mount_.seat_world;
+        const std::array<float, 3> forward =
+            jc_mounted_gun_forward(vehicle_mount_.gun, vehicle_mount_.seat_data, vehicle_yaw);
+        jc_mounted_gun_fired(vehicle_mount_.gun);
+        const JcCombatVec3 origin{muzzle[0], muzzle[1], muzzle[2]};
+        if (jc_weapon_delivery(weapon) == JcWeaponDelivery::projectile) {
+            (void)jc_projectile_spawn_from_weapon(
+                projectiles_, weapon, origin, forward, JcProjectileOwner::player, 0,
+                static_cast<std::uint32_t>(std::min<std::uint64_t>(post_tick, 0xFFFFFFFFull)));
+            jc_combat_discard_shot(gun);
+        } else {
+            JCCombatScene scene = build_combat_trace_scene();
+            // The gun is mounted on this vehicle: never shoot it.
+            scene.targets.erase(std::remove_if(scene.targets.begin(), scene.targets.end(),
+                                               [this](const JcCombatTarget &target) {
+                return target.id == vehicle_mount_.vehicle;
+            }),
+                                scene.targets.end());
+            const JcShotResult shot = jc_combat_fire_from(gun, scene, origin);
+            if (shot.fired) {
+                apply_shot_damage(shot, weapon, post_tick);
+                record_mounted_gun_impact(shot);
+            }
+        }
+    }
+    if (tick.placed_explosive) {
+        const JcProjectileSpec spec = jc_projectile_spec_from_weapon(weapon);
+        const std::array<float, 3> muzzle = vehicle_mount_.seat_world;
+        const std::array<float, 3> forward =
+            jc_mounted_gun_forward(vehicle_mount_.gun, vehicle_mount_.seat_data, vehicle_yaw);
+        const std::uint32_t tick32 =
+            static_cast<std::uint32_t>(std::min<std::uint64_t>(post_tick, 0xFFFFFFFFull));
+        if (spec.placement == JcExplosivePlacement::remote) {
+            const JcCombatVec3 position{muzzle[0] + forward[0] * 0.5f,
+                                        muzzle[1] + forward[1] * 0.5f,
+                                        muzzle[2] + forward[2] * 0.5f};
+            (void)jc_projectile_place_explosive(projectiles_, spec, position, {}, tick32);
+        } else {
+            (void)jc_projectile_spawn(projectiles_, spec, muzzle, forward, tick32);
+        }
+    }
+}
+
+void JCGameSession::update_vehicle_mount(const JCInputFrame &frame, std::uint64_t post_tick) {
+    const bool held = (frame.actions & kJCInputActionEnterExit) != 0;
+    const bool rising = held && !vehicle_mount_.action_held;
+    vehicle_mount_.action_held = held;
+    if (rising) {
+        // The toggle's errors are impossible on this path (the nearest-seat
+        // search only returns registered vehicle slots and free decoded
+        // seats); a failure leaves the mount unchanged, never a partially
+        // entered seat.
+        (void)toggle_vehicle_seat();
+    }
+    update_mounted_gun(frame, post_tick);
 }
 
 bool JCGameSession::find_nearest_vehicle_seat(SpawnIndex &vehicle, std::int32_t &seat) const {
@@ -1483,20 +1607,16 @@ void JCGameSession::solve_vehicle_mount() {
     // mount source; before that (no attached physics world) the W7.2 spawn
     // transform stays authoritative.
     JcTransform4x4 pose;
-    float vehicle_yaw = 0.0f;
+    const float vehicle_yaw = vehicle_mount_yaw();
     if (record->vehicle_physics.active) {
         const auto config = vehicle_drive_configs_.find(vehicle_mount_.vehicle);
         const float lift =
             config != vehicle_drive_configs_.end() ? config->second.chassis_lift : 1.0f;
         pose = vehicle_pose_from_chassis(record->vehicle_physics, lift);
-        vehicle_yaw = jc_transform_facing_yaw(pose);
     } else {
         const std::array<float, 3> position{record->transform.values[9],
                                             record->transform.values[10],
                                             record->transform.values[11]};
-        vehicle_yaw = record->transform.authored
-                          ? std::atan2(record->transform.values[0], record->transform.values[2])
-                          : 0.0f;
         pose = jc_vehicle_pose(position, vehicle_yaw);
     }
     const JcTransform4x4 seat_world = jc_vehicle_seat_world(vehicle_mount_.seat_data, pose);
@@ -1532,7 +1652,8 @@ void JCGameSession::apply_vehicle_mount_player_state() {
     if (!vehicle_mount_.mounted || !player_.has_value()) {
         return;
     }
-    jc_mounted_gun_update_recoil(vehicle_mount_.gun, static_cast<float>(kJCGameFixedDt));
+    // The W7.4 gun recoil decays in update_mounted_gun (one fixed tick per
+    // step, before the shot kick), so the kick survives the tick it fired on.
     solve_vehicle_mount();
     JCPlayerState state = player_->state();
     state.position = vehicle_mount_.occupant_position;
@@ -2680,6 +2801,16 @@ void JCGameSession::apply_shot_damage(const JcShotResult &shot, const JcWeaponRe
 }
 
 void JCGameSession::run_combat_tick(const JCInputFrame &frame, std::uint64_t post_tick) {
+    // W7.4: while the player mans a mounted gun the on-foot weapon state is
+    // frozen. update_mounted_gun already consumed the attack bit for the M60;
+    // letting the equipped weapon fire too would double-resolve one trigger
+    // pull. The combat state resumes unchanged after the seat is left.
+    if (vehicle_mount_.mounted && vehicle_mount_.seat_data.kind == JcVehicleSeatKind::Gunner) {
+        // Keep the on-foot edge tracker current so a trigger held across the
+        // seat does not read as a fresh rising edge on dismount.
+        combat_.last_actions = frame.actions;
+        return;
+    }
     // Phase 3 (W6.2): the combat state machine consumes the same filtered
     // frame as the player controller, then a fired trigger resolves against
     // the trace scene and the hits land on the W6.3 damageable core.
@@ -2995,10 +3126,11 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
 
     const JCInputFrame consumed = jc_game_filter_frame(flow_, substates_, frame);
 
-    // Phase 1b (W7.2): the enter/exit (F) rising edge toggles the vehicle seat
-    // before the phase-3 player tick, so the entering tick already suspends
-    // the capsule controller and the exiting tick already resumes it.
-    update_vehicle_mount(consumed.actions);
+    // Phase 1b (W7.2/W7.4): the enter/exit (F) rising edge toggles the vehicle
+    // seat before the phase-3 player tick, so the entering tick already
+    // suspends the capsule controller and the exiting tick already resumes it.
+    // In a gunner seat the same frame drives the mounted gun (look aim + fire).
+    update_vehicle_mount(consumed, post_tick);
 
     // Phase 2: mission VM boundary. Order (labelled native): (a) the VM
     // advances one tick and fires due timers; (b) every enabled trigger with
@@ -3484,6 +3616,34 @@ JCGameSnapshot JCGameSession::build_snapshot() const {
         snapshot.vehicle.gunner_clip = vehicle_mount_.seat_data.gunner_clip;
         snapshot.vehicle.enters = vehicle_mount_.enters;
         snapshot.vehicle.exits = vehicle_mount_.exits;
+        // W7.4 mounted-gun read-out: aim (clamped world yaw + elevation), the
+        // decaying recoil kick, the fire origin/direction, the fire census and
+        // the resolved weapon's decoded effect/sound ids.
+        const float vehicle_yaw = vehicle_mount_yaw();
+        snapshot.vehicle.gun_entered = vehicle_mount_.gun.entered;
+        snapshot.vehicle.gun_yaw =
+            jc_mounted_gun_world_yaw(vehicle_mount_.gun, vehicle_mount_.seat_data, vehicle_yaw);
+        snapshot.vehicle.gun_pitch = vehicle_mount_.gun.pitch;
+        snapshot.vehicle.gun_recoil = vehicle_mount_.gun.recoil;
+        snapshot.vehicle.gun_muzzle = vehicle_mount_.seat_world;
+        snapshot.vehicle.gun_forward =
+            jc_mounted_gun_forward(vehicle_mount_.gun, vehicle_mount_.seat_data, vehicle_yaw);
+        snapshot.vehicle.gun_shots = vehicle_mount_.gun.shots;
+        snapshot.vehicle.gun_cooldown_ticks = vehicle_mount_.gun_combat.cooldown_ticks;
+        const bool gun_unlimited = vehicle_mount_.mounted_weapon != nullptr &&
+                                   (vehicle_mount_.mounted_weapon->magazine <= 0 ||
+                                    vehicle_mount_.mounted_weapon->unlimited_ammo);
+        snapshot.vehicle.gun_ammo = gun_unlimited ? -1 : jc_combat_ammo(vehicle_mount_.gun_combat);
+        if (vehicle_mount_.mounted_weapon != nullptr) {
+            snapshot.vehicle.gun_weapon_id = vehicle_mount_.mounted_weapon->id;
+            snapshot.vehicle.gun_weapon_name = vehicle_mount_.mounted_weapon->name;
+        }
+        snapshot.vehicle.gun_muzzle_effect = vehicle_mount_.gun_combat.last_muzzle_effect;
+        snapshot.vehicle.gun_fire_sound_id = vehicle_mount_.gun_combat.last_fire_sound_id;
+        snapshot.vehicle.gun_impact_effect = vehicle_mount_.gun.last_impact_effect;
+        snapshot.vehicle.gun_impact_sound_id = vehicle_mount_.gun.last_impact_sound_id;
+        snapshot.vehicle.gun_impact_material = vehicle_mount_.gun.last_impact_material;
+        snapshot.vehicle.gunner_pelvis_height = vehicle_mount_.seat_data.pelvis_local[1];
         snapshot.vehicle.physics = vehicle_mount_.physics;
     }
     // W5.3/W5.6 command state: the realizer's transient flags and presentation

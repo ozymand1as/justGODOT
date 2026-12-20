@@ -3052,3 +3052,37 @@ Legend for provenance of decisions:
 - NEXT: W7.4 mounted gun (M60: limits, aim, fire, muzzle/impact, gunner
   pose; sheldons_car), W7.5 vehicle route follow (autopilot sheldons_car
   to roadblock/safehouse while the player mans the gun).
+
+### P4 Step 34 — W7.4 mounted gun
+- Gun runtime (vehicle_seat + game_session): look drive (look_yaw/pitch
+  x native 0.01 rad/unit) through jc_mounted_gun_aim with authored limit
+  clamp and named/native rate limiting per fixed tick; fire from the
+  masked gun combat (mounted weapon row resolved by the prototype's
+  authored mounted_weapon name, native fallback id 5) with cooldown/
+  magazine/spread stream/muzzle+sound ids from the row. Shot origin =
+  decoded mount pivot (matches the reference mounted_gun_fire_origin),
+  direction = clamped aim incl. recoil clamp; hitscan/pellets via
+  jc_combat_fire_from (new narrow shared helper) + apply_shot_damage;
+  projectile rows spawn persistent entities; explosive rows reuse W6.5
+  placement; own vehicle erased from the trace. Recoil +0.014 rad per
+  shot, decays 8 rad/s at the next mounted tick (kick survives its
+  firing tick). On-foot combat frozen while manning (edge tracker stays
+  current).
+- Gunner pose: Drive anim input kept; using_mtd_gun.anim binding, native
+  drive stand-in, pelvis height, aim/recoil exposed as gunner_pose (no
+  new anim state until 3.4).
+- sheldons_car pinned (corpus): hashed A1M1 MV sheldons_jeep.epe mount
+  (0, 2.45, 2.443164), 180-degree basis, has_mg=1, pitch [-0.37, 0.90],
+  yaw [-0.95, 0.95], no named rates, weapon Sheldons M60 (id 34, 80 dmg,
+  60 m, 0.075 s, unlimited hitscan); named LAVE_006 limits [-0.30,1.00]/
+  [-1.10,1.10], authored rates 1.2/1.9, Mounted M60 (id 5, 100 dmg, 75 m).
+- Deviations: fire origin = mount pivot (fireeffectpos is model-local;
+  frame relative to mount undecoded); no heat model (no heat column;
+  unlimited rows report -1); muzzle/audio minimal native presentation
+  (authored particles = W2.7).
+- Tests: +7 C++ (1147 -> 1154), +3 GDScript (214 -> 217).
+- Verification: ctest 1154/1154; corpus sheldons_car 1/1; hygiene 0/0
+  (357 files); clang-format clean; Godot headless import + run_tests
+  217/217 + smoke + shaders 17/17; exported symbols unchanged.
+- NEXT: W7.5 vehicle route follow (autopilot sheldons_car along the
+  native route to roadblock/safehouse while the player mans the gun).

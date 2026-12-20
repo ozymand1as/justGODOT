@@ -274,6 +274,11 @@ std::uint64_t jc_mounted_gun_state_hash(const JcMountedGunState &state) noexcept
     mix_u64(hash, state.exits);
     mix_u64(hash, state.yaw_clamps);
     mix_u64(hash, state.pitch_clamps);
+    // W7.4 fire census and the last impact read-out (tail: nothing above moves).
+    mix_u64(hash, state.shots);
+    mix_u32(hash, state.last_impact_material);
+    mix_text(hash, state.last_impact_effect);
+    mix_u32(hash, static_cast<std::uint32_t>(state.last_impact_sound_id));
     return hash;
 }
 
@@ -413,6 +418,24 @@ void jc_mounted_gun_update_recoil(JcMountedGunState &state, float dt) noexcept {
     } else if (state.recoil < 0.0f) {
         state.recoil = std::min(0.0f, state.recoil + decay);
     }
+}
+
+void jc_mounted_gun_fired(JcMountedGunState &state) noexcept {
+    ++state.shots;
+    state.recoil += kJCVehicleGunRecoilPerShot;
+}
+
+float jc_mounted_gun_aim_pitch(const JcMountedGunState &state, const JcVehicleSeat &seat) noexcept {
+    const GunLimits limits = limits_of(seat);
+    return std::clamp(state.pitch + state.recoil, limits.min_pitch, limits.max_pitch);
+}
+
+std::array<float, 3> jc_mounted_gun_forward(const JcMountedGunState &state,
+                                            const JcVehicleSeat &seat, float vehicle_yaw) noexcept {
+    const float yaw = jc_mounted_gun_world_yaw(state, seat, vehicle_yaw);
+    const float pitch = jc_mounted_gun_aim_pitch(state, seat);
+    const float cosine = std::cos(pitch);
+    return {std::sin(yaw) * cosine, std::sin(pitch), std::cos(yaw) * cosine};
 }
 
 // --- seat camera -------------------------------------------------------------

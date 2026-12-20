@@ -78,6 +78,39 @@ func test_seek_policy_mirrors_the_sim() -> void:
 		"a held state continues")
 
 
+## W7.4: the gunner pose mapping. The authored binding comes from the vehicle
+## snapshot (using_mtd_gun.anim); the driver keeps the native drive stand-in
+## until the .as decode lands. Only a mounted gunner seat produces a row.
+func test_gunner_pose_mapping() -> void:
+	begin_test("gunner_pose_mapping")
+	var vehicle := {
+		"mounted": true,
+		"seat_kind": 1, # gunner
+		"gunner_clip": "using_mtd_gun.anim",
+		"gunner_pelvis_height": 0.49,
+		"gun_yaw": 0.5,
+		"gun_pitch": -0.1,
+		"gun_recoil": 0.014,
+		"gun_shots": 3,
+	}
+	var row: Dictionary = JCAnimState.gunner_pose(vehicle)
+	expect_eq(str(row.get("clip", "")), "using_mtd_gun.anim", "binding recorded")
+	expect_eq(str(row.get("driver_clip", "")), JCAnimState.clip_for_state("drive"),
+		"native drive stand-in")
+	expect_true(absf(float(row.get("pelvis_height", 0.0)) - 0.49) < 0.000001,
+		"authored pelvis height")
+	expect_true(absf(float(row.get("yaw", 0.0)) - 0.5) < 0.000001, "aim yaw")
+	expect_true(absf(float(row.get("pitch", 0.0)) - (-0.1 + 0.014)) < 0.000001,
+		"pitch includes the recoil kick")
+	expect_eq(int(row.get("shots", 0)), 3, "shot census")
+	# A driver seat, an unmounted mount and an empty block produce no row.
+	expect_true(JCAnimState.gunner_pose({"mounted": true, "seat_kind": 0}).is_empty(),
+		"driver seat has no gunner pose")
+	expect_true(JCAnimState.gunner_pose({"mounted": false, "seat_kind": 1}).is_empty(),
+		"unmounted has no gunner pose")
+	expect_true(JCAnimState.gunner_pose({}).is_empty(), "empty block is guarded")
+
+
 # --- fixture builders (SKL v1 / ANIM v2 / skinned RBM, docs sections 3.1-3.3) ---
 
 func _put_u8(bytes: PackedByteArray, value: int) -> void:

@@ -979,8 +979,8 @@ JcCombatTick jc_combat_step(JcPlayerCombat &combat, const JCInputFrame &frame) n
 
 // --- shot resolution ---------------------------------------------------------
 
-JcShotResult jc_combat_fire(JcPlayerCombat &combat, const JCCombatScene &scene,
-                            const JCPlayerState &player) noexcept {
+JcShotResult jc_combat_fire_from(JcPlayerCombat &combat, const JCCombatScene &scene,
+                                 const JcCombatVec3 &origin) noexcept {
     JcShotResult result;
     const JcWeaponRecord *weapon = jc_combat_weapon(combat);
     if (weapon == nullptr || !combat.shot_pending) {
@@ -989,7 +989,7 @@ JcShotResult jc_combat_fire(JcPlayerCombat &combat, const JCCombatScene &scene,
     combat.shot_pending = false;
     result.fired = true;
     result.weapon_id = weapon->id;
-    const JcCombatVec3 eye = jc_combat_eye(player);
+    const JcCombatVec3 eye = origin;
     const JcCombatVec3 forward = jc_combat_forward(combat);
     const float range = weapon->range > 0.0f ? weapon->range : kJcCombatFallbackRange;
     const JcWeaponDelivery delivery = jc_weapon_delivery(*weapon);
@@ -1048,6 +1048,11 @@ JcShotResult jc_combat_fire(JcPlayerCombat &combat, const JCCombatScene &scene,
         combat.last_damage = result.damage;
     }
     return result;
+}
+
+JcShotResult jc_combat_fire(JcPlayerCombat &combat, const JCCombatScene &scene,
+                            const JCPlayerState &player) noexcept {
+    return jc_combat_fire_from(combat, scene, jc_combat_eye(player));
 }
 
 void jc_combat_discard_shot(JcPlayerCombat &combat) noexcept {

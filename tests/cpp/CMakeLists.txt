@@ -465,6 +465,23 @@ jc_enable_warnings(jc_vehicle_seat_tests)
 target_link_libraries(jc_vehicle_seat_tests PRIVATE jc_runtime Catch2::Catch2WithMain)
 
 catch_discover_tests(jc_vehicle_seat_tests)
+
+# W7.4 mounted-gun tests (docs/playability-plan.md W7.4): the M60 gun runtime
+# over the W7.2 seat state -- look-aim clamping at the authored limits with the
+# named rates, fire cadence + recoil, muzzle/impact/sound read-outs,
+# determinism, the W7.3 rule that a gunner-only mount creates no drive, and the
+# opt-in sheldons_car corpus pin (self-skips without JC_GAME_ROOT). Links
+# jc_game (the session) like the other session-level tests.
+add_executable(jc_mounted_gun_tests
+    test_mounted_gun.cpp
+)
+jc_enable_warnings(jc_mounted_gun_tests)
+target_link_libraries(jc_mounted_gun_tests PRIVATE
+    jc_game
+    Catch2::Catch2WithMain
+)
+
+catch_discover_tests(jc_mounted_gun_tests)
 # Save system tests (docs/next-steps.md step 11, SAVES + CHECKPOINTS M12):
 # the versioned native save/checkpoint format + capture/serialize/validate/
 # restore seam (src/runtime/save_system.hpp). Synthetic record sets only —

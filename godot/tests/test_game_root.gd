@@ -322,6 +322,55 @@ func test_command_hud_consumes_snapshot_flags() -> void:
 	game_root.free()
 
 
+## W7.4: the mounted-gun presentation row is produced only for a mounted,
+## entered gunner seat and maps the snapshot fields (aim, muzzle, census,
+## decoded effect/sound ids) onto the Godot-facing Dictionary.
+func test_mounted_gun_presentation_mapping() -> void:
+	var game_root := JCGameRoot.new()
+	var vehicle := {
+		"mounted": true,
+		"seat_kind": 1,
+		"gun_entered": true,
+		"gun_weapon_id": 34,
+		"gun_weapon_name": "Sheldons M60",
+		"gun_yaw": 0.25,
+		"gun_pitch": -0.1,
+		"gun_recoil": 0.014,
+		"gun_muzzle": [1.5, 2.45, 2.443164],
+		"gun_shots": 2,
+		"gun_ammo": -1,
+		"gun_cooldown_ticks": 4,
+		"gun_muzzle_effect": "weap_007",
+		"gun_fire_sound_id": 11,
+		"gun_impact_effect": "bullet_hit",
+		"gun_impact_sound_id": -1,
+		"gun_impact_material_name": "flesh",
+	}
+	var row: Dictionary = game_root.mounted_gun_presentation(vehicle)
+	expect_eq(int(row.get("weapon_id", -1)), 34, "resolved weapon id")
+	expect_eq(str(row.get("weapon_name", "")), "Sheldons M60", "weapon name")
+	expect_true(absf(float(row.get("pitch", 0.0)) - (-0.1 + 0.014)) < 0.000001,
+		"pitch includes recoil")
+	expect_true((row.get("muzzle", Vector3.ZERO) as Vector3).distance_to(
+		Vector3(1.5, 2.45, 2.443164)) < 0.000001, "muzzle is the mount pivot")
+	expect_eq(int(row.get("shots", 0)), 2, "shot census")
+	expect_eq(int(row.get("ammo", 0)), -1, "unlimited ammo marker")
+	expect_eq(str(row.get("muzzle_effect", "")), "weap_007", "decoded muzzle effect id")
+	expect_eq(int(row.get("fire_sound_id", -1)), 11, "decoded fire sound id")
+	expect_eq(str(row.get("impact_effect", "")), "bullet_hit", "impact effect")
+	expect_eq(str(row.get("impact_material", "")), "flesh", "impact material")
+	# Not a gunner seat / not entered / not mounted: no row.
+	expect_true(game_root.mounted_gun_presentation(
+		{"mounted": true, "seat_kind": 0, "gun_entered": true}).is_empty(),
+		"driver seat has no mounted-gun row")
+	expect_true(game_root.mounted_gun_presentation(
+		{"mounted": true, "seat_kind": 1, "gun_entered": false}).is_empty(),
+		"an un-entered gun has no row")
+	expect_true(game_root.mounted_gun_presentation({"mounted": false}).is_empty(),
+		"an unmounted vehicle has no row")
+	game_root.free()
+
+
 ## W7.1: the realized vehicle actor node gets its tire model and one seat
 ## attachment marker per decoded seat (presentation only; the body mesh is the
 ## actor node itself).

@@ -416,6 +416,13 @@ struct JcShotResult {
 JcShotResult jc_combat_fire(JcPlayerCombat &combat, const JCCombatScene &scene,
                             const JCPlayerState &player) noexcept;
 
+// The same resolution from an explicit origin (W7.4: the mounted gun fires
+// from the decoded mount pivot, not the player eye). The aim still comes from
+// the combat state's yaw/pitch; jc_combat_fire is this with origin =
+// jc_combat_eye(player). No-op (fired false) when no shot is pending.
+JcShotResult jc_combat_fire_from(JcPlayerCombat &combat, const JCCombatScene &scene,
+                                 const JcCombatVec3 &origin) noexcept;
+
 // Consumes a pending shot without resolving a trace: the W6.5 persistent-
 // projectile path owns the damage after the tick reports it fired (the
 // immediate W6.2 trace would double-resolve the same pull). No-op when no shot

@@ -84,6 +84,27 @@ static func clip_for_state(state_name_value: String) -> String:
 	return clip if clip is String and not (clip as String).is_empty() else FALLBACK_CLIP
 
 
+## W7.4 gunner pose: the mounted-gunner presentation row for a vehicle
+## snapshot Dictionary (snapshot["vehicle"]). The documented shipped binding
+## is the AGENT animation set's mounted-gun clip (using_mtd_gun.anim), not a
+## vehicle asset; until the `.as` set decode (section 3.4) lands the character
+## driver keeps playing the native "drive" stand-in row of STATE_CLIPS and the
+## binding is carried as metadata. `pitch` includes the decaying recoil kick.
+## Returns {} outside a mounted gunner seat (seat_kind 1 = gunner).
+static func gunner_pose(vehicle: Dictionary) -> Dictionary:
+	if not bool(vehicle.get("mounted", false)) or int(vehicle.get("seat_kind", -1)) != 1:
+		return {}
+	return {
+		"clip": str(vehicle.get("gunner_clip", "")),
+		"driver_clip": clip_for_state("drive"),
+		"pelvis_height": float(vehicle.get("gunner_pelvis_height", 0.0)),
+		"yaw": float(vehicle.get("gun_yaw", 0.0)),
+		"pitch": float(vehicle.get("gun_pitch", 0.0)) + float(vehicle.get("gun_recoil", 0.0)),
+		"recoil": float(vehicle.get("gun_recoil", 0.0)),
+		"shots": int(vehicle.get("gun_shots", 0)),
+	}
+
+
 ## Wraps a cursor time into a clip's [0, duration) range (the loop policy:
 ## linear loop, native — ANIM v2 carries no loop flags, docs section 3.2).
 ## duration <= 0 collapses to 0.0 (an unresolvable duration never NaNs).

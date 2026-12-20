@@ -292,6 +292,34 @@ func test_snapshot_projectile_ragdoll_fields() -> void:
 	expect_true(ragdolls.get("rows", null) is Array, "ragdoll rows are an Array")
 
 
+## W7.4: the mounted-gun read-out rides the vehicle block (aim, recoil, fire
+## census, weapon and presentation ids) with inert defaults before a mount.
+func test_snapshot_mounted_gun_fields() -> void:
+	var bridge := _bridge_or_skip()
+	if bridge == null:
+		return
+	bridge.boot("")
+	var snap: Dictionary = bridge.snapshot()
+	expect_true(snap.has("vehicle"), "snapshot carries the W7 vehicle block")
+	var vehicle: Dictionary = snap.get("vehicle", {})
+	for key: String in ["mounted", "seat_kind", "seat_kind_name", "gun_available",
+			"gun_entered", "gun_yaw", "gun_pitch", "gun_recoil", "gun_muzzle",
+			"gun_forward", "gun_shots", "gun_cooldown_ticks", "gun_ammo",
+			"gun_weapon_id", "gun_weapon_name", "gun_muzzle_effect",
+			"gun_fire_sound_id", "gun_impact_effect", "gun_impact_sound_id",
+			"gun_impact_material", "gun_impact_material_name", "gunner_pelvis_height",
+			"state_hash"]:
+		expect_true(vehicle.has(key), "vehicle block carries %s" % key)
+	expect_eq(bool(vehicle.get("mounted", true)), false, "inert before a mount")
+	expect_eq(bool(vehicle.get("gun_entered", true)), false, "gun not entered")
+	expect_eq(int(vehicle.get("gun_shots", -1)), 0, "no shots before a mount")
+	expect_eq(int(vehicle.get("gun_weapon_id", 0)), -1, "no mounted weapon before a mount")
+	expect_eq(str(vehicle.get("gun_impact_material_name", "")), "unknown",
+		"no impact material before a shot")
+	expect_true(vehicle.get("gun_muzzle", null) is Array, "muzzle is a float triple")
+	expect_eq((vehicle.get("gun_muzzle", []) as Array).size(), 3, "muzzle has three axes")
+
+
 ## W5.4: the sequencer read-outs ride the snapshot under "sequence"; before a
 ## mission starts every flag is inert (the presentation driver reads this).
 func test_snapshot_sequence_fields() -> void:

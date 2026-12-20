@@ -606,6 +606,30 @@ Dictionary snapshot_dictionary(const JCGameSnapshot &snapshot) {
     vehicle["gunner_clip"] = String(snapshot.vehicle.gunner_clip.c_str());
     vehicle["enters"] = static_cast<int64_t>(snapshot.vehicle.enters);
     vehicle["exits"] = static_cast<int64_t>(snapshot.vehicle.exits);
+    // W7.4 mounted-gun read-out (tail): the entered flag, clamped world aim,
+    // recoil kick, fire origin/direction, fire census and the decoded weapon
+    // effect/sound ids plus the W6.5 impact material mapping. gun_ammo -1 is
+    // unlimited (the M60 rows ship no magazine); heat is unmodelled (no
+    // authored column). The Godot side resolves the ids natively.
+    vehicle["gun_entered"] = snapshot.vehicle.gun_entered;
+    vehicle["gun_yaw"] = static_cast<double>(snapshot.vehicle.gun_yaw);
+    vehicle["gun_pitch"] = static_cast<double>(snapshot.vehicle.gun_pitch);
+    vehicle["gun_recoil"] = static_cast<double>(snapshot.vehicle.gun_recoil);
+    vehicle["gun_muzzle"] = float_array(snapshot.vehicle.gun_muzzle);
+    vehicle["gun_forward"] = float_array(snapshot.vehicle.gun_forward);
+    vehicle["gun_shots"] = static_cast<int64_t>(snapshot.vehicle.gun_shots);
+    vehicle["gun_cooldown_ticks"] = static_cast<int64_t>(snapshot.vehicle.gun_cooldown_ticks);
+    vehicle["gun_ammo"] = static_cast<int64_t>(snapshot.vehicle.gun_ammo);
+    vehicle["gun_weapon_id"] = static_cast<int64_t>(snapshot.vehicle.gun_weapon_id);
+    vehicle["gun_weapon_name"] = String(snapshot.vehicle.gun_weapon_name.c_str());
+    vehicle["gun_muzzle_effect"] = String(snapshot.vehicle.gun_muzzle_effect.c_str());
+    vehicle["gun_fire_sound_id"] = static_cast<int64_t>(snapshot.vehicle.gun_fire_sound_id);
+    vehicle["gun_impact_effect"] = String(snapshot.vehicle.gun_impact_effect.c_str());
+    vehicle["gun_impact_sound_id"] = static_cast<int64_t>(snapshot.vehicle.gun_impact_sound_id);
+    vehicle["gun_impact_material"] = static_cast<int64_t>(snapshot.vehicle.gun_impact_material);
+    vehicle["gun_impact_material_name"] = string_from_view(just_godot::jc_surface_material_name(
+        static_cast<just_godot::JcSurfaceMaterial>(snapshot.vehicle.gun_impact_material)));
+    vehicle["gunner_pelvis_height"] = static_cast<double>(snapshot.vehicle.gunner_pelvis_height);
     // W7.3 drive read-out (tail): the attached Jolt vehicle handle, the
     // chassis pose/velocity and the native engine state. speed is |v|.
     vehicle["physics_active"] = snapshot.vehicle.physics.active;

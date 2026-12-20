@@ -29,6 +29,9 @@ namespace just_godot {
 //  - mounted-gun aim: yaw offset around the mount's neutral yaw clamped to the
 //    authored traverse interval, pitch clamped to the authored elevation
 //    interval, both rate-limited per fixed tick.
+//  - mounted-gun fire bookkeeping: the per-shot recoil kick, the aim pitch
+//    including recoil clamped to the elevation interval and the unit fire
+//    direction (the trigger/cooldown/magazine rules are combat.hpp's).
 //
 // Provenance labels:
 //  - The seat/mount matrices, limits, `has_mg` gate and named rates are
@@ -184,7 +187,14 @@ float jc_transform_facing_yaw(const JcTransform4x4 &transform) noexcept;
 
 // The mounted-gun aim state (marked/pure; the presentation reads the read-out).
 // `yaw_offset` is relative to the mount's neutral yaw, `pitch` is absolute
-// elevation, `recoil` is a decaying kick (W7.4 fires; the seam exists here).
+// elevation, `recoil` is a decaying kick (a fired shot adds it, W7.4).
+// `shots` counts the fired shots in this seat session; the last resolved
+// shot's impact presentation is recorded for the snapshot. `last_impact_*`
+// carry the W6.5 material mapping: `last_impact_material` is the
+// JcSurfaceMaterial ordinal (combat.hpp owns the enum; this module stores the
+// ordinal so it stays independent of the player-controller library),
+// `last_impact_effect` the shipped effect token and `last_impact_sound_id`
+// the mapped sound id (-1: no shipped material->sound table exists).
 struct JcMountedGunState {
     bool entered = false;
     float yaw_offset = 0.0f;
@@ -194,6 +204,10 @@ struct JcMountedGunState {
     std::uint64_t exits = 0;
     std::uint64_t yaw_clamps = 0;
     std::uint64_t pitch_clamps = 0;
+    std::uint64_t shots = 0;
+    std::uint8_t last_impact_material = 0; // JcSurfaceMaterial ordinal
+    std::string last_impact_effect;
+    int last_impact_sound_id = -1;
 };
 
 std::uint64_t jc_mounted_gun_state_hash(const JcMountedGunState &state) noexcept;
@@ -222,6 +236,24 @@ bool jc_mounted_gun_aim(JcMountedGunState &state, const JcVehicleSeat &seat, flo
 // Decays recoil by the native recovery rate (8 rad/s, reference constant) one
 // tick. The camera/fire read-out uses the decayed value.
 void jc_mounted_gun_update_recoil(JcMountedGunState &state, float dt) noexcept;
+
+// Per-shot recoil kick (radians): the reference mounted-gun `recoil_pitch`
+// constant. Labelled native (the original tuning value is not a shipped table
+// column).
+inline constexpr float kJCVehicleGunRecoilPerShot = 0.014f;
+
+// Accounts one fired shot: increments the census and adds the recoil kick.
+void jc_mounted_gun_fired(JcMountedGunState &state) noexcept;
+
+// Aim pitch including the decaying recoil kick, clamped to the seat's
+// elevation interval (authored limits or the labelled native fallback) --
+// the reference's `mounted_gun_forward` clamp.
+float jc_mounted_gun_aim_pitch(const JcMountedGunState &state, const JcVehicleSeat &seat) noexcept;
+
+// Unit fire direction from the clamped aim:
+// {sin yaw cos pitch, sin pitch, cos yaw cos pitch}.
+std::array<float, 3> jc_mounted_gun_forward(const JcMountedGunState &state,
+                                            const JcVehicleSeat &seat, float vehicle_yaw) noexcept;
 
 // Wraps an angle into (-pi, pi]; non-finite input returns 0.
 float jc_wrap_angle_pi(float radians) noexcept;

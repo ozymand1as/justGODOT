@@ -590,6 +590,33 @@ struct JCVehicleMountSnapshot {
     std::string gunner_clip;
     std::uint64_t enters = 0;
     std::uint64_t exits = 0;
+    // --- W7.4 mounted-gun read-out (gunner seat) --------------------------------
+    // The entered flag, the clamped world aim (yaw, elevation) and the decaying
+    // recoil kick the camera adds to the elevation. `gun_muzzle` is the fire
+    // origin (the decoded mount pivot) and `gun_forward` the unit aim
+    // direction including the clamped recoil. `gun_shots`/`gun_cooldown_ticks`/
+    // `gun_ammo` are the fire census (the M60 row has no magazine: ammo -1 is
+    // unlimited; the table has no heat column, so heat stays unmodelled). The
+    // weapon id/name identify the resolved row; the effect/sound ids stay the
+    // decoded values (the Godot side resolves them natively). `gun_impact_*`
+    // is the W6.5 material mapping of the last resolved shot's nearest hit.
+    bool gun_entered = false;
+    float gun_yaw = 0.0f;
+    float gun_pitch = 0.0f;
+    float gun_recoil = 0.0f;
+    std::array<float, 3> gun_muzzle{};
+    std::array<float, 3> gun_forward{0.0f, 0.0f, 1.0f};
+    std::uint64_t gun_shots = 0;
+    std::uint32_t gun_cooldown_ticks = 0;
+    int gun_ammo = 0;
+    int gun_weapon_id = -1;
+    std::string gun_weapon_name;
+    std::string gun_muzzle_effect;
+    int gun_fire_sound_id = -1;
+    std::string gun_impact_effect;
+    int gun_impact_sound_id = -1;
+    std::uint8_t gun_impact_material = 0; // JcSurfaceMaterial ordinal
+    float gunner_pelvis_height = 0.0f;
     // W7.3 drive read-out (inert unless the driver seat is mounted and the
     // vehicle physics is active): the chassis pose/velocity and native engine
     // state from the attached physics world.
@@ -608,6 +635,18 @@ struct JCVehicleMountSnapshot {
                lhs.gun_max_yaw == rhs.gun_max_yaw && lhs.gun_pitch_rate == rhs.gun_pitch_rate &&
                lhs.gun_yaw_rate == rhs.gun_yaw_rate && lhs.gunner_clip == rhs.gunner_clip &&
                lhs.enters == rhs.enters && lhs.exits == rhs.exits &&
+               lhs.gun_entered == rhs.gun_entered && lhs.gun_yaw == rhs.gun_yaw &&
+               lhs.gun_pitch == rhs.gun_pitch && lhs.gun_recoil == rhs.gun_recoil &&
+               lhs.gun_muzzle == rhs.gun_muzzle && lhs.gun_forward == rhs.gun_forward &&
+               lhs.gun_shots == rhs.gun_shots && lhs.gun_cooldown_ticks == rhs.gun_cooldown_ticks &&
+               lhs.gun_ammo == rhs.gun_ammo && lhs.gun_weapon_id == rhs.gun_weapon_id &&
+               lhs.gun_weapon_name == rhs.gun_weapon_name &&
+               lhs.gun_muzzle_effect == rhs.gun_muzzle_effect &&
+               lhs.gun_fire_sound_id == rhs.gun_fire_sound_id &&
+               lhs.gun_impact_effect == rhs.gun_impact_effect &&
+               lhs.gun_impact_sound_id == rhs.gun_impact_sound_id &&
+               lhs.gun_impact_material == rhs.gun_impact_material &&
+               lhs.gunner_pelvis_height == rhs.gunner_pelvis_height &&
                lhs.physics.active == rhs.physics.active &&
                lhs.physics.world_handle == rhs.physics.world_handle &&
                lhs.physics.position == rhs.physics.position &&
@@ -621,16 +660,24 @@ struct JCVehicleMountSnapshot {
     }
 };
 
-// W7.2 live mount state (the session's vehicle seat controller). Marked/pure
-// data: the seat table entry the player occupies, the mounted-gun aim state,
-// the F edge tracker, the last solved world placements and the transition
-// counters. Hashed at the session hash tail (after the ragdoll fields).
+// W7.2 live mount state (the session's vehicle seat controller) plus the W7.4
+// mounted-gun fire state. Marked/pure data: the seat table entry the player
+// occupies, the mounted-gun aim state, the resolved mounted weapon and its own
+// combat state (trigger/cooldown/magazine/spread RNG), the F edge tracker, the
+// last solved world placements and the transition counters. Hashed at the
+// session hash tail (after the ragdoll fields).
 struct JCVehicleMountState {
     bool mounted = false;
     SpawnIndex vehicle = kInvalidSpawnIndex;
     std::int32_t seat = -1;
     JcVehicleSeat seat_data{};
     JcMountedGunState gun{};
+    // W7.4: the mounted weapon row resolved from the seat table's authored
+    // `mounted_weapon` name (borrowed from the session weapon table) and the
+    // combat state that owns the trigger rules (cooldown, magazine, spread
+    // RNG, muzzle/sound read-outs). Null/unconfigured without a weapon table.
+    const JcWeaponRecord *mounted_weapon = nullptr;
+    JcPlayerCombat gun_combat{};
     bool action_held = false; // filtered F bit of the previous tick (edge)
     std::array<float, 3> seat_world{};
     float seat_yaw = 0.0f;
@@ -644,8 +691,9 @@ struct JCVehicleMountState {
     JCVehiclePhysicsState physics;
 
     // Canonical hash in fixed field order (mounted flag, vehicle, seat, seat
-    // kind, the gun state hash, the F edge tracker, the world placements and
-    // the counters). Identical states hash identically.
+    // kind, the gun state hash, the F edge tracker, the world placements, the
+    // counters, the W7.3 physics readback and -- W7.4 tail -- the mounted
+    // gun's combat state hash). Identical states hash identically.
     std::uint64_t state_hash() const noexcept;
 };
 
@@ -1594,10 +1642,27 @@ private:
     // --- W7.2 vehicle seat helpers ------------------------------------------------
     // Applies the F edge (rising edge of kJCInputActionEnterExit on the
     // filtered frame): toggles the mount. Runs before the phase-3 player tick,
-    // so the entering tick already suspends the capsule controller. Cannot
-    // fail on valid session state (the registry errors are impossible for a
-    // slot it just looked up); a failed toggle leaves the mount unchanged.
-    void update_vehicle_mount(std::uint32_t actions);
+    // so the entering tick already suspends the capsule controller. In a
+    // gunner seat it also drives the W7.4 mounted gun from the same frame: the
+    // look axes request a clamped, rate-limited aim and the attack bit pulls
+    // the trigger of the resolved mounted weapon. Cannot fail on valid session
+    // state (the registry errors are impossible for a slot it just looked
+    // up); a failed toggle leaves the mount unchanged.
+    void update_vehicle_mount(const JCInputFrame &frame, std::uint64_t post_tick);
+    // The vehicle yaw the mount solves against: the physics chassis facing
+    // once the drive loop has a body, else the authored spawn transform.
+    float vehicle_mount_yaw() const;
+    // W7.4 mounted-gun input: look -> clamped aim at the named rates, then the
+    // masked combat tick (attack/reload only) and the shot resolution from the
+    // mount pivot (hitscan trace or persistent projectile by the decoded
+    // bullet type). No-op outside a gunner seat.
+    void update_mounted_gun(const JCInputFrame &frame, std::uint64_t post_tick);
+    // Resolves the mounted weapon row by the seat table's authored name and
+    // configures the gun combat state for it (idempotent per seat entry).
+    void resolve_mounted_weapon();
+    // The fire read-out after a resolved shot: the W6.5 material mapping of
+    // the nearest hit into the gun state.
+    void record_mounted_gun_impact(const JcShotResult &shot);
     // Finds the nearest free seat within kJCVehicleEnterRadius (registry
     // order ascending; nearest wins, ties by spawn index then seat order).
     // Fills vehicle/seat and returns true on success.
