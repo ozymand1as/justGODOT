@@ -71,12 +71,14 @@ MissionObject make_objective(std::size_t index, std::string_view key,
 
 MissionObject make_movie(std::size_t index, std::vector<std::string> play_tokens,
                          std::vector<std::string> stop_tokens,
-                         std::vector<std::string> end_events = {}) {
+                         std::vector<std::string> end_events = {},
+                         std::vector<std::string> skip_events = {}) {
     MissionObject object = make_object(index, "CGuiFMVObject", "Movie" + std::to_string(index));
     MissionMovieFields fields;
     fields.play_tokens = std::move(play_tokens);
     fields.stop_tokens = std::move(stop_tokens);
     fields.end_event_tokens = std::move(end_events);
+    fields.skip_event_tokens = std::move(skip_events);
     object.movie = std::move(fields);
     return object;
 }
@@ -228,6 +230,51 @@ TEST_CASE("mission flow: complete path waits for a playing outro movie", "[missi
     flow.fail("late");
     CHECK(flow.outcome() == MissionOutcome::complete);
     CHECK(flow.failure_reason().empty());
+}
+
+TEST_CASE("mission flow: the FMV finish hook feeds the authored stop/skip token",
+          "[mission][flow][fmv]") {
+    // W11.1: the movie layer reports "ended" or "skipped"; the VM owns the
+    // row and the authored end token. The playing -> stopped edge is what the
+    // flow counts as a finished movie.
+    const MissionDefinition definition = make_definition({
+        make_movie(0, {"mv_play"}, {"mv_stop"}, {"mv_end"}, {"mv_skip"}),
+    });
+    MissionRuntime runtime(definition);
+    MissionFlow flow(definition);
+    const MissionCsvTable text;
+
+    (void)runtime.process(make_token("mv_play", 0));
+    flow.observe(runtime);
+    CHECK(flow.hud(runtime, text).movies_queued == 1);
+
+    // Natural end feeds the stop token; the VM emits queue_movie(false).
+    const MissionMovieFinish natural = runtime.finish_movie(false);
+    CHECK(natural.found);
+    CHECK_FALSE(natural.skipped);
+    CHECK(natural.token.text == "mv_stop");
+    CHECK(natural.token.origin == "Movie0");
+    REQUIRE(natural.commands.size() == 1U);
+    CHECK(natural.commands.front().kind == WorldCommandKind::queue_movie);
+    CHECK_FALSE(natural.commands.front().enabled);
+    flow.observe(runtime);
+    CHECK(flow.hud(runtime, text).movies_finished == 1);
+
+    // Skip input feeds the skip-event token instead.
+    (void)runtime.process(make_token("mv_play", 2));
+    flow.observe(runtime);
+    const MissionMovieFinish skipped = runtime.finish_movie(true);
+    CHECK(skipped.found);
+    CHECK(skipped.skipped);
+    CHECK(skipped.token.text == "mv_skip");
+    flow.observe(runtime);
+    CHECK(flow.hud(runtime, text).movies_finished == 2);
+
+    // No playing row: an idempotent no-op, never a second end token.
+    const MissionMovieFinish again = runtime.finish_movie(true);
+    CHECK_FALSE(again.found);
+    CHECK(again.token.text.empty());
+    CHECK(again.commands.empty());
 }
 
 TEST_CASE("mission flow: all objectives satisfied requests completion", "[mission][flow]") {

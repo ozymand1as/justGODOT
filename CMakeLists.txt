@@ -575,7 +575,7 @@ add_library(jc_game STATIC
     src/runtime/world_terrain.cpp
 )
 target_include_directories(jc_game PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(jc_game PUBLIC jc_core jc_mission jc_runtime jc_player_controller jc_physics_world jc_terrain_collision)
+target_link_libraries(jc_game PUBLIC jc_core jc_mission jc_runtime jc_player_controller jc_physics_world jc_terrain_collision jc_fmv)
 jc_enable_warnings(jc_game)
 
 # Thin GDExtension wrapper compiled against the pinned godot-cpp bindings.

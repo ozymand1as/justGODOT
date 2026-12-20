@@ -743,6 +743,18 @@ public:
     // commands the call emitted and drained.
     [[nodiscard]] JCResult<std::size_t> process_token(const MissionToken &token);
 
+    // W11.1: reports the FMV player's natural end (`skipped` false) or skip
+    // input (true) and lets the mission owner end the playing movie: the
+    // MissionRuntime picks the authored stop/skip token for the first playing
+    // CGuiFMVObject row, feeds it through the same token path as
+    // process_token (MissionFlow observes it, so a playing -> stopped edge
+    // counts as a finished movie) and drains the emitted commands. The movie
+    // layer NEVER calls this itself: it only reports the presentation fact;
+    // the session is the mission-state owner. Errors (invalid_argument): no
+    // mission is active. Outputs: the end token and command count; with no
+    // playing row it is an idempotent ok no-op (found=false).
+    [[nodiscard]] JCResult<MissionMovieFinish> finish_playing_movie(bool skipped);
+
     // Registers one decoded `.seq` timeline under `name` (the mission's
     // authored sequence_file string, matched exactly when a sequencer starts).
     // Parses with jc_parse_sequence; a malformed payload is rejected and

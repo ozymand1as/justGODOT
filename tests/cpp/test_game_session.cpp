@@ -1323,11 +1323,13 @@ MissionObject flow_objective(std::size_t index, std::string_view key,
 }
 
 MissionObject flow_movie(std::size_t index, std::vector<std::string> play_tokens,
-                         std::vector<std::string> stop_tokens) {
+                         std::vector<std::string> stop_tokens,
+                         std::vector<std::string> skip_events = {}) {
     MissionObject object = make_object(index, "CGuiFMVObject");
     MissionMovieFields fields;
     fields.play_tokens = std::move(play_tokens);
     fields.stop_tokens = std::move(stop_tokens);
+    fields.skip_event_tokens = std::move(skip_events);
     object.movie = std::move(fields);
     return object;
 }
@@ -1411,6 +1413,41 @@ TEST_CASE("game session: mission flow completes after the outro movie and fails 
     REQUIRE(failing->process_token(make_token("add")).has_value());
     REQUIRE(failing->process_token(make_token("done")).has_value());
     CHECK(failing->mission_flow()->outcome() == MissionOutcome::failed);
+}
+
+TEST_CASE("game session: finish_playing_movie feeds the authored end token") {
+    // W11.1: the FMV layer reports the end; the session (mission owner) feeds
+    // the VM token. Natural end -> stop list, skip input -> skip-event list.
+    auto session = create_playing_session(make_definition({
+        flow_movie(0, {"mv_play"}, {"mv_stop"}, {"mv_skip"}),
+    }));
+    REQUIRE(session->process_token(make_token("mv_play")).has_value());
+    CHECK(session->mission()->movies().front().playing);
+
+    const auto natural = session->finish_playing_movie(false);
+    REQUIRE(natural.has_value());
+    CHECK(natural.value().found);
+    CHECK_FALSE(natural.value().skipped);
+    CHECK(natural.value().token.text == "mv_stop");
+    CHECK(natural.value().commands.size() == 1U);
+    CHECK_FALSE(session->mission()->movies().front().playing);
+    CHECK(session->mission_flow()->hud(*session->mission(), MissionCsvTable{}).movies_finished ==
+          1U);
+
+    // Skip input on a replay uses the skip-event token.
+    REQUIRE(session->process_token(make_token("mv_play")).has_value());
+    const auto skipped = session->finish_playing_movie(true);
+    REQUIRE(skipped.has_value());
+    CHECK(skipped.value().found);
+    CHECK(skipped.value().skipped);
+    CHECK(skipped.value().token.text == "mv_skip");
+
+    // Idempotent when nothing plays; an error without a mission.
+    const auto again = session->finish_playing_movie(true);
+    REQUIRE(again.has_value());
+    CHECK_FALSE(again.value().found);
+    auto bare = create_session();
+    CHECK_FALSE(bare->finish_playing_movie(true).has_value());
 }
 
 TEST_CASE("game session: a serviced checkpoint carries the mission flow and restores mid-mission") {

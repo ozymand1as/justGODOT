@@ -443,6 +443,29 @@ public:
     // what matters.
     int64_t state_hash();
 
+    // --- W11.1 FMV seam ---------------------------------------------------------
+
+    // The mission movie state for the FMV layer and tests: {disposition,
+    // subject, playing, queue, tick, queued, finished, outro, rows, error}.
+    // `subject`/`playing`/`queue` are the snapshot command-state read-outs
+    // (the last queued movie identifier and whether playback is requested);
+    // `queued`/`finished`/`outro` are the MissionFlow movie lifecycle
+    // counters; `rows` lists every CGuiFMVObject row (object_index, playing,
+    // play_count) in definition order. "inactive" with a zeroed shape when no
+    // mission runs (never a crash).
+    Dictionary movie_state();
+
+    // W11.1: reports the FMV player's end (skipped: the skip input ended it
+    // early) to the mission owner. The MissionRuntime feeds the playing
+    // movie's authored stop/skip token back through the VM, so the flow sees
+    // the playing -> stopped edge and the movie's end events fire. The movie
+    // layer never calls this itself (it only emits a signal); game_root.gd
+    // forwards the report. Returns {disposition, subject, token, origin,
+    // skipped, found, commands, playing, queued, finished, error}; an
+    // idempotent ok no-op when no movie plays, a structured error without a
+    // session or mission.
+    Dictionary movie_finish(bool skipped);
+
     // The session flow-state name after the last call ("boot", "front_end",
     // "loading", "playing", "complete", "failed"); "" before boot.
     String flow_state();
@@ -801,6 +824,35 @@ public:
     // (axes decoded to [-1, 1] floats, action_bits int). Errors (malformed):
     // a length that is not exactly kJCReplayFrameSize. Pure.
     static Dictionary unpack_input_frame(const PackedByteArray &bytes);
+
+    // --- W11.1 FMV manifest/timing exposure (pure seam) -----------------------
+
+    // Parses + validates one converted-movie metadata.json (the
+    // jc_parse_fmv_manifest_json + jc_validate_fmv_manifest contract) and
+    // returns {disposition, manifest, error}. The manifest Dictionary is the
+    // fixed-order summary: schema_version, source_path, source_hash,
+    // frame_width, frame_height, frame_count, fps_num, fps_den,
+    // duration_seconds, mission_steps (jc_mission_steps_for_duration),
+    // video_output_name, video_size, video_content_hash, ffmpeg_version,
+    // audio_tracks (source_index, output_name, sample_rate, channels, size,
+    // content_hash) and canonical_hash. u64 hashes cross as int64 bit
+    // patterns (equality is what matters). Malformed JSON attaches the
+    // structured error and an empty manifest.
+    static Dictionary fmv_manifest_summary(const String &metadata_json);
+
+    // jc_mission_steps_for_duration over the bridge: round(duration * 120),
+    // ties away from zero; non-finite/negative durations clamp to 0.
+    static int64_t fmv_mission_steps(double duration_seconds);
+
+    // jc_fmv_frame_due_wall_time over the bridge: wall_start + frame * den /
+    // num. Negative or oversized integers clamp into the uint32 fields.
+    static double fmv_frame_due_wall_time(int64_t frame, int64_t fps_num, int64_t fps_den,
+                                          double wall_start);
+
+    // jc_fmv_playback_decode_next over the bridge: {frames_decoded,
+    // finished} after decoding one presentation frame of a manifest with
+    // frame_count frames. Never touches the mission clock.
+    static Dictionary fmv_decode_next(int64_t frames_decoded, int64_t frame_count);
 
     // --- W4.2 camera seam exposure (pure; constants stay single-sourced) ------
 

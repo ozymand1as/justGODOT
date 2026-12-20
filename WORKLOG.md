@@ -2706,3 +2706,41 @@ Legend for provenance of decisions:
   + shaders 17/17; exported symbols unchanged.
 - NEXT: W11.1 FMV, W11.3 loading/transition, W11.6 save/load/checkpoint
   (basic) -> P2 exit; then P3 combat (W6).
+
+### P2 Step 25 — W11.1 FMV playback
+- godot/scripts/movie_layer.gd (520, new): manifest-driven movie layer.
+  Timing via the fmv_manifest seam (wall_start always a PARAMETER =
+  tick * FIXED_DT; fmv_mission_steps/fmv_frame_due_wall_time/
+  fmv_decode_next; documented GDScript mirror only when the bridge is
+  unbound). State machine observes the snapshot movie command state
+  (starts on play, stops silently when the VM ended it, reports missing
+  content once, never restarts from a stale snapshot).
+- Invariant "decode never advances mission state": the layer holds no
+  mission/bridge mutation path; skip/natural end emit movie_finished
+  only. game_root forwards to JCGameBridge.movie_finish ->
+  JCGameSession::finish_playing_movie -> MissionRuntime::finish_movie
+  (feeds the authored stop/skip token through the normal VM path);
+  MissionFlow sees playing -> stopped.
+- Video: VideoStreamTheora path for .ogv/.theora; other containers
+  labelled unsupported. Audio: one AudioStreamPlayer per manifest track
+  (AudioStreamWAV.load_from_file) on W10 bus names. Bridge exposes
+  fmv_manifest_summary/mission_steps/frame_due_wall_time/decode_next/
+  movie_state/movie_finish.
+- tools/convert_mission_fmv.py (120): A1M1 intro/outro conversion driver
+  over convert_fmv.py (output stays under build/, untracked).
+- Corpus: M01Intro 1280x720, 2470 frames, 2997/100 fps, 82.4157 s, 5
+  tracks (all 48 kHz); M01Outro 1280x720, 1563 frames, 52.1522 s, 5
+  tracks (48 kHz + 4x44.1 kHz).
+- Deviation (labelled): Godot 4.4 ships VideoStreamTheora only (no
+  VideoStreamWebm); convert_fmv outputs VP8 webm, so real video playback
+  is an unsupported-stream skip today — timing, audio and the finish
+  path still run; Theora path implemented for .ogv input. Codec/output
+  decision is a follow-up (convert to Theora or add a webm plugin).
+- Mission -> .bik mapping is native config (the A1M1 .bl names play/stop
+  tokens only, not movie files).
+- Tests: +3 C++ (1030 -> 1033), +13 GDScript (166 -> 179).
+- Verification: ctest 1033/1033; corpus 2/2 conversion; hygiene 0/0 (318
+  files); clang-format clean; Godot headless import + run_tests 179/179
+  + smoke + shaders 17/17; exported symbols unchanged.
+- NEXT: W11.3 loading/transition, W11.6 save/load/checkpoint (basic) ->
+  P2 exit, then P3 combat (W6).

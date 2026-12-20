@@ -6,6 +6,7 @@ const JCInputBridge = preload("res://scripts/input_bridge.gd")
 const JCCameraRig = preload("res://scripts/camera_rig.gd")
 const JCAnimState = preload("res://scripts/anim_state.gd")
 const JCHudLayer = preload("res://scripts/hud_layer.gd")
+const JCMovieLayer = preload("res://scripts/movie_layer.gd")
 
 ## Composition root for the justGODOT runtime (implementation plan 3.3;
 ## playability plan W0.2/W0.3/W0.5).
@@ -193,6 +194,10 @@ var camera: Camera3D = null
 var hud_layer: CanvasLayer = null
 var movie_layer: Node = null
 var menu_layer: Node = null
+## W11.1 FMV playback node (movie_layer.gd) under the scene's MovieLayer (or
+## this root when the scene has none). It observes the snapshot command-state
+## and reports finishes; it never feeds the mission token itself.
+var movie_control: JCMovieLayer = null
 var audio_node: Node = null
 var music_player: AudioStreamPlayer = null
 var sfx_player: AudioStreamPlayer = null
@@ -430,6 +435,8 @@ func initialize(root_path: String = "") -> void:
 	_free_flight_visuals()
 	_free_mission_hud()
 	_free_command_hud()
+	# W11.1: drop the FMV node (its players) from a previous run.
+	_free_movie_layer()
 	# W5.4: drop the sequencer fade overlay from a previous run.
 	_free_sequence_visuals()
 	# W2.3/W2.4: drop any sky/water from a previous run (re-initialize is a
@@ -456,6 +463,9 @@ func initialize(root_path: String = "") -> void:
 	_create_game_bridge(resolved_root)
 	_create_input_bridge()
 	_resolve_scene_nodes()
+	# W11.1: the FMV playback node (needs the resolved MovieLayer parent and
+	# the optional bridge as its pure timing-helper source).
+	_create_movie_layer()
 	# W9.1: the HUD art/font resources (guarded: without the extension or an
 	# installation the dictionary stays empty and every consumer null-checks).
 	_load_hud_art()
@@ -516,6 +526,9 @@ func step_once(dt: float) -> void:
 		_drive_mission_hud()
 		# W5.6: command-state HUD placeholders (HUD flags, FMV label, status).
 		_drive_command_state()
+		# W11.1: the FMV layer observes the same command state and advances on
+		# the fixed tick (presentation only; finishes are reported, not fed).
+		_drive_movie_layer()
 
 
 ## Mouse capture policy (W0.4 frontend): CAPTURED while the session flow is
@@ -610,6 +623,7 @@ func shutdown() -> void:
 	_free_flight_visuals()
 	_free_mission_hud()
 	_free_command_hud()
+	_free_movie_layer()
 	_free_sequence_visuals()
 	_free_sky()
 	_free_water()
@@ -1532,6 +1546,89 @@ func _drive_command_state() -> void:
 ## Drops the command-state HUD label reference (owned by the HudLayer tree).
 func _free_command_hud() -> void:
 	command_hud = null
+
+
+## --- W11.1: FMV playback ---------------------------------------------------------
+## Presentation only: the movie layer observes the snapshot command-state and
+## advances on the fixed tick. It has no mission VM reference: a finished or
+## skipped movie is reported through its signal, and THIS root forwards the
+## report to the mission owner (the native bridge -> MissionRuntime feeds the
+## authored stop/skip token). "Decode never advances mission state."
+
+## Creates the FMV node under the scene's MovieLayer (or this root in the
+## bare-root test pattern) and binds the optional bridge as its pure timing
+## helper source. Idempotent; safe to call again after _free_movie_layer.
+func _create_movie_layer() -> void:
+	if movie_control != null:
+		return
+	var movie := JCMovieLayer.new()
+	movie.name = "MoviePlayer"
+	if movie_layer != null:
+		movie_layer.add_child(movie)
+	else:
+		add_child(movie)
+	movie.set_timing_source(game_bridge)
+	movie.movie_finished.connect(_on_movie_finished)
+	movie_control = movie
+
+
+## Frees the FMV node and its players. Safe when none exists.
+func _free_movie_layer() -> void:
+	if movie_control != null and is_instance_valid(movie_control):
+		movie_control.free()
+	movie_control = null
+
+
+## Registers one converted movie (metadata.json path) on the FMV layer. The
+## manifest is the layout source: the video file and every audio track path
+## resolve from its directory. Returns the movie_layer.gd register shape.
+func register_movie(subject: String, manifest_path: String,
+		audio_bus: String = JCMovieLayer.DEFAULT_AUDIO_BUS) -> Dictionary:
+	if movie_control == null:
+		_create_movie_layer()
+	if movie_control == null:
+		return {"disposition": "error", "subject": subject, "manifest": {},
+				"error": {"reason": "no movie layer"}}
+	return movie_control.register_movie(subject, manifest_path, audio_bus)
+
+
+## Registers one converted movie from manifest TEXT (tests / in-memory).
+func register_movie_from_manifest(subject: String, manifest_text: String,
+		video_path: String = "", audio_dir: String = "",
+		audio_bus: String = JCMovieLayer.DEFAULT_AUDIO_BUS) -> Dictionary:
+	if movie_control == null:
+		_create_movie_layer()
+	if movie_control == null:
+		return {"disposition": "error", "subject": subject, "manifest": {},
+				"error": {"reason": "no movie layer"}}
+	return movie_control.register_movie_from_manifest(subject, manifest_text, video_path,
+			audio_dir, audio_bus)
+
+
+## W11.1 driver: hands the snapshot command-state to the FMV layer and advances
+## it one fixed tick while it plays. wall_start is the mission tick time (a
+## parameter; the layer never reads a clock). Guarded no-op without a snapshot
+## or a movie layer.
+func _drive_movie_layer() -> void:
+	if movie_control == null:
+		return
+	var command_state: Variant = last_snapshot.get("command_state", null)
+	if command_state is Dictionary:
+		movie_control.observe_command_state(command_state, float(tick) * FIXED_DT)
+	if movie_control.playing:
+		movie_control.advance(FIXED_DT)
+
+
+## The FMV report forwarder: the movie layer only reported a presentation fact;
+## the mission owner (the session behind the bridge) decides what it means and
+## feeds the authored stop/skip token. Guarded: no bridge/mission is a no-op.
+func _on_movie_finished(subject: String, skipped: bool) -> void:
+	if game_bridge == null or not game_bridge.has_method("movie_finish"):
+		return
+	var result: Dictionary = game_bridge.movie_finish(skipped)
+	if debug_log != null and String(result.get("disposition", "")) == "error":
+		debug_log.warn("movie finish not applied for '%s': %s" %
+				[subject, str(result.get("error", {}))])
 
 
 ## --- W5.4: sequencer camera override + screen fade -------------------------------

@@ -109,6 +109,102 @@ func _synthetic_mission_bytes() -> PackedByteArray:
 	return bytes
 
 
+## One synthetic converted-movie metadata.json (schema version 1): 247 frames
+## @ 2997/100, one audio track. Matches the fmv_manifest.hpp contract.
+func _movie_manifest_json() -> String:
+	return JSON.stringify({
+		"schema_version": 1,
+		"source_path": "PC/FMV/M01Intro.bik",
+		"source_hash": "0x0123456789abcdef",
+		"frame_width": 1280,
+		"frame_height": 720,
+		"frame_count": 247,
+		"fps_num": 2997,
+		"fps_den": 100,
+		"duration_seconds": 247.0 * 100.0 / 2997.0,
+		"video_output_name": "video.webm",
+		"video_size": 4096,
+		"video_content_hash": "0x00000000000000aa",
+		"ffmpeg_version": "ffmpeg version synthetic",
+		"audio_tracks": [{
+			"source_index": 1,
+			"output_name": "audio-1.wav",
+			"sample_rate": 48000,
+			"channels": 2,
+			"size": 128,
+			"content_hash": "0x00000000000000bb",
+		}],
+	}) + "\n"
+
+
+## One synthetic mission with a CGuiFMVObject row (play/stop/skip tokens).
+func _movie_mission_bytes() -> PackedByteArray:
+	var bytes := PackedByteArray()
+	bytes.append_array(_mission_root([
+		_mission_field(MISSION_CLASS_ID, _mission_var_string("CGuiFMVObject")),
+		_mission_field(0xA21112EE, _mission_var_string("mv_play")),
+		_mission_field(0x334CECAC, _mission_var_string("mv_stop")),
+		_mission_field(0x884ED8BB, _mission_var_string("mv_skip")),
+	]))
+	return bytes
+
+
+func test_fmv_manifest_and_timing_helpers() -> void:
+	var bridge := _bridge_or_skip()
+	if bridge == null:
+		return
+	var summary: Dictionary = bridge.fmv_manifest_summary(_movie_manifest_json())
+	expect_eq(summary.get("disposition", ""), "ok", "synthetic metadata.json parses")
+	var manifest: Dictionary = summary.get("manifest", {})
+	expect_eq(int(manifest.get("frame_count", 0)), 247, "manifest frame count")
+	expect_eq(int(manifest.get("mission_steps", 0)), 989, "manifest mission steps")
+	expect_eq((manifest.get("audio_tracks", []) as Array).size(), 1, "full track mapping")
+	expect_ne(int(manifest.get("canonical_hash", 0)), 0, "canonical manifest hash")
+	# The timing helpers are the fmv_manifest.hpp contract values.
+	expect_eq(bridge.fmv_mission_steps(82.416), 9890, "M01Intro mission span")
+	expect_eq(bridge.fmv_mission_steps(52.152), 6258, "M01Outro mission span")
+	expect_eq(bridge.fmv_mission_steps(-5.0), 0, "negative duration clamps to 0")
+	var due: float = bridge.fmv_frame_due_wall_time(123, 2997, 100, 5.0)
+	expect_true(absf(due - (5.0 + 123.0 * 100.0 / 2997.0)) < 0.0001, "frame due wall time")
+	var cursor: Dictionary = bridge.fmv_decode_next(0, 2)
+	expect_eq(int(cursor.get("frames_decoded", 0)), 1, "cursor decodes one frame")
+	expect_false(bool(cursor.get("finished", true)), "cursor not finished yet")
+	cursor = bridge.fmv_decode_next(1, 2)
+	expect_eq(int(cursor.get("frames_decoded", 0)), 2, "cursor reaches the count")
+	expect_true(bool(cursor.get("finished", false)), "cursor latches finished")
+	cursor = bridge.fmv_decode_next(2, 2)
+	expect_eq(int(cursor.get("frames_decoded", 0)), 2, "finished cursor never wraps")
+	# Malformed metadata is a structured error with an empty manifest.
+	var rejected: Dictionary = bridge.fmv_manifest_summary("{}")
+	expect_eq(rejected.get("disposition", ""), "error", "invalid metadata is rejected")
+	expect_false((rejected.get("error", {}) as Dictionary).is_empty(), "error is structured")
+
+
+func test_movie_state_and_finish_edges() -> void:
+	var bridge := _bridge_or_skip()
+	if bridge == null:
+		return
+	bridge.boot("")
+	var inactive: Dictionary = bridge.movie_state()
+	expect_eq(inactive.get("disposition", ""), "inactive", "no mission -> inactive state")
+	expect_eq(int(inactive.get("queued", -1)), 0, "zeroed lifecycle counters")
+	var bare_finish: Dictionary = bridge.movie_finish(false)
+	expect_eq(bare_finish.get("disposition", ""), "error", "no mission -> structured error")
+	expect_false(bool(bare_finish.get("found", true)), "nothing was playing")
+	bridge.menu_action("boot_complete")
+	bridge.register_mission("movie", _movie_mission_bytes())
+	expect_eq(bridge.start_mission("movie").get("disposition", ""), "ok", "movie mission starts")
+	bridge.menu_action("loading_complete")
+	var state: Dictionary = bridge.movie_state()
+	expect_eq(state.get("disposition", ""), "ok", "mission movie state is observable")
+	expect_eq((state.get("rows", []) as Array).size(), 1, "one CGuiFMVObject row")
+	# No play token was fed: ending is an idempotent ok no-op, not an error.
+	var noop: Dictionary = bridge.movie_finish(true)
+	expect_eq(noop.get("disposition", ""), "ok", "no playing row is an ok no-op")
+	expect_false(bool(noop.get("found", true)), "the no-op reports found=false")
+	expect_eq(String(noop.get("token", "x")), "", "no token is invented")
+
+
 func test_class_is_registered() -> void:
 	if not ClassDB.class_exists("JCGameBridge"):
 		return # extension not loaded; nothing to test

@@ -1,0 +1,337 @@
+extends "res://tests/test_case.gd"
+
+## W11.1 FMV playback layer tests (playability plan W11.1): manifest parsing
+## (GDScript schema mirror and, when the extension is loaded, the native
+## fmv_manifest_summary seam), the mission-clock timing helpers with
+## wall_start as a parameter, the fixed-tick presentation cursor, skip input,
+## the observe/stop command-state edges, the labelled missing-content path,
+## per-track AudioStreamWAV loading and the "decode never advances mission
+## state" invariant (the layer only calls pure helpers and never a mutating
+## mission/bridge method).
+##
+## No real video: synthetic metadata.json text and a tiny generated PCM wav
+## fixture in a temp directory. The layer is a plain Node, so the suite runs
+## without content, display or corpus; the native-seam assertions run only
+## when JCGameBridge is loaded (skip otherwise).
+
+const JCMovieLayer = preload("res://scripts/movie_layer.gd")
+
+const FPS_NUM := 2997
+const FPS_DEN := 100
+
+
+## A pure-helper spy: implements only the four documented FMV helpers and
+## records any mission-mutating call the layer must never make.
+class SpyTiming extends RefCounted:
+	var summary: Dictionary = {}
+	var pure_calls: Array[String] = []
+	var mutating_calls: Array[String] = []
+
+	func fmv_manifest_summary(_text: String) -> Dictionary:
+		pure_calls.append("fmv_manifest_summary")
+		return {"disposition": "ok", "manifest": summary, "error": {}}
+
+	func fmv_mission_steps(duration_seconds: float) -> int:
+		pure_calls.append("fmv_mission_steps")
+		return int(floor(duration_seconds * 120.0 + 0.5))
+
+	func fmv_frame_due_wall_time(frame: int, fps_num: int, fps_den: int,
+			wall_start: float) -> float:
+		pure_calls.append("fmv_frame_due_wall_time")
+		return wall_start + float(frame) * float(fps_den) / float(fps_num)
+
+	func fmv_decode_next(frames_decoded: int, frame_count: int) -> Dictionary:
+		pure_calls.append("fmv_decode_next")
+		var next: int = mini(frames_decoded + 1, frame_count)
+		return {"frames_decoded": next, "finished": next >= frame_count}
+
+	func process_token(_token: Variant) -> int:
+		mutating_calls.append("process_token")
+		return 0
+
+	func movie_finish(_skipped: bool) -> Dictionary:
+		mutating_calls.append("movie_finish")
+		return {}
+
+
+func _put_u16(bytes: PackedByteArray, value: int) -> void:
+	bytes.append(value & 0xFF)
+	bytes.append((value >> 8) & 0xFF)
+
+
+func _put_u32(bytes: PackedByteArray, value: int) -> void:
+	bytes.append(value & 0xFF)
+	bytes.append((value >> 8) & 0xFF)
+	bytes.append((value >> 16) & 0xFF)
+	bytes.append((value >> 24) & 0xFF)
+
+
+## One synthetic converted-movie manifest (the metadata.json schema, fixed
+## field order). 247 frames @ 2997/100 = 8.2416 s -> 989 mission steps.
+func _manifest(frame_count: int = 247) -> Dictionary:
+	return {
+		"schema_version": 1,
+		"source_path": "PC/FMV/M01Intro.bik",
+		"source_hash": "0x0123456789abcdef",
+		"frame_width": 1280,
+		"frame_height": 720,
+		"frame_count": frame_count,
+		"fps_num": FPS_NUM,
+		"fps_den": FPS_DEN,
+		"duration_seconds": float(frame_count) * float(FPS_DEN) / float(FPS_NUM),
+		"video_output_name": "video.webm",
+		"video_size": 4096,
+		"video_content_hash": "0x00000000000000aa",
+		"ffmpeg_version": "ffmpeg version synthetic",
+		"audio_tracks": [{
+			"source_index": 1,
+			"output_name": "audio-1.wav",
+			"sample_rate": 48000,
+			"channels": 2,
+			"size": 128,
+			"content_hash": "0x00000000000000bb",
+		}],
+	}
+
+
+func _manifest_text(frame_count: int = 247) -> String:
+	return JSON.stringify(_manifest(frame_count)) + "\n"
+
+
+func _bridge_or_skip() -> RefCounted:
+	if not ClassDB.class_exists("JCGameBridge"):
+		return null
+	return ClassDB.instantiate("JCGameBridge") as RefCounted
+
+
+func _layer() -> Node:
+	return JCMovieLayer.new()
+
+
+## Minimal PCM wave fixture (16-bit little-endian), so the per-track audio
+## path is exercised with a real AudioStreamWAV and no corpus.
+func _wav_bytes(rate: int = 48000, channels: int = 2, frames: int = 16) -> PackedByteArray:
+	var data := PackedByteArray()
+	data.resize(frames * channels * 2)
+	for index: int in range(data.size()):
+		data[index] = (index * 7) & 0xFF
+	var bytes := PackedByteArray()
+	bytes.append_array("RIFF".to_ascii_buffer())
+	_put_u32(bytes, 36 + data.size())
+	bytes.append_array("WAVE".to_ascii_buffer())
+	bytes.append_array("fmt ".to_ascii_buffer())
+	_put_u32(bytes, 16)
+	_put_u16(bytes, 1) # PCM
+	_put_u16(bytes, channels)
+	_put_u32(bytes, rate)
+	_put_u32(bytes, rate * channels * 2)
+	_put_u16(bytes, channels * 2)
+	_put_u16(bytes, 16)
+	bytes.append_array("data".to_ascii_buffer())
+	_put_u32(bytes, data.size())
+	bytes.append_array(data)
+	return bytes
+
+
+func test_manifest_mirror_and_timing_helpers() -> void:
+	# Without the native seam the GDScript schema mirror validates and the
+	# documented timing formulas are used (same values as fmv_manifest.hpp).
+	var layer := _layer()
+	var registered: Dictionary = layer.register_movie_from_manifest("M01Intro", _manifest_text())
+	expect_eq(registered.get("disposition", ""), "ok", "synthetic manifest registers")
+	expect_eq(int((registered.get("manifest", {}) as Dictionary).get("frame_count", 0)), 247,
+			"frame count from the manifest")
+	layer.start("M01Intro")
+	expect_eq(layer.frame_count, 247, "the started movie keeps the frame count")
+	expect_eq(layer.mission_steps(), 989, "247 frames @29.97 = 989 mission steps")
+	expect_eq(layer.mission_steps_for_duration(82.416), 9890, "M01Intro span")
+	expect_eq(layer.mission_steps_for_duration(52.152), 6258, "M01Outro span")
+	expect_eq(layer.mission_steps_for_duration(-1.0), 0, "negative duration clamps to 0")
+	expect_true(absf(layer.frame_due_wall_time(30) - 30.0 * 100.0 / 2997.0) < 0.0001,
+			"frame 30 is due at 30/fps")
+	layer.free()
+
+
+func test_native_seam_matches_the_mirror() -> void:
+	# The C++ seam is authoritative when the extension is loaded: the same
+	# manifest parses to the same timing with the canonical hash filled in.
+	var bridge := _bridge_or_skip()
+	if bridge == null:
+		return # extension not loaded: covered by the mirror test
+	var layer := _layer()
+	layer.set_timing_source(bridge)
+	var registered: Dictionary = layer.register_movie_from_manifest("M01Intro", _manifest_text())
+	expect_eq(registered.get("disposition", ""), "ok", "native manifest summary accepts it")
+	var manifest: Dictionary = registered.get("manifest", {})
+	expect_eq(int(manifest.get("frame_count", 0)), 247, "native summary frame count")
+	expect_eq(int(manifest.get("mission_steps", 0)), 989, "native summary mission steps")
+	expect_ne(int(manifest.get("canonical_hash", 0)), 0, "native summary carries the hash")
+	layer.start("M01Intro")
+	expect_true(absf(layer.frame_due_wall_time(123) - 123.0 * 100.0 / 2997.0) < 0.0001,
+			"native due time matches the formula")
+	var rejected: Dictionary = layer.register_movie_from_manifest("bad", "{}")
+	expect_eq(rejected.get("disposition", ""), "error", "invalid metadata is rejected")
+	layer.free()
+
+
+func test_fixed_tick_advance_finishes_naturally() -> void:
+	var layer := _layer()
+	layer.register_movie_from_manifest("M01Intro", _manifest_text())
+	var finished: Array = []
+	layer.movie_finished.connect(func(subject: String, skipped: bool) -> void:
+		finished.append([subject, skipped]))
+	var started: Dictionary = layer.start("M01Intro", 0.0)
+	expect_eq(started.get("disposition", ""), "ok", "registered movie starts")
+	expect_true(layer.playing, "playing after start")
+	# One second at 120 Hz = 120 fixed ticks; 29.97 fps -> frame 29 due.
+	for _tick: int in range(120):
+		layer.advance(1.0 / 120.0)
+	expect_eq(layer.frames_decoded, 29, "frames decode from the fixed tick count")
+	expect_true(layer.playing, "still playing after one second")
+	layer.advance(10.0)
+	expect_false(layer.playing, "past the duration the movie ends")
+	expect_eq(layer.frames_decoded, 247, "the cursor latches at the frame count")
+	expect_eq(finished.size(), 1, "one finish report")
+	if finished.size() == 1:
+		expect_eq(finished[0][0], "M01Intro", "the report names the movie")
+		expect_false(finished[0][1], "a natural end is not a skip")
+	# A finished movie never reports again.
+	layer.advance(1.0)
+	expect_eq(finished.size(), 1, "idempotent after finish")
+	layer.free()
+
+
+func test_skip_input_ends_the_movie() -> void:
+	var layer := _layer()
+	layer.register_movie_from_manifest("M01Intro", _manifest_text())
+	var finished: Array = []
+	layer.movie_finished.connect(func(subject: String, skipped: bool) -> void:
+		finished.append([subject, skipped]))
+	layer.start("M01Intro", 0.0)
+	expect_false(layer.handle_input_action("jc_use", false), "release does not skip")
+	expect_true(layer.handle_input_action("jc_use", true), "use skips the movie")
+	expect_false(layer.playing, "skip ends playback")
+	expect_eq(finished.size(), 1, "skip reports once")
+	if finished.size() == 1:
+		expect_true(finished[0][1], "the report is a skip")
+	expect_false(layer.request_skip(), "a second skip is a no-op")
+	expect_false(layer.handle_input_action("jc_jump", true), "nothing left to skip")
+	layer.free()
+
+
+func test_observe_command_state_start_and_silent_stop() -> void:
+	var layer := _layer()
+	layer.register_movie_from_manifest("M01Intro", _manifest_text())
+	var finished: Array = []
+	layer.movie_finished.connect(func(subject: String, skipped: bool) -> void:
+		finished.append([subject, skipped]))
+	# wall_start is a parameter: the mission tick time at the play request.
+	var started: Dictionary = layer.observe_command_state(
+			{"movie_playing": true, "movie_subject": "M01Intro"}, 12.5)
+	expect_eq(started.get("action", ""), "started", "a play request starts the movie")
+	expect_true(layer.playing, "playing after the play request")
+	expect_true(absf(layer.wall_start - 12.5) < 0.0001, "wall_start stored verbatim")
+	expect_true(absf(layer.frame_due_wall_time(1) - (12.5 + 100.0 / 2997.0)) < 0.0001,
+			"due time is relative to the passed wall_start")
+	# The VM stops the movie: the layer stops silently, never feeding a token.
+	var stopped: Dictionary = layer.observe_command_state(
+			{"movie_playing": false, "movie_subject": "M01Intro"}, 13.0)
+	expect_eq(stopped.get("action", ""), "stopped", "the stop edge stops playback")
+	expect_false(layer.playing, "not playing after the VM stop")
+	expect_eq(finished.size(), 0, "no finish report for a VM-owned stop")
+	layer.free()
+
+
+func test_missing_content_reports_once() -> void:
+	var layer := _layer()
+	var finished: Array = []
+	layer.movie_finished.connect(func(subject: String, skipped: bool) -> void:
+		finished.append([subject, skipped]))
+	var play := {"movie_playing": true, "movie_subject": "M01Intro"}
+	var missing: Dictionary = layer.observe_command_state(play, 0.0)
+	expect_eq(missing.get("action", ""), "missing", "unregistered content is labelled")
+	expect_true(layer.content_state.begins_with("missing:"), "content state names the gap")
+	expect_eq(finished.size(), 1, "the missing movie is reported once")
+	if finished.size() == 1:
+		expect_true(finished[0][1], "missing content is reported as a skip")
+	# The same stale snapshot does not report again.
+	layer.observe_command_state(play, 0.0)
+	expect_eq(finished.size(), 1, "no repeated report from stale state")
+	# Once the VM stops it, a later play reports again.
+	layer.observe_command_state({"movie_playing": false, "movie_subject": "M01Intro"}, 0.0)
+	layer.observe_command_state(play, 0.0)
+	expect_eq(finished.size(), 2, "a new play request reports again")
+	layer.free()
+
+
+func test_audio_tracks_load_as_audio_stream_wav() -> void:
+	var directory: String = create_temp_dir("movie_audio")
+	if directory.is_empty():
+		return
+	var wav_path: String = write_fixture_file(directory, "audio-1.wav", _wav_bytes())
+	expect_not_empty(wav_path, "wav fixture written")
+	var layer := _layer()
+	var registered: Dictionary = layer.register_movie_from_manifest("M01Intro", _manifest_text(),
+			"", directory)
+	expect_eq(registered.get("disposition", ""), "ok", "manifest with audio registers")
+	layer.start("M01Intro", 0.0)
+	expect_eq(layer.audio_state.size(), 1, "one per-track player state")
+	if layer.audio_state.size() == 1:
+		var track: Dictionary = layer.audio_state[0]
+		expect_eq(track.get("state", ""), "loaded", "the wav loads outside the tree")
+		expect_true(track.get("stream") is AudioStreamWAV, "the stream is an AudioStreamWAV")
+	layer.free()
+	remove_tree(directory)
+
+
+func test_video_stream_unsupported_is_labelled() -> void:
+	var layer := _layer()
+	layer.register_movie_from_manifest("M01Intro", _manifest_text())
+	# The conversion driver writes VP8 webm; Godot 4.4 ships Theora only.
+	layer.movies["M01Intro"]["video_path"] = "movie.webm"
+	layer.start("M01Intro", 0.0)
+	expect_true(layer.video_state.contains("no VideoStream decoder"),
+			"webm is a labelled unsupported video stream")
+	expect_true(layer.playing, "timing and audio still run without a video decoder")
+	layer.free()
+
+
+func test_no_content_is_headless_safe() -> void:
+	var layer := _layer()
+	var started: Dictionary = layer.start("absent", 0.0)
+	expect_eq(started.get("disposition", ""), "missing", "no content is a labelled miss")
+	layer.advance(1.0) # never crashes without a playing movie
+	expect_false(layer.playing, "nothing plays")
+	var report: Dictionary = layer.state_report()
+	expect_true(String(report.get("content_state", "")).begins_with("missing:"),
+			"the report names the missing content")
+	expect_eq(report.get("mission_steps", -1), 0, "no manifest -> no steps")
+	layer.free()
+
+
+func test_decode_never_advances_mission_state() -> void:
+	# The invariant: the layer only calls the four pure FMV helpers. A spy
+	# that also counts mission-mutating calls proves none happen across a
+	# whole lifecycle (start, decode, natural end, replay, skip).
+	var layer := _layer()
+	var spy := SpyTiming.new()
+	spy.summary = {
+		"frame_count": 247, "fps_num": FPS_NUM, "fps_den": FPS_DEN,
+		"duration_seconds": 247.0 * 100.0 / 2997.0,
+		"video_output_name": "video.webm",
+		"audio_tracks": [],
+	}
+	layer.set_timing_source(spy)
+	layer.register_movie_from_manifest("M01Intro", "{}")
+	layer.observe_command_state({"movie_playing": true, "movie_subject": "M01Intro"}, 0.0)
+	for _tick: int in range(30):
+		layer.advance(1.0 / 120.0)
+	layer.request_skip()
+	layer.observe_command_state({"movie_playing": true, "movie_subject": "M01Intro"}, 1.0)
+	layer.advance(20.0)
+	expect_true(spy.mutating_calls.is_empty(),
+			"no process_token/movie_finish call: %s" % str(spy.mutating_calls))
+	expect_true(spy.pure_calls.has("fmv_decode_next"), "the pure cursor helper drives decoding")
+	expect_false(layer.has_method("process_token"), "the layer exposes no mission token path")
+	expect_false(layer.has_method("movie_finish"), "the layer exposes no finish-token path")
+	layer.free()

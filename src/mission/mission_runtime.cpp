@@ -710,6 +710,45 @@ std::vector<WorldCommand> MissionRuntime::finish_sequence(std::size_t row) {
     return std::move(command_sink_);
 }
 
+MissionMovieFinish MissionRuntime::finish_movie(bool skipped) {
+    // W11.1: the FMV player reports "the movie ended / was skipped"; the VM
+    // owns the row and the authored end token. No clock, no invented token.
+    MissionMovieFinish result;
+    result.skipped = skipped;
+    std::size_t playing_row = movies_.size();
+    for (std::size_t index = 0; index < movies_.size(); ++index) {
+        if (movies_[index].playing) {
+            playing_row = index;
+            break;
+        }
+    }
+    if (playing_row == movies_.size()) {
+        return result; // idempotent no-op: nothing playing
+    }
+    result.found = true;
+    const MissionObject &object = definition_.objects[movies_[playing_row].object_index];
+    if (!object.movie.has_value()) {
+        return result;
+    }
+    const MissionMovieFields &fields = *object.movie;
+    const std::vector<std::string> &primary =
+        skipped ? fields.skip_event_tokens : fields.stop_tokens;
+    const std::vector<std::string> &fallback =
+        skipped ? fields.stop_tokens : fields.skip_event_tokens;
+    if (!primary.empty()) {
+        result.token.text = primary.front();
+    } else if (!fallback.empty()) {
+        result.token.text = fallback.front();
+    }
+    if (result.token.text.empty()) {
+        return result;
+    }
+    result.token.origin = object.display.value_or(std::string());
+    result.token.sequence = token_sequence_++;
+    result.commands = process(result.token);
+    return result;
+}
+
 // --- token application -------------------------------------------------------------
 
 bool MissionRuntime::apply_token(const MissionToken &token) {

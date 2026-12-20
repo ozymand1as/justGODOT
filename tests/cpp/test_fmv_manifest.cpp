@@ -583,3 +583,78 @@ TEST_CASE("corpus: convert M01Outro.bik with the FFmpeg driver when JC_GAME_ROOT
                                           std::istreambuf_iterator<char>()};
     REQUIRE(metadata_text_again == metadata_text);
 }
+
+TEST_CASE("corpus: convert M01Intro.bik with the FFmpeg driver when JC_GAME_ROOT is set",
+          "[fmv][corpus]") {
+    // W11.1 corpus gate: A1M1's intro movie converts and round-trips through
+    // the pure C++ manifest seam. Same opt-in rule as the M01Outro case: the
+    // installation is read-only and the output stays under build/ (untracked).
+    const char *root = std::getenv("JC_GAME_ROOT");
+    if (root == nullptr) {
+        INFO("skipped: set JC_GAME_ROOT to an original installation to run "
+             "this test");
+        return;
+    }
+    const std::filesystem::path bik = std::filesystem::path(root) / "PC" / "FMV" / "M01Intro.bik";
+    if (!std::filesystem::exists(bik)) {
+        INFO("skipped: no M01Intro.bik under " << std::filesystem::path(root));
+        return;
+    }
+    for (const char *tool : {"python3", "ffmpeg", "ffprobe"}) {
+        const std::string probe = std::string("command -v ") + tool + " >/dev/null 2>&1";
+        if (std::system(probe.c_str()) != 0) {
+            INFO("skipped: " << tool << " not on PATH");
+            return;
+        }
+    }
+
+    std::ifstream bik_file(bik, std::ios::binary);
+    REQUIRE(bik_file.good());
+    const std::vector<std::uint8_t> bytes{(std::istreambuf_iterator<char>(bik_file)),
+                                          std::istreambuf_iterator<char>()};
+    REQUIRE(bytes.size() > 0);
+    const std::uint64_t source_hash = fnv1a64_bytes(bytes);
+    char hash_name[32];
+    std::snprintf(hash_name, sizeof(hash_name), "%016llx",
+                  static_cast<unsigned long long>(source_hash));
+    const std::filesystem::path out_dir =
+        std::filesystem::path(JC_SOURCE_ROOT) / "build" / "import" / "video" / hash_name;
+
+    const std::string driver = std::string(JC_SOURCE_ROOT) + "/tools/convert_fmv.py";
+    const std::string command = "python3 \"" + driver + "\" --source \"" + bik.string() + "\"";
+    REQUIRE(std::system(command.c_str()) == 0);
+
+    const std::filesystem::path metadata_path = out_dir / "metadata.json";
+    REQUIRE(std::filesystem::exists(metadata_path));
+    std::ifstream metadata_file(metadata_path, std::ios::binary);
+    REQUIRE(metadata_file.good());
+    const std::string metadata_text{(std::istreambuf_iterator<char>(metadata_file)),
+                                    std::istreambuf_iterator<char>()};
+    auto parsed = jc_parse_fmv_manifest_json(metadata_text);
+    REQUIRE(parsed);
+    auto manifest = jc_validate_fmv_manifest(parsed.value());
+    REQUIRE(manifest);
+    const JCFmvManifest &converted = manifest.value();
+
+    // Decoded facts for M01Intro.bik (docs/decoding-reference.md 5.12); the
+    // frame size is reported, not pinned beyond the probe.
+    INFO("M01Intro: " << converted.frame_width << "x" << converted.frame_height << " "
+                      << converted.frame_count << " frames @" << converted.fps_num << "/"
+                      << converted.fps_den << " (" << converted.duration_seconds << " s), "
+                      << converted.audio_tracks.size() << " audio tracks");
+    REQUIRE(converted.source_hash == source_hash);
+    REQUIRE(converted.frame_count == 2470U);
+    REQUIRE(converted.fps_num == 2997U);
+    REQUIRE(converted.fps_den == 100U);
+    REQUIRE(converted.duration_seconds == static_cast<double>(2470U) * 100.0 / 2997.0);
+    REQUIRE(jc_mission_steps_for_duration(converted.duration_seconds) == 9890U);
+    REQUIRE(converted.audio_tracks.size() == 5U);
+    for (std::size_t index = 0; index < converted.audio_tracks.size(); ++index) {
+        const JCFmvAudioTrack &track = converted.audio_tracks[index];
+        REQUIRE(track.source_index == index + 1U);
+        REQUIRE(track.output_name == "audio-" + std::to_string(index + 1U) + ".wav");
+        REQUIRE(track.channels == 2U);
+        REQUIRE(track.sample_rate > 0U);
+        INFO("  track " << track.source_index << ": " << track.sample_rate << " Hz");
+    }
+}

@@ -2,6 +2,7 @@
 
 #include "archive/archive_reader.hpp"
 #include "assets/blo_reader.hpp"
+#include "assets/fmv_manifest.hpp"
 #include "assets/lod_reader.hpp"
 #include "extension/game_content.hpp"
 #include "extension/hud_art_bridge.hpp"
@@ -1249,6 +1250,89 @@ int64_t JCGameBridge::state_hash() {
     return session_ != nullptr ? static_cast<int64_t>(session_->state_hash()) : 0;
 }
 
+// --- W11.1 FMV seam ---------------------------------------------------------------
+
+Dictionary JCGameBridge::movie_state() {
+    Dictionary result;
+    result["disposition"] = String("inactive");
+    result["subject"] = String();
+    result["playing"] = false;
+    result["queue"] = static_cast<int64_t>(0);
+    result["tick"] = static_cast<int64_t>(0);
+    result["queued"] = static_cast<int64_t>(0);
+    result["finished"] = static_cast<int64_t>(0);
+    result["outro"] = static_cast<int64_t>(-1);
+    result["rows"] = Array();
+    result["error"] = Dictionary();
+    if (session_ == nullptr) {
+        return result; // no session yet: the zeroed shape, never a crash
+    }
+    const just_godot::MissionRuntime *mission = session_->mission();
+    if (mission == nullptr) {
+        return result; // no mission runs: nothing to observe
+    }
+    result["disposition"] = String("ok");
+    const JCGameSnapshot snapshot = session_->current_snapshot();
+    result["subject"] = string_from_view(snapshot.movie_subject);
+    result["playing"] = snapshot.movie_playing;
+    result["queue"] = static_cast<int64_t>(snapshot.movie_queue);
+    result["tick"] = static_cast<int64_t>(snapshot.tick);
+    Array rows;
+    for (const just_godot::MissionMovieState &row : mission->movies()) {
+        Dictionary entry;
+        entry["object_index"] = static_cast<int64_t>(row.object_index);
+        entry["playing"] = row.playing;
+        entry["play_count"] = static_cast<int64_t>(row.play_count);
+        rows.push_back(entry);
+    }
+    result["rows"] = rows;
+    const just_godot::MissionFlow *flow = session_->mission_flow();
+    if (flow != nullptr) {
+        const just_godot::MissionHudState hud = flow->hud(*mission, session_->mission_text());
+        result["queued"] = static_cast<int64_t>(hud.movies_queued);
+        result["finished"] = static_cast<int64_t>(hud.movies_finished);
+        result["outro"] = hud.outro_movie.has_value() ? static_cast<int64_t>(*hud.outro_movie)
+                                                      : static_cast<int64_t>(-1);
+    }
+    return result;
+}
+
+Dictionary JCGameBridge::movie_finish(bool skipped) {
+    Dictionary result;
+    result["disposition"] = String("error");
+    result["subject"] = String();
+    result["token"] = String();
+    result["origin"] = String();
+    result["skipped"] = skipped;
+    result["found"] = false;
+    result["commands"] = static_cast<int64_t>(0);
+    result["playing"] = false;
+    result["queued"] = static_cast<int64_t>(0);
+    result["finished"] = static_cast<int64_t>(0);
+    result["error"] = Dictionary();
+    if (session_ == nullptr) {
+        result["error"] = make_error_dictionary(bridge_error("movie_finish: boot() has not run"));
+        return result;
+    }
+    auto finished = session_->finish_playing_movie(skipped);
+    if (!finished.has_value()) {
+        result["error"] = make_error_dictionary(finished.error());
+        return result;
+    }
+    const just_godot::MissionMovieFinish &finish = finished.value();
+    result["disposition"] = String("ok");
+    result["token"] = string_from_view(finish.token.text);
+    result["origin"] = string_from_view(finish.token.origin);
+    result["found"] = finish.found;
+    result["commands"] = static_cast<int64_t>(finish.commands.size());
+    const Dictionary state = movie_state();
+    result["subject"] = state["subject"];
+    result["playing"] = state["playing"];
+    result["queued"] = state["queued"];
+    result["finished"] = state["finished"];
+    return result;
+}
+
 String JCGameBridge::flow_state() {
     return session_ != nullptr
                ? string_from_view(just_godot::jc_game_flow_state_name(session_->flow_state()))
@@ -2191,6 +2275,97 @@ Dictionary JCGameBridge::unpack_input_frame(const PackedByteArray &bytes) {
     decoded["action_bits"] = static_cast<int64_t>(frame.actions);
     result["disposition"] = String("ok");
     result["frame"] = decoded;
+    return result;
+}
+
+// --- W11.1 FMV manifest/timing exposure ----------------------------------------------
+
+Dictionary JCGameBridge::fmv_manifest_summary(const String &metadata_json) {
+    Dictionary result;
+    result["disposition"] = String("error");
+    result["manifest"] = Dictionary();
+    result["error"] = Dictionary();
+    auto parsed = just_godot::jc_parse_fmv_manifest_json(string_to_view(metadata_json));
+    if (!parsed.has_value()) {
+        result["error"] = make_error_dictionary(parsed.error());
+        return result;
+    }
+    auto validated = just_godot::jc_validate_fmv_manifest(parsed.value());
+    if (!validated.has_value()) {
+        result["error"] = make_error_dictionary(validated.error());
+        return result;
+    }
+    const just_godot::JCFmvManifest &manifest = validated.value();
+    Dictionary summary;
+    summary["schema_version"] = static_cast<int64_t>(manifest.schema_version);
+    summary["source_path"] = string_from_view(manifest.source_path);
+    summary["source_hash"] = static_cast<int64_t>(manifest.source_hash);
+    summary["frame_width"] = static_cast<int64_t>(manifest.frame_width);
+    summary["frame_height"] = static_cast<int64_t>(manifest.frame_height);
+    summary["frame_count"] = static_cast<int64_t>(manifest.frame_count);
+    summary["fps_num"] = static_cast<int64_t>(manifest.fps_num);
+    summary["fps_den"] = static_cast<int64_t>(manifest.fps_den);
+    summary["duration_seconds"] = manifest.duration_seconds;
+    summary["mission_steps"] =
+        static_cast<int64_t>(just_godot::jc_mission_steps_for_duration(manifest.duration_seconds));
+    summary["video_output_name"] = string_from_view(manifest.video_output_name);
+    summary["video_size"] = static_cast<int64_t>(manifest.video_size);
+    summary["video_content_hash"] = static_cast<int64_t>(manifest.video_content_hash);
+    summary["ffmpeg_version"] = string_from_view(manifest.ffmpeg_version);
+    Array tracks;
+    for (const just_godot::JCFmvAudioTrack &track : manifest.audio_tracks) {
+        Dictionary row;
+        row["source_index"] = static_cast<int64_t>(track.source_index);
+        row["output_name"] = string_from_view(track.output_name);
+        row["sample_rate"] = static_cast<int64_t>(track.sample_rate);
+        row["channels"] = static_cast<int64_t>(track.channels);
+        row["size"] = static_cast<int64_t>(track.size);
+        row["content_hash"] = static_cast<int64_t>(track.content_hash);
+        tracks.push_back(row);
+    }
+    summary["audio_tracks"] = tracks;
+    summary["canonical_hash"] =
+        static_cast<int64_t>(just_godot::jc_fmv_manifest_canonical_hash(manifest));
+    result["disposition"] = String("ok");
+    result["manifest"] = summary;
+    return result;
+}
+
+int64_t JCGameBridge::fmv_mission_steps(double duration_seconds) {
+    return static_cast<int64_t>(just_godot::jc_mission_steps_for_duration(duration_seconds));
+}
+
+double JCGameBridge::fmv_frame_due_wall_time(int64_t frame, int64_t fps_num, int64_t fps_den,
+                                             double wall_start) {
+    auto clamp_u32 = [](int64_t value) {
+        if (value <= 0) {
+            return std::uint32_t{0};
+        }
+        if (value >= static_cast<int64_t>(UINT32_MAX)) {
+            return UINT32_MAX;
+        }
+        return static_cast<std::uint32_t>(value);
+    };
+    return just_godot::jc_fmv_frame_due_wall_time(clamp_u32(frame), clamp_u32(fps_num),
+                                                  clamp_u32(fps_den), wall_start);
+}
+
+Dictionary JCGameBridge::fmv_decode_next(int64_t frames_decoded, int64_t frame_count) {
+    auto clamp_u32 = [](int64_t value) {
+        if (value <= 0) {
+            return std::uint32_t{0};
+        }
+        if (value >= static_cast<int64_t>(UINT32_MAX)) {
+            return UINT32_MAX;
+        }
+        return static_cast<std::uint32_t>(value);
+    };
+    just_godot::JCFmvPlaybackCursor cursor;
+    cursor.frames_decoded = clamp_u32(frames_decoded);
+    just_godot::jc_fmv_playback_decode_next(cursor, clamp_u32(frame_count));
+    Dictionary result;
+    result["frames_decoded"] = static_cast<int64_t>(cursor.frames_decoded);
+    result["finished"] = cursor.finished;
     return result;
 }
 
@@ -3163,6 +3338,9 @@ void JCGameBridge::_bind_methods() {
     ClassDB::bind_method(D_METHOD("snapshot"), &JCGameBridge::snapshot);
     ClassDB::bind_method(D_METHOD("set_mission_text", "bytes"), &JCGameBridge::set_mission_text);
     ClassDB::bind_method(D_METHOD("state_hash"), &JCGameBridge::state_hash);
+    // W11.1 FMV seam.
+    ClassDB::bind_method(D_METHOD("movie_state"), &JCGameBridge::movie_state);
+    ClassDB::bind_method(D_METHOD("movie_finish", "skipped"), &JCGameBridge::movie_finish);
     ClassDB::bind_method(D_METHOD("flow_state"), &JCGameBridge::flow_state);
     ClassDB::bind_method(D_METHOD("booted"), &JCGameBridge::booted);
     ClassDB::bind_method(D_METHOD("content_open", "root"), &JCGameBridge::content_open);
@@ -3199,6 +3377,18 @@ void JCGameBridge::_bind_methods() {
         &JCGameBridge::pack_input_frame);
     ClassDB::bind_static_method("JCGameBridge", D_METHOD("unpack_input_frame", "bytes"),
                                 &JCGameBridge::unpack_input_frame);
+    // W11.1 FMV manifest/timing exposure.
+    ClassDB::bind_static_method("JCGameBridge", D_METHOD("fmv_manifest_summary", "metadata_json"),
+                                &JCGameBridge::fmv_manifest_summary);
+    ClassDB::bind_static_method("JCGameBridge", D_METHOD("fmv_mission_steps", "duration_seconds"),
+                                &JCGameBridge::fmv_mission_steps);
+    ClassDB::bind_static_method(
+        "JCGameBridge",
+        D_METHOD("fmv_frame_due_wall_time", "frame", "fps_num", "fps_den", "wall_start"),
+        &JCGameBridge::fmv_frame_due_wall_time);
+    ClassDB::bind_static_method("JCGameBridge",
+                                D_METHOD("fmv_decode_next", "frames_decoded", "frame_count"),
+                                &JCGameBridge::fmv_decode_next);
     ClassDB::bind_static_method("JCGameBridge",
                                 D_METHOD("camera_desired_position", "player_reference",
                                          "yaw_radians", "pitch_radians", "first_person"),

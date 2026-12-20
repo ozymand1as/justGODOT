@@ -208,6 +208,18 @@ struct MissionMovieState {
     std::uint64_t play_count = 0;
 };
 
+// Result of MissionRuntime::finish_movie (W11.1): the authored end token fed
+// back into the VM when the FMV player reports a natural end or a skip, and
+// the commands that token produced. `found` is false when no movie row was
+// playing (an idempotent no-op); `token.text` is empty when the playing row
+// authors no end token in either list.
+struct MissionMovieFinish {
+    bool found = false;
+    bool skipped = false;
+    MissionToken token;
+    std::vector<WorldCommand> commands;
+};
+
 // One CSequencerObject row (W5.3 disposition; W5.5 end hook). `started` is
 // true between the decoded start command and the timeline end; `finished` is
 // the one-way end latch (the session reports the `.seq` player's end back
@@ -444,6 +456,19 @@ public:
     // commands. A row that is not started or already finished is a no-op
     // (empty result), so a repeated end report is idempotent.
     std::vector<WorldCommand> finish_sequence(std::size_t row);
+
+    // W11.1 FMV end hook: ends the first playing CGuiFMVObject row (row
+    // order) by feeding one authored end token back into the VM. `skipped`
+    // selects the skip-event list first (0x884ED8BB), otherwise the stop list
+    // (0x334CECAC); the other list is the fallback, and a row with neither
+    // reports found=true with an empty token (no token is invented). The
+    // token goes through the same matching path as an external token, so the
+    // VM clears `playing`, emits queue_movie(enabled=false) and queues the
+    // decoded end-event list. No mission clock is read or advanced here: the
+    // caller owns the mission and only reports a presentation fact. Returns
+    // the end token plus the emitted commands (already drained); a repeated
+    // call with no playing row is an empty no-op.
+    MissionMovieFinish finish_movie(bool skipped);
 
     // --- queries --------------------------------------------------------------
 

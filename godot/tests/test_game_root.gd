@@ -2,6 +2,36 @@ extends "res://tests/test_case.gd"
 
 const JCGameRoot = preload("res://scripts/game_root.gd")
 
+
+## Records the movie-finish forwards the root sends to the mission owner; the
+## FMV layer itself must never call it.
+class FinishSpy extends RefCounted:
+	var calls: Array = []
+
+	func movie_finish(skipped: bool) -> Dictionary:
+		calls.append(skipped)
+		return {"disposition": "ok"}
+
+
+## Synthetic converted-movie metadata.json (the fmv_manifest.hpp schema).
+func _movie_manifest_text() -> String:
+	return JSON.stringify({
+		"schema_version": 1,
+		"source_path": "PC/FMV/M01Intro.bik",
+		"source_hash": "0x0123456789abcdef",
+		"frame_width": 1280,
+		"frame_height": 720,
+		"frame_count": 247,
+		"fps_num": 2997,
+		"fps_den": 100,
+		"duration_seconds": 247.0 * 100.0 / 2997.0,
+		"video_output_name": "video.webm",
+		"video_size": 4096,
+		"video_content_hash": "0x00000000000000aa",
+		"ffmpeg_version": "ffmpeg version synthetic",
+		"audio_tracks": [],
+	}) + "\n"
+
 ## Tests for JCGameRoot: composition, manifest injection, fixed tick and the
 ## documented step contract (implementation plan 3.3 and 6.1).
 
@@ -206,6 +236,44 @@ func test_mission_hud_shows_objective_and_outcome() -> void:
 	if game_root.hud_layer != null:
 		game_root.hud_layer.free()
 	game_root.free()
+
+
+## W11.1: the movie layer observes the snapshot command state, advances on the
+## fixed tick and reports a skip; the ROOT (not the layer) forwards the report
+## to the mission owner. Headless-safe without content or display.
+func test_movie_layer_observes_snapshot_and_forwards_the_report() -> void:
+	var previous: String = set_game_root("")
+	var game_root := JCGameRoot.new()
+	game_root.initialize()
+	expect_true(game_root.movie_control != null, "the FMV node exists after initialize")
+	if game_root.movie_control == null:
+		game_root.shutdown()
+		set_game_root(previous)
+		return
+	var registered: Dictionary = game_root.register_movie_from_manifest("M01Intro",
+			_movie_manifest_text())
+	expect_eq(registered.get("disposition", ""), "ok", "synthetic movie registers")
+	game_root.last_snapshot = {
+		"command_state": {"movie_playing": true, "movie_subject": "M01Intro"},
+	}
+	game_root._drive_movie_layer()
+	expect_true(game_root.movie_control.playing, "the play request starts the movie")
+	for _tick: int in range(120):
+		game_root._drive_movie_layer()
+	expect_eq(game_root.movie_control.frames_decoded, 30,
+			"121 fixed ticks (start tick + one second) decode 30 frames")
+	# The layer only reports; the root forwards to the mission-owner bridge.
+	var spy := FinishSpy.new()
+	game_root.game_bridge = spy
+	var skipped: bool = game_root.movie_control.handle_input_action("jc_use", true)
+	expect_true(skipped, "use skips the movie")
+	expect_false(game_root.movie_control.playing, "skip ends playback")
+	expect_eq(spy.calls.size(), 1, "the root forwarded exactly one finish report")
+	if spy.calls.size() == 1:
+		expect_true(spy.calls[0], "the forwarded report is a skip")
+	game_root.shutdown()
+	game_root.free()
+	set_game_root(previous)
 
 
 ## W5.6: the command-state HUD consumes the snapshot block (HUD flag, FMV

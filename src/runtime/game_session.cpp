@@ -386,6 +386,24 @@ JCResult<std::size_t> JCGameSession::process_token(const MissionToken &token) {
     return JCResult<std::size_t>::ok(commands.size());
 }
 
+JCResult<MissionMovieFinish> JCGameSession::finish_playing_movie(bool skipped) {
+    // W11.1: the presentation layer reported the movie end; this is the
+    // mission-state owner feeding the VM the authored end token.
+    if (!mission_.has_value()) {
+        return JCResult<MissionMovieFinish>::err(
+            session_error(JCErrorCode::invalid_argument, "no mission is active"));
+    }
+    MissionMovieFinish finish = mission_->finish_movie(skipped);
+    drain_commands(finish.commands);
+    if (mission_flow_.has_value()) {
+        if (!finish.token.text.empty()) {
+            mission_flow_->observe_token(finish.token);
+        }
+        mission_flow_->observe(*mission_);
+    }
+    return JCResult<MissionMovieFinish>::ok(std::move(finish));
+}
+
 void JCGameSession::request_mission_complete() {
     if (mission_flow_.has_value()) {
         mission_flow_->request_complete();
