@@ -3,6 +3,7 @@
 #include "extension/material_plan.hpp"
 #include "extension/terrain_material_plan.hpp"
 #include "extension/texture_bridge.hpp"
+#include "extension/water_render_plan.hpp"
 
 #include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/classes/image_texture.hpp>
@@ -35,17 +36,32 @@ using just_godot::jc_material_plan_table;
 using just_godot::jc_material_plan_table_hash;
 using just_godot::jc_provenance_name;
 using just_godot::jc_sky_atmosphere_constants;
+using just_godot::jc_sky_fog_mapping;
+using just_godot::jc_sky_light_basis;
 using just_godot::jc_terrain_layer_channel_offset;
 using just_godot::jc_terrain_plan_for_name;
 using just_godot::jc_terrain_plan_table;
 using just_godot::jc_terrain_plan_table_hash;
 using just_godot::jc_terrain_sun_constants;
+using just_godot::jc_water_geometry_plan;
+using just_godot::jc_water_render_plan_hash;
+using just_godot::jc_water_scene_coverage;
+using just_godot::jc_water_shader_constants;
+using just_godot::jc_water_texture_plan;
 using just_godot::JcDirectionalLightSetup;
 using just_godot::JcMaterialShaderPlan;
 using just_godot::JcSkyAtmosphereConstants;
+using just_godot::JcSkyFogMapping;
+using just_godot::JcSkyLightBasis;
 using just_godot::JcTerrainShaderPlan;
 using just_godot::JcTerrainSunConstants;
 using just_godot::JcTerrainTextureSlotPlan;
+using just_godot::JcWaterGeometryPlan;
+using just_godot::JcWaterSceneCoverage;
+using just_godot::JcWaterShaderConstants;
+using just_godot::JcWaterTexturePlan;
+using just_godot::kJcSkyDefaultCameraFarM;
+using just_godot::kJcSkyTerrainHorizontalRadiusM;
 
 namespace {
 
@@ -236,6 +252,60 @@ Array terrain_uniform_gaps(const JcTerrainShaderPlan &plan, const Ref<Shader> &s
     return gaps;
 }
 
+// --- W2.4 water builder helpers ---------------------------------------------
+
+constexpr std::string_view kWaterShader = "res://shaders/jc_water.gdshader";
+
+// The jc_water uniform wishlist: the uniforms the water plan wants to set
+// (the t3 sampler + the decoded constants). texture_reflection is on the
+// list for the DECLARED scan but deliberately never SET (the reflection is
+// default off — the shader gates the tap).
+Array water_uniform_wishlist() {
+    Array wishlist;
+    for (std::string_view name :
+         {"texture_detail", "texture_reflection", "water_c8", "water_c9", "reflection_enabled"}) {
+        wishlist.push_back(String(std::string(name).c_str()));
+    }
+    return wishlist;
+}
+
+// The uniforms jc_water.gdshader actually declares (the declared-only scan
+// source for the report; an unloadable shader reports an empty list plus a
+// gap note — never a crash).
+Array water_declared_uniforms(const Ref<Shader> &shader) {
+    Array declared;
+    if (!shader.is_valid()) {
+        return declared;
+    }
+    const Array uniforms = shader->get_shader_uniform_list();
+    for (int64_t i = 0; i < uniforms.size(); ++i) {
+        const Dictionary uniform = uniforms[i];
+        declared.push_back(String(uniform.get(StringName("name"), String())));
+    }
+    return declared;
+}
+
+// Scans the jc_water wishlist against the shader: the wishlist uniforms the
+// gdshader does not declare (empty when the shader loads and declares them
+// all). A shader that fails to load reports one gap entry (never a crash).
+Array water_uniform_gaps(const Ref<Shader> &shader) {
+    Array gaps;
+    if (!shader.is_valid()) {
+        gaps.push_back(String("shader ") + string_from_view(kWaterShader) +
+                       String(" failed to load (gaps unknown)"));
+        return gaps;
+    }
+    const Array wishlist = water_uniform_wishlist();
+    for (int64_t i = 0; i < wishlist.size(); ++i) {
+        const String name = wishlist[i];
+        const CharString name_utf8 = name.utf8();
+        if (!shader_has_uniform(shader, std::string_view(name_utf8.get_data()))) {
+            gaps.push_back(name);
+        }
+    }
+    return gaps;
+}
+
 } // namespace
 
 void JCMaterialBuilder::_bind_methods() {
@@ -257,6 +327,13 @@ void JCMaterialBuilder::_bind_methods() {
                                 &JCMaterialBuilder::build_terrain_overlay_material);
     ClassDB::bind_static_method("JCMaterialBuilder", D_METHOD("terrain_render_report"),
                                 &JCMaterialBuilder::terrain_render_report);
+    ClassDB::bind_static_method(
+        "JCMaterialBuilder", D_METHOD("build_water_material", "detail_texture", "detail_missing"),
+        &JCMaterialBuilder::build_water_material);
+    ClassDB::bind_static_method("JCMaterialBuilder", D_METHOD("sky_setup_report"),
+                                &JCMaterialBuilder::sky_setup_report);
+    ClassDB::bind_static_method("JCMaterialBuilder", D_METHOD("water_render_report"),
+                                &JCMaterialBuilder::water_render_report);
 }
 
 Dictionary JCMaterialBuilder::material_plan() {
@@ -814,6 +891,301 @@ Dictionary JCMaterialBuilder::terrain_render_report() {
         String("§5.1: the global landscape atlas (record 3944103529, 8192^2 DXT1) is "
                "the alternative global source; the per-chunk DXT1/DXT5 spans take "
                "priority, modern_ground_tiles_a.dds is only a fallback.");
+    return result;
+}
+
+Dictionary JCMaterialBuilder::build_water_material(const Ref<Texture2D> &detail_texture,
+                                                   bool detail_missing) {
+    // The jc_water water body (docs/decoding-reference.md section 5.5):
+    // texture_detail (t3 record 2815089603), the decoded c8/c9 fresnel
+    // constants and reflection off (the frame-4230 verdict). Structured
+    // result; every failure path reports instead of crashing (the W2.1
+    // contract). Only uniforms the shader declares are ever set.
+    Dictionary result;
+    result["material"] = Variant();
+    result["built"] = false;
+    result["kind"] = String("standard");
+    result["family"] = String("WaterSurface");
+    result["shader"] = string_from_view(kWaterShader);
+    result["blend_policy"] = String();
+    result["blend_provenance"] = String();
+    result["provenance"] = String("decoded");
+    result["reason"] = String();
+    result["notes"] = Array();
+
+    Ref<Shader> shader = load_plan_shader(kWaterShader);
+    if (!shader.is_valid()) {
+        result["reason"] =
+            String("shader resource failed to load: ") + string_from_view(kWaterShader);
+        return result;
+    }
+
+    Ref<ShaderMaterial> material;
+    material.instantiate();
+    material->set_shader(shader);
+
+    Array notes;
+    // The t3 sampler (§5.5): the resolved detail texture, or the diagnostic
+    // checker when the bytes are missing (provenance "fallback", docs 4.3).
+    set_terrain_sampler(material, shader, "texture_detail", detail_texture, detail_missing, notes);
+    // texture_reflection is deliberately NOT bound: the planar reflection is
+    // default off (§5.5 verdict — t1 = 0 at draw, water = exactly 2*v0; the
+    // planar pass measured worse) and the shader gates the tap, so the
+    // unbound sampler never contributes.
+    notes.push_back(String("texture_reflection: unbound (reflection default off, "
+                           "§5.5 verdict; the shader gates the tap)"));
+
+    // The decoded constants (extension/water_render_plan.hpp pins them; the
+    // gdshader defaults already carry c8/c9 verbatim — setting them
+    // explicitly makes a value change a deliberate edit).
+    const JcWaterShaderConstants &constants = jc_water_shader_constants();
+    set_terrain_vec3(material, shader, "water_c8", constants.c8, notes);
+    set_terrain_vec3(material, shader, "water_c9", constants.c9, notes);
+    set_terrain_float(material, shader, "reflection_enabled", constants.reflection_enabled, notes);
+
+    // Blend policy: the decoded PS writes ALPHA (oD0.a = clipz*0.0015+0.95,
+    // >= 0.95 — near-opaque); section 5.5 states no guest blend state. Per
+    // the W2.1 rule the policy is recorded on the meta, never faked at build
+    // time (the render_mode flags land with W2.8; jc_water.gdshader declares
+    // cull_back/unshaded/fog_disabled — decoded evidence, never edited).
+    material->set_meta(StringName("material_provenance"), String("decoded"));
+    material->set_meta(StringName("shader"), string_from_view(kWaterShader));
+    material->set_meta(StringName("water_family"), String("WaterSurface"));
+    material->set_meta(StringName("blend_policy"), String("alpha_blend"));
+    material->set_meta(StringName("blend_provenance"), String("native"));
+    material->set_meta(StringName("reflection_default"), String("off"));
+
+    result["material"] = material;
+    result["built"] = true;
+    result["kind"] = String("shader");
+    result["notes"] = notes;
+    return result;
+}
+
+Dictionary JCMaterialBuilder::sky_setup_report() {
+    // The W2.3 sky/atmosphere setup report (tests/UI): the native section
+    // 5.10 constants, the fog mapping (the section 5.10 law at the pinned
+    // native inputs, landing on Godot 4.4 FOG_MODE_DEPTH), the
+    // ProceduralSkyMaterial colour mapping, the ambient source, the
+    // DirectionalLight3D setup + basis and the representability gaps.
+    // Deterministic; loads no shaders. All native (no shipped day/weather/
+    // time-of-day table exists — section 5.10).
+    Dictionary result;
+    result["provenance"] = String("native");
+    result["evidence"] = String("§5.10 (native; no shipped day/weather/time-of-day table)");
+
+    // The native constants (the W2.2 seam; jc_sky_atmosphere_constants).
+    const JcSkyAtmosphereConstants &sky = jc_sky_atmosphere_constants();
+    Dictionary constants;
+    auto push_vec3 = [](const std::array<float, 3> &value) {
+        Array array;
+        for (const float component : value) {
+            array.push_back(component);
+        }
+        return array;
+    };
+    constants["sun_direction"] = push_vec3(sky.sun_direction);
+    constants["sun_intensity"] = sky.sun_intensity;
+    constants["zenith"] = push_vec3(sky.zenith);
+    constants["horizon_fog"] = push_vec3(sky.horizon_fog);
+    constants["ground_ambient"] = push_vec3(sky.ground_ambient);
+    constants["sky_ambient"] = push_vec3(sky.sky_ambient);
+    constants["mesh_sun_color"] = push_vec3(sky.mesh_sun_color);
+    constants["provenance"] = string_from_view(jc_provenance_name(sky.provenance));
+    constants["note"] = String("§5.10 raw sun vector (unnormalized; the unit "
+                               "vector is jc_sky_sun_direction) + intensity 0.85 + "
+                               "zenith/horizon/ground/sky/mesh colours.");
+    result["constants"] = constants;
+
+    // The fog mapping: the section 5.10 law evaluated at the pinned native
+    // inputs (the Godot 4.4 Camera3D default far + the island half extent).
+    const JcSkyFogMapping fog =
+        jc_sky_fog_mapping(kJcSkyDefaultCameraFarM, kJcSkyTerrainHorizontalRadiusM);
+    Dictionary fog_entry;
+    fog_entry["law"] = string_from_view(fog.law);
+    fog_entry["far_m"] = kJcSkyDefaultCameraFarM;
+    fog_entry["terrain_horizontal_radius_m"] = kJcSkyTerrainHorizontalRadiusM;
+    fog_entry["fog_start_m"] = fog.fog_start_m;
+    fog_entry["fog_end_m"] = fog.fog_end_m;
+    fog_entry["godot_mode"] = String("FOG_MODE_DEPTH");
+    fog_entry["godot_depth_begin"] = fog.fog_start_m;
+    fog_entry["godot_depth_end"] = fog.fog_end_m;
+    fog_entry["godot_depth_curve"] = fog.godot_depth_curve;
+    fog_entry["fog_light_color"] = push_vec3(sky.horizon_fog);
+    fog_entry["note"] = string_from_view(fog.godot_note);
+    fog_entry["provenance"] = string_from_view(jc_provenance_name(fog.provenance));
+    result["fog"] = fog_entry;
+
+    // The ProceduralSkyMaterial colour mapping (native mapping of the
+    // section 5.10 constants; Godot built-in, no new .gdshader).
+    Dictionary sky_material;
+    sky_material["sky_top_color"] = push_vec3(sky.zenith);
+    sky_material["sky_horizon_color"] = push_vec3(sky.horizon_fog);
+    sky_material["ground_bottom_color"] = push_vec3(sky.ground_ambient);
+    // §5.10: below the horizon the sky blends toward fog*0.72 — the
+    // ground-horizon band takes exactly that colour (native mapping).
+    Array ground_horizon;
+    for (const float component : sky.horizon_fog) {
+        ground_horizon.push_back(component * 0.72f);
+    }
+    sky_material["ground_horizon_color"] = ground_horizon;
+    sky_material["provenance"] = String("native");
+    sky_material["note"] = String("Godot 4.4 ProceduralSkyMaterial (built-in; no new "
+                                  ".gdshader): sky_top=zenith, sky_horizon=horizon/fog, "
+                                  "ground_bottom=ground ambient, ground_horizon=fog*0.72 "
+                                  "(§5.10 below-horizon rule). The sky/sun curve constants "
+                                  "stay at the Godot defaults (see gaps).");
+    result["sky_material"] = sky_material;
+
+    // The ambient source (native mapping).
+    Dictionary ambient;
+    ambient["source"] = String("color");
+    ambient["color"] = push_vec3(sky.sky_ambient);
+    ambient["note"] = String("§5.10 ambient=mix(ground,sky,0.5+0.5*n.y) is per-normal; "
+                             "Godot's single ambient colour takes the sky term (the "
+                             "dominant term for the visible up-facing surfaces); the "
+                             "ground term enters through the procedural sky's ground "
+                             "colours. Native mapping (see gaps).");
+    result["ambient"] = ambient;
+
+    // The DirectionalLight3D setup + basis (the -Z emission convention).
+    const JcDirectionalLightSetup light = jc_directional_light_setup();
+    const JcSkyLightBasis basis = jc_sky_light_basis(light.direction);
+    Dictionary light_entry;
+    light_entry["direction"] = push_vec3(light.direction);
+    light_entry["energy"] = light.energy;
+    light_entry["color"] = push_vec3(light.color);
+    Dictionary basis_entry;
+    basis_entry["x"] = push_vec3(basis.x_axis);
+    basis_entry["y"] = push_vec3(basis.y_axis);
+    basis_entry["z"] = push_vec3(basis.z_axis);
+    light_entry["basis"] = basis_entry;
+    light_entry["emission"] = String("-Z (Godot DirectionalLight3D emits along the node's "
+                                     "-Z axis; the basis puts +Z along the unit to-sun "
+                                     "direction, so the emission is -to_sun: sun -> scene)");
+    light_entry["provenance"] = String(light.provenance);
+    light_entry["note"] = string_from_view(light.note);
+    light_entry["basis_note"] = string_from_view(basis.note);
+    result["directional_light"] = light_entry;
+
+    // The representability gaps (documented, never fabricated; the task
+    // forbids shader edits for them).
+    Array gaps;
+    gaps.push_back(String("sun disc pow(cos_sun,900)*4 (§5.10): Godot's procedural sun "
+                          "has no sun-disc intensity control (ProceduralSkyMaterial "
+                          "exposes sun_angle_max/sun_curve only) — not representable "
+                          "with built-ins; documented gap, no shader edit."));
+    gaps.push_back(String("sun glow pow(cos_sun,12)*0.16 (§5.10): no Godot built-in "
+                          "sun-glow term — not representable; documented gap."));
+    gaps.push_back(String("ambient=mix(ground,sky,0.5+0.5*n.y) (§5.10): per-normal law; "
+                          "Godot's single ambient colour takes the sky term — "
+                          "approximation documented above."));
+    gaps.push_back(String("sky mix(horizon,zenith,pow(max(dir.y,0),0.55)) + below-horizon "
+                          "blend max 0.65 (§5.10): Godot's sky_curve/ground_curve "
+                          "semantics differ; the Godot curve defaults stay (the colour "
+                          "mapping is exact, the gradient law is approximate)."));
+    result["gaps"] = gaps;
+    return result;
+}
+
+Dictionary JCMaterialBuilder::water_render_report() {
+    // The W2.4 water render report (tests/UI): the geometry plan (§5.5
+    // captured grid + clipmap rule), the native scene coverage, the t3
+    // texture plan, the uniform declared/set/gap scan and the canonical
+    // hash. Deterministic; loads only jc_water.gdshader.
+    Dictionary result;
+    const JcWaterGeometryPlan &geometry = jc_water_geometry_plan();
+    const JcWaterSceneCoverage &coverage = jc_water_scene_coverage();
+    const JcWaterTexturePlan &texture = jc_water_texture_plan();
+
+    Dictionary geometry_entry;
+    geometry_entry["water_level_m"] = geometry.water_level_m;
+    geometry_entry["tile_size_m"] = geometry.tile_size_m;
+    geometry_entry["strip_count"] = static_cast<int64_t>(geometry.strip_count);
+    geometry_entry["high_strip_count"] = static_cast<int64_t>(geometry.high_strip_count);
+    geometry_entry["low_strip_count"] = static_cast<int64_t>(geometry.low_strip_count);
+    geometry_entry["high_grid_n"] = static_cast<int64_t>(geometry.high_grid_n);
+    geometry_entry["low_grid_n"] = static_cast<int64_t>(geometry.low_grid_n);
+    geometry_entry["high_proximity_m"] = static_cast<int64_t>(geometry.high_proximity_m);
+    geometry_entry["high_primitives"] = static_cast<int64_t>(geometry.high_primitives);
+    geometry_entry["low_primitives"] = static_cast<int64_t>(geometry.low_primitives);
+    geometry_entry["captured_real_triangles"] =
+        static_cast<int64_t>(geometry.captured_real_triangles);
+    geometry_entry["captured_triangles_with_degenerates"] =
+        static_cast<int64_t>(geometry.captured_triangles_with_degenerates);
+    geometry_entry["captured_vertices"] = static_cast<int64_t>(geometry.captured_vertices);
+    geometry_entry["captured_indices"] = static_cast<int64_t>(geometry.captured_indices);
+    geometry_entry["clipmap_level_min"] = static_cast<int64_t>(geometry.clipmap_level_min);
+    geometry_entry["clipmap_level_max"] = static_cast<int64_t>(geometry.clipmap_level_max);
+    geometry_entry["clipmap_cells_per_axis"] =
+        static_cast<int64_t>(geometry.clipmap_cells_per_axis);
+    geometry_entry["clipmap_window_min"] = static_cast<int64_t>(geometry.clipmap_window_min);
+    geometry_entry["clipmap_window_max"] = static_cast<int64_t>(geometry.clipmap_window_max);
+    geometry_entry["recentre_step_m"] = static_cast<int64_t>(geometry.recentre_step_m);
+    geometry_entry["reserve_tiles"] = static_cast<int64_t>(geometry.reserve_tiles);
+    geometry_entry["reserve_vertices_per_tile"] =
+        static_cast<int64_t>(geometry.reserve_vertices_per_tile);
+    geometry_entry["reserve_indices"] = static_cast<int64_t>(geometry.reserve_indices);
+    geometry_entry["frame4230_tiles"] = static_cast<int64_t>(geometry.frame4230_tiles);
+    geometry_entry["frame4230_real_triangles"] =
+        static_cast<int64_t>(geometry.frame4230_real_triangles);
+    geometry_entry["default_start_tiles"] = static_cast<int64_t>(geometry.default_start_tiles);
+    geometry_entry["default_start_triangles"] =
+        static_cast<int64_t>(geometry.default_start_triangles);
+    geometry_entry["capture_provenance"] =
+        string_from_view(jc_provenance_name(geometry.capture_provenance));
+    geometry_entry["note"] = string_from_view(geometry.note);
+    result["geometry"] = geometry_entry;
+
+    Dictionary coverage_entry;
+    coverage_entry["level_m"] = coverage.level_m;
+    coverage_entry["extent_m"] = coverage.extent_m;
+    coverage_entry["island_extent_m"] = coverage.island_extent_m;
+    coverage_entry["ocean_margin_m"] = coverage.ocean_margin_m;
+    coverage_entry["rule"] = string_from_view(coverage.rule);
+    coverage_entry["provenance"] = string_from_view(jc_provenance_name(coverage.provenance));
+    result["scene_coverage"] = coverage_entry;
+
+    Dictionary texture_entry;
+    texture_entry["record_id"] = static_cast<int64_t>(texture.record_id);
+    texture_entry["width"] = static_cast<int64_t>(texture.width);
+    texture_entry["height"] = static_cast<int64_t>(texture.height);
+    texture_entry["mip_count"] = static_cast<int64_t>(texture.mip_count);
+    texture_entry["format"] = string_from_view(texture.format);
+    texture_entry["uv_scale"] = texture.uv_scale;
+    texture_entry["addressing"] = string_from_view(texture.addressing);
+    texture_entry["note"] = string_from_view(texture.note);
+    texture_entry["provenance"] = string_from_view(jc_provenance_name(texture.provenance));
+    result["texture"] = texture_entry;
+
+    // The uniform declared/set/gap scan (declared-only, never invented).
+    Ref<Shader> shader = load_plan_shader(kWaterShader);
+    Dictionary uniforms;
+    uniforms["shader"] = string_from_view(kWaterShader);
+    uniforms["declared"] = water_declared_uniforms(shader);
+    Array set_list;
+    for (std::string_view name : {"texture_detail", "water_c8", "water_c9", "reflection_enabled"}) {
+        set_list.push_back(String(std::string(name).c_str()));
+    }
+    uniforms["set"] = set_list;
+    uniforms["gaps"] = water_uniform_gaps(shader);
+    Array uniform_notes;
+    uniform_notes.push_back(String("vertex colour: jc_water lacks a vertex-colour switch "
+                                   "(the W2.1 note); the decoded 2*v0 rides the shader's own "
+                                   "fresnel v0, not the mesh COLOR stream (WaterSurface "
+                                   "SoA16 raw colour@8, §2.1) — reported, not fixed."));
+    uniform_notes.push_back(String("shore foam: §5.5 states no decoded foam rule (foam "
+                                   "appears only in the native `auto` composition); "
+                                   "jc_water declares no foam uniform — deferred with a "
+                                   "documented seam, reported not fixed."));
+    uniform_notes.push_back(String("texture_reflection: reflection default off (§5.5 "
+                                   "verdict); no runtime mirror target — the sampler stays "
+                                   "unbound (the shader gates the tap)."));
+    uniforms["notes"] = uniform_notes;
+    result["uniforms"] = uniforms;
+
+    result["reflection_default"] = String("off");
+    result["hash"] = static_cast<int64_t>(jc_water_render_plan_hash());
     return result;
 }
 

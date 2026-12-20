@@ -113,6 +113,41 @@ public:
     // sun, native §5.10 sky constants, DirectionalLight3D setup) and the
     // canonical hash. Deterministic; loads only the two terrain shaders.
     static Dictionary terrain_render_report();
+
+    // --- W2.3 sky setup report + W2.4 water material (jc_water) --------------
+    //
+    // Same contract as the terrain builders: structured results, missing
+    // textures stand the diagnostic 8x8 checker in (provenance "fallback"),
+    // only uniforms the shader declares are ever set. MAIN THREAD ONLY.
+
+    // W2.4: builds the jc_water ShaderMaterial (jc_water.gdshader, docs/
+    // decoding-reference.md section 5.5): texture_detail (the t3 record
+    // 2815089603 detail/foam sampler), the decoded c8/c9 fresnel constants
+    // (extension/water_render_plan.hpp pins them) and reflection_enabled = 0
+    // (the frame-4230 verdict: t1 = 0 at draw; the planar pass is default
+    // off, measured worse). texture_reflection is deliberately NOT bound
+    // (the shader gates the tap; an unbound sampler never contributes).
+    // Returns the same Dictionary shape as build_shader_material.
+    static Dictionary build_water_material(const Ref<Texture2D> &detail_texture,
+                                           bool detail_missing);
+
+    // W2.3: the sky/atmosphere setup report for tests/UI: the native §5.10
+    // constants (jc_sky_atmosphere_constants), the fog mapping (the §5.10
+    // law evaluated at the pinned native inputs, landing on Godot 4.4
+    // FOG_MODE_DEPTH begin/end), the ProceduralSkyMaterial colour mapping
+    // (native), the ambient source, the DirectionalLight3D setup + basis
+    // (the -Z emission convention) and the representability gaps (sun disc/
+    // glow, the per-normal ambient mix). Deterministic; loads no shaders.
+    static Dictionary sky_setup_report();
+
+    // W2.4: the water render report for tests/UI: the geometry plan (§5.5
+    // captured grid + clipmap rule, decoded), the native scene coverage
+    // rule, the t3 texture plan (record 2815089603), the uniform
+    // declared/set/gap scan against jc_water.gdshader (declared-only, never
+    // invented; the W2.1 vertex-colour gap and the deferred shore foam are
+    // reported, not fixed) and the canonical jc_water_render_plan_hash().
+    // Deterministic; loads only jc_water.gdshader.
+    static Dictionary water_render_report();
 };
 
 } // namespace godot

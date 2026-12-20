@@ -199,6 +199,65 @@ std::array<float, 3> jc_sky_sun_direction() noexcept;
 // (deterministic; native provenance — see JcDirectionalLightSetup).
 JcDirectionalLightSetup jc_directional_light_setup() noexcept;
 
+// --- W2.3 sky setup mapping (fog law + light basis; native) -------------------
+
+// The two native inputs of the section 5.10 fog law
+// (fog_end = min(0.9*far, 1.25*terrain_horizontal_radius) clamped
+// [8, far]; fog_start = 0.45*fog_end). terrain_horizontal_radius is the
+// island's half extent: section 5.1 documents the 32768 m island (64x64
+// chunks of 512 m), so the radius is 16384 m (native derivation over a
+// decoded extent). The camera far pins to the Godot 4.4 Camera3D default
+// (4000 m — the scene camera does not override it; a frontend that changes
+// the camera far re-derives the fog through jc_sky_fog_mapping). Both are
+// NATIVE inputs; the fog values they produce stay native (no shipped
+// day/weather/fog table exists).
+inline constexpr float kJcSkyTerrainHorizontalRadiusM = 16384.0f; // §5.1 island / 2
+inline constexpr float kJcSkyDefaultCameraFarM = 4000.0f;         // Godot 4.4 Camera3D default
+
+// The fog mapping result: the section 5.10 law evaluated at the given
+// inputs plus the Godot 4.4 fog law it lands on. Godot 4.4's Environment
+// fog has FOG_MODE_DEPTH with fog_depth_begin/fog_depth_end (a depth ramp
+// with explicit start/end) — the native [fog_start, fog_end] pair maps
+// DIRECTLY onto it (linear curve = 1.0; the native law states only the
+// start/end, so linear is the documented reading). Total function: a far
+// below 8 m clamps up to 8 (the law's own floor); a non-positive radius
+// collapses fog_end to the floor — never a NaN.
+struct JcSkyFogMapping {
+    float fog_start_m = 0.0f;         // 0.45 * fog_end (§5.10)
+    float fog_end_m = 0.0f;           // min(0.9*far, 1.25*radius) clamped [8, far] (§5.10)
+    float godot_depth_curve = 1.0f;   // linear ramp (native reading of the law)
+    std::string_view law = {};        // the §5.10 law text
+    std::string_view godot_note = {}; // the FOG_MODE_DEPTH mapping note
+    JCProvenance provenance = JCProvenance::native;
+};
+
+// Evaluates the section 5.10 fog law at the given camera far and terrain
+// horizontal radius (deterministic; native provenance). Inputs <= 0 follow
+// the documented defensive clamps above; the result is always finite.
+JcSkyFogMapping jc_sky_fog_mapping(float far_m, float terrain_horizontal_radius_m) noexcept;
+
+// The DirectionalLight3D basis for a given to-sun direction. Godot's
+// DirectionalLight3D emits along the node's -Z axis (the W2.2 caveat); the
+// light must travel FROM the sun TO the scene, so the node's -Z points
+// along -to_sun and its +Z along +to_sun. The basis is right-handed and
+// orthonormal: z = normalize(to_sun), x = normalize(cross(up_ref, z)),
+// y = cross(z, x) with up_ref = (0,1,0); when z is within 1e-6 of up_ref
+// the reference axis falls back to (1,0,0) (deterministic; never degenerate
+// for the section 5.10 vector). A zero direction yields the identity basis
+// (defensive; never a NaN — jc_sky_sun_direction itself returns zero only
+// for zero input, which the fixed section 5.10 table never produces).
+struct JcSkyLightBasis {
+    std::array<float, 3> x_axis = {1.0f, 0.0f, 0.0f};
+    std::array<float, 3> y_axis = {0.0f, 1.0f, 0.0f};
+    std::array<float, 3> z_axis = {0.0f, 0.0f, 1.0f};
+    std::string_view note = {};
+    JCProvenance provenance = JCProvenance::native;
+};
+
+// Builds the light basis for the given to-sun direction (deterministic;
+// native provenance — the section 5.10 constants are native).
+JcSkyLightBasis jc_sky_light_basis(std::array<float, 3> to_sun_direction) noexcept;
+
 // --- terrain detail (t1) level-0 resolution ---------------------------------
 
 // One decoded level-0 of the terrain detail record (section 5.2 t1):

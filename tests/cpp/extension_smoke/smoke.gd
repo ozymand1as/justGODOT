@@ -3761,6 +3761,176 @@ func _test_streaming() -> bool:
 	return true
 
 
+func _test_sky_water() -> bool:
+	# W2.3 sky/atmosphere + W2.4 water surface (playability plan W2.3/W2.4;
+	# docs/decoding-reference.md sections 5.10/5.5): the sky setup report +
+	# water render report shape/pins, the jc_water ShaderMaterial build and
+	# the water surface shape. Synthetic textures only — no corpus, no wall
+	# clock. The water texture corpus census lives in
+	# tests/cpp/test_water_render_plan.cpp; the scene-node checks live in
+	# godot/tests/test_sky_water.gd.
+	if not _check(ClassDB.class_exists("JCMaterialBuilder")
+			and ClassDB.class_exists("JCGameBridge"),
+			"sky/water: classes not registered"):
+		return false
+	# 1. The sky setup report: shape + pins + determinism.
+	var sky: Dictionary = JCGameBridge.sky_setup_report()
+	if not _check(str(sky.get("provenance", "")) == "native",
+			"sky/water: sky provenance (§5.10)"):
+		return false
+	var sky_constants: Dictionary = sky.get("constants", {})
+	var zenith: Array = sky_constants.get("zenith", [])
+	var zenith_ok: bool = zenith.size() == 3
+	for axis: int in range(3):
+		if (zenith_ok
+				and not is_equal_approx(float(zenith[axis]), float([0.16, 0.34, 0.64][axis]))):
+			zenith_ok = false
+	if not _check(zenith_ok and str(sky_constants.get("provenance", "")) == "native",
+			"sky/water: §5.10 constants %s" % [sky_constants]):
+		return false
+	var fog: Dictionary = sky.get("fog", {})
+	if not _check(str(fog.get("godot_mode", "")) == "FOG_MODE_DEPTH"
+			and is_equal_approx(float(fog.get("fog_start_m", 0.0)), 1620.0)
+			and is_equal_approx(float(fog.get("fog_end_m", 0.0)), 3600.0),
+			"sky/water: fog law (§5.10 at far 4000) %s" % [fog]):
+		return false
+	var light: Dictionary = sky.get("directional_light", {})
+	var light_color: Array = light.get("color", [])
+	var light_color_ok: bool = light_color.size() == 3
+	for axis: int in range(3):
+		if (light_color_ok
+				and not is_equal_approx(float(light_color[axis]), float([1.0, 0.96, 0.88][axis]))):
+			light_color_ok = false
+	if not _check(str(light.get("provenance", "")) == "native"
+			and is_equal_approx(float(light.get("energy", 0.0)), 0.85)
+			and light_color_ok,
+			"sky/water: directional light %s" % [light]):
+		return false
+	# The light basis: +Z along the unit to-sun direction (the node emits
+	# along -Z, so the emission is -to_sun: sun -> scene).
+	var basis: Dictionary = light.get("basis", {})
+	var z_axis: Array = basis.get("z", [])
+	var z_ok: bool = z_axis.size() == 3
+	var unit: Array = [-0.45, 0.85, 0.55]
+	var unit_length: float = sqrt(unit[0] * unit[0] + unit[1] * unit[1] + unit[2] * unit[2])
+	for axis: int in range(3):
+		if (z_ok
+				and not is_equal_approx(float(z_axis[axis]), float(unit[axis]) / unit_length)):
+			z_ok = false
+	if not _check(z_ok, "sky/water: light basis +Z = to-sun %s" % [basis]):
+		return false
+	if not _check((sky.get("gaps", []) as Array).size() > 0,
+			"sky/water: sun disc/glow gaps documented"):
+		return false
+	if not _check(JCGameBridge.sky_setup_report().get("fog", {}) == fog,
+			"sky/water: sky report determinism"):
+		return false
+	# 2. The water render report: shape + pins + determinism.
+	var water: Dictionary = JCGameBridge.water_render_report()
+	var geometry: Dictionary = water.get("geometry", {})
+	if not _check(int(geometry.get("strip_count", -1)) == 28
+			and int(geometry.get("high_strip_count", -1)) == 13
+			and int(geometry.get("low_strip_count", -1)) == 15
+			and int(geometry.get("high_primitives", -1)) == 572
+			and int(geometry.get("low_primitives", -1)) == 44
+			and is_equal_approx(float(geometry.get("water_level_m", 0.0)), 70.0)
+			and is_equal_approx(float(geometry.get("tile_size_m", 0.0)), 32.0),
+			"sky/water: §5.5 geometry %s" % [geometry]):
+		return false
+	var water_texture: Dictionary = water.get("texture", {})
+	if not _check(int(water_texture.get("record_id", -1)) == 2815089603
+			and int(water_texture.get("width", -1)) == 128
+			and str(water_texture.get("format", "")) == "A8R8G8B8"
+			and str(water_texture.get("provenance", "")) == "decoded",
+			"sky/water: §5.5 texture %s" % [water_texture]):
+		return false
+	var water_uniforms: Dictionary = water.get("uniforms", {})
+	var declared: Array = water_uniforms.get("declared", [])
+	var declared_ok: bool = true
+	for name: String in ["texture_detail", "texture_reflection", "water_c8", "water_c9",
+			"reflection_enabled"]:
+		if not declared.has(name):
+			declared_ok = false
+	if not _check(declared_ok
+			and not (water_uniforms.get("set", []) as Array).has("texture_reflection")
+			and (water_uniforms.get("gaps", []) as Array).is_empty()
+			and str(water.get("reflection_default", "")) == "off",
+			"sky/water: uniform scan (declared-only) %s" % [water_uniforms]):
+		return false
+	if not _check(int(water.get("hash", -1))
+			== int(JCGameBridge.water_render_report().get("hash", -2)),
+			"sky/water: water report hash determinism"):
+		return false
+	# 3. The jc_water material builds with a synthetic texture: ShaderMaterial,
+	#    the mapped shader path, the decoded constants, reflection off, no
+	#    invented uniforms.
+	var texture := Image.create(4, 4, false, Image.FORMAT_RGBA8)
+	texture.fill(Color(0.25, 0.5, 0.75, 1.0))
+	var tex := ImageTexture.create_from_image(texture)
+	var built: Dictionary = JCMaterialBuilder.build_water_material(tex, false)
+	if not _check(bool(built.get("built", false))
+			and built.get("material") is ShaderMaterial,
+			"sky/water: water built %s" % [built.get("reason", "")]):
+		return false
+	var water_material: ShaderMaterial = built.get("material")
+	var water_c8: Vector3 = water_material.get_shader_parameter("water_c8")
+	if not _check(water_material.get_shader().resource_path
+			== "res://shaders/jc_water.gdshader"
+			and str(water_material.get_meta("material_provenance")) == "decoded"
+			and is_equal_approx(water_c8.x, 0.293598)
+			and is_equal_approx(water_c8.y, 0.814033)
+			and is_equal_approx(water_c8.z, 0.501149)
+			and is_equal_approx(float(water_material.get_shader_parameter("reflection_enabled")),
+					0.0),
+			"sky/water: water material (§5.5)"):
+		return false
+	# The reflection sampler stays unbound (default off — §5.5 verdict).
+	if not _check(water_material.get_shader_parameter("texture_reflection") == null
+			and water_material.get_shader_parameter("texture_detail") is Texture2D,
+			"sky/water: water samplers"):
+		return false
+	# Missing bytes stand the diagnostic checker in (fallback, §4.3).
+	var missing: Dictionary = JCMaterialBuilder.build_water_material(null, true)
+	if not _check(bool(missing.get("built", false))
+			and missing.get("material") is ShaderMaterial,
+			"sky/water: missing-texture built"):
+		return false
+	var checker: Variant = (missing.get("material") as ShaderMaterial) \
+			.get_shader_parameter("texture_detail")
+	if not _check(checker != null and checker is Texture2D
+			and (checker as Texture2D).get_width() == 8,
+			"sky/water: checker stands in"):
+		return false
+	# 4. The water surface shape (synthetic only — the smoke project has no
+	#    scene): one fixed plane at the decoded water level with the jc_water
+	#    material, per the native coverage rule from the report.
+	var coverage: Dictionary = water.get("scene_coverage", {})
+	var surface := MeshInstance3D.new()
+	var plane := PlaneMesh.new()
+	plane.size = Vector2(float(coverage.get("extent_m", 0.0)), float(coverage.get("extent_m", 0.0)))
+	surface.mesh = plane
+	surface.material_override = water_material
+	surface.position = Vector3(0.0, float(coverage.get("level_m", 0.0)), 0.0)
+	if not _check(surface.mesh is PlaneMesh
+			and is_equal_approx(float((surface.mesh as PlaneMesh).size.x), 40960.0)
+			and is_equal_approx(float(surface.position.y), 70.0)
+			and str(coverage.get("provenance", "")) == "native",
+			"sky/water: water surface shape (native coverage)"):
+		surface.free()
+		return false
+	surface.free()
+	# 5. The t3 texture resolution: an unbooted bridge (no content service)
+	#    reports a structured skip — never a crash, never fabricated bytes.
+	var bridge := JCGameBridge.new()
+	var detail: Dictionary = bridge.water_detail_texture()
+	if not _check(str(detail.get("disposition", "")) == "skipped"
+			and detail.get("texture") == null
+			and int(detail.get("record_id", -1)) == 2815089603,
+			"sky/water: water_detail_texture skip without content %s" % [detail]):
+		return false
+	return true
+
+
 func _initialize() -> void:
 	if not _test_probe():
 		return
@@ -3821,6 +3991,8 @@ func _initialize() -> void:
 	if not _test_game_content():
 		return
 	if not _test_streaming():
+		return
+	if not _test_sky_water():
 		return
 	var probe := JCProbe.new()
 	var info: Dictionary = probe.get_build_info()

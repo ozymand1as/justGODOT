@@ -68,6 +68,17 @@ const JCAnimState = preload("res://scripts/anim_state.gd")
 ## read-outs yet (W5 exposes them); an unresolved clip is a labelled skip,
 ## never a crash.
 ##
+## W2.3/W2.4 sky + water (landed): initialize() builds the sky/atmosphere
+## (WorldEnvironment with a ProceduralSkyMaterial + FOG_MODE_DEPTH fog + the
+## DirectionalLight3D, all mapped from the native §5.10 constants via
+## JCGameBridge.sky_setup_report() — the report is the single source) and
+## the water surface (one fixed PlaneMesh at the decoded water level 70 with
+## the jc_water ShaderMaterial; the t3 texture record 2815089603 resolves
+## from the archive, a miss stands the diagnostic checker in). Both guarded
+## (no extension / no World3D keeps the run going), headless-safe and
+## presentation-only (never mutates simulation). The Godot mapping is a
+## built-in mapping — no new .gdshader files (the library stays 17).
+##
 ## Replay (W0.5/W4.1): replay_frames() reads a packed JCInputFrame file (8
 ## bytes per frame, the JCGameBridge layout) into the step_input() Dictionary
 ## shape, and run_replay_file() drives the whole file through the bridge's
@@ -245,6 +256,33 @@ var canopy_report: Dictionary = {}
 var flight_hud: Label = null
 var _canopy_build_attempted: bool = false
 
+## W2.3 sky/atmosphere: the WorldEnvironment (ProceduralSkyMaterial +
+## FOG_MODE_DEPTH fog) and the DirectionalLight3D built from the native
+## §5.10 constants via JCGameBridge.sky_setup_report() — the report is the
+## single source (constants, fog landing, sky colour mapping and the light
+## basis all come from the pure seam). Null without the extension (a bare
+## CI checkout never needs the binary); headless-safe (plain nodes).
+const SKY_ENVIRONMENT_NODE_NAME: String = "SkyEnvironment"
+const SKY_LIGHT_NODE_NAME: String = "SunLight"
+var sky_environment: WorldEnvironment = null
+var sky_light: DirectionalLight3D = null
+## The full sky_setup_report() Dictionary (constants/fog/sky_material/
+## ambient/directional_light/gaps); empty until built.
+var sky_report: Dictionary = {}
+
+## W2.4 water surface: the water plane at the decoded water level (70) with
+## the jc_water ShaderMaterial. The coverage rule + material come from the
+## pure seam (water_render_report / build_water_material); the t3 texture
+## (record 2815089603) resolves from the archive through the bridge — a
+## miss/error stands the diagnostic checker in (labelled fallback, never
+## fabricated). Null without the extension / World3D — every consumer
+## null-checks (the guarded path never fails a run).
+const WATER_SURFACE_NODE_NAME: String = "WaterSurface"
+var water_mesh_instance: MeshInstance3D = null
+## The full water_render_report() Dictionary (geometry/scene_coverage/
+## texture/uniforms/hash); empty until built.
+var water_report: Dictionary = {}
+
 ## Integer simulation tick. It only advances in step_once(), never in _process.
 var tick: int = 0
 ## Last delta handed to step_once(). Diagnostics only; it never scales the tick.
@@ -302,6 +340,10 @@ func initialize(root_path: String = "") -> void:
 	# W4.4: drop any canopy/HUD from a previous run (re-initialize is a fresh
 	# composition; the scene nodes below are re-resolved).
 	_free_flight_visuals()
+	# W2.3/W2.4: drop any sky/water from a previous run (re-initialize is a
+	# fresh composition; the scene nodes below are re-resolved).
+	_free_sky()
+	_free_water()
 	debug_log = JCDebugLog.new()
 	asset_manifest = JCAssetManifest.new()
 
@@ -324,6 +366,11 @@ func initialize(root_path: String = "") -> void:
 	_resolve_scene_nodes()
 	_create_camera_rig()
 	_load_terrain()
+	# W2.3/W2.4: the sky/atmosphere + the water surface (guarded; without the
+	# extension or a World3D node the run keeps going — the sky/water are
+	# presentation, never simulation).
+	_create_sky()
+	_create_water()
 	# W3.4: the player character on the rig (guarded; a skipped build keeps
 	# the existing empty structure and the run continues).
 	build_player_character()
@@ -461,6 +508,8 @@ func shutdown() -> void:
 	_free_mission_world()
 	_free_player_character()
 	_free_flight_visuals()
+	_free_sky()
+	_free_water()
 	game_bridge = null
 	if input_bridge != null:
 		input_bridge.free()
@@ -574,6 +623,205 @@ func _load_terrain() -> void:
 		debug_log.info("terrain attached under World3D (hash %s, water %s)" % [
 			str(plan.get("canonical_hash", 0)), str(plan.get("water_level", 0.0))
 		])
+
+
+## --- W2.3 sky/atmosphere + W2.4 water surface ---------------------------------
+
+## Builds one Color from a report [r, g, b] array (alpha 1.0). Missing/short
+## arrays yield white (defensive; the report is the single source and always
+## carries full arrays).
+func _color_from_report_array(values: Array) -> Color:
+	if values.size() >= 3:
+		return Color(float(values[0]), float(values[1]), float(values[2]), 1.0)
+	return Color(1.0, 1.0, 1.0, 1.0)
+
+
+## Builds one Vector3 from a report [x, y, z] array. Missing/short arrays
+## yield zero (defensive).
+func _vector3_from_report_array(values: Array) -> Vector3:
+	if values.size() >= 3:
+		return Vector3(float(values[0]), float(values[1]), float(values[2]))
+	return Vector3.ZERO
+
+
+## W2.3 sky/atmosphere (playability plan W2.3): builds the WorldEnvironment
+## (ProceduralSkyMaterial + FOG_MODE_DEPTH fog + ambient) and the
+## DirectionalLight3D from the native §5.10 constants via
+## JCGameBridge.sky_setup_report() — the report is the single source (the
+## constants, the fog landing, the sky colour mapping and the light basis all
+## come from the pure seam; docs/decoding-reference.md §5.10, native). The
+## Godot mapping is a built-in mapping (no new .gdshader): sky_top=zenith,
+## sky_horizon=horizon/fog, ground_bottom=ground ambient, ground_horizon=
+## fog*0.72 (§5.10 below-horizon rule); fog_depth_begin/end = the §5.10
+## fog_start/fog_end (FOG_MODE_DEPTH); the light basis puts +Z along the
+## unit to-sun direction (Godot's DirectionalLight3D emits along -Z, so the
+## light travels sun -> scene). Sun disc/glow are NOT representable with
+## Godot built-ins — the report's gaps list documents them (no shader edits).
+## Guarded: without the extension the run keeps going (a bare CI checkout
+## never needs the binary). Headless-safe (plain nodes). Main-thread only
+## (node creation). Safe to call again (the previous sky is freed first).
+func _create_sky() -> void:
+	_free_sky()
+	if not ClassDB.class_exists("JCGameBridge"):
+		if debug_log != null:
+			debug_log.info("sky skipped: JCGameBridge not registered")
+		return
+	var bridge := ClassDB.instantiate("JCGameBridge") as RefCounted
+	if bridge == null:
+		if debug_log != null:
+			debug_log.warn("sky skipped: JCGameBridge instantiation failed")
+		return
+	var report: Dictionary = bridge.sky_setup_report()
+	sky_report = report
+
+	# The Environment: procedural sky + ambient + fog (all native mapping).
+	# Godot 4.4 shape: Environment.sky is a Sky resource holding a sky
+	# material (ProceduralSkyMaterial here — the built-in, no new .gdshader).
+	var environment := Environment.new()
+	environment.background_mode = Environment.BG_SKY
+	var sky_resource := Sky.new()
+	var sky_material := ProceduralSkyMaterial.new()
+	var sky_mapping: Dictionary = report.get("sky_material", {})
+	sky_material.sky_top_color = _color_from_report_array(sky_mapping.get("sky_top_color", []))
+	sky_material.sky_horizon_color = _color_from_report_array(
+		sky_mapping.get("sky_horizon_color", []))
+	sky_material.ground_bottom_color = _color_from_report_array(
+		sky_mapping.get("ground_bottom_color", []))
+	sky_material.ground_horizon_color = _color_from_report_array(
+		sky_mapping.get("ground_horizon_color", []))
+	sky_resource.sky_material = sky_material
+	environment.sky = sky_resource
+	var ambient: Dictionary = report.get("ambient", {})
+	environment.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+	environment.ambient_light_color = _color_from_report_array(ambient.get("color", []))
+	var fog: Dictionary = report.get("fog", {})
+	environment.fog_enabled = true
+	environment.fog_mode = Environment.FOG_MODE_DEPTH
+	environment.fog_depth_begin = float(fog.get("fog_start_m", 0.0))
+	environment.fog_depth_end = float(fog.get("fog_end_m", 0.0))
+	environment.fog_depth_curve = float(fog.get("godot_depth_curve", 1.0))
+	environment.fog_light_color = _color_from_report_array(fog.get("fog_light_color", []))
+
+	sky_environment = WorldEnvironment.new()
+	sky_environment.name = SKY_ENVIRONMENT_NODE_NAME
+	sky_environment.environment = environment
+	add_child(sky_environment)
+
+	# The DirectionalLight3D: the report's basis (+Z along the unit to-sun;
+	# the node emits along -Z, so the light travels sun -> scene).
+	var light_data: Dictionary = report.get("directional_light", {})
+	var basis_data: Dictionary = light_data.get("basis", {})
+	var basis := Basis(
+		_vector3_from_report_array(basis_data.get("x", [])),
+		_vector3_from_report_array(basis_data.get("y", [])),
+		_vector3_from_report_array(basis_data.get("z", [])))
+	sky_light = DirectionalLight3D.new()
+	sky_light.name = SKY_LIGHT_NODE_NAME
+	sky_light.light_energy = float(light_data.get("energy", 1.0))
+	sky_light.light_color = _color_from_report_array(light_data.get("color", []))
+	var light_parent: Node = world_3d if world_3d != null else self
+	light_parent.add_child(sky_light)
+	# Set the basis after parenting so a transformed parent chain cannot
+	# rotate the emission: +Z is the unit to-sun direction, -Z the emission.
+	sky_light.global_basis = basis
+
+	if debug_log != null:
+		debug_log.info("sky attached (fog %s..%s m, native §5.10; sun disc/glow gaps documented)" % [
+			str(fog.get("fog_start_m", 0.0)), str(fog.get("fog_end_m", 0.0))
+		])
+
+
+## Frees the current sky (if any). Node.free() detaches a parented node
+## first, so this is safe whether the nodes ride under World3D/the root or
+## stay unparented (no scene). Guarded: without a sky this is a no-op.
+func _free_sky() -> void:
+	if sky_light != null:
+		sky_light.free()
+		sky_light = null
+	if sky_environment != null:
+		sky_environment.free()
+		sky_environment = null
+	sky_report = {}
+
+
+## W2.4 water surface (playability plan W2.4): the water plane at the decoded
+## water level (70) with the jc_water ShaderMaterial. The coverage rule
+## (one fixed plane over the island + an ocean margin — the native simplest-
+## correct rule; the §5.5 clipmap is the original runtime rule, deferred) and
+## the material come from the pure seam (water_render_report /
+## build_water_material; docs/decoding-reference.md §5.5). The t3 texture
+## (record 2815089603) resolves from the archive through the bridge's
+## water_detail_texture(); a miss/error stands the diagnostic checker in
+## (labelled fallback, never fabricated). Reflection stays default off (the
+## §5.5 verdict). Guarded: without the extension or a World3D node the run
+## keeps going. Headless-safe. Main-thread only (node creation). Safe to call
+## again (the previous surface is freed first).
+func _create_water() -> void:
+	_free_water()
+	if not ClassDB.class_exists("JCGameBridge") or not ClassDB.class_exists("JCMaterialBuilder"):
+		if debug_log != null:
+			debug_log.info("water skipped: JCGameBridge/JCMaterialBuilder not registered")
+		return
+	var bridge: RefCounted = game_bridge
+	if bridge == null or not bridge.has_method("water_detail_texture"):
+		bridge = ClassDB.instantiate("JCGameBridge") as RefCounted
+	if bridge == null:
+		if debug_log != null:
+			debug_log.warn("water skipped: JCGameBridge instantiation failed")
+		return
+	var report: Dictionary = bridge.water_render_report()
+	water_report = report
+
+	# The t3 texture (record 2815089603): resolved or the checker stands in.
+	var detail: Dictionary = {}
+	var detail_missing := true
+	if bridge.has_method("water_detail_texture"):
+		detail = bridge.water_detail_texture()
+		detail_missing = str(detail.get("disposition", "")) != "resolved"
+	var detail_texture: Variant = detail.get("texture")
+
+	var builder := ClassDB.instantiate("JCMaterialBuilder") as RefCounted
+	if builder == null:
+		if debug_log != null:
+			debug_log.warn("water skipped: JCMaterialBuilder instantiation failed")
+		return
+	var built: Dictionary = builder.build_water_material(detail_texture, detail_missing)
+	if built.get("built", false) != true:
+		if debug_log != null:
+			debug_log.warn("water material rejected: %s" % str(built.get("reason", "")))
+		return
+	if world_3d == null:
+		if debug_log != null:
+			debug_log.info("water material ready; no World3D node to attach")
+			return
+
+	# The surface: one fixed plane at the decoded water level (the native
+	# coverage rule from the report — the extent/level are single-sourced).
+	var coverage: Dictionary = report.get("scene_coverage", {})
+	var extent: float = float(coverage.get("extent_m", 0.0))
+	water_mesh_instance = MeshInstance3D.new()
+	water_mesh_instance.name = WATER_SURFACE_NODE_NAME
+	var plane := PlaneMesh.new()
+	plane.size = Vector2(extent, extent)
+	water_mesh_instance.mesh = plane
+	water_mesh_instance.material_override = built.get("material")
+	water_mesh_instance.position = Vector3(0.0, float(coverage.get("level_m", 0.0)), 0.0)
+	world_3d.add_child(water_mesh_instance)
+
+	if debug_log != null:
+		debug_log.info("water surface attached under World3D (level %s m, extent %s m, t3 %s)" % [
+			str(coverage.get("level_m", 0.0)), str(extent),
+			str(detail.get("disposition", "skipped"))
+		])
+
+
+## Frees the current water surface (if any). Guarded: without a surface this
+## is a no-op.
+func _free_water() -> void:
+	if water_mesh_instance != null:
+		water_mesh_instance.free()
+		water_mesh_instance = null
+	water_report = {}
 
 
 ## --- W3.3/W3.4: player character on the rig + animation driver -------------

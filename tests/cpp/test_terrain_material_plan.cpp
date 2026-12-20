@@ -321,6 +321,99 @@ TEST_CASE("directional light setup is deterministic and native", "[terrain][sun]
     }
 }
 
+TEST_CASE("sky fog mapping follows the section 5.10 law", "[terrain][sun]") {
+    // W2.3: fog_end = min(0.9*far, 1.25*terrain_horizontal_radius) clamped
+    // [8, far]; fog_start = 0.45*fog_end. The pinned native inputs: the
+    // Godot 4.4 Camera3D default far (4000 m) and the island half extent
+    // (16384 m; §5.1's 32768 m island). The values stay native.
+    const JcSkyFogMapping fog =
+        jc_sky_fog_mapping(kJcSkyDefaultCameraFarM, kJcSkyTerrainHorizontalRadiusM);
+    REQUIRE(fog.provenance == JCProvenance::native);
+    // min(0.9*4000, 1.25*16384) = min(3600, 20480) = 3600; clamp [8, 4000] -> 3600.
+    REQUIRE(fog.fog_end_m == Approx(3600.0f));
+    REQUIRE(fog.fog_start_m == Approx(1620.0f));    // 0.45 * 3600
+    REQUIRE(fog.godot_depth_curve == Approx(1.0f)); // linear: the law states start/end only
+    REQUIRE(std::string(fog.law).find("fog_end") != std::string::npos);
+    REQUIRE(std::string(fog.godot_note).find("FOG_MODE_DEPTH") != std::string::npos);
+    // A smaller camera far moves the whole ramp (the documented coupling).
+    const JcSkyFogMapping small = jc_sky_fog_mapping(1000.0f, kJcSkyTerrainHorizontalRadiusM);
+    REQUIRE(small.fog_end_m == Approx(900.0f));
+    REQUIRE(small.fog_start_m == Approx(405.0f));
+    // A tiny radius collapses the ramp to the law's own floor.
+    const JcSkyFogMapping tiny = jc_sky_fog_mapping(4000.0f, 0.0f);
+    REQUIRE(tiny.fog_end_m == Approx(8.0f));
+    REQUIRE(tiny.fog_start_m == Approx(3.6f));
+    // Defensive totals: a far below the floor clamps up to 8; never a NaN.
+    const JcSkyFogMapping zero = jc_sky_fog_mapping(0.0f, 16384.0f);
+    REQUIRE(zero.fog_end_m == Approx(8.0f));
+    REQUIRE(std::isfinite(zero.fog_start_m));
+    REQUIRE(std::isfinite(zero.fog_end_m));
+    // Determinism: two evaluations agree.
+    const JcSkyFogMapping again =
+        jc_sky_fog_mapping(kJcSkyDefaultCameraFarM, kJcSkyTerrainHorizontalRadiusM);
+    REQUIRE(again.fog_start_m == fog.fog_start_m);
+    REQUIRE(again.fog_end_m == fog.fog_end_m);
+}
+
+TEST_CASE("sky light basis emits along -Z from the sun direction", "[terrain][sun]") {
+    // The W2.2 caveat: Godot's DirectionalLight3D emits along the node's -Z
+    // axis. The basis puts +Z along the §5.10 unit to-sun direction, so the
+    // emission (-Z) is -to_sun: the light travels from the sun down to the
+    // scene. Right-handed + orthonormal; deterministic; native.
+    const std::array<float, 3> direction = jc_sky_sun_direction();
+    const JcSkyLightBasis basis = jc_sky_light_basis(direction);
+    REQUIRE(basis.provenance == JCProvenance::native);
+    REQUIRE_FALSE(std::string(basis.note).empty());
+    const auto dot = [](const std::array<float, 3> &a, const std::array<float, 3> &b) {
+        return static_cast<double>(a[0]) * b[0] + static_cast<double>(a[1]) * b[1] +
+               static_cast<double>(a[2]) * b[2];
+    };
+    const auto cross = [](const std::array<float, 3> &a, const std::array<float, 3> &b) {
+        return std::array<float, 3>{a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2],
+                                    a[0] * b[1] - a[1] * b[0]};
+    };
+    // +Z == the unit to-sun direction (jc_sky_sun_direction).
+    for (int axis = 0; axis < 3; ++axis) {
+        REQUIRE(basis.z_axis[axis] == Approx(direction[axis]).margin(1e-5f));
+    }
+    // Orthonormal axes.
+    REQUIRE(dot(basis.x_axis, basis.y_axis) == Approx(0.0).margin(1e-5));
+    REQUIRE(dot(basis.x_axis, basis.z_axis) == Approx(0.0).margin(1e-5));
+    REQUIRE(dot(basis.y_axis, basis.z_axis) == Approx(0.0).margin(1e-5));
+    REQUIRE(dot(basis.x_axis, basis.x_axis) == Approx(1.0).margin(1e-5));
+    REQUIRE(dot(basis.y_axis, basis.y_axis) == Approx(1.0).margin(1e-5));
+    REQUIRE(dot(basis.z_axis, basis.z_axis) == Approx(1.0).margin(1e-5));
+    // Right-handed: x cross y == z.
+    const std::array<float, 3> x_cross_y = cross(basis.x_axis, basis.y_axis);
+    for (int axis = 0; axis < 3; ++axis) {
+        REQUIRE(x_cross_y[axis] == Approx(basis.z_axis[axis]).margin(1e-5f));
+    }
+    // The emission (-Z) is -to_sun (sun -> scene).
+    for (int axis = 0; axis < 3; ++axis) {
+        REQUIRE(-basis.z_axis[axis] == Approx(-direction[axis]).margin(1e-5f));
+    }
+    // Degenerate totals (never a NaN, never a crash).
+    const JcSkyLightBasis zero = jc_sky_light_basis({0.0f, 0.0f, 0.0f});
+    REQUIRE(zero.x_axis[0] == Approx(1.0f)); // identity (defensive)
+    REQUIRE(zero.y_axis[1] == Approx(1.0f));
+    REQUIRE(zero.z_axis[2] == Approx(1.0f));
+    // A direction parallel to the world up falls back to the +X reference
+    // axis: still orthonormal, +Z along the input.
+    const JcSkyLightBasis up = jc_sky_light_basis({0.0f, 1.0f, 0.0f});
+    REQUIRE(up.z_axis[1] == Approx(1.0f).margin(1e-5f));
+    REQUIRE(dot(up.x_axis, up.z_axis) == Approx(0.0).margin(1e-5));
+    REQUIRE(dot(up.y_axis, up.z_axis) == Approx(0.0).margin(1e-5));
+    REQUIRE(std::isfinite(up.x_axis[0]));
+    REQUIRE(std::isfinite(up.y_axis[1]));
+    // Determinism: two evaluations agree.
+    const JcSkyLightBasis again = jc_sky_light_basis(direction);
+    for (int axis = 0; axis < 3; ++axis) {
+        REQUIRE(again.x_axis[axis] == basis.x_axis[axis]);
+        REQUIRE(again.y_axis[axis] == basis.y_axis[axis]);
+        REQUIRE(again.z_axis[axis] == basis.z_axis[axis]);
+    }
+}
+
 TEST_CASE("terrain detail level 0 decodes a DDS container", "[terrain][detail]") {
     // Section 5.2 t1: record 3939513569, 512^2 A4R4G4B4 — the DDS-container
     // path ("only such DDS"). Synthetic 4x4 fixture: word 0x1234 expands to

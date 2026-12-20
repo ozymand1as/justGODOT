@@ -19,6 +19,11 @@
 // LUT/clamp, BGRA channel offsets, COLOR3/COLOR4), 5.6 (TerrainDetailHighEnd
 // overlay), 5.7 (family table) and 5.10 (native sky constants). The
 // gdshader files are the decoded composition and are never touched here.
+//
+// W2.3 sky setup mapping (additive; the W2.2 hash is untouched — it covers
+// the plan table + sun/atmosphere constants only): the section 5.10 fog law
+// evaluated at the native inputs (jc_sky_fog_mapping) and the
+// DirectionalLight3D -Z emission basis (jc_sky_light_basis). Both native.
 // ---------------------------------------------------------------------------
 
 namespace just_godot {
@@ -302,6 +307,82 @@ JcDirectionalLightSetup jc_directional_light_setup() noexcept {
                  "alternative: §5.2 to-sun, carried by the terrain shader "
                  "itself (unshaded).";
     return setup;
+}
+
+JcSkyFogMapping jc_sky_fog_mapping(float far_m, float terrain_horizontal_radius_m) noexcept {
+    // The section 5.10 law: fog_end = min(0.9*far, 1.25*radius) clamped
+    // [8, far]; fog_start = 0.45*fog_end. Defensive totals: a far below the
+    // law's own floor (8 m) clamps up to 8; a non-positive radius collapses
+    // the min to the floor. Never a NaN.
+    JcSkyFogMapping mapping;
+    const float effective_far = std::max(far_m, 8.0f);
+    const float raw_end = std::min(0.9f * effective_far, 1.25f * terrain_horizontal_radius_m);
+    mapping.fog_end_m = std::clamp(raw_end, 8.0f, effective_far);
+    mapping.fog_start_m = 0.45f * mapping.fog_end_m;
+    mapping.godot_depth_curve = 1.0f; // linear: the law states only start/end
+    mapping.law = "§5.10: fog_end=min(0.9*far,1.25*terrain_horizontal_radius) "
+                  "clamped [8,far]; fog_start=0.45*fog_end";
+    mapping.godot_note = "Godot 4.4 Environment FOG_MODE_DEPTH maps the native pair directly: "
+                         "fog_depth_begin=fog_start, fog_depth_end=fog_end, linear curve "
+                         "(fog_depth_curve=1.0); the fog tint uses the §5.10 horizon/fog "
+                         "colour. Native mapping (no shipped fog table exists).";
+    mapping.provenance = JCProvenance::native;
+    return mapping;
+}
+
+JcSkyLightBasis jc_sky_light_basis(std::array<float, 3> to_sun_direction) noexcept {
+    // Right-handed orthonormal basis with +Z along the to-sun direction
+    // (the node emits along -Z, so the light travels -to_sun: from the sun
+    // down to the scene). up_ref falls back to +X when the direction is
+    // within 1e-6 of the world up (the section 5.10 vector is not); a zero
+    // direction yields the identity (defensive; never a NaN).
+    JcSkyLightBasis basis;
+    basis.note = "Godot DirectionalLight3D emits along the node's -Z axis; the basis "
+                 "puts +Z along the §5.10 unit to-sun direction, so the emission "
+                 "(-Z) is -to_sun (sun -> scene). Right-handed: x = normalize(cross(up, "
+                 "z)), y = cross(z, x); up_ref = (0,1,0), falling back to (1,0,0) "
+                 "when z is within 1e-6 of up_ref.";
+    basis.provenance = JCProvenance::native;
+
+    std::array<float, 3> z = to_sun_direction;
+    const double z_length =
+        std::sqrt(static_cast<double>(z[0]) * z[0] + static_cast<double>(z[1]) * z[1] +
+                  static_cast<double>(z[2]) * z[2]);
+    if (z_length <= 0.0) {
+        return basis; // identity (defensive; the fixed table never yields zero)
+    }
+    for (float &axis : z) {
+        axis = static_cast<float>(static_cast<double>(axis) / z_length);
+    }
+    // x = cross(up_ref, z); up_ref = (0,1,0) unless z is near-parallel to it
+    // (|cross((0,1,0), z)| = sqrt(z0^2 + z2^2)), then (1,0,0).
+    std::array<float, 3> up_ref = {0.0f, 1.0f, 0.0f};
+    const double cross_length =
+        std::sqrt(static_cast<double>(z[0]) * z[0] + static_cast<double>(z[2]) * z[2]);
+    if (cross_length < 1e-6) {
+        up_ref = {1.0f, 0.0f, 0.0f};
+    }
+    std::array<float, 3> x = {
+        up_ref[1] * z[2] - up_ref[2] * z[1],
+        up_ref[2] * z[0] - up_ref[0] * z[2],
+        up_ref[0] * z[1] - up_ref[1] * z[0],
+    };
+    const double x_length =
+        std::sqrt(static_cast<double>(x[0]) * x[0] + static_cast<double>(x[1]) * x[1] +
+                  static_cast<double>(x[2]) * x[2]);
+    if (x_length <= 0.0) {
+        return basis; // identity (unreachable for a unit z with a valid ref)
+    }
+    for (float &axis : x) {
+        axis = static_cast<float>(static_cast<double>(axis) / x_length);
+    }
+    // y = cross(z, x)
+    std::array<float, 3> y = {z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2],
+                              z[0] * x[1] - z[1] * x[0]};
+    basis.x_axis = x;
+    basis.y_axis = y;
+    basis.z_axis = z;
+    return basis;
 }
 
 JCResult<JcTerrainDetailLevel0>

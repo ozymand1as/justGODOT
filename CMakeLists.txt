@@ -633,6 +633,10 @@ add_library(just_godot SHARED
     src/extension/terrain_bridge.cpp
     src/extension/terrain_material_plan.cpp
     src/extension/texture_bridge.cpp
+    # W2.4: the pure water render plan (geometry/texture/coverage pins + the
+    # t3 record level-0 resolver; the Godot-side builder lives in
+    # material_builder.cpp).
+    src/extension/water_render_plan.cpp
     src/extension/world_assembler.cpp
     src/extension/register_types.cpp
 )

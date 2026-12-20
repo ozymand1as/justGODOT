@@ -483,6 +483,20 @@ public:
     // the SARC entry count is skipped — ArchiveReader does not expose it).
     Dictionary content_info();
 
+    // --- W2.4 water t3 texture resolution ---------------------------------------
+
+    // Resolves + decodes the water t3 detail texture (record 2815089603,
+    // docs/decoding-reference.md section 5.5: 128^2 A8R8G8B8 one mip) through
+    // the opened content service and the pure jc_water_detail_level0 resolver
+    // (DDS container or raw A8R8G8B8 — the same record-id resolution pattern
+    // the W2.2 terrain detail resolver applies). Main-thread only (creates
+    // Godot image/texture resources). Returns {disposition, texture,
+    // record_id, container, width, height, reason}: "resolved" + texture on
+    // success; "skipped" without a content service (the caller stands the
+    // diagnostic checker in — never a crash, never fabricated bytes);
+    // "error" with the structured reason on a lookup/decode failure.
+    Dictionary water_detail_texture();
+
     // --- W1.3 terrain world mesh + collision ------------------------------------
 
     // Builds the WHOLE-ISLAND terrain (docs/playability-plan.md W1.3):
@@ -734,6 +748,30 @@ public:
     // seam); "layer_channel_offsets" is the §5.3 table. Loads only the two
     // terrain shaders. Pure and deterministic.
     static Dictionary terrain_render_report();
+
+    // --- W2.3 sky setup + W2.4 water report exposure (pure seams) ---------------
+
+    // The W2.3 sky/atmosphere setup report as a Dictionary for tests/UI
+    // (JCMaterialBuilder::sky_setup_report; docs/decoding-reference.md
+    // section 5.10 evidence): "constants" (the native §5.10 set), "fog" (the
+    // §5.10 law at the pinned native inputs + the Godot FOG_MODE_DEPTH
+    // begin/end/curve landing), "sky_material" (the ProceduralSkyMaterial
+    // colour mapping), "ambient" (the source + colour), "directional_light"
+    // (the setup + the -Z emission basis) and "gaps" (the representability
+    // notes: sun disc/glow, the per-normal ambient mix, the gradient law).
+    // Loads no shaders. Pure and deterministic.
+    static Dictionary sky_setup_report();
+
+    // The W2.4 water render report as a Dictionary for tests/UI
+    // (JCMaterialBuilder::water_render_report; docs/decoding-reference.md
+    // section 5.5 evidence): "geometry" (the §5.5 captured grid + clipmap
+    // rule, decoded), "scene_coverage" (the native plane rule), "texture"
+    // (the t3 record 2815089603 plan), "uniforms" (the declared/set/gap
+    // scan against jc_water.gdshader — declared-only, never invented; the
+    // vertex-colour and shore-foam gaps are reported, not fixed) and "hash"
+    // (jc_water_render_plan_hash). Loads only jc_water.gdshader. Pure and
+    // deterministic.
+    static Dictionary water_render_report();
 
 private:
     // Builds the snapshot Dictionary from the session's live public state

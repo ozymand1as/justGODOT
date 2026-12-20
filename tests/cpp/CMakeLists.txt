@@ -833,11 +833,19 @@ catch_discover_tests(jc_texture_bridge_tests)
 add_executable(jc_material_plan_tests
     test_material_plan.cpp
     test_terrain_material_plan.cpp
+    # W2.4: the water render plan (geometry/texture/coverage pins, the t3
+    # record level-0 resolver, the plan hash) + the opt-in water texture
+    # corpus census; the Godot-side builder lives in material_builder.cpp
+    # (smoke + GDScript coverage).
+    test_water_render_plan.cpp
     ${CMAKE_SOURCE_DIR}/src/extension/material_plan.cpp
     # W2.2: the terrain render plan (family -> shader, texture slots, sun/
     # atmosphere seam) is the pure half beside the W2.1 plan; the Godot-side
     # builders live in material_builder.cpp (smoke + GDScript coverage).
     ${CMAKE_SOURCE_DIR}/src/extension/terrain_material_plan.cpp
+    # W2.4: the water render plan pure half (jc_water_detail_level0 needs
+    # jc_decode_dds from jc_assets, already linked below).
+    ${CMAKE_SOURCE_DIR}/src/extension/water_render_plan.cpp
 )
 jc_enable_warnings(jc_material_plan_tests)
 target_link_libraries(jc_material_plan_tests PRIVATE

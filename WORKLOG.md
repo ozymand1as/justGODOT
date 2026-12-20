@@ -2380,3 +2380,39 @@ Legend for provenance of decisions:
   files); clang-format clean; Godot headless import + run_tests 116/116
   + smoke + shaders 17/17; exported symbols unchanged.
 - NEXT: W2.3 sky/atmosphere + W2.4 water render — closes P1.
+
+### P1 Step 16 — W2.3 sky/atmosphere + W2.4 water render (P1 exit)
+- Sky (W2.3): consumes W2.2 seam via JCGameBridge.sky_setup_report():
+  WorldEnvironment + ProceduralSkyMaterial (zenith 0.16,0.34,0.64; horizon
+  0.64,0.71,0.77; ground 0.20,0.19,0.17; ambient colour 0.38,0.44,0.52);
+  depth fog begin 1620 / end 3600 (native law at far 4000 m, radius 16384);
+  DirectionalLight3D energy 0.85 colour (1.0,0.96,0.88), basis +Z =
+  normalize(-0.45,0.85,0.55) so emission (-Z) is sun->scene (documented
+  Godot caveat). Gaps documented, no shader edits: sun disc pow(cos,900)*4,
+  glow pow(cos,12)*0.16, per-normal ambient mix, sky gradient curve.
+  Note: 5.10 raw sun x negative vs 5.2 to-sun positive — seam kept as
+  native, terrain shader uses 5.2 decoded.
+- Water (W2.4): pure water_render_plan (190+305): decoded 5.5 geometry
+  pins (28 strips = 13x572 + 15x44; N=17 within 112 m else 5; 7136/8096
+  triangles, 4132 verts, 21,408 indices; clipmap levels 5..12 8x8 window
+  -4..+3, 32 m recentre; frame-4230 406 tiles/26,432 tris); level 70
+  single-sourced kJCTerrainWaterLevelMeters; texture record 2815089603
+  (128^2 A8R8G8B8, world.xz*0.1, mirror-U/clamp-V); jc_water.gdshader sets
+  declared uniforms only (texture_detail, water_c8, water_c9,
+  reflection_enabled=0); surface = single PlaneMesh 40960 m at y=70
+  (native coverage rule; clipmap runtime geometry deferred P2); checker
+  fallback; shore foam deferred (no 5.5 rule) with seam; vertex-colour
+  gap reported only.
+- game_root: _create_sky/_create_water/_free_sky/_free_water; water uses
+  booted bridge's water_detail_texture(); shutdown frees nodes; light
+  basis applied after add_child.
+- Corpus: water record 2815089603 = 65664 B dds, level0 128x128, FNV-1a
+  0xa5e49e8e7d31d5d4 (matches reference); 47/47 -R "water|sky" pass.
+- Tests: +11 C++ (953->964), +7 GDScript (116->123), +1 smoke.
+- Verification: ctest 964/964; corpus green; hygiene 0/0 (297 files);
+  clang-format clean; Godot headless import + run_tests 123/123 + smoke
+  + shaders 17/17; exported symbols unchanged.
+- MILESTONE P1 COMPLETE (frontend user-run: Rico animated walks/runs/
+  jumps/lands/camera).
+- NEXT: P2 — W5 mission VM wiring (tokens/commands/seams/teleport
+  producer), W9.1-9.3 objectives, W10 HUD, W11.1/11.3/11.6.

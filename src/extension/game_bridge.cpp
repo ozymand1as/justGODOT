@@ -7,10 +7,13 @@
 #include "extension/material_builder.hpp"
 #include "extension/spawn_bridge.hpp"
 #include "extension/terrain_bridge.hpp"
+#include "extension/water_render_plan.hpp"
 #include "extension/world_assembler.hpp"
 #include "mission/mission_world_map.hpp"
 #include "runtime/world_terrain.hpp"
 
+#include <godot_cpp/classes/image.hpp>
+#include <godot_cpp/classes/image_texture.hpp>
 #include <godot_cpp/classes/mesh_instance3d.hpp>
 #include <godot_cpp/classes/node3d.hpp>
 #include <godot_cpp/classes/object.hpp>
@@ -1146,6 +1149,66 @@ Dictionary JCGameBridge::content_info() {
     return jc_game_content_info_dictionary(content_.get());
 }
 
+// --- W2.4 water t3 texture resolution -----------------------------------------
+
+Dictionary JCGameBridge::water_detail_texture() {
+    // Resolves + decodes the water t3 detail texture (record 2815089603,
+    // docs/decoding-reference.md section 5.5) through the content service +
+    // the pure jc_water_detail_level0 resolver (the W2.2 terrain-detail
+    // record-id resolution pattern). Main-thread only (creates Godot
+    // image/texture resources). Never crashes: a miss/error is a structured
+    // disposition (the caller stands the diagnostic checker in).
+    Dictionary result;
+    result["disposition"] = String("skipped");
+    result["texture"] = Variant();
+    result["record_id"] = static_cast<int64_t>(just_godot::kJcWaterDetailRecordId);
+    result["container"] = String();
+    result["width"] = 0;
+    result["height"] = 0;
+    result["reason"] = String();
+    if (content_ == nullptr) {
+        result["reason"] = String("no content service (no installation)");
+        return result;
+    }
+    const auto resolved = content_->resolve_record(just_godot::kJcWaterDetailRecordId);
+    if (!resolved.has_value()) {
+        result["disposition"] = String("error");
+        result["reason"] = string_from_view(resolved.error().format());
+        return result;
+    }
+    if (!resolved.value().has_value()) {
+        result["reason"] = String("water t3 record 2815089603 not found in the archive");
+        return result;
+    }
+    auto level0 = just_godot::jc_water_detail_level0(resolved.value().value());
+    if (!level0.has_value()) {
+        result["disposition"] = String("error");
+        result["reason"] = string_from_view(level0.error().format());
+        return result;
+    }
+    const just_godot::JcWaterDetailLevel0 &detail = level0.value();
+    if (detail.rgba.size() !=
+        static_cast<std::size_t>(detail.width) * static_cast<std::size_t>(detail.height) * 4) {
+        result["disposition"] = String("error");
+        result["reason"] = String("water detail level-0 byte count mismatch (defensive)");
+        return result;
+    }
+    Ref<Image> image = Image::create_from_data(static_cast<int32_t>(detail.width),
+                                               static_cast<int32_t>(detail.height), false,
+                                               Image::FORMAT_RGBA8, packed_from_bytes(detail.rgba));
+    if (image.is_null()) {
+        result["disposition"] = String("error");
+        result["reason"] = String("water detail image build failed (defensive)");
+        return result;
+    }
+    result["texture"] = ImageTexture::create_from_image(image);
+    result["disposition"] = String("resolved");
+    result["container"] = String(std::string(detail.container).c_str());
+    result["width"] = static_cast<int64_t>(detail.width);
+    result["height"] = static_cast<int64_t>(detail.height);
+    return result;
+}
+
 // --- W1.3 terrain world mesh + collision ----------------------------------------
 
 Dictionary JCGameBridge::load_terrain_global() {
@@ -1987,6 +2050,20 @@ Dictionary JCGameBridge::terrain_render_report() {
     return JCMaterialBuilder::terrain_render_report();
 }
 
+Dictionary JCGameBridge::sky_setup_report() {
+    // The W2.3 sky/atmosphere setup report exposure (single source: the
+    // native §5.10 constants + fog law + light basis via
+    // JCMaterialBuilder::sky_setup_report; deterministic, loads no shaders).
+    return JCMaterialBuilder::sky_setup_report();
+}
+
+Dictionary JCGameBridge::water_render_report() {
+    // The W2.4 water render report exposure (single source: the pure water
+    // plan via JCMaterialBuilder::water_render_report; deterministic, loads
+    // only jc_water.gdshader).
+    return JCMaterialBuilder::water_render_report();
+}
+
 void JCGameBridge::_bind_methods() {
     ClassDB::bind_method(D_METHOD("boot", "install_root"), &JCGameBridge::boot);
     ClassDB::bind_method(D_METHOD("register_mission", "mission_id", "payload"),
@@ -2012,6 +2089,7 @@ void JCGameBridge::_bind_methods() {
     ClassDB::bind_method(D_METHOD("content_has", "name"), &JCGameBridge::content_has);
     ClassDB::bind_method(D_METHOD("content_cache_key"), &JCGameBridge::content_cache_key);
     ClassDB::bind_method(D_METHOD("content_info"), &JCGameBridge::content_info);
+    ClassDB::bind_method(D_METHOD("water_detail_texture"), &JCGameBridge::water_detail_texture);
     ClassDB::bind_method(D_METHOD("load_terrain_global"), &JCGameBridge::load_terrain_global);
     ClassDB::bind_method(
         D_METHOD("load_terrain_for_rect", "first_x", "first_z", "last_x", "last_z"),
@@ -2045,6 +2123,10 @@ void JCGameBridge::_bind_methods() {
                                 &JCGameBridge::material_plan);
     ClassDB::bind_static_method("JCGameBridge", D_METHOD("terrain_render_report"),
                                 &JCGameBridge::terrain_render_report);
+    ClassDB::bind_static_method("JCGameBridge", D_METHOD("sky_setup_report"),
+                                &JCGameBridge::sky_setup_report);
+    ClassDB::bind_static_method("JCGameBridge", D_METHOD("water_render_report"),
+                                &JCGameBridge::water_render_report);
 }
 
 } // namespace godot
