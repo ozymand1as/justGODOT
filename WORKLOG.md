@@ -2844,3 +2844,48 @@ Legend for provenance of decisions:
   17/17; exported symbols unchanged.
 - NEXT: W6.2 player combat, W6.3 health/damage, W6.4 agent AI, W6.5
   projectiles/explosions, W6.6 ragdoll death.
+
+### P3 Step 29 — W6.2 player combat + W6.3 health/damage core
+- Damageable core src/runtime/damageable.{hpp,cpp} (147+195, jc_runtime):
+  JcHealth {current,max,armour,max_armour,alive} + JcDamageable {health,
+  invulnerable, destroyed_lod, destroyed_effect, death_tokens,
+  destroyed_tick}. Sources weapon|explosion|vehicle|fall. Armour absorbs
+  first, remainder to health (native, ported from reference apply_damage).
+  Invulnerable blocks; dead absorbs; non-finite/negative ignored without
+  mutation; death returns died + tokens_emitted. Fall/vehicle-impact/
+  explosion curves native. Canonical hash; carried per registry record
+  and for the player.
+- Combat src/runtime/combat.{hpp,cpp} (396+1024, jc_player_controller):
+  JcPlayerCombat (borrowed weapon table, loadout, per-slot magazine,
+  cooldown/reload ticks, aim yaw/pitch, splitmix64 spread stream, shot/
+  melee counters, last muzzle/sound/hit read-outs). jc_combat_step: aim
+  hold, switch cycle (cancels reload/cooldown), reload edge or empty-mag
+  auto reload at round(reloadtime*120), fire at max(1, round(firerate*
+  120)), click-fire edge, melee edge at native 0.5 s. jc_combat_fire
+  traces eye (+0.62 m): nearest hit over terrain (1 m march + 24-step
+  bisection), static OBBs, agent capsules, vehicle/object boxes; exact-t
+  ties break by kind ordinal then id. Pellets from bulletspershot; spread
+  from accuracy_player (native cone scale); projectile rows via
+  jc_projectile_trace (semi-implicit Euler, world gravity, fixed dt).
+- Session: attach_weapon_table, set_combat_loadout, damage_player,
+  damage_actor, configure_actor_damage; phase-3b combat + fall damage;
+  spawn damage profiles seeded from the decoded prototype (0x721305f0
+  health, 0xa0cc3516 death tokens) in phase 8; killed actors record the
+  destroyed .lod and feed death tokens through MissionRuntime::process +
+  consumer drain. Player invulnerability = !rico_vulnerable. Snapshot
+  combat block; hash tail after mission flow: combat hash, player
+  damageable hash, deaths, destroyed count, last destroyed index + .lod.
+- HUD: combat panel consumes health/ammo from the snapshot; muzzle flash
+  + labelled audio skip in game_root; two new action bits (9/10).
+- Native labels: armour split, spread cone, look sensitivity, projectile
+  gravity/drag, damage curves, vehicle/object box proxies, default player
+  100 HP/0 armour, melee (no melee row in the 44-row table, corpus-
+  verified), sound-id mapping, HUD layout.
+- Tests: +32 C++ (1044 -> 1076), +5 GDScript (192 -> 197). Corpus: real
+  Assault Rifle row -> agent weapon -> 18-tick cooldown -> 10 m actor hit
+  for 40 damage.
+- Verification: ctest 1076/1076; corpus green; hygiene 0/0 (333 files);
+  clang-format clean; Godot headless import + run_tests 197/197 + smoke +
+  shaders 17/17; exported symbols unchanged.
+- NEXT: W6.4 agent AI (decode .fsm/.bfsm/.spg -> Godot), W6.5 projectiles/
+  explosions, W6.6 ragdoll death.

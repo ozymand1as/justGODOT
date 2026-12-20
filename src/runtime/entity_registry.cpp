@@ -287,6 +287,25 @@ JCResult<ActorRecord> EntityRegistry::set_actor_position(SpawnIndex spawn_index,
     return JCResult<ActorRecord>::ok(record);
 }
 
+JCResult<ActorRecord> EntityRegistry::set_actor_damageable(SpawnIndex spawn_index,
+                                                           const JcDamageable &damage) {
+    const JcHealth &health = damage.health;
+    if (!std::isfinite(health.current) || !std::isfinite(health.max) ||
+        !std::isfinite(health.armour) || !std::isfinite(health.max_armour) ||
+        health.current < 0.0f || health.max < 0.0f || health.armour < 0.0f ||
+        health.max_armour < 0.0f) {
+        return JCResult<ActorRecord>::err(make_registry_error(
+            JCErrorCode::invalid_argument, "damageable health values are non-finite or negative"));
+    }
+    const auto slot = records_.find(spawn_index);
+    if (slot == records_.end()) {
+        return JCResult<ActorRecord>::err(make_registry_error(
+            JCErrorCode::out_of_range, "spawn index was never registered; no damageable"));
+    }
+    slot->second.damage = damage;
+    return JCResult<ActorRecord>::ok(slot->second);
+}
+
 std::vector<CheckpointReconcileEntry>
 EntityRegistry::reconcile_checkpoint(const std::vector<SpawnIndex> &snapshot_indices,
                                      std::uint64_t tick) {
@@ -382,6 +401,10 @@ std::uint64_t EntityRegistry::state_hash() const noexcept {
         }
         // W5.6 enable state (tail of the record; always hashed).
         mix_bool(hash, record.enabled);
+        // W6.3 damageable state (tail of the record; always hashed): the
+        // damageable's own canonical hash folded as one u64 field (fixed
+        // order, no container iteration).
+        mix_u64(hash, jc_damageable_hash(record.damage));
     }
     return hash;
 }

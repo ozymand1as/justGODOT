@@ -13,6 +13,7 @@
 #include "runtime/audio_director.hpp"
 #include "runtime/checkpoint_service.hpp"
 #include "runtime/chunk_streamer.hpp"
+#include "runtime/combat.hpp"
 #include "runtime/diagnostics.hpp"
 #include "runtime/entity_registry.hpp"
 #include "runtime/parachute.hpp"
@@ -123,9 +124,12 @@ namespace just_godot {
 //       realization of VM-emitted spawns already ran through the phase-2
 //       sinks; autonomous AI spawn decisions are not wired yet.
 //   5.  Vehicles .................. NO-OP seam (owner: W7).
-//   6.  Projectiles/effects ....... NO-OP seam (owner: W6). Audio/HUD/
-//       status/teleport/checkpoint/movie realization of VM commands already
-//       ran through the phase-2 command realizer sinks.
+//   6.  Projectiles/effects ....... NO-OP seam (owner: W6.5). The W6.2 shot
+//       resolution steps a projectile deterministically at fire time (one
+//       bounded path, no persistent projectile entity); the full projectile/
+//       explosion simulation is W6.5. Audio/HUD/status/teleport/checkpoint/
+//       movie realization of VM commands already ran through the phase-2
+//       command realizer sinks.
 //   7.  Physics step .............. WIRED when a JCPhysicsWorld is attached
 //       (one fixed Jolt tick, stable ordinal order); otherwise a labelled
 //       no-op seam (owner: W0.2 attach / W7). The player capsule is NOT yet
@@ -143,7 +147,10 @@ namespace just_godot {
 //       POSITION producer is still deferred (owner: W5 mission tokens —
 //       mission_tokens.hpp: the VM emits no teleport yet; the injection
 //       seam inject_world_command exercises the application until it
-//       lands). Deaths/health/tokens: NO-OP seam (owner: W6).
+//       lands). Deaths/health/tokens: W6.3 WIRED at the damage site (the
+//       player combat/damage methods apply health and feed death tokens
+//       into the mission VM in phase 3; this phase seeds the damageable
+//       profile of spawns realized since the last tick).
 //   9.  Animation cursors ......... WIRED (W3.3): the session's player
 //       JcAnimCursor advances one fixed tick through
 //       jc_anim_cursor_advance (anim_state.hpp; dt = the fixed 1/120 s
@@ -289,6 +296,59 @@ inline constexpr float kJcTeleportFlightClearanceMeters = 50.0f;
 
 // --- the phase-12 snapshot ----------------------------------------------------
 
+// W6 combat read-out (one block on the phase-12 snapshot): the HUD consumes
+// health/armour/ammo/weapon/reload/aim; presentation maps the muzzle effect
+// and sound id (the decoded ids, resolved natively on the Godot side) and the
+// destroyed-actor swap label. Every field mirrors JCGameSession combat state;
+// `state_hash` folds the combat state + player damageable canonical hashes.
+struct JCCombatSnapshot {
+    int weapon_id = -1;
+    std::string weapon_name;
+    int ammo = 0;     // rounds in the magazine (-1 = unlimited row, 0 = none)
+    int magazine = 0; // authored magazine size (0/-1 = no magazine)
+    bool reloading = false;
+    int reload_ticks_left = 0;
+    int cooldown_ticks_left = 0;
+    bool aiming = false;
+    bool zoom = false; // aiming a scoped row (the decoded scope FOV applies)
+    float zoom_fov = 0.0f;
+    std::uint64_t shots = 0;
+    std::uint64_t shot_sequence = 0; // increments per trigger pull (presentation edge)
+    int last_hit_kind = -1;          // JcCombatHitKind as int (-1: no hit yet)
+    std::uint64_t last_hit_id = 0;
+    float last_hit_distance = 0.0f;
+    std::string last_muzzle_effect; // decoded fireeffectid1 of the last shot
+    int last_fire_sound_id = -1;    // decoded soundfireid of the last shot
+    float health = kJcDefaultMaxHealth;
+    float max_health = kJcDefaultMaxHealth;
+    float armour = 0.0f;
+    bool dead = false;
+    std::uint64_t deaths = 0;
+    std::uint64_t destroyed_actors = 0;
+    std::uint64_t last_destroyed_spawn_index = kInvalidSpawnIndex;
+    std::string last_destroyed_lod;
+    // FNV-1a over the combat state hash then the player damageable hash.
+    std::uint64_t state_hash = 0;
+
+    friend bool operator==(const JCCombatSnapshot &lhs, const JCCombatSnapshot &rhs) noexcept {
+        return lhs.weapon_id == rhs.weapon_id && lhs.weapon_name == rhs.weapon_name &&
+               lhs.ammo == rhs.ammo && lhs.magazine == rhs.magazine &&
+               lhs.reloading == rhs.reloading && lhs.reload_ticks_left == rhs.reload_ticks_left &&
+               lhs.cooldown_ticks_left == rhs.cooldown_ticks_left && lhs.aiming == rhs.aiming &&
+               lhs.zoom == rhs.zoom && lhs.zoom_fov == rhs.zoom_fov && lhs.shots == rhs.shots &&
+               lhs.shot_sequence == rhs.shot_sequence && lhs.last_hit_kind == rhs.last_hit_kind &&
+               lhs.last_hit_id == rhs.last_hit_id &&
+               lhs.last_hit_distance == rhs.last_hit_distance &&
+               lhs.last_muzzle_effect == rhs.last_muzzle_effect &&
+               lhs.last_fire_sound_id == rhs.last_fire_sound_id && lhs.health == rhs.health &&
+               lhs.max_health == rhs.max_health && lhs.armour == rhs.armour &&
+               lhs.dead == rhs.dead && lhs.deaths == rhs.deaths &&
+               lhs.destroyed_actors == rhs.destroyed_actors &&
+               lhs.last_destroyed_spawn_index == rhs.last_destroyed_spawn_index &&
+               lhs.last_destroyed_lod == rhs.last_destroyed_lod && lhs.state_hash == rhs.state_hash;
+    }
+};
+
 // One read-only session snapshot (W0.1 phase 12; the JCGameStepResult
 // analogue at session level). Rendering interpolates from it; it never
 // mutates simulation. `current_objective_key` is the CObjective key of the
@@ -397,6 +457,11 @@ struct JCGameSnapshot {
     // flow event the driver may apply). Empty/inert before a mission starts.
     MissionHudState mission_hud;
 
+    // --- W6 combat state (tail) ---------------------------------------------------
+    // The combat read-out (weapon/ammo/reload/aim/muzzle/hit) plus the player
+    // health/armour/death and the destroyed-actor swap census.
+    JCCombatSnapshot combat;
+
     // Value equality on all fields.
     friend bool operator==(const JCGameSnapshot &lhs, const JCGameSnapshot &rhs) noexcept {
         return lhs.tick == rhs.tick && lhs.flow == rhs.flow && lhs.substates == rhs.substates &&
@@ -441,7 +506,7 @@ struct JCGameSnapshot {
                lhs.sequencer_fade == rhs.sequencer_fade &&
                lhs.sequencer_fade_to_black == rhs.sequencer_fade_to_black &&
                lhs.sequencer_fade_alpha == rhs.sequencer_fade_alpha &&
-               lhs.mission_hud == rhs.mission_hud;
+               lhs.mission_hud == rhs.mission_hud && lhs.combat == rhs.combat;
     }
 };
 
@@ -477,8 +542,11 @@ struct JCGameSnapshot {
 // session keeps its pre-W5.4 hash. W5.5 appends the mission flow fields (one
 // marker, then MissionFlow's canonical hash) ONLY while the flow is not
 // pristine (no outcome, movie or failure state observed), so a mission whose
-// flow state is unchanged keeps its pre-W5.5 hash. The tail order is:
-// flight, water, sequencer (while active), mission flow (while non-pristine).
+// flow state is unchanged keeps its pre-W5.5 hash. W6.2/W6.3 append the combat
+// fields ALWAYS at the very end: the player combat state hash, the player
+// damageable hash, the death counter, the destroyed-actor counter and the last
+// destroyed spawn index + `.lod` label. The tail order is: flight, water,
+// sequencer (while active), mission flow (while non-pristine), combat.
 // The Jolt world's INTERNAL state has no public hash API, so it contributes
 // only the attached flag + body count (labelled limit; Jolt determinism is
 // gated by the jc_physics_world tests). Identical input sequences produce
@@ -703,6 +771,61 @@ public:
         return water_.has_value() ? &*water_ : nullptr;
     }
 
+    // --- combat (W6.2/W6.3) ------------------------------------------------------
+
+    // Attaches the decoded weapon table (W6.1) the player combat resolves rows
+    // through. Borrowed: it must outlive the session (the Godot bridge keeps
+    // it in a member declared before the session). nullptr detaches and
+    // disables firing; the combat state keeps its last loadout ids.
+    void attach_weapon_table(const JcWeaponTable *table) noexcept { weapon_table_ = table; }
+
+    // Sets the player loadout (weapon ids in slot order, each resolved in the
+    // attached table). An empty list disables firing. Errors
+    // (invalid_argument): no weapon table attached, or an id does not
+    // resolve (nothing changes). Outputs: the slot count.
+    [[nodiscard]] JCResult<std::size_t> set_combat_loadout(const std::vector<int> &weapon_ids);
+
+    // The live player combat state (read-only; diagnostics/presentation).
+    [[nodiscard]] const JcPlayerCombat &player_combat() const noexcept { return combat_; }
+
+    // The player damageable core: health/armour (native defaults: 100/0),
+    // the invulnerability flag (synced from the mission VM's rico_vulnerable
+    // flag), death state and the destroyed-swap record.
+    [[nodiscard]] const JcDamageable &player_damageable() const noexcept {
+        return player_damageable_;
+    }
+
+    // Applies one damage event to the player (W6.3). Invulnerability is the
+    // mission VM's rico_vulnerable flag (default vulnerable). A dying hit
+    // increments the death counter and fails the mission once with "player
+    // died" when a mission is active. Errors (invalid_argument): a non-finite
+    // amount (nothing changes). Outputs: the applied split.
+    [[nodiscard]] JCResult<JcDamageResult> damage_player(float amount, JcDamageSource source);
+
+    // Applies one damage event to one registry actor (W6.3), honouring the
+    // record's own invulnerability flag. On death the destroyed `.lod` swap is
+    // recorded on the record (the mesh swap itself is the Godot presentation)
+    // and the authored death tokens are fed into the mission VM through the
+    // documented token path (MissionRuntime::process, drained through the
+    // consumer) when a mission is active. Errors: out_of_range (unknown spawn
+    // index), invalid_argument (non-finite amount; nothing changes). Outputs:
+    // the applied split.
+    [[nodiscard]] JCResult<JcDamageResult> damage_actor(SpawnIndex spawn_index, float amount,
+                                                        JcDamageSource source);
+
+    // Configures one registry actor's damageable profile: max health (the
+    // decoded agent prototype 0x721305f0), the destroyed `.lod`/effect swap
+    // record (CDamageableObject 0xd221db60 / 0x9f2757df) and the authored
+    // death tokens (0x0de66400 / agent 0xa0cc3516). Current health is clamped
+    // into the new max; the profile is stored through the registry.
+    // Errors: out_of_range (unknown spawn index), invalid_argument (a
+    // non-finite max). Outputs: the updated record.
+    [[nodiscard]] JCResult<ActorRecord>
+    configure_actor_damage(SpawnIndex spawn_index, float max_health,
+                           const std::string &destroyed_lod = std::string(),
+                           const std::string &destroyed_effect = std::string(),
+                           const std::vector<std::string> &death_tokens = {});
+
     // --- flow (W0.6) ----------------------------------------------------------
 
     [[nodiscard]] JCGameFlowState flow_state() const noexcept { return flow_; }
@@ -832,10 +955,10 @@ public:
     // restores the fixed tick, flow/sub-state bytes, player capsule state,
     // animation cursor and water runtime. NOT restored (documented bounds):
     // an in-progress flight, the W5.4 sequence players, the checkpoint
-    // service store/pending requests and the diagnostics counters. The
-    // synthetic player_state record (health/armour/ammo/weapon) has no
-    // session consumer before the W6 combat wiring: it stays in the set but
-    // is not applied. Errors: the save system's gate/format reasons,
+    // service store/pending requests, the diagnostics counters and the W6
+    // combat state. The synthetic player_state record (health/armour/ammo/
+    // weapon) stays in the set but is not applied: applying it to the W6
+    // combat/damageable state is a follow-up. Errors: the save system's gate/format reasons,
     // invalid_argument when the set carries mission state without an active
     // mission or a record's values are out of range (nothing is applied).
     // Outputs: records applied.
@@ -1025,6 +1148,42 @@ private:
     // stays skipped).
     [[nodiscard]] bool build_water_reading(JcWaterReading &reading) const noexcept;
 
+    // --- W6 combat helpers -------------------------------------------------------
+    // The trace world assembled from the capsule collision world (terrain +
+    // the copied static box descriptions) and the entity registry (live,
+    // enabled, undestroyed actors; agent capsules, native vehicle/object box
+    // proxies).
+    [[nodiscard]] JCCombatScene build_combat_trace_scene() const;
+
+    // The phase-3 combat tick: steps the combat state machine, resolves a
+    // fired shot / melee swing against the trace scene and lands the damage.
+    void run_combat_tick(const JCInputFrame &frame, std::uint64_t post_tick);
+
+    // Applies one resolved shot: direct pellet damage in pellet order, then
+    // the decoded splash radius around the impact (explosion source) to every
+    // other enabled actor.
+    void apply_shot_damage(const JcShotResult &shot, const JcWeaponRecord &weapon,
+                           std::uint64_t post_tick);
+
+    // Applies one damage event to the player honouring the rico_vulnerable
+    // flag; a dying hit counts the death and fails the mission once.
+    [[nodiscard]] JCResult<JcDamageResult> apply_player_damage(float amount, JcDamageSource source,
+                                                               std::uint64_t tick);
+
+    // Applies one damage event to a registry actor and, on death, records the
+    // destroyed swap and feeds the death tokens into the mission VM.
+    [[nodiscard]] JCResult<JcDamageResult> apply_actor_damage(SpawnIndex spawn_index, float amount,
+                                                              JcDamageSource source,
+                                                              std::uint64_t tick);
+
+    // Fall damage after the phase-3 player step (the impact speed is tracked
+    // while airborne; the landing tick's own velocity is already zeroed).
+    void apply_fall_damage(std::uint64_t post_tick);
+
+    // Seeds registry damageable profiles from the decoded agent data of newly
+    // realized spawns (phase 8).
+    void apply_spawn_damage_profiles();
+
     // Member declaration order matters (destruction is the reverse of
     // declaration, so every borrower outlives its referent):
     //  - collision_world_ precedes player_ (the controller borrows the world);
@@ -1130,6 +1289,29 @@ private:
     bool water_has_ = false;
     float water_level_ = 0.0f;
     JcWaterConfig water_config_{}; // native defaults
+
+    // W6 combat (combat.hpp + damageable.hpp): the borrowed weapon table, the
+    // player combat state (loadout/ammo/timers/aim/RNG), the player damageable
+    // core and the death/destroyed bookkeeping the snapshot reports. Value
+    // state; replay-safe; the table is content, not simulation state.
+    const JcWeaponTable *weapon_table_ = nullptr; // borrowed (attach_weapon_table)
+    JcPlayerCombat combat_;
+    JcDamageable player_damageable_{};
+    bool player_dead_ = false;
+    std::uint64_t player_deaths_ = 0;
+    std::uint64_t destroyed_actors_ = 0;
+    SpawnIndex last_destroyed_spawn_index_ = kInvalidSpawnIndex;
+    std::string last_destroyed_lod_;
+    std::uint64_t death_token_sequence_ = 0;
+    // Fall tracking: the largest downward speed seen while airborne since the
+    // last landing and whether the player was airborne.
+    float fall_down_speed_ = 0.0f;
+    bool was_airborne_ = false;
+    // Copies of the accepted static box descriptions (insertion order =
+    // capsule-world handle) so the combat trace sees the same bodies.
+    std::vector<JCStaticBoxDesc> combat_static_boxes_;
+    // Spawn sink entries whose decoded agent damage profile was applied.
+    std::size_t last_damage_profile_entries_ = 0;
 
     JCDiagnostics diagnostics_;    // owned
     std::uint64_t state_hash_ = 0; // the most recent step's hash (0 before)

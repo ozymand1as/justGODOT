@@ -758,6 +758,19 @@ public:
     // when nothing is new).
     Dictionary realize_pending_spawns(Node *parent = nullptr);
 
+    // --- W6 combat (docs/playability-plan.md W6.2) -----------------------------
+    // Configures the player combat loadout. On first use it loads the shipped
+    // weapon table from the opened content service (jc_load_weapon_table over
+    // its archive directory), attaches it to the session and applies the
+    // loadout. weapon_ids: weapon ids in slot order; an EMPTY array selects
+    // the native default loadout (the first three fireable rows in document
+    // order — a native policy over decoded rows, no invented names).
+    // Requires boot(). Returns {disposition: "ok"|"skipped"|"error",
+    // weapons, loadout, error}; "skipped" when no installation content is
+    // open (combat stays disabled). The snapshot's "combat" block carries the
+    // resulting state. MAIN THREAD ONLY (opens the archive reader).
+    Dictionary configure_combat(const Array &weapon_ids);
+
     // --- W1.5 chunk streaming (docs/playability-plan.md W1.5) -------------------
 
     // Starts the chunk-streaming stack for the current session (the W1.5
@@ -918,6 +931,11 @@ public:
     // bounded_push, max_pitch. Labelled native composition (see the pure
     // seam's contract).
     static Dictionary camera_constants();
+
+    // W6.2: the native decoded `soundfireid` -> shipped one-shot family name
+    // mapping (combat.hpp jc_weapon_fire_sound_name). Empty when the id has no
+    // evidenced family; the caller labels the skip. Presentation helper only.
+    static String weapon_fire_sound_name(int64_t sound_fire_id);
 
     // --- W2.1 material plan exposure (pure seam; deterministic) ---------------
 
@@ -1101,6 +1119,11 @@ private:
     // streamer pointer: destruction is the reverse of declaration order, so
     // the session dies first and the streamer with it).
     Ref<JCStreamingBridge> streaming_;
+
+    // W6.2 weapon table (loaded on the first configure_combat call). Declared
+    // BEFORE session_: the session borrows the table pointer, and members
+    // destroy in reverse declaration order, so the session dies first.
+    std::optional<just_godot::JcWeaponTable> weapon_table_;
 
     // The heap session (heap-only per the session header: the unique_ptr is
     // the stable-address home). nullptr before boot().

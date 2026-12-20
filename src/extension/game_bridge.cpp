@@ -12,6 +12,7 @@
 #include "extension/water_render_plan.hpp"
 #include "extension/world_assembler.hpp"
 #include "mission/mission_world_map.hpp"
+#include "runtime/combat.hpp"
 #include "runtime/world_terrain.hpp"
 
 #include <godot_cpp/classes/audio_server.hpp>
@@ -602,6 +603,38 @@ Dictionary snapshot_dictionary(const JCGameSnapshot &snapshot) {
     sequence_fade["alpha"] = static_cast<double>(snapshot.sequencer_fade_alpha);
     sequence["fade"] = sequence_fade;
 
+    // W6 combat read-out (the HUD/presentation driver maps these; fixed
+    // order). The muzzle effect and sound id stay the decoded ids; the
+    // Godot side resolves them natively (labelled skip when absent).
+    Dictionary combat;
+    combat["weapon_id"] = static_cast<int64_t>(snapshot.combat.weapon_id);
+    combat["weapon_name"] = string_from_view(snapshot.combat.weapon_name);
+    combat["ammo"] = static_cast<int64_t>(snapshot.combat.ammo);
+    combat["magazine"] = static_cast<int64_t>(snapshot.combat.magazine);
+    combat["reloading"] = snapshot.combat.reloading;
+    combat["reload_ticks_left"] = static_cast<int64_t>(snapshot.combat.reload_ticks_left);
+    combat["cooldown_ticks_left"] = static_cast<int64_t>(snapshot.combat.cooldown_ticks_left);
+    combat["aiming"] = snapshot.combat.aiming;
+    combat["zoom"] = snapshot.combat.zoom;
+    combat["zoom_fov"] = static_cast<double>(snapshot.combat.zoom_fov);
+    combat["shots"] = static_cast<int64_t>(snapshot.combat.shots);
+    combat["shot_sequence"] = static_cast<int64_t>(snapshot.combat.shot_sequence);
+    combat["last_hit_kind"] = static_cast<int64_t>(snapshot.combat.last_hit_kind);
+    combat["last_hit_id"] = static_cast<int64_t>(snapshot.combat.last_hit_id);
+    combat["last_hit_distance"] = static_cast<double>(snapshot.combat.last_hit_distance);
+    combat["last_muzzle_effect"] = string_from_view(snapshot.combat.last_muzzle_effect);
+    combat["last_fire_sound_id"] = static_cast<int64_t>(snapshot.combat.last_fire_sound_id);
+    combat["health"] = static_cast<double>(snapshot.combat.health);
+    combat["max_health"] = static_cast<double>(snapshot.combat.max_health);
+    combat["armour"] = static_cast<double>(snapshot.combat.armour);
+    combat["dead"] = snapshot.combat.dead;
+    combat["deaths"] = static_cast<int64_t>(snapshot.combat.deaths);
+    combat["destroyed_actors"] = static_cast<int64_t>(snapshot.combat.destroyed_actors);
+    combat["last_destroyed_spawn_index"] =
+        static_cast<int64_t>(snapshot.combat.last_destroyed_spawn_index);
+    combat["last_destroyed_lod"] = string_from_view(snapshot.combat.last_destroyed_lod);
+    combat["state_hash"] = static_cast<int64_t>(snapshot.combat.state_hash);
+
     Dictionary result;
     result["tick"] = static_cast<int64_t>(snapshot.tick);
     result["flow"] = string_from_view(just_godot::jc_game_flow_state_name(snapshot.flow));
@@ -612,6 +645,7 @@ Dictionary snapshot_dictionary(const JCGameSnapshot &snapshot) {
     result["water"] = water;
     result["command_state"] = command_state;
     result["sequence"] = sequence;
+    result["combat"] = combat;
     result["mission"] = mission_hud_dictionary(snapshot.mission_hud);
     result["mission_active"] = snapshot.mission_active;
     result["mission_state_hash"] = static_cast<int64_t>(snapshot.mission_state_hash);
@@ -2026,6 +2060,69 @@ Dictionary JCGameBridge::build_mission_world(const String &mission_id) {
     return result;
 }
 
+Dictionary JCGameBridge::configure_combat(const Array &weapon_ids) {
+    // W6.2: loads the shipped weapon table on first use (read-only through a
+    // second ArchiveReader over the content service's archive directory),
+    // attaches it to the session and sets the loadout. An empty id array
+    // selects the native default loadout: the first three FIREABLE rows in
+    // document order (a native policy over decoded rows, never invented
+    // names).
+    Dictionary result;
+    result["disposition"] = String("error");
+    result["weapons"] = static_cast<int64_t>(0);
+    result["loadout"] = static_cast<int64_t>(0);
+    result["error"] = Dictionary();
+    if (session_ == nullptr) {
+        result["error"] =
+            make_error_dictionary(bridge_error("configure_combat: boot() has not run"));
+        return result;
+    }
+    if (!content_) {
+        // No installation: combat stays disabled, a labelled skip.
+        result["disposition"] = String("skipped");
+        return result;
+    }
+    if (!weapon_table_.has_value()) {
+        auto reader = just_godot::ArchiveReader::open_directory(content_->archive_directory());
+        if (!reader) {
+            result["error"] = make_error_dictionary(reader.error());
+            return result;
+        }
+        auto loaded = just_godot::jc_load_weapon_table(reader.value(), "pc.tab");
+        if (!loaded) {
+            result["error"] = make_error_dictionary(loaded.error());
+            return result;
+        }
+        weapon_table_ = std::move(loaded.value());
+        session_->attach_weapon_table(&*weapon_table_);
+    }
+    const just_godot::JcWeaponTable &table = *weapon_table_;
+    result["weapons"] = static_cast<int64_t>(table.weapons.size());
+    std::vector<int> ids;
+    if (weapon_ids.is_empty()) {
+        for (const just_godot::JcWeaponRecord &weapon : table.weapons) {
+            if (just_godot::jc_weapon_fireable(weapon)) {
+                ids.push_back(weapon.id);
+            }
+            if (ids.size() == 3) {
+                break;
+            }
+        }
+    } else {
+        for (int64_t i = 0; i < weapon_ids.size(); ++i) {
+            ids.push_back(static_cast<int>(weapon_ids[i]));
+        }
+    }
+    auto configured = session_->set_combat_loadout(ids);
+    if (!configured.has_value()) {
+        result["error"] = make_error_dictionary(configured.error());
+        return result;
+    }
+    result["disposition"] = String("ok");
+    result["loadout"] = static_cast<int64_t>(configured.value());
+    return result;
+}
+
 Dictionary JCGameBridge::realize_pending_spawns(Node *parent) {
     // Fixed field order; the idempotency contract is documented on the
     // method (the sink report never clears — only the appended tail is
@@ -2532,6 +2629,14 @@ Vector3 JCGameBridge::camera_desired_position(Vector3 player_reference, float ya
         first_person ? just_godot::JCCameraMode::first_person
                      : just_godot::JCCameraMode::third_person);
     return Vector3(position[0], position[1], position[2]);
+}
+
+String JCGameBridge::weapon_fire_sound_name(int64_t sound_fire_id) {
+    // W6.2: single source for the native sound-id mapping (combat.hpp).
+    if (sound_fire_id < 0 || sound_fire_id > 0xFFFFll) {
+        return String();
+    }
+    return string_from_view(just_godot::jc_weapon_fire_sound_name(static_cast<int>(sound_fire_id)));
 }
 
 Dictionary JCGameBridge::camera_constants() {
@@ -3515,6 +3620,8 @@ void JCGameBridge::_bind_methods() {
                          &JCGameBridge::build_mission_world);
     ClassDB::bind_method(D_METHOD("realize_pending_spawns", "parent"),
                          &JCGameBridge::realize_pending_spawns, DEFVAL(nullptr));
+    ClassDB::bind_method(D_METHOD("configure_combat", "weapon_ids"),
+                         &JCGameBridge::configure_combat);
     ClassDB::bind_method(D_METHOD("start_streaming", "parent"), &JCGameBridge::start_streaming,
                          DEFVAL(nullptr));
     ClassDB::bind_method(D_METHOD("stop_streaming"), &JCGameBridge::stop_streaming);
@@ -3554,6 +3661,8 @@ void JCGameBridge::_bind_methods() {
                                 &JCGameBridge::camera_desired_position);
     ClassDB::bind_static_method("JCGameBridge", D_METHOD("camera_constants"),
                                 &JCGameBridge::camera_constants);
+    ClassDB::bind_static_method("JCGameBridge", D_METHOD("weapon_fire_sound_name", "sound_fire_id"),
+                                &JCGameBridge::weapon_fire_sound_name);
     ClassDB::bind_static_method("JCGameBridge", D_METHOD("material_plan"),
                                 &JCGameBridge::material_plan);
     ClassDB::bind_static_method("JCGameBridge", D_METHOD("terrain_render_report"),

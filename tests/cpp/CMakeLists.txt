@@ -604,6 +604,26 @@ target_link_libraries(jc_game_tests PRIVATE
 
 catch_discover_tests(jc_game_tests)
 
+# W6 combat + damageable tests (docs/playability-plan.md W6.2/W6.3): pure
+# combat core (weapon state machine, segment primitives, deterministic scene
+# trace, ballistic projectile step) + the damageable core (armour split,
+# invulnerability, death tokens, destroyed swap) + the session wiring (shots
+# damage registry actors, death tokens feed the mission VM, player damage/
+# death, fall damage, hash determinism). Synthetic text weapon documents,
+# terrain grids and in-memory sessions only; the A1M1 weapon-table corpus case
+# self-skips without JC_GAME_ROOT. Links jc_game (the session) which pulls the
+# weapon reader/archive in through its own dependencies.
+add_executable(jc_combat_tests
+    test_combat.cpp
+)
+jc_enable_warnings(jc_combat_tests)
+target_link_libraries(jc_combat_tests PRIVATE
+    jc_game
+    Catch2::Catch2WithMain
+)
+
+catch_discover_tests(jc_combat_tests)
+
 # Freefall + parachute flight controller tests (docs/playability-plan.md W4.4):
 # the pure jc_player_controller controller port of the jcause remaster N11.0
 # native flight controller (src/runtime/parachute.hpp). Synthetic

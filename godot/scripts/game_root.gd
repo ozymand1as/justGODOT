@@ -357,6 +357,23 @@ var hud_art: Dictionary = {}
 ## and tests that never touch the HUD create nothing). The legacy label
 ## members below point into this tree once it exists.
 var hud_control: JCHudLayer = null
+## W6 combat presentation: the simple muzzle-flash node (an unshaded quad at
+## the weapon socket or camera), its remaining fixed-tick lifetime, the
+## labelled audio skips and the edge-detection read-outs of the last
+## presented shot sequence / fire sound id / destroyed spawn index.
+## Presentation only; never feeds the simulation.
+var muzzle_flash: MeshInstance3D = null
+var muzzle_flash_ticks_left: int = 0
+var combat_audio_skips: int = 0
+var _last_shot_sequence: int = 0
+var _last_fire_sound_id: int = -1
+var _last_destroyed_index: int = -1
+## Spawn index -> realized actor node of the current mission (destroyed swap).
+var _actor_nodes_by_spawn: Dictionary = {}
+## Destroyed spawn index -> recorded destroyed `.lod` label.
+var _destroyed_labels: Dictionary = {}
+## Fixed ticks the muzzle quad stays visible after a shot (presentation).
+const MUZZLE_FLASH_TICKS: int = 3
 ## W5.4 sequencer fade overlay (full-rect ColorRect under HudLayer). Null
 ## until the first fade request or without a HUD layer.
 var sequence_fade_rect: ColorRect = null
@@ -532,6 +549,13 @@ func initialize(root_path: String = "") -> void:
 	_check_physics_rate()
 
 	_create_game_bridge(resolved_root)
+	# W6.2: enable player combat when the bridge and installation content are
+	# available (empty ids = the bridge's native default loadout). Guarded: a
+	# bare run without the extension/content skips it.
+	if game_bridge != null and game_bridge.has_method("configure_combat"):
+		var combat: Dictionary = game_bridge.configure_combat([])
+		if combat.get("disposition", "") not in ["ok", "skipped"] and debug_log != null:
+			debug_log.warn("combat configuration rejected: %s" % str(combat.get("error", {})))
 	# W11.6: hand the bridge its slot home (the globalized user:// directory,
 	# never the installation). Guarded: without the extension this is a no-op.
 	configure_save_directory()
@@ -619,6 +643,8 @@ func step_once(dt: float) -> void:
 		_drive_mission_hud()
 		# W5.6: command-state HUD placeholders (HUD flags, FMV label, status).
 		_drive_command_state()
+		# W6.2/W6.3: combat HUD, muzzle flash, weapon audio and destroyed swap.
+		_drive_combat_state()
 		# W11.1: the FMV layer observes the same command state and advances on
 		# the fixed tick (presentation only; finishes are reported, not fed).
 		_drive_movie_layer()
@@ -1649,6 +1675,170 @@ func _free_command_hud() -> void:
 	command_hud = null
 
 
+## --- W6.2/W6.3: combat presentation -------------------------------------------------
+## Presentation only: reads the snapshot's combat block, never mutates the
+## simulation. The HUD consumes health/armour/ammo, the muzzle quad flashes on
+## the shot-sequence edge, the decoded fire sound id resolves to a shipped
+## family natively (a labelled skip otherwise) and a destroyed actor hides its
+## realized node with the destroyed `.lod` recorded as a label (the mesh swap
+## itself stays a W6.3 presentation follow-up).
+
+
+## Public seam (tests drive it with synthetic dictionaries): applies one
+## snapshot combat block. Guarded and headless-safe.
+func apply_combat_state(block: Dictionary) -> void:
+	if block.is_empty():
+		return
+	update_combat_hud(block)
+	_drive_muzzle_flash(block)
+	_drive_combat_audio(block)
+	_drive_destroyed_actors(block)
+
+
+## HUD combat panel: health fraction + text, ammo and weapon slots.
+func update_combat_hud(block: Dictionary) -> void:
+	var hud := _ensure_hud()
+	if hud == null:
+		return  # no HUD layer (tests/bare root): guarded no-op
+	hud.apply_combat(block)
+
+
+## W6 driver: reads last_snapshot["combat"] and refreshes the presentation.
+func _drive_combat_state() -> void:
+	var combat: Variant = last_snapshot.get("combat", null)
+	if combat is Dictionary:
+		apply_combat_state(combat)
+
+
+## Muzzle flash: a new shot sequence shows the quad for MUZZLE_FLASH_TICKS
+## fixed ticks; a repeated block only ages it. The node is a simple unshaded
+## quad (no particle system: W2.7 owns the authored muzzle effect).
+func _drive_muzzle_flash(block: Dictionary) -> void:
+	var shot := int(block.get("shot_sequence", 0))
+	if shot == _last_shot_sequence:
+		if muzzle_flash_ticks_left > 0:
+			muzzle_flash_ticks_left -= 1
+			if muzzle_flash_ticks_left == 0 and muzzle_flash != null \
+					and is_instance_valid(muzzle_flash):
+				muzzle_flash.visible = false
+		return
+	_last_shot_sequence = shot
+	muzzle_flash_ticks_left = MUZZLE_FLASH_TICKS
+	var flash := _ensure_muzzle_flash()
+	if flash != null:
+		flash.visible = true
+
+
+## The muzzle quad, parented to the weapon socket (W3.4) when it exists, else
+## the camera. Null (a labelled skip) when neither node exists: bare-root and
+## headless runs keep the tick counter only.
+func _ensure_muzzle_flash() -> MeshInstance3D:
+	if muzzle_flash != null and is_instance_valid(muzzle_flash):
+		return muzzle_flash
+	var parent: Node3D = null
+	if weapon_socket != null and is_instance_valid(weapon_socket):
+		parent = weapon_socket
+	elif camera != null and is_instance_valid(camera):
+		parent = camera
+	if parent == null:
+		return null
+	var flash := MeshInstance3D.new()
+	flash.name = "MuzzleFlash"
+	var quad := QuadMesh.new()
+	quad.size = Vector2(0.22, 0.22)
+	flash.mesh = quad
+	var material := StandardMaterial3D.new()
+	material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	material.albedo_color = Color(1.0, 0.85, 0.35, 0.9)
+	material.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	flash.material_override = material
+	flash.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	parent.add_child(flash)
+	muzzle_flash = flash
+	return flash
+
+
+## Weapon audio: the decoded fire sound id maps to a shipped one-shot family
+## through the native C++ mapping (single source, exposed on the bridge). No
+## mapping or no bridge = a counted, logged skip; the W10 audio director plays
+## the request when the bank holds the family.
+func _drive_combat_audio(block: Dictionary) -> void:
+	var sound_id := int(block.get("last_fire_sound_id", -1))
+	if sound_id == _last_fire_sound_id:
+		return
+	_last_fire_sound_id = sound_id
+	if sound_id < 0:
+		return
+	var family := ""
+	if game_bridge != null and game_bridge.has_method("weapon_fire_sound_name"):
+		family = str(game_bridge.weapon_fire_sound_name(sound_id))
+	if family.is_empty():
+		combat_audio_skips += 1
+		if debug_log != null:
+			debug_log.info("combat audio skipped: no shipped family for sound id %d" % sound_id)
+		return
+	if game_bridge == null or not game_bridge.has_method("audio_play"):
+		combat_audio_skips += 1
+		return
+	var request := {
+		"name": family,
+		"bus": "sfx",
+		"dimension": "world_3d",
+		"priority": 5,
+	}
+	var player_block: Dictionary = last_snapshot.get("player", {})
+	var position: Variant = player_block.get("position", null)
+	if position is Array and (position as Array).size() == 3:
+		request["position"] = Vector3(float(position[0]), float(position[1]), float(position[2]))
+	var played: Dictionary = game_bridge.audio_play(request)
+	if played.get("disposition", "") != "ok":
+		combat_audio_skips += 1
+		if debug_log != null:
+			debug_log.info("combat audio skipped: %s did not resolve" % family)
+
+
+## Destroyed actor swap: on the destroyed spawn-index edge, hide the realized
+## actor node and record the destroyed `.lod` label on it. The actual mesh
+## swap is a labelled follow-up (the reference is decoded, the Godot asset
+## swap is not wired here).
+func _drive_destroyed_actors(block: Dictionary) -> void:
+	var index := int(block.get("last_destroyed_spawn_index", -1))
+	if index < 0 or index == _last_destroyed_index:
+		return
+	_last_destroyed_index = index
+	var lod := str(block.get("last_destroyed_lod", ""))
+	_destroyed_labels[index] = lod
+	var node: Variant = _actor_nodes_by_spawn.get(index, null)
+	if node is Node and is_instance_valid(node):
+		(node as Node).visible = false
+		(node as Node).set_meta("destroyed_lod", lod)
+		if debug_log != null:
+			debug_log.info("actor %d destroyed; .lod swap labelled (%s)" % [
+				index, lod if not lod.is_empty() else "no destroyed lod authored"])
+	elif debug_log != null:
+		debug_log.info("actor %d destroyed; no realized node to swap" % index)
+
+
+## Indexes the realized spawn outcomes of one mission by spawn index so a
+## destroyed actor can find its node. Rebuilt on every mission start.
+func _index_realized_actors(spawns: Dictionary) -> void:
+	_actor_nodes_by_spawn.clear()
+	_destroyed_labels.clear()
+	_last_destroyed_index = -1
+	var outcomes: Variant = spawns.get("outcomes", [])
+	if not (outcomes is Array):
+		return
+	for outcome: Variant in outcomes:
+		if not (outcome is Dictionary):
+			continue
+		var entry := outcome as Dictionary
+		if str(entry.get("status", "")) != "spawned":
+			continue
+		var node: Variant = entry.get("node", null)
+		if node is Node and is_instance_valid(node):
+			_actor_nodes_by_spawn[int(entry.get("spawn_index", -1))] = node
+
+
 ## --- W11.1: FMV playback ---------------------------------------------------------
 ## Presentation only: the movie layer observes the snapshot command-state and
 ## advances on the fixed tick. It has no mission VM reference: a finished or
@@ -2190,6 +2380,8 @@ func begin_mission(mission_id: String) -> Dictionary:
 		spawns = game_bridge.realize_pending_spawns(realize_parent)
 		if spawns.get("disposition", "") not in ["ok", "skipped"] and debug_log != null:
 			debug_log.warn("spawn realization rejected: %s" % str(spawns.get("error", {})))
+		# W6.3: index the realized actor nodes for the destroyed-actor swap.
+		_index_realized_actors(spawns)
 	elif debug_log != null:
 		debug_log.warn("spawn realization skipped: bridge lacks realize_pending_spawns")
 	set_loading_progress(4, 4)
@@ -2205,6 +2397,9 @@ func begin_mission(mission_id: String) -> Dictionary:
 ## freed parent would leave dangling node pointers).
 func _free_mission_world() -> void:
 	_stop_streaming()
+	_actor_nodes_by_spawn.clear()
+	_destroyed_labels.clear()
+	_last_destroyed_index = -1
 	if mission_world_root != null:
 		mission_world_root.free()
 		mission_world_root = null

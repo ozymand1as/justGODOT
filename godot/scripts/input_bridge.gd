@@ -35,6 +35,8 @@ const ACTION_BITS: Dictionary = {
 	"jc_use": 64,        # kJCInputActionUse (E; parachute deploy/use)
 	"jc_reload": 128,    # kJCInputActionReload
 	"jc_pause": 256,     # kJCInputActionPause (session control bit)
+	"jc_switch_weapon": 512, # kJCInputActionSwitchWeapon (W6.2)
+	"jc_melee": 1024,    # kJCInputActionMelee (W6.2)
 }
 
 ## Mouse motion (pixels) -> analog look scale. Frontend tuning only: the

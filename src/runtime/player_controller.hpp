@@ -54,6 +54,10 @@ inline constexpr std::uint32_t kJCInputActionEnterExit = 1u << 5; // F
 inline constexpr std::uint32_t kJCInputActionUse = 1u << 6;       // E; parachute deploy/use
 inline constexpr std::uint32_t kJCInputActionReload = 1u << 7;
 inline constexpr std::uint32_t kJCInputActionPause = 1u << 8;
+// W6.2 combat actions (appended at the end: bits 0-8 keep their values, so
+// replay files written against the original set stay byte-compatible).
+inline constexpr std::uint32_t kJCInputActionSwitchWeapon = 1u << 9;
+inline constexpr std::uint32_t kJCInputActionMelee = 1u << 10;
 
 // Quantization contract (plan section 6.2: "mouse look is quantized before
 // simulation"; the analog axes are quantized the same way): every analog

@@ -238,6 +238,10 @@ jc_enable_warnings(jc_skinning)
 # needs nothing beyond jc_core and jc_runtime's own save system.
 add_library(jc_runtime STATIC
     src/runtime/entity_registry.cpp
+    # W6.3: the damageable core (health/armour, damage sources, invulnerability,
+    # death state, destroyed `.lod` swap record) carried by ActorRecord and the
+    # session's player state.
+    src/runtime/damageable.cpp
     src/runtime/actor_factory.cpp
     src/runtime/spawn_realizer.cpp
     src/runtime/spawn_sink.cpp
@@ -539,6 +543,11 @@ add_library(jc_player_controller STATIC
     # horizontal speed limits). Same precedent: physics-consuming sim seam,
     # jc_runtime stays physics-free.
     src/runtime/water_locomotion.cpp
+    # W6.2: player combat (combat.hpp) over the decoded weapon table: weapon
+    # selection/switch, fire cooldown, magazine/reload, aim/zoom, deterministic
+    # hitscan/pellet/projectile traces against a caller-built scene. Lives here
+    # beside the input frame and player state it consumes.
+    src/runtime/combat.cpp
 )
 target_include_directories(jc_player_controller PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 # W4.5: the water controller reuses the DECODED buoyancy math (sphere cap,

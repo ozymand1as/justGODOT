@@ -60,6 +60,8 @@ const SLOT_ELEMENTS: Dictionary = {
 	"dialogue": "info_text",
 	"prompt": "action_panel",
 	"health": "combat_panel",
+	"ammo": "combat_panel",
+	"weapon": "combat_panel",
 	"map_label": "minimap",
 	"zone": "zone_text",
 	"mission_notice": "mission_banner",
@@ -74,6 +76,8 @@ const SLOT_FONTS: Dictionary = {
 	"dialogue": "font_hud_medium",
 	"prompt": "font_hud_medium",
 	"health": "font_hud_medium",
+	"ammo": "font_hud_medium",
+	"weapon": "font_hud_medium",
 	"map_label": "font_pda_small",
 	"zone": "font_hud_medium",
 	"mission_notice": "font_hud_medium",
@@ -221,6 +225,11 @@ func _build_element_content(element_name: String, element: Control) -> void:
 			_add_texture(element, "hud_health_background.dds")
 			_health_fill = _add_fill(element, "HealthFill", Color(0.85, 0.12, 0.12, 0.85))
 			_add_label(element, "health", "HealthText")
+			# W6.2: ammo and weapon read-outs. The slots are a native
+			# composition inside the decoded combat panel (no authored ammo
+			# layout is decoded).
+			_add_label(element, "ammo", "AmmoText")
+			_add_label(element, "weapon", "WeaponText")
 		"action_panel":
 			_add_label(element, "prompt", "PromptText")
 			command_label = _new_label("CommandHUD", "font_hud_medium")
@@ -403,6 +412,9 @@ func _layout_label(slot: String) -> void:
 	if label == null:
 		return
 	var element_name := str(SLOT_ELEMENTS.get(slot, ""))
+	if element_name == "combat_panel" and _decoded_elements.has(element_name):
+		_layout_combat_label(slot, label)
+		return
 	if _decoded_elements.has(element_name):
 		label.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	else:
@@ -418,6 +430,20 @@ func _layout_command_label() -> void:
 	var prompt := labels.get("prompt") as Label
 	if prompt != null:
 		command_label.position = Vector2(0.0, prompt.size.y)
+
+
+## Native composition of the combat panel's text slots inside the decoded
+## panel rect (no authored ammo/health layout is decoded): health top-left,
+## ammo under it, weapon name at the bottom. Sizes are the labels' minimum.
+func _layout_combat_label(slot: String, label: Label) -> void:
+	var offsets := {
+		"health": Vector2(8.0, 4.0),
+		"ammo": Vector2(8.0, 40.0),
+		"weapon": Vector2(8.0, 76.0),
+	}
+	label.set_anchors_and_offsets_preset(Control.PRESET_TOP_LEFT)
+	label.position = offsets.get(slot, Vector2.ZERO)
+	label.size = label.get_combined_minimum_size()
 
 
 func _update_health_fill() -> void:
@@ -473,6 +499,37 @@ func set_health(fraction: float, text: String = "") -> void:
 	if not text.is_empty():
 		set_text("health", text)
 	_update_health_fill()
+
+
+## W6.2 combat read-out: health fraction + "HP n [AR n]" text, ammo
+## ("n / magazine", "RELOAD" or "-"), weapon name (or DEAD), and the aim
+## reticle visibility. Every value comes from the snapshot combat block; the
+## layout inside the decoded panel is the native composition above.
+func apply_combat(combat: Dictionary) -> void:
+	ensure_built()
+	var health := float(combat.get("health", 100.0))
+	var max_health := float(combat.get("max_health", 100.0))
+	var armour := float(combat.get("armour", 0.0))
+	var fraction := 0.0 if max_health <= 0.0 else clampf(health / max_health, 0.0, 1.0)
+	var health_text := "HP %d" % int(round(health))
+	if armour > 0.0:
+		health_text += "  AR %d" % int(round(armour))
+	set_health(fraction, health_text)
+	var ammo := int(combat.get("ammo", 0))
+	var magazine := int(combat.get("magazine", 0))
+	if bool(combat.get("reloading", false)):
+		set_text("ammo", "RELOAD")
+	elif magazine > 0:
+		set_text("ammo", "%d / %d" % [ammo, magazine])
+	else:
+		set_text("ammo", "-")
+	var weapon_name := str(combat.get("weapon_name", ""))
+	if bool(combat.get("dead", false)):
+		weapon_name = "DEAD"
+	set_text("weapon", weapon_name)
+	var aim := elements.get("aim") as Control
+	if aim != null:
+		aim.visible = hud_visible and bool(combat.get("aiming", false))
 
 
 ## Altitude meter value: AGL meters over the decoded full scale (1000 m); the

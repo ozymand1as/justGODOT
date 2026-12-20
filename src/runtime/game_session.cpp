@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <span>
+#include <string_view>
 #include <utility>
 
 namespace just_godot {
@@ -145,6 +146,51 @@ bool vec3_finite(const std::array<float, 3> &values) noexcept {
         }
     }
     return true;
+}
+
+// Row-major local->world rotation matrix of a (x, y, z, w) quaternion (the
+// capsule world's static box form). Normalized here; a zero-length
+// quaternion reads identity (the capsule world rejects those at add time,
+// this is defensively total).
+std::array<float, 9> quaternion_to_rows(const std::array<float, 4> &q) noexcept {
+    const float x = q[0];
+    const float y = q[1];
+    const float z = q[2];
+    const float w = q[3];
+    const float length = std::sqrt(x * x + y * y + z * z + w * w);
+    if (!(length > 0.0f)) {
+        return {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+    }
+    const float nx = x / length;
+    const float ny = y / length;
+    const float nz = z / length;
+    const float nw = w / length;
+    return {1.0f - 2.0f * (ny * ny + nz * nz), 2.0f * (nx * ny - nz * nw),
+            2.0f * (nx * nz + ny * nw),        2.0f * (nx * ny + nz * nw),
+            1.0f - 2.0f * (nx * nx + nz * nz), 2.0f * (ny * nz - nx * nw),
+            2.0f * (nx * nz - ny * nw),        2.0f * (ny * nz + nx * nw),
+            1.0f - 2.0f * (nx * nx + ny * ny)};
+}
+
+// Splits an authored token list on ASCII whitespace (space/tab/CR/LF): the
+// same rule blo_reader and prototype_reader use for death-token strings. Empty
+// pieces are dropped, order is kept.
+std::vector<std::string> split_space_tokens(std::string_view text) {
+    std::vector<std::string> tokens;
+    std::size_t start = std::string_view::npos;
+    for (std::size_t i = 0; i <= text.size(); ++i) {
+        const bool separator = i == text.size() || text[i] == ' ' || text[i] == '\t' ||
+                               text[i] == '\r' || text[i] == '\n';
+        if (separator) {
+            if (start != std::string_view::npos) {
+                tokens.emplace_back(text.substr(start, i - start));
+                start = std::string_view::npos;
+            }
+        } else if (start == std::string_view::npos) {
+            start = i;
+        }
+    }
+    return tokens;
 }
 
 } // namespace
@@ -316,6 +362,18 @@ JCResult<JCGameFlowState> JCGameSession::start_mission(MissionDefinition definit
     // W5.4: a new mission has new sequencer rows; drop the previous mission's
     // players. Registered timelines stay (they are content-keyed by name).
     sequence_players_.clear();
+    // W6: a new mission re-arms the combat bookkeeping (the spawn sink is
+    // rebuilt below) and restores the player, as on a fresh start. The combat
+    // loadout persists (it is equipment, not mission state).
+    last_damage_profile_entries_ = 0;
+    destroyed_actors_ = 0;
+    last_destroyed_spawn_index_ = kInvalidSpawnIndex;
+    last_destroyed_lod_.clear();
+    death_token_sequence_ = 0;
+    player_dead_ = false;
+    jc_damageable_restore(player_damageable_);
+    fall_down_speed_ = 0.0f;
+    was_airborne_ = false;
 
     // Move the definition into its home and build the spawn path when a
     // resolver is attached: the realizer binds the definition, the registry
@@ -742,9 +800,15 @@ std::vector<JcChunkCell> JCGameSession::focus_cells() const {
 JCResult<std::uint32_t> JCGameSession::add_static_box(const JCStaticBoxDesc &desc) {
     // API-only seam (W4.3): forwards into the session-owned capsule collision
     // world (the player's collision surface). Nothing else is fed — the Jolt
-    // world and the scene graph are W1.4's concern. Errors forwarded from
+    // world and the scene graph are W1.4's concern. W6.2 keeps a parallel copy
+    // of the accepted description (insertion order = handle) so the combat
+    // trace can see the same static bodies. Errors forwarded from
     // JCCapsuleCollisionWorld::add_static_box (nothing is stored on failure).
-    return collision_world_.add_static_box(desc);
+    JCResult<std::uint32_t> added = collision_world_.add_static_box(desc);
+    if (added.has_value()) {
+        combat_static_boxes_.push_back(desc);
+    }
+    return added;
 }
 
 JCResult<JCPlayerState> JCGameSession::apply_teleport(const JCWorldCommandTeleportPoint &point) {
@@ -936,6 +1000,314 @@ bool JCGameSession::build_water_reading(JcWaterReading &reading) const noexcept 
         }
     }
     return true;
+}
+
+// --- W6 combat (W6.2 player combat over the W6.3 damageable core) ------------
+
+namespace {
+// Native actor proxy shape for vehicles/objects: the entity registry carries
+// spawn transforms, not collision shapes, so the combat scene uses one
+// documented native box (half extents) lifted so its centre sits above the
+// spawn position. Agents use the decoded capsule dimensions.
+constexpr float kJcCombatActorBoxHalfExtents[3] = {1.0f, 0.8f, 2.0f};
+constexpr float kJcCombatActorBoxLift = 0.8f;
+} // namespace
+
+JCResult<std::size_t> JCGameSession::set_combat_loadout(const std::vector<int> &weapon_ids) {
+    if (weapon_table_ == nullptr) {
+        return JCResult<std::size_t>::err(
+            session_error(JCErrorCode::invalid_argument, "no weapon table is attached"));
+    }
+    if (!jc_combat_configure(combat_, weapon_table_, weapon_ids)) {
+        return JCResult<std::size_t>::err(
+            session_error(JCErrorCode::invalid_argument,
+                          "a loadout weapon id does not resolve in the attached table"));
+    }
+    return JCResult<std::size_t>::ok(weapon_ids.size());
+}
+
+JCCombatScene JCGameSession::build_combat_trace_scene() const {
+    // The trace world: the same terrain field the player capsule walks on,
+    // the static box descriptions accepted by add_static_box (insertion
+    // order = handle = stable id) and every registry actor that is live,
+    // enabled and not destroyed. Actor positions are the spawn transform
+    // translation (values 9..11): agents are vertical capsules at it (feet),
+    // vehicles/objects a native box proxy (see above).
+    JCCombatScene scene;
+    scene.terrain = collision_world_.terrain();
+    scene.terrain_slot = collision_world_.terrain_slot();
+    scene.statics.reserve(combat_static_boxes_.size());
+    for (std::size_t i = 0; i < combat_static_boxes_.size(); ++i) {
+        const JCStaticBoxDesc &desc = combat_static_boxes_[i];
+        JcCombatStatic body;
+        body.id = i;
+        body.center = desc.center;
+        body.half_extents = desc.half_extents;
+        body.rotation = quaternion_to_rows(desc.rotation);
+        scene.statics.push_back(body);
+    }
+    for (const auto &[index, record] : registry_.records()) {
+        if (!record.enabled || record.status != ActorStatus::live ||
+            jc_damageable_destroyed(record.damage)) {
+            continue;
+        }
+        JcCombatTarget target;
+        target.id = index;
+        target.position = {record.transform.values[9], record.transform.values[10],
+                           record.transform.values[11]};
+        switch (record.kind) {
+        case ActorKind::agent:
+            target.kind = JcCombatTargetKind::agent;
+            target.radius = kJCCapsuleDefaultRadius;
+            target.height = kJCCapsuleDefaultHeight;
+            break;
+        case ActorKind::vehicle:
+            target.kind = JcCombatTargetKind::vehicle;
+            target.position[1] += kJcCombatActorBoxLift;
+            target.half_extents = {kJcCombatActorBoxHalfExtents[0], kJcCombatActorBoxHalfExtents[1],
+                                   kJcCombatActorBoxHalfExtents[2]};
+            break;
+        case ActorKind::object:
+            target.kind = JcCombatTargetKind::object;
+            target.position[1] += kJcCombatActorBoxLift;
+            target.half_extents = {kJcCombatActorBoxHalfExtents[0], kJcCombatActorBoxHalfExtents[1],
+                                   kJcCombatActorBoxHalfExtents[2]};
+            break;
+        }
+        scene.targets.push_back(target);
+    }
+    return scene;
+}
+
+JCResult<JcDamageResult> JCGameSession::apply_player_damage(float amount, JcDamageSource source,
+                                                            std::uint64_t tick) {
+    if (!std::isfinite(amount) || amount < 0.0f) {
+        return JCResult<JcDamageResult>::err(session_error(
+            JCErrorCode::invalid_argument, "player damage amount is non-finite or negative"));
+    }
+    // Invulnerability is the mission VM's rico_vulnerable flag (default
+    // vulnerable when no command realizer exists).
+    bool vulnerable = true;
+    if (command_realizer_.has_value()) {
+        vulnerable = command_realizer_->flags().rico_vulnerable;
+    }
+    player_damageable_.invulnerable = !vulnerable;
+    const JcDamageResult result = jc_apply_damage(player_damageable_, amount, source, tick);
+    if (result.died) {
+        ++player_deaths_;
+        player_dead_ = true;
+        fail_mission("player died");
+    }
+    return JCResult<JcDamageResult>::ok(result);
+}
+
+JCResult<JcDamageResult> JCGameSession::damage_player(float amount, JcDamageSource source) {
+    return apply_player_damage(amount, source, tick_);
+}
+
+JCResult<JcDamageResult> JCGameSession::apply_actor_damage(SpawnIndex spawn_index, float amount,
+                                                           JcDamageSource source,
+                                                           std::uint64_t tick) {
+    if (!std::isfinite(amount) || amount < 0.0f) {
+        return JCResult<JcDamageResult>::err(session_error(
+            JCErrorCode::invalid_argument, "actor damage amount is non-finite or negative"));
+    }
+    const std::optional<ActorRecord> record = registry_.lookup(spawn_index);
+    if (!record.has_value()) {
+        return JCResult<JcDamageResult>::err(session_error(
+            JCErrorCode::out_of_range, "spawn index was never registered; no actor to damage"));
+    }
+    JcDamageable damage = record->damage;
+    const JcDamageResult result = jc_apply_damage(damage, amount, source, tick);
+    if (result.armour_damage > 0.0f || result.health_damage > 0.0f || result.died) {
+        auto stored = registry_.set_actor_damageable(spawn_index, damage);
+        if (!stored.has_value()) {
+            return JCResult<JcDamageResult>::err(stored.error());
+        }
+    }
+    if (result.died) {
+        ++destroyed_actors_;
+        last_destroyed_spawn_index_ = spawn_index;
+        last_destroyed_lod_ = damage.destroyed_lod;
+        // The documented death-token path: every authored token is fed into
+        // the mission VM in order (MissionRuntime::process), and its commands
+        // drain through the same consumer as any other VM output. Without a
+        // active mission the tokens stay recorded on the actor only.
+        if (mission_.has_value()) {
+            for (const std::string &token_text : damage.death_tokens) {
+                MissionToken token;
+                token.text = token_text;
+                token.origin = "combat.death";
+                token.sequence = ++death_token_sequence_;
+                token.tick = tick;
+                drain_commands(mission_->process(token));
+            }
+            observe_mission_flow();
+        }
+    }
+    return JCResult<JcDamageResult>::ok(result);
+}
+
+JCResult<JcDamageResult> JCGameSession::damage_actor(SpawnIndex spawn_index, float amount,
+                                                     JcDamageSource source) {
+    return apply_actor_damage(spawn_index, amount, source, tick_);
+}
+
+JCResult<ActorRecord> JCGameSession::configure_actor_damage(
+    SpawnIndex spawn_index, float max_health, const std::string &destroyed_lod,
+    const std::string &destroyed_effect, const std::vector<std::string> &death_tokens) {
+    if (!std::isfinite(max_health) || max_health <= 0.0f) {
+        return JCResult<ActorRecord>::err(session_error(
+            JCErrorCode::invalid_argument, "actor max health is non-finite or non-positive"));
+    }
+    const std::optional<ActorRecord> record = registry_.lookup(spawn_index);
+    if (!record.has_value()) {
+        return JCResult<ActorRecord>::err(session_error(
+            JCErrorCode::out_of_range, "spawn index was never registered; no actor to configure"));
+    }
+    JcDamageable damage = record->damage;
+    const float old_max = damage.health.max;
+    damage.health.max = max_health;
+    // A record at its old full health becomes full at the new max; otherwise
+    // the current value is clamped (never silently healed or killed).
+    if (damage.health.alive && damage.health.current >= old_max) {
+        damage.health.current = max_health;
+    } else {
+        damage.health.current = std::clamp(damage.health.current, 0.0f, max_health);
+    }
+    damage.destroyed_lod = destroyed_lod;
+    damage.destroyed_effect = destroyed_effect;
+    damage.death_tokens = death_tokens;
+    return registry_.set_actor_damageable(spawn_index, damage);
+}
+
+void JCGameSession::apply_spawn_damage_profiles() {
+    // Phase 8 (W6.3): the decoded agent profile of every spawn realized since
+    // the last call seeds the registry record: max health from the prototype
+    // field 0x721305f0 and the death token list 0xa0cc3516. The sink report
+    // only grows within one mission; a new mission replaces the sink, so a
+    // shrunken report resets the cursor.
+    if (!spawn_sink_.has_value()) {
+        return;
+    }
+    const std::vector<JCSpawnSinkEntry> &entries = spawn_sink_->report().entries;
+    if (entries.size() < last_damage_profile_entries_) {
+        last_damage_profile_entries_ = 0;
+    }
+    for (; last_damage_profile_entries_ < entries.size(); ++last_damage_profile_entries_) {
+        const JCSpawnSinkEntry &entry = entries[last_damage_profile_entries_];
+        if (entry.status != JCSpawnSinkStatus::spawned || !entry.result.has_value() ||
+            !entry.result->agent.has_value()) {
+            continue;
+        }
+        const AgentPrototype &agent = *entry.result->agent;
+        const float max_health =
+            agent.max_health > 0 ? static_cast<float>(agent.max_health) : kJcDefaultMaxHealth;
+        (void)configure_actor_damage(entry.result->spawn_index, max_health, std::string(),
+                                     std::string(), split_space_tokens(agent.death_tokens));
+    }
+}
+
+void JCGameSession::apply_fall_damage(std::uint64_t post_tick) {
+    // The capsule zeroes velocity.y on the landing tick, so the impact speed
+    // is the largest downward speed seen while airborne since the last
+    // landing. A spawn starts grounded: no damage before a real fall.
+    if (!player_.has_value()) {
+        return;
+    }
+    const JCPlayerState &state = player_->state();
+    const float downward = std::max(0.0f, -state.velocity[1]);
+    if (!state.grounded) {
+        was_airborne_ = true;
+        fall_down_speed_ = std::max(fall_down_speed_, downward);
+        return;
+    }
+    if (!was_airborne_) {
+        fall_down_speed_ = 0.0f;
+        return;
+    }
+    const float impact_speed = fall_down_speed_;
+    was_airborne_ = false;
+    fall_down_speed_ = 0.0f;
+    const float damage = jc_fall_damage(impact_speed);
+    if (damage > 0.0f) {
+        (void)apply_player_damage(damage, JcDamageSource::fall, post_tick);
+    }
+}
+
+void JCGameSession::apply_shot_damage(const JcShotResult &shot, const JcWeaponRecord &weapon,
+                                      std::uint64_t post_tick) {
+    // Direct pellet damage first, in pellet order (stable), then the decoded
+    // splash radius around the impact for every other enabled actor. A
+    // directly hit actor is not hit again by the same shot's splash.
+    std::vector<SpawnIndex> direct;
+    for (int pellet = 0; pellet < shot.pellets; ++pellet) {
+        const JcShotPellet &out = shot.pellet_hits[static_cast<std::size_t>(pellet)];
+        if (!out.hit.hit) {
+            continue;
+        }
+        if (out.hit.kind == JcCombatHitKind::agent || out.hit.kind == JcCombatHitKind::vehicle ||
+            out.hit.kind == JcCombatHitKind::object) {
+            direct.push_back(out.hit.id);
+            (void)apply_actor_damage(out.hit.id, out.damage, JcDamageSource::weapon, post_tick);
+        }
+    }
+    if (!(weapon.area_radius > 0.0f) || !shot.nearest.hit) {
+        return;
+    }
+    const std::array<float, 3> impact{shot.impact[0], shot.impact[1], shot.impact[2]};
+    for (const auto &[index, record] : registry_.records()) {
+        if (!record.enabled || record.status != ActorStatus::live ||
+            jc_damageable_destroyed(record.damage)) {
+            continue;
+        }
+        bool skip = false;
+        for (const SpawnIndex hit : direct) {
+            if (hit == index) {
+                skip = true;
+                break;
+            }
+        }
+        if (skip) {
+            continue;
+        }
+        const std::array<float, 3> position{record.transform.values[9], record.transform.values[10],
+                                            record.transform.values[11]};
+        const float dx = position[0] - impact[0];
+        const float dy = position[1] - impact[1];
+        const float dz = position[2] - impact[2];
+        const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+        const float damage =
+            jc_explosion_damage(weapon.damage_player, weapon.area_radius, distance);
+        if (damage > 0.0f) {
+            (void)apply_actor_damage(index, damage, JcDamageSource::explosion, post_tick);
+        }
+    }
+}
+
+void JCGameSession::run_combat_tick(const JCInputFrame &frame, std::uint64_t post_tick) {
+    // Phase 3 (W6.2): the combat state machine consumes the same filtered
+    // frame as the player controller, then a fired trigger resolves against
+    // the trace scene and the hits land on the W6.3 damageable core.
+    const JcCombatTick tick = jc_combat_step(combat_, frame);
+    if (tick.fired) {
+        const JcWeaponRecord *weapon = jc_combat_weapon(combat_);
+        const JCCombatScene scene = build_combat_trace_scene();
+        const JcShotResult shot = jc_combat_fire(combat_, scene, player_->state());
+        if (weapon != nullptr && shot.fired) {
+            apply_shot_damage(shot, *weapon, post_tick);
+        }
+    }
+    if (tick.melee) {
+        const JCCombatScene scene = build_combat_trace_scene();
+        const JcCombatHit hit = jc_combat_melee(combat_, scene, player_->state());
+        if (hit.hit &&
+            (hit.kind == JcCombatHitKind::agent || hit.kind == JcCombatHitKind::vehicle ||
+             hit.kind == JcCombatHitKind::object)) {
+            (void)apply_actor_damage(hit.id, jc_combat_melee_damage(), JcDamageSource::weapon,
+                                     post_tick);
+        }
+    }
 }
 
 void JCGameSession::apply_recorded_teleports() {
@@ -1300,6 +1672,21 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
         }
     }
 
+    // Phase 3b (W6): fall damage from the completed capsule motion, then the
+    // player combat tick over the same filtered frame and post-step state.
+    // A dead player stops firing (death presentation/ragdoll is W6.6).
+    if (player_.has_value()) {
+        // W6.3: the mission VM's rico_vulnerable flag is the player's
+        // invulnerability source (default vulnerable) and part of the
+        // damageable state hash.
+        player_damageable_.invulnerable =
+            command_realizer_.has_value() && !command_realizer_->flags().rico_vulnerable;
+        apply_fall_damage(post_tick);
+        if (!player_dead_) {
+            run_combat_tick(consumed, post_tick);
+        }
+    }
+
     // Phases 4-6: AI decisions + spawn commands (owner W6/W5 — VM-emitted
     // spawns already realized through the phase-2 sinks), vehicle controllers
     // (owner W7), projectile and effect simulation (owner W6): NO-OP seams.
@@ -1330,6 +1717,9 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
     }
     apply_recorded_enable_actors();
     apply_recorded_teleports();
+    // W6.3: seed the damageable profile of newly realized agent spawns from
+    // the decoded prototype (max health 0x721305f0, death tokens 0xa0cc3516).
+    apply_spawn_damage_profiles();
 
     // Phase 9 (W3.3): animation cursors and presentation state — the
     // player's JcAnimCursor advances one fixed tick against the POST-step
@@ -1352,6 +1742,9 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
         // skips water), and a Grounded flight is cleared in phase 3, so the
         // flight gate keeps a flight in progress out of the Swim state.
         anim_input.in_water = water_.has_value() && !flight_.has_value();
+        // W6.3: the damageable core owns death; the cursor's Dead rule is
+        // absorbing, so a dead player stays Dead.
+        anim_input.dead = !player_damageable_.health.alive;
         anim_cursor_ = jc_anim_cursor_advance(anim_cursor_, player_->state(), anim_input,
                                               static_cast<float>(kJCGameFixedDt));
     }
@@ -1499,6 +1892,18 @@ std::uint64_t JCGameSession::compute_state_hash() const noexcept {
     // The tail order therefore stays: flight, water (the W5.4 sequencer
     // fields only while a sequence is active, then the W5.5 mission flow
     // fields only while the flow is not pristine).
+    // W6 combat: always appended AFTER every existing group (the documented
+    // tail), so nothing before it reorders. Fixed order: the player combat
+    // state hash, the player damageable hash, the player death counter, the
+    // destroyed-actor counter, the last destroyed spawn index and its `.lod`
+    // label (length-prefixed complete string).
+    hash = fnv_feed_u64(hash, jc_combat_state_hash(combat_));
+    hash = fnv_feed_u64(hash, jc_damageable_hash(player_damageable_));
+    hash = fnv_feed_u64(hash, player_deaths_);
+    hash = fnv_feed_u64(hash, destroyed_actors_);
+    hash = fnv_feed_u64(hash, last_destroyed_spawn_index_);
+    hash = fnv_feed_u64(hash, last_destroyed_lod_.size());
+    hash = fnv_feed(hash, last_destroyed_lod_.data(), last_destroyed_lod_.size());
     return hash;
 }
 
@@ -1619,6 +2024,39 @@ JCGameSnapshot JCGameSession::build_snapshot() const {
     if (mission_.has_value() && mission_flow_.has_value()) {
         snapshot.mission_hud = mission_flow_->hud(*mission_, mission_text_);
     }
+    // W6 combat (tail): the HUD/presentation read-out. `zoom` is the native
+    // scope flag; `state_hash` folds the combat state + player damageable
+    // canonical hashes in fixed order.
+    const JcWeaponRecord *combat_weapon = jc_combat_weapon(combat_);
+    JCCombatSnapshot &combat = snapshot.combat;
+    combat.weapon_id = combat_weapon != nullptr ? combat_weapon->id : -1;
+    combat.weapon_name = combat_weapon != nullptr ? combat_weapon->name : std::string();
+    combat.ammo = jc_combat_ammo(combat_);
+    combat.magazine = combat_weapon != nullptr ? combat_weapon->magazine : 0;
+    combat.reloading = combat_.reloading;
+    combat.reload_ticks_left = static_cast<int>(combat_.reload_ticks);
+    combat.cooldown_ticks_left = static_cast<int>(combat_.cooldown_ticks);
+    combat.aiming = combat_.aiming;
+    combat.zoom_fov = jc_combat_zoom_fov(combat_);
+    combat.zoom = combat.zoom_fov > 0.0f;
+    combat.shots = combat_.shots;
+    combat.shot_sequence = combat_.shot_sequence;
+    combat.last_hit_kind = combat_.last_hit_kind;
+    combat.last_hit_id = combat_.last_hit_id;
+    combat.last_hit_distance = combat_.last_hit_distance;
+    combat.last_muzzle_effect = combat_.last_muzzle_effect;
+    combat.last_fire_sound_id = combat_.last_fire_sound_id;
+    combat.health = player_damageable_.health.current;
+    combat.max_health = player_damageable_.health.max;
+    combat.armour = player_damageable_.health.armour;
+    combat.dead = !player_damageable_.health.alive;
+    combat.deaths = player_deaths_;
+    combat.destroyed_actors = destroyed_actors_;
+    combat.last_destroyed_spawn_index = last_destroyed_spawn_index_;
+    combat.last_destroyed_lod = last_destroyed_lod_;
+    std::uint64_t combat_hash = fnv_feed_u64(kFnvOffsetBasis, jc_combat_state_hash(combat_));
+    combat_hash = fnv_feed_u64(combat_hash, jc_damageable_hash(player_damageable_));
+    combat.state_hash = combat_hash;
     return snapshot;
 }
 

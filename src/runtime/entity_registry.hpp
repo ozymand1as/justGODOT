@@ -2,6 +2,7 @@
 
 #include "core/jc_error.hpp"
 #include "mission/mission_tokens.hpp"
+#include "runtime/damageable.hpp"
 
 #include <array>
 #include <cstddef>
@@ -142,6 +143,12 @@ struct ActorRecord {
     // marker, this flag is a runtime state. A new lifetime starts enabled; the
     // flag is hashed at the tail of each record.
     bool enabled = true;
+    // W6.3 damageable state (damageable.hpp): health/armour pools, the
+    // invulnerability flag, the destroyed `.lod`/effect swap record and the
+    // authored death tokens. A new lifetime starts at the native default
+    // (100 health, no armour, alive); the spawn path or a caller configures it
+    // from decoded prototype fields. Hashed at the tail of each record.
+    JcDamageable damage;
 };
 
 // Actor-factory input (plan 6.4): everything one lifetime needs. The
@@ -298,6 +305,15 @@ public:
     // spawn index was never registered. Otherwise total.
     JCResult<ActorEnableOutcome> set_enabled(SpawnIndex spawn_index, bool enabled);
 
+    // W6.3 damageable state: replaces one slot's damageable (health/armour,
+    // invulnerability, the destroyed-swap record and death tokens). Works on
+    // live and tombstoned slots (a checkpoint restore may reconfigure a
+    // tombstoned one); the caller owns the damage rules (jc_apply_damage).
+    // Errors: out_of_range (unknown spawn index) or invalid_argument
+    // (non-finite health values; nothing changes). Outputs: the updated
+    // record.
+    JCResult<ActorRecord> set_actor_damageable(SpawnIndex spawn_index, const JcDamageable &damage);
+
     // W5.6 vehicle teleport: writes one teleport translation into a registered
     // slot's spawn transform (values 9..11). The orientation (values 0..8) is
     // preserved and the authored flag becomes true: the position is authored
@@ -346,13 +362,15 @@ public:
     // order: slot count, then each slot in ascending spawn-index order —
     // index, kind, generation, status, prototype reference (length-prefixed,
     // never truncated), source object, spawned/tombstoned ticks, transform
-    // (authored flag + 12 floats by IEEE-754 bit pattern) and the W5.6 enable
-    // flag. Two identical spawn/checkpoint sequences produce identical
+    // (authored flag + 12 floats by IEEE-754 bit pattern), the W5.6 enable
+    // flag and the W6.3 damageable (its canonical hash folded as one u64).
+    // Two identical spawn/checkpoint sequences produce identical
     // hashes, in any insertion order; no hash-container iteration order feeds
-    // it. W5.6 appended the enable flag at the tail of each record, so every
-    // registry hash changed once (a legitimate state extension: the field is
-    // always hashed); the determinism tests compare hashes relative to each
-    // other, not to pinned literals.
+    // it. W5.6 appended the enable flag at the tail of each record, and W6.3
+    // appended the damageable hash after it, so every registry hash changed
+    // (a legitimate state extension: the fields are always hashed); the
+    // determinism tests compare hashes relative to each other, not to pinned
+    // literals.
     std::uint64_t state_hash() const noexcept;
 
 private:

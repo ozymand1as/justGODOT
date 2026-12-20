@@ -613,6 +613,25 @@ TEST_CASE(
 
 // --- W0.1 mission VM ordering ------------------------------------------------------------
 
+TEST_CASE("game session: a realized agent spawn seeds its damageable profile") {
+    // W6.3: phase 8 reads the decoded agent prototype of a newly realized
+    // spawn: max health 0x721305f0 (100 in the synthetic fixture) and the
+    // death token string 0xa0cc3516 split on whitespace, stored on the
+    // registry record.
+    JCInMemoryAssetResolver resolver = make_resolver();
+    auto session = create_playing_session(make_spawn_definition(), &resolver);
+    add_ground_box(*session);
+    REQUIRE(session->entity_registry().size() == 1);
+    REQUIRE(session->step(pattern_frame(0)).has_value());
+    const auto record = session->entity_registry().lookup(0);
+    REQUIRE(record.has_value());
+    CHECK(record->damage.health.max == Approx(100.0f));
+    CHECK(record->damage.health.current == Approx(100.0f));
+    REQUIRE(record->damage.death_tokens.size() == 2);
+    CHECK(record->damage.death_tokens[0] == "hero_killed");
+    CHECK(record->damage.death_tokens[1] == "obj_done");
+}
+
 TEST_CASE("game session: mission VM advance fires timers in order") {
     auto session = create_playing_session(make_timer_definition());
 
