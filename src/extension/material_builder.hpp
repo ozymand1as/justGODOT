@@ -71,6 +71,48 @@ public:
                                             bool diffuse_missing,
                                             const Ref<Texture2D> &normal_texture,
                                             const Ref<Texture> &env_cube);
+
+    // --- W2.2 terrain materials (jc_terrain_ps11 / jc_terrain_detail_overlay) ---
+    //
+    // Same contract as build_shader_material: structured results, missing
+    // textures stand the diagnostic 8x8 checker in (provenance "fallback"),
+    // only uniforms the shader declares are ever set (the plan's decoded
+    // constants come from extension/terrain_material_plan.hpp). MAIN THREAD
+    // ONLY.
+    //
+    // Builds the Terrain row material (jc_terrain_ps11, docs/decoding-
+    // reference.md section 5.2): texture_base (per-chunk DXT1), texture_detail
+    // (record 3939513569, wrapped 8x per chunk) and texture_weight (per-chunk
+    // DXT5) plus the decoded sun/immediate uniforms. The *_missing flags mark
+    // the slots whose bytes did not resolve (checker + note, never a crash);
+    // a null texture without its flag is reported as a gap note.
+    // Returns the same Dictionary shape as build_shader_material.
+    static Dictionary build_terrain_ps11_material(const Ref<Texture2D> &base_texture,
+                                                  const Ref<Texture2D> &weight_texture,
+                                                  const Ref<Texture2D> &detail_texture,
+                                                  bool base_missing, bool weight_missing,
+                                                  bool detail_missing);
+
+    // Builds the TerrainDetailHighEnd row material (jc_terrain_detail_overlay,
+    // docs/decoding-reference.md section 5.6): texture_overlay (record
+    // 1263544629, runtime mip2) and the shadow_mask sampler (a white 1x1 is
+    // bound when shadow_mask is null — the captured mask state is 99.57%
+    // white, so the mask term stays at its captured value; native fallback).
+    // color4_x is the guest COLOR4.x second-colour-stream value (Godot has no
+    // second COLOR built-in; the uniform is the documented native fallback).
+    // Returns the same Dictionary shape as build_shader_material.
+    static Dictionary build_terrain_overlay_material(const Ref<Texture2D> &overlay_texture,
+                                                     const Ref<Texture2D> &shadow_mask,
+                                                     bool overlay_missing, float color4_x);
+
+    // The W2.2 terrain render report for tests/UI: the terrain plan table
+    // (per-family disposition: shader, blend, texture slots with record ids
+    // and uv scales, vertex-colour flags, decoded constants), the uniform-
+    // gap scan (plan-wanted uniforms vs what each gdshader declares —
+    // declared-only, never invented), the sun/atmosphere seam (decoded §5.2
+    // sun, native §5.10 sky constants, DirectionalLight3D setup) and the
+    // canonical hash. Deterministic; loads only the two terrain shaders.
+    static Dictionary terrain_render_report();
 };
 
 } // namespace godot

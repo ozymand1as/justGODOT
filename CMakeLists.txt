@@ -631,6 +631,7 @@ add_library(just_godot SHARED
     src/extension/spawn_bridge.cpp
     src/extension/streaming_bridge.cpp
     src/extension/terrain_bridge.cpp
+    src/extension/terrain_material_plan.cpp
     src/extension/texture_bridge.cpp
     src/extension/world_assembler.cpp
     src/extension/register_types.cpp

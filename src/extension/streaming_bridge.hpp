@@ -3,14 +3,17 @@
 #include "archive/archive_reader.hpp"
 #include "assets/terrain_chunk_reader.hpp"
 #include "core/jc_error.hpp"
+#include "extension/terrain_material_plan.hpp"
 #include "extension/world_assembler.hpp"
 #include "runtime/chunk_streamer.hpp"
 #include "runtime/spawn_realizer.hpp"
 
 #include <godot_cpp/classes/node3d.hpp>
 #include <godot_cpp/classes/ref_counted.hpp>
+#include <godot_cpp/classes/texture2d.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
+#include <godot_cpp/variant/string.hpp>
 
 #include <cstdint>
 #include <deque>
@@ -31,14 +34,18 @@
 //
 // Provenance: NATIVE REIMPLEMENTATION. The streaming schedule, the budgets,
 // the attach/evict queue, the metre -> cell mapping, the LOD distance-band
-// policy, the per-cell instance partition rule and the placeholder terrain
-// quad are all native (labelled below); the decoded inputs they consume keep
-// their decoded provenance: the GlobalTerrainData chunk table/spans and the
-// DXT1 base tile (terrain_chunk_reader.hpp / texture_decoder.hpp section 4.1
-// block rule), the .blo/.lod/.rbm payloads (jc_parse_blo / jc_parse_lod /
-// jc_parse_rbm) and the DXT1-decoded albedo bytes (jc_stream_decode_dxt1_span
-// applies the documented block rule to shipped bytes — decoded, never
-// fabricated).
+// policy, the per-cell instance partition rule and the flat terrain quad
+// geometry are all native (labelled below); the decoded inputs they consume
+// keep their decoded provenance: the GlobalTerrainData chunk table/spans and
+// the DXT1 base + DXT5 weight tiles (terrain_chunk_reader.hpp /
+// texture_decoder.hpp section 4.1 block rule), the .blo/.lod/.rbm payloads
+// (jc_parse_blo / jc_parse_lod / jc_parse_rbm), the DXT1/DXT5-decoded bytes
+// (jc_stream_decode_dxt1_span / jc_stream_decode_dxt5_span apply the
+// documented block rule to shipped bytes — decoded, never fabricated) and,
+// since W2.2, the terrain material itself (extension/terrain_material_plan.hpp
+// + JCMaterialBuilder::build_terrain_ps11_material: the decoded ps_1.1
+// composition, section 5.2; the StandardMaterial3D placeholder stands only
+// when the shader cannot build).
 //
 // Layering (the game bridge pattern): the file has two halves.
 //
@@ -64,12 +71,16 @@
 //     node is touched here.
 //  3. drain_pending() (game_root.gd _process, once per rendered frame) pops
 //     at most kJCStreamDrainBatchDefault events and materializes them: a
-//     terrain attach decodes the chunk's 128^2 DXT1 base (record
-//     kTerrainChunkStreamRecordId = 1335310099, via JcArchiveChunkLoader) and
-//     builds a labelled placeholder quad (flat at y = 0 until W2.2 replaces
-//     it with the decoded terrain render); an instances attach parses the
-//     cell's .blo payload and places the cell's records (MultiMesh batching
-//     for identical groups). A detach queue_frees the chunk's nodes.
+//     terrain attach decodes the chunk's 128^2 DXT1 base + 128^2 DXT5 weight
+//     tiles (record kTerrainChunkStreamRecordId = 1335310099, via
+//     JcArchiveChunkLoader), resolves the shared t1 detail texture (record
+//     3939513569, once per stack) and builds the chunk quad (flat at y = 0 —
+//     the W1.3 drawn patch remains the drawn terrain) with the decoded W2.2
+//     terrain material (jc_terrain_ps11 via JCMaterialBuilder; the labelled
+//     StandardMaterial3D placeholder stands only when the shader cannot
+//     build); an instances attach parses the cell's .blo payload and places
+//     the cell's records (MultiMesh batching for identical groups). A detach
+//     queue_frees the chunk's nodes.
 //  4. Unresolvable content is a labelled skip (counted in the stats), never
 //     fabricated: production has NO per-cell .blo partition source yet (the
 //     shipped .blo inventory is whole-world and W1.4 places it in full), so
@@ -118,6 +129,20 @@ jc_stream_cell_to_terrain_chunk(const JcChunkCell &cell) noexcept;
 // (the block rule is the documented shipped format; the bytes are the
 // caller's).
 JCResult<std::vector<std::uint8_t>> jc_stream_decode_dxt1_span(std::span<const std::uint8_t> bytes,
+                                                               std::uint32_t width,
+                                                               std::uint32_t height);
+
+// Decodes one raw DXT5 span (the terrain chunk material-weight tile layout:
+// width/4 * height/4 blocks of 16 bytes — alpha0/alpha1, 48 bits of 3-bit
+// selectors, c0/c1 5:6:5 endpoints, 32-bit colour indices; docs/decoding-
+// reference.md section 4.1 — the same rule texture_decoder.cpp applies inside
+// a DDS container, via the shared jc_dxt_color_palette / jc_dxt5_alpha_texel
+// helpers). Outputs tightly packed top-down RGBA8 (width * height * 4 bytes).
+// Pure; no Godot. Errors: invalid_argument (zero dimensions or a side not a
+// multiple of 4), malformed (fewer bytes than the block grid needs).
+// Provenance: decoded (the block rule is the documented shipped format; the
+// bytes are the caller's). W2.2 (the section 5.2 t3 weight tile).
+JCResult<std::vector<std::uint8_t>> jc_stream_decode_dxt5_span(std::span<const std::uint8_t> bytes,
                                                                std::uint32_t width,
                                                                std::uint32_t height);
 
@@ -236,6 +261,26 @@ public:
     [[nodiscard]] JCResult<std::vector<std::uint8_t>>
     resolve_terrain_base_rgba(const JcChunkCell &cell) const;
 
+    // W2.2: the attach-time material-weight tile for one cell: the chunk's
+    // 128^2 DXT5 span (the section 5.1 "normal" tile, the section 5.2 t3
+    // material weights) decoded to tightly packed RGBA8
+    // (jc_stream_decode_dxt5_span over the chunk's normal span — the decoded
+    // section 4.1 block rule; decoded bytes, decoded block rule). Errors:
+    // the ones of resolve_terrain_chunk plus a malformed normal span or a
+    // decode failure. The caller stands the diagnostic checker in on error
+    // (never a crash, never fabricated bytes).
+    [[nodiscard]] JCResult<std::vector<std::uint8_t>>
+    resolve_terrain_weight_rgba(const JcChunkCell &cell) const;
+
+    // W2.2: the shared terrain detail (t1) texture, record 3939513569
+    // (section 5.2: 512^2 A4R4G4B4, 10 mips): the record payload is read
+    // once and level 0 decoded by jc_terrain_detail_level0 (DDS container or
+    // raw A4R4G4B4 — the container label says which). Cached: repeated calls
+    // are free. Errors: (io) no reader; (out_of_range) the record is absent;
+    // forwarded decode errors otherwise. The caller stands the diagnostic
+    // checker in on error (never a crash).
+    [[nodiscard]] JCResult<just_godot::JcTerrainDetailLevel0> resolve_terrain_detail_rgba() const;
+
     // Diagnostics: how many load() calls read the record payload (1 on the
     // healthy path; the cache keeps later calls at 0).
     std::uint32_t record_load_count() const noexcept { return record_loads_; }
@@ -249,6 +294,8 @@ private:
     mutable std::uint32_t record_loads_ = 0;
     mutable std::optional<std::vector<std::uint8_t>> record_;
     mutable std::optional<TerrainChunkTable> table_;
+    // The W2.2 detail-texture cache (read once; the disposition is reported).
+    mutable std::optional<just_godot::JcTerrainDetailLevel0> detail_;
 };
 
 } // namespace just_godot
@@ -344,8 +391,9 @@ public:
 
     // Drains at most kJCStreamDrainBatchDefault queued events (FIFO) on the
     // main thread, in the streamer's emit order: an attach materializes the
-    // chunk's nodes (terrain: the decoded DXT1 base quad, labelled native
-    // material until W2.1/W2.2; instances: the cell's .blo records with
+    // chunk's nodes (terrain: the decoded DXT1 base quad with the W2.2
+    // decoded terrain material — jc_terrain_ps11, or the labelled placeholder
+    // when the shader cannot build; instances: the cell's .blo records with
     // MultiMesh batching for identical groups — production has no per-cell
     // source yet, so instances attach events are labelled skips); a detach
     // queue_frees the chunk's nodes (terrain chunk nodes are reference-counted
@@ -371,6 +419,12 @@ public:
     //   events received; drained: events processed by drain_pending;
     //   nodes_built / nodes_skipped / nodes_freed: materialization outcomes
     //   (skipped = labelled unresolvable content, never fabricated);
+    //   terrain_shader_materials / terrain_fallback_materials: W2.2 material
+    //   dispositions (shader = the decoded jc_terrain_ps11 ShaderMaterial;
+    //   fallback = the labelled StandardMaterial3D placeholder that stands
+    //   when the shader cannot build);
+    //   terrain_detail_disposition: "not_attempted" | "resolved" | "missing"
+    //   (the shared t1 detail texture, record 3939513569, section 5.2);
     //   streamer_live / streamer_tick: the owned streamer's live count/tick
     //   (0 before configure); has_player_cell: set_player_cell ran;
     //   load_radius / live_margin / max_live_chunks / budget fields: the
@@ -404,6 +458,11 @@ private:
     // The LOD band distance in metres for a chunk cell (0 before the player
     // cell is set — the documented near-band fallback).
     float lod_distance_meters(const ChunkCell &cell) const noexcept;
+    // W2.2: resolves the shared t1 terrain detail texture (record 3939513569,
+    // section 5.2) once and caches it; null when the record is absent or the
+    // decode fails (the disposition/reason members label the outcome for the
+    // stats — the diagnostic checker stands in, never a crash). MAIN THREAD.
+    Ref<Texture2D> ensure_terrain_detail_texture();
 
     // The bounded drain batch (events per drain_pending call; documented in
     // the header: the streamer's per-tick budgets bound event GENERATION,
@@ -422,6 +481,14 @@ private:
     std::map<std::uint32_t, Node3D *> terrain_chunk_nodes_; // chunk index -> shared node (terrain)
     bool has_player_cell_ = false;
     ChunkCell player_cell_{};
+    // W2.2 terrain material state (main thread; deterministic). The shared t1
+    // detail texture (record 3939513569, section 5.2) resolves once on the
+    // first terrain attach and is cached; the disposition labels the outcome
+    // for the stats ("not_attempted" | "resolved" | "missing").
+    Ref<Texture2D> terrain_detail_texture_;
+    bool terrain_detail_attempted_ = false;
+    String terrain_detail_disposition_ = String("not_attempted");
+    String terrain_detail_reason_;
     // Stats counters (diagnostics; deterministic, no wall clock).
     std::uint64_t attached_total_ = 0;
     std::uint64_t detached_total_ = 0;
@@ -429,6 +496,9 @@ private:
     std::uint64_t nodes_built_ = 0;
     std::uint64_t nodes_skipped_ = 0;
     std::uint64_t nodes_freed_ = 0;
+    // W2.2 material dispositions (nodes_built counts both).
+    std::uint64_t terrain_shader_materials_ = 0;
+    std::uint64_t terrain_fallback_materials_ = 0;
 };
 
 } // namespace godot

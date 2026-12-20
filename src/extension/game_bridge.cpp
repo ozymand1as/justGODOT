@@ -1980,6 +1980,13 @@ Dictionary JCGameBridge::material_plan() {
     return JCMaterialBuilder::material_plan();
 }
 
+Dictionary JCGameBridge::terrain_render_report() {
+    // The W2.2 terrain render report exposure (single source: the pure
+    // terrain plan + sun/atmosphere seam via
+    // JCMaterialBuilder::terrain_render_report; deterministic).
+    return JCMaterialBuilder::terrain_render_report();
+}
+
 void JCGameBridge::_bind_methods() {
     ClassDB::bind_method(D_METHOD("boot", "install_root"), &JCGameBridge::boot);
     ClassDB::bind_method(D_METHOD("register_mission", "mission_id", "payload"),
@@ -2036,6 +2043,8 @@ void JCGameBridge::_bind_methods() {
                                 &JCGameBridge::camera_constants);
     ClassDB::bind_static_method("JCGameBridge", D_METHOD("material_plan"),
                                 &JCGameBridge::material_plan);
+    ClassDB::bind_static_method("JCGameBridge", D_METHOD("terrain_render_report"),
+                                &JCGameBridge::terrain_render_report);
 }
 
 } // namespace godot

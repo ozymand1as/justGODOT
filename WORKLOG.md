@@ -2346,3 +2346,37 @@ Legend for provenance of decisions:
   110/110 (with and without JC_GAME_ROOT) + smoke + shaders 17/17;
   exported symbols unchanged.
 - NEXT: W2.2-2.4 terrain/sky/water rendering — closes P1.
+
+### P1 Step 15 — W2.2 terrain rendering
+- Pure terrain plan src/extension/terrain_material_plan.{hpp,cpp} (232+471):
+  Terrain -> jc_terrain_ps11 (base=chunk DXT1 t0, detail=record 3939513569
+  uv x8, weight=chunk DXT5 t3 — all decoded 5.2), TerrainDetailHighEnd ->
+  jc_terrain_detail_overlay (overlay=record 1263544629 uv x4 mip2, alpha
+  blend decoded 5.6, opt_in policy; shadow_mask white fallback native);
+  layer->BGRA offsets {2,1,0,3,6,5,4,7} (5.3); UVs (world-origin)/512
+  (5.1); canonical hash.
+- SUN/ATMOSPHERE SEAM (W2.3 consumes): jc_terrain_sun_constants (decoded
+  5.2 travel/to_sun/diffuse/ambient), jc_sky_atmosphere_constants (native
+  5.10: raw sun vector, intensity 0.85, zenith/horizon/ground/sky/mesh
+  colours), jc_sky_sun_direction, jc_directional_light_setup (native);
+  exposed via terrain_render_report()["sun"], pinned by tests.
+- Builder: build_terrain_ps11_material/build_terrain_overlay_material
+  (declared uniforms only, shader_has_uniform gate); streaming_bridge
+  resolves terrain weight/detail RGBA (cached, DXT5 span decoder added),
+  attaches ShaderMaterials; missing weight/detail -> 8x8 checker + note;
+  shader load failure -> StandardMaterial3D placeholder + reason.
+- Corpus: chunks=24 parsed=24 unmapped=0 both_ok=24; detail record
+  3939513569 present (699,178 B, 512^2 A4R4G4B4, 10 mips, level-0 decodes
+  exact). Uniform gaps: none (both gdshaders declare every uniform set).
+- Deviations (documented): overlay MESH deferred to W2.5 (camera-follow
+  runtime geometry, 2x3 tiles); streaming quad geometry stays flat
+  (material-only scope); COLOR4 second stream -> uniform fallback;
+  shadow-mask light-space UV deferred (diffuse-UV fallback, white bind).
+- Bug fixed en route: terrain_material_plan.cpp missing from 4 test
+  targets compiling streaming/material_builder (undefined symbol +
+  dynamic_lookup = corpus segfault) — added to all four.
+- Tests: +14 C++ (939->953), +6 GDScript (110->116), +1 smoke.
+- Verification: ctest 953/953; corpus 33/33 (284 s); hygiene 0/0 (293
+  files); clang-format clean; Godot headless import + run_tests 116/116
+  + smoke + shaders 17/17; exported symbols unchanged.
+- NEXT: W2.3 sky/atmosphere + W2.4 water render — closes P1.

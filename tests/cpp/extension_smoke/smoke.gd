@@ -1864,6 +1864,163 @@ func _test_material_plan() -> bool:
 	return true
 
 
+func _test_terrain_material() -> bool:
+	# W2.2 terrain rendering (playability plan W2.2; docs/decoding-reference.
+	# md sections 5.1/5.2/5.3/5.6/5.7/5.10): the terrain render report shape +
+	# pins, the jc_terrain_ps11 / jc_terrain_detail_overlay ShaderMaterial
+	# builds (synthetic textures only — no corpus, no wall clock) and the
+	# deterministic sun setup. The corpus census lives in
+	# tests/cpp/test_streaming_wiring.cpp.
+	if not _check(ClassDB.class_exists("JCMaterialBuilder")
+			and ClassDB.class_exists("JCGameBridge"),
+			"terrain material: classes not registered"):
+		return false
+	# 1. The report: shape + pins + hash determinism.
+	var report: Dictionary = JCGameBridge.terrain_render_report()
+	var families: Dictionary = report.get("families", {})
+	if not _check(families.size() == int(report.get("family_count", -1))
+			and int(report.get("mapped_count", -1)) == families.size(),
+			"terrain material: report counts %s" % [report.get("family_count")]):
+		return false
+	var terrain_row: Dictionary = families.get("Terrain", {})
+	var overlay_row: Dictionary = families.get("TerrainDetailHighEnd", {})
+	if not _check(str(terrain_row.get("shader", ""))
+			== "res://shaders/jc_terrain_ps11.gdshader"
+			and str(terrain_row.get("blend_policy", "")) == "opaque"
+			and str(terrain_row.get("provenance", "")) == "decoded",
+			"terrain material: Terrain row %s" % [terrain_row]):
+		return false
+	if not _check(str(overlay_row.get("shader", ""))
+			== "res://shaders/jc_terrain_detail_overlay.gdshader"
+			and str(overlay_row.get("blend_policy", "")) == "alpha_blend"
+			and bool(overlay_row.get("detail_overlay", false)),
+			"terrain material: overlay row %s" % [overlay_row]):
+		return false
+	var terrain_slots: Dictionary = terrain_row.get("texture_slots", {})
+	var overlay_slots: Dictionary = overlay_row.get("texture_slots", {})
+	if not _check(int(terrain_slots.get("detail", {}).get("record_id", -1)) == 3939513569
+			and is_equal_approx(float(terrain_slots.get("detail", {}).get("uv_scale", 0.0)), 8.0)
+			and str(terrain_slots.get("weight", {}).get("source", "")) == "chunk_weight",
+			"terrain material: §5.2 slots %s" % [terrain_slots]):
+		return false
+	if not _check(int(overlay_slots.get("overlay", {}).get("record_id", -1)) == 1263544629
+			and is_equal_approx(float(overlay_slots.get("overlay", {}).get("uv_scale", 0.0)), 4.0),
+			"terrain material: §5.6 slots %s" % [overlay_slots]):
+		return false
+	if not _check(report.get("layer_channel_offsets", []) == [2, 1, 0, 3, 6, 5, 4, 7],
+			"terrain material: §5.3 layer offsets"):
+		return false
+	if not _check(str(report.get("detail_overlay", {}).get("policy", "")) == "opt_in",
+			"terrain material: overlay policy (§5.6)"):
+		return false
+	# The report carries C++ floats; approximate element-wise comparison
+	# (exact equality would fail on the float -> double conversion).
+	var sun_terrain: Dictionary = report.get("sun", {}).get("terrain", {})
+	var sun_ok: bool = str(sun_terrain.get("provenance", "")) == "decoded"
+	var sun_expected: Array = [[0.276105, 0.295636, 0.272198], [0.386907, 0.360614, 0.350512],
+			[0.293697, 0.813998, 0.501149]]
+	var sun_fields: Array = ["ambient", "diffuse", "to_sun"]
+	for i: int in range(3):
+		var values: Array = sun_terrain.get(sun_fields[i], [])
+		if values.size() != 3:
+			sun_ok = false
+			break
+		for axis: int in range(3):
+			if not is_equal_approx(float(values[axis]), float(sun_expected[i][axis])):
+				sun_ok = false
+	if not _check(sun_ok, "terrain material: §5.2 sun %s" % [sun_terrain]):
+		return false
+	if not _check(str(report.get("sun", {}).get("sky", {}).get("provenance", "")) == "native",
+			"terrain material: §5.10 sky native"):
+		return false
+	var light: Dictionary = report.get("sun", {}).get("directional_light", {})
+	var light_color: Array = light.get("color", [])
+	var light_color_ok: bool = light_color.size() == 3
+	for axis: int in range(3):
+		if (light_color_ok
+				and not is_equal_approx(float(light_color[axis]), float([1.0, 0.96, 0.88][axis]))):
+			light_color_ok = false
+	if not _check(str(light.get("provenance", "")) == "native"
+			and is_equal_approx(float(light.get("energy", 0.0)), 0.85)
+			and light_color_ok,
+			"terrain material: directional light %s" % [light]):
+		return false
+	if not _check(int(report.get("hash", -1))
+			== int(JCGameBridge.terrain_render_report().get("hash", -2)),
+			"terrain material: hash determinism"):
+		return false
+	# No uniform gaps on either terrain shader (the plan sets only declared
+	# uniforms; the gdshaders declare them all).
+	if not _check((terrain_row.get("uniform_gaps", []) as Array).is_empty()
+			and (overlay_row.get("uniform_gaps", []) as Array).is_empty(),
+			"terrain material: uniform gaps %s %s" % [terrain_row.get("uniform_gaps"),
+				overlay_row.get("uniform_gaps")]):
+		return false
+	# 2. The ps_1.1 material builds with synthetic textures: ShaderMaterial,
+	#    the mapped shader path, the decoded sun uniforms, no invented ones.
+	var texture := Image.create(4, 4, false, Image.FORMAT_RGBA8)
+	texture.fill(Color(0.25, 0.5, 0.75, 1.0))
+	var tex := ImageTexture.create_from_image(texture)
+	var built: Dictionary = JCMaterialBuilder.build_terrain_ps11_material(
+			tex, tex, tex, false, false, false)
+	if not _check(bool(built.get("built", false))
+			and built.get("material") is ShaderMaterial,
+			"terrain material: ps11 built %s" % [built.get("reason", "")]):
+		return false
+	var ps11: ShaderMaterial = built.get("material")
+	if not _check(ps11.get_shader().resource_path
+			== "res://shaders/jc_terrain_ps11.gdshader"
+			and str(ps11.get_meta("material_provenance")) == "decoded"
+			and is_equal_approx(float(ps11.get_shader_parameter("detail_uv_scale")), 8.0),
+			"terrain material: ps11 material %s" % [ps11.get_shader()]):
+		return false
+	var ps11_sun: Vector3 = ps11.get_shader_parameter("sun_ambient")
+	if not _check(is_equal_approx(ps11_sun.x, 0.276105)
+			and is_equal_approx(ps11_sun.y, 0.295636)
+			and is_equal_approx(ps11_sun.z, 0.272198),
+			"terrain material: ps11 sun_ambient (§5.2)"):
+		return false
+	# No invented uniforms: the ps_1.1 material sets only its own declared
+	# samplers/constants; the overlay family's uniforms stay unset (the
+	# builder sets only what the shader declares — shader_has_uniform).
+	if not _check(ps11.get_shader_parameter("texture_overlay") == null
+			and ps11.get_shader_parameter("overlay_c20") == null
+			and ps11.get_shader_parameter("color4_x") == null,
+			"terrain material: ps11 sets no overlay uniforms"):
+		return false
+	# 3. The overlay material builds; the white 1x1 mask fallback binds.
+	var overlay_built: Dictionary = JCMaterialBuilder.build_terrain_overlay_material(
+			tex, null, false, 1.0)
+	if not _check(bool(overlay_built.get("built", false))
+			and overlay_built.get("material") is ShaderMaterial,
+			"terrain material: overlay built %s" % [overlay_built.get("reason", "")]):
+		return false
+	var overlay_material: ShaderMaterial = overlay_built.get("material")
+	var mask: Variant = overlay_material.get_shader_parameter("shadow_mask")
+	if not _check(overlay_material.get_shader().resource_path
+			== "res://shaders/jc_terrain_detail_overlay.gdshader"
+			and str(overlay_material.get_meta("detail_overlay_policy")) == "opt_in"
+			and mask != null and mask is Texture2D
+			and (mask as Texture2D).get_width() == 1,
+			"terrain material: overlay material (§5.6 white mask)"):
+		return false
+	# 4. Missing bytes stand the diagnostic checker in (fallback, §4.3).
+	var missing: Dictionary = JCMaterialBuilder.build_terrain_ps11_material(
+			null, null, null, true, true, true)
+	if not _check(bool(missing.get("built", false))
+			and missing.get("material") is ShaderMaterial,
+			"terrain material: missing-texture built"):
+		return false
+	var checker: Variant = (missing.get("material") as ShaderMaterial) \
+			.get_shader_parameter("texture_base")
+	if not _check(checker != null and checker is Texture2D
+			and (checker as Texture2D).get_width() == 8
+			and (checker as Texture2D).get_height() == 8,
+			"terrain material: checker stands in"):
+		return false
+	return true
+
+
 # --- Mission VM bridge fixture and tests ------------------------------------
 # Synthetic Raw Property mission `.bl` bytes only (same nested-hashed-child
 # layout as the shipped missions); no original assets. Hashed ids are the
@@ -3632,6 +3789,8 @@ func _initialize() -> void:
 	if not _test_world_textures():
 		return
 	if not _test_material_plan():
+		return
+	if not _test_terrain_material():
 		return
 	if not _test_mission_bridge():
 		return

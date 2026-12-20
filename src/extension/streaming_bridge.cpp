@@ -5,6 +5,7 @@
 #include "assets/rbm_model_reader.hpp"
 #include "assets/texture_decoder.hpp"
 #include "core/provenance.hpp"
+#include "extension/material_builder.hpp"
 #include "extension/mesh_bridge.hpp"
 
 #include <godot_cpp/classes/array_mesh.hpp>
@@ -139,6 +140,67 @@ JCResult<std::vector<std::uint8_t>> jc_stream_decode_dxt1_span(std::span<const s
                     out[1] = color.g;
                     out[2] = color.b;
                     out[3] = color.a;
+                }
+            }
+        }
+    }
+    return JCResult<std::vector<std::uint8_t>>::ok(std::move(rgba));
+}
+
+JCResult<std::vector<std::uint8_t>> jc_stream_decode_dxt5_span(std::span<const std::uint8_t> bytes,
+                                                               std::uint32_t width,
+                                                               std::uint32_t height) {
+    if (width == 0 || height == 0 || (width % 4) != 0 || (height % 4) != 0) {
+        JCError error;
+        error.code = JCErrorCode::invalid_argument;
+        error.source = "streaming_bridge";
+        error.offset = 0;
+        error.reason = "DXT5 span dimensions must be nonzero multiples of 4";
+        return JCResult<std::vector<std::uint8_t>>::err(std::move(error));
+    }
+    const std::size_t blocks_x = width / 4;
+    const std::size_t blocks_y = height / 4;
+    const std::size_t needed = blocks_x * blocks_y * 16;
+    if (bytes.size() < needed) {
+        JCError error;
+        error.code = JCErrorCode::malformed;
+        error.source = "streaming_bridge";
+        error.offset = bytes.size();
+        error.reason = "DXT5 span truncated: need " + std::to_string(needed) + " bytes, got " +
+                       std::to_string(bytes.size());
+        return JCResult<std::vector<std::uint8_t>>::err(std::move(error));
+    }
+    // The decoded block rule (docs/decoding-reference.md section 4.1; the same
+    // rule texture_decoder.cpp applies inside a DDS container): alpha0/alpha1
+    // + 48 bits of 3-bit selectors + c0/c1 5:6:5 endpoints -> the shared
+    // jc_dxt_color_palette / jc_dxt5_alpha_texel, then the 32-bit colour
+    // index word (2 bits per texel, pixel = py * 4 + px). Top-down RGBA8 out.
+    std::vector<std::uint8_t> rgba;
+    rgba.resize(static_cast<std::size_t>(width) * height * 4);
+    for (std::size_t block_y = 0; block_y < blocks_y; ++block_y) {
+        for (std::size_t block_x = 0; block_x < blocks_x; ++block_x) {
+            const std::uint8_t *block = bytes.data() + (block_y * blocks_x + block_x) * 16;
+            const std::uint32_t a0 = block[0];
+            const std::uint32_t a1 = block[1];
+            std::uint64_t alpha_bits = 0;
+            for (std::uint32_t byte = 0; byte < 6; ++byte) {
+                alpha_bits |= static_cast<std::uint64_t>(block[2u + byte]) << (byte * 8u);
+            }
+            const DxtColorPalette palette =
+                jc_dxt_color_palette(le16(block + 8), le16(block + 10), true);
+            const std::uint32_t indices = le32(block + 12);
+            for (std::uint32_t py = 0; py < 4; ++py) {
+                for (std::uint32_t px = 0; px < 4; ++px) {
+                    const std::uint32_t pixel = py * 4u + px;
+                    const Rgba8 &color = palette.colors[(indices >> (pixel * 2u)) & 0x3u];
+                    std::uint8_t *out =
+                        &rgba[((block_y * 4 + py) * width + (block_x * 4 + px)) * 4];
+                    out[0] = color.r;
+                    out[1] = color.g;
+                    out[2] = color.b;
+                    out[3] = jc_dxt5_alpha_texel(
+                        static_cast<std::uint8_t>(a0), static_cast<std::uint8_t>(a1),
+                        static_cast<std::uint8_t>((alpha_bits >> (pixel * 3u)) & 0x7u));
                 }
             }
         }
@@ -360,6 +422,70 @@ JcArchiveChunkLoader::resolve_terrain_base_rgba(const JcChunkCell &cell) const {
     return jc_stream_decode_dxt1_span(base, kTerrainChunkTileSide, kTerrainChunkTileSide);
 }
 
+JCResult<std::vector<std::uint8_t>>
+JcArchiveChunkLoader::resolve_terrain_weight_rgba(const JcChunkCell &cell) const {
+    using Res = JCResult<std::vector<std::uint8_t>>;
+    auto chunk_result = resolve_terrain_chunk(cell);
+    if (!chunk_result.has_value()) {
+        return Res::err(chunk_result.error());
+    }
+    const TerrainChunk &terrain_chunk = chunk_result.value();
+    if (terrain_chunk.normal.size != kTerrainChunkNormalTileBytes) {
+        JCError error;
+        error.code = JCErrorCode::malformed;
+        error.source = "streaming_bridge";
+        error.offset = terrain_chunk.normal.offset;
+        error.reason = "terrain chunk weight tile is " + std::to_string(terrain_chunk.normal.size) +
+                       " bytes, expected " + std::to_string(kTerrainChunkNormalTileBytes);
+        return Res::err(std::move(error));
+    }
+    auto record = ensure_record();
+    if (!record.has_value()) {
+        return Res::err(record.error());
+    }
+    // The section 5.2 t3 material-weight tile: the chunk's 128^2 DXT5 span
+    // (the section 5.1 "normal" tile), decoded by the section 4.1 block rule.
+    const std::span<const std::uint8_t> normal =
+        jc_terrain_record_span(*record.value(), terrain_chunk.normal);
+    return jc_stream_decode_dxt5_span(normal, kTerrainChunkTileSide, kTerrainChunkTileSide);
+}
+
+JCResult<just_godot::JcTerrainDetailLevel0>
+JcArchiveChunkLoader::resolve_terrain_detail_rgba() const {
+    using Res = JCResult<just_godot::JcTerrainDetailLevel0>;
+    if (detail_.has_value()) {
+        return Res::ok(*detail_);
+    }
+    if (reader_ == nullptr) {
+        JCError error;
+        error.code = JCErrorCode::io;
+        error.source = "streaming_bridge";
+        error.offset = 0;
+        error.reason = "no archive reader attached";
+        return Res::err(std::move(error));
+    }
+    const auto record = reader_->find_record(kJcTerrainDetailRecordId);
+    if (!record.has_value()) {
+        JCError error;
+        error.code = JCErrorCode::out_of_range;
+        error.source = "streaming_bridge";
+        error.offset = 0;
+        error.reason = "terrain detail record " + std::to_string(kJcTerrainDetailRecordId) +
+                       " not found in the archive";
+        return Res::err(std::move(error));
+    }
+    auto payload = reader_->read_payload(record.value());
+    if (!payload.has_value()) {
+        return Res::err(payload.error());
+    }
+    auto level0 = jc_terrain_detail_level0(payload.value());
+    if (!level0.has_value()) {
+        return Res::err(level0.error());
+    }
+    detail_ = level0.value();
+    return Res::ok(*detail_);
+}
+
 } // namespace just_godot
 
 namespace godot {
@@ -393,12 +519,14 @@ using just_godot::JcChunkStreamerConfig;
 using just_godot::JCProvenance;
 using just_godot::JcStreamInstanceBatchPlan;
 using just_godot::JcStreamInstanceGroup;
+using just_godot::JcTerrainDetailLevel0;
 using just_godot::JcWorldAssetLookup;
 using just_godot::JcWorldPlacement;
 using just_godot::JcWorldScenePlan;
 using just_godot::JcWorldTransform;
 using just_godot::kJCStreamCellMeters;
 using just_godot::kTerrainChunkBaseTileBytes;
+using just_godot::kTerrainChunkNormalTileBytes;
 using just_godot::kTerrainChunkTileSide;
 using just_godot::kTerrainChunkWorldSizeMeters;
 
@@ -414,33 +542,20 @@ PackedByteArray packed_from_rgba(const std::vector<std::uint8_t> &bytes) {
     return out;
 }
 
-// Builds one streamed terrain chunk node: the flat 512 m placeholder quad
-// (labelled native until W2.2 replaces it with the decoded terrain render)
-// with the chunk's decoded 128^2 DXT1 base as albedo (the decoded bytes keep
-// their decoded provenance; the material stays the basic native placeholder
-// until W2.1). The node is unparented: the caller adds it to the scene.
-// Returns nullptr when the image build fails (defensive; the decoder bounds
-// every level, so this is not a content path).
+// Builds one streamed terrain chunk node: the flat 512 m quad with the
+// caller's material (W2.2: the decoded jc_terrain_ps11 ShaderMaterial when
+// the builder succeeds, else the labelled StandardMaterial3D placeholder
+// that stands for it). The chunk's decoded 128^2 DXT1 base keeps its decoded
+// provenance through the caller's texture. The quad geometry stays the W1.5
+// streaming skeleton (flat at y = 0; the W1.3 drawn patch mesh remains the
+// drawn terrain — height sampling for the streamed quad is a separate,
+// documented increment, never guessed here). The node is unparented: the
+// caller adds it to the scene.
 MeshInstance3D *make_terrain_chunk_node(std::uint32_t col, std::uint32_t row,
-                                        const std::vector<std::uint8_t> &rgba) {
-    if (rgba.size() !=
-        static_cast<std::size_t>(kTerrainChunkTileSide) * kTerrainChunkTileSide * 4) {
-        return nullptr;
-    }
-    Ref<Image> image = Image::create_from_data(static_cast<int32_t>(kTerrainChunkTileSide),
-                                               static_cast<int32_t>(kTerrainChunkTileSide), false,
-                                               Image::FORMAT_RGBA8, packed_from_rgba(rgba));
-    if (image.is_null()) {
-        return nullptr;
-    }
-    Ref<ImageTexture> texture = ImageTexture::create_from_image(image);
-    Ref<StandardMaterial3D> material;
-    material.instantiate();
-    material->set_texture(BaseMaterial3D::TEXTURE_ALBEDO, texture);
-    // Back-face culling disabled: the same skeleton policy as the W1.3 drawn
-    // patch (terrain_bridge.cpp) — the quad stays visible from every side
-    // until the W2.2 render lands.
-    material->set_cull_mode(BaseMaterial3D::CULL_DISABLED);
+                                        const Ref<BaseMaterial3D> &material,
+                                        const String &material_provenance,
+                                        const String &material_kind,
+                                        const String &material_reason) {
     Ref<ArrayMesh> mesh;
     mesh.instantiate();
     // The flat placeholder quad: local [0, 512]^2 on XZ at y = 0 (the W1.3
@@ -491,12 +606,34 @@ MeshInstance3D *make_terrain_chunk_node(std::uint32_t col, std::uint32_t row,
     node->set_meta(StringName("chunk_col"), static_cast<int64_t>(col));
     node->set_meta(StringName("chunk_row"), static_cast<int64_t>(row));
     // The albedo bytes are decoded (the DXT1 block rule over shipped bytes);
-    // the material/geometry are the labelled native placeholder until W2.1/W2.2.
+    // the material carries the W2.2 disposition the caller resolved (decoded
+    // shader material, or the labelled native placeholder that stands in).
     node->set_meta(StringName("texture_provenance"),
                    String(std::string(jc_provenance_name(JCProvenance::decoded)).c_str()));
-    node->set_meta(StringName("material_provenance"), String("native"));
+    node->set_meta(StringName("material_provenance"), material_provenance);
+    node->set_meta(StringName("terrain_material_kind"), material_kind);
+    if (!material_reason.is_empty()) {
+        node->set_meta(StringName("terrain_material_reason"), material_reason);
+    }
     node->set_meta(StringName("stream_provenance"), String("native"));
     return node;
+}
+
+// Builds one Godot ImageTexture from tightly packed top-down RGBA8 (the
+// decoder output contract, docs/decoding-reference.md section 4.1). Null on
+// a dimension/byte mismatch or an engine-side failure (defensive; the
+// callers report, never crash).
+Ref<Texture2D> texture_from_rgba8(const std::vector<std::uint8_t> &rgba, std::uint32_t side) {
+    if (rgba.size() != static_cast<std::size_t>(side) * side * 4) {
+        return Ref<Texture2D>();
+    }
+    Ref<Image> image =
+        Image::create_from_data(static_cast<int32_t>(side), static_cast<int32_t>(side), false,
+                                Image::FORMAT_RGBA8, packed_from_rgba(rgba));
+    if (image.is_null()) {
+        return Ref<Texture2D>();
+    }
+    return ImageTexture::create_from_image(image);
 }
 
 // Builds one Transform3D from a placement's column-major basis + translation
@@ -538,6 +675,12 @@ void JCStreamingBridge::configure(const std::shared_ptr<ArchiveReader> &reader,
     resolver_ = resolver;
     parent_ = parent;
     loader_ = JcArchiveChunkLoader(reader);
+    // W2.2: the detail-texture cache belongs to the previous loader; reset it
+    // so the new stack re-resolves against the new archive.
+    terrain_detail_texture_ = Ref<Texture2D>();
+    terrain_detail_attempted_ = false;
+    terrain_detail_disposition_ = String("not_attempted");
+    terrain_detail_reason_ = String();
     streamer_ = std::make_unique<JcChunkStreamer>(loader_, config_);
     streamer_->set_observer(this);
 }
@@ -656,6 +799,9 @@ Dictionary JCStreamingBridge::stats() const {
     result["nodes_built"] = static_cast<int64_t>(nodes_built_);
     result["nodes_skipped"] = static_cast<int64_t>(nodes_skipped_);
     result["nodes_freed"] = static_cast<int64_t>(nodes_freed_);
+    result["terrain_shader_materials"] = static_cast<int64_t>(terrain_shader_materials_);
+    result["terrain_fallback_materials"] = static_cast<int64_t>(terrain_fallback_materials_);
+    result["terrain_detail_disposition"] = terrain_detail_disposition_;
     result["streamer_live"] =
         static_cast<int64_t>(streamer_ != nullptr ? streamer_->live_count() : 0);
     result["streamer_tick"] = static_cast<int64_t>(streamer_ != nullptr ? streamer_->tick() : 0);
@@ -671,6 +817,41 @@ float JCStreamingBridge::lod_distance_meters(const JcChunkCell &cell) const noex
         return 0.0f;
     }
     return static_cast<float>(jc_chunk_cell_distance(player_cell_, cell)) * kJCStreamCellMeters;
+}
+
+Ref<Texture2D> JCStreamingBridge::ensure_terrain_detail_texture() {
+    // W2.2: the shared t1 terrain detail texture (record 3939513569, section
+    // 5.2) resolves once per configured stack; every terrain chunk shares it.
+    // A failure is a labelled disposition (the diagnostic checker stands in
+    // at build time) — never a crash, never fabricated bytes.
+    if (terrain_detail_attempted_) {
+        return terrain_detail_texture_;
+    }
+    terrain_detail_attempted_ = true;
+    auto detail = loader_.resolve_terrain_detail_rgba();
+    if (!detail.has_value()) {
+        terrain_detail_disposition_ = String("missing");
+        terrain_detail_reason_ = String(detail.error().reason.c_str());
+        return Ref<Texture2D>();
+    }
+    const JcTerrainDetailLevel0 &level0 = detail.value();
+    if (level0.rgba.size() != static_cast<std::size_t>(level0.width) * level0.height * 4) {
+        terrain_detail_disposition_ = String("missing");
+        terrain_detail_reason_ = String("detail level-0 byte count mismatch (defensive)");
+        return Ref<Texture2D>();
+    }
+    Ref<Image> image = Image::create_from_data(static_cast<int32_t>(level0.width),
+                                               static_cast<int32_t>(level0.height), false,
+                                               Image::FORMAT_RGBA8, packed_from_rgba(level0.rgba));
+    if (image.is_null()) {
+        terrain_detail_disposition_ = String("missing");
+        terrain_detail_reason_ = String("detail image build failed (defensive)");
+        return Ref<Texture2D>();
+    }
+    terrain_detail_texture_ = ImageTexture::create_from_image(image);
+    terrain_detail_disposition_ = String("resolved");
+    terrain_detail_reason_ = String(std::string(level0.container).c_str());
+    return terrain_detail_texture_;
 }
 
 void JCStreamingBridge::drain_attach(const PendingEvent &event) {
@@ -700,6 +881,11 @@ void JCStreamingBridge::attach_terrain_chunk(const JcChunkKey &key) {
         ++nodes_skipped_;
         return;
     }
+    Ref<Texture2D> base_texture = texture_from_rgba8(rgba.value(), kTerrainChunkTileSide);
+    if (!base_texture.is_valid()) {
+        ++nodes_skipped_; // defensive image-build failure: labelled skip
+        return;
+    }
     const std::uint32_t chunk_index = jc_terrain_chunk_index(chunk->first, chunk->second);
     // Several 64 m cells share one 512 m chunk node: reference-counted per
     // chunk index (the first live cell builds it, the last detach frees it).
@@ -711,9 +897,47 @@ void JCStreamingBridge::attach_terrain_chunk(const JcChunkKey &key) {
         live_[key] = LiveChunk{shared_it->second, chunk_index, true};
         return;
     }
-    MeshInstance3D *node = make_terrain_chunk_node(chunk->first, chunk->second, rgba.value());
+    // W2.2 material: the decoded jc_terrain_ps11 composition (section 5.2)
+    // over the chunk's t0 base + t3 weight tiles and the shared t1 detail
+    // texture (record 3939513569, resolved once). A missing weight/detail
+    // stands the diagnostic checker in (documented fallback, never a crash);
+    // the StandardMaterial3D placeholder stands only when the shader cannot
+    // build (unmapped family / shader load failure).
+    Ref<Texture2D> weight_texture;
+    bool weight_missing = true;
+    auto weight = loader_.resolve_terrain_weight_rgba(cell);
+    if (weight.has_value()) {
+        weight_texture = texture_from_rgba8(weight.value(), kTerrainChunkTileSide);
+        weight_missing = !weight_texture.is_valid();
+    }
+    Ref<Texture2D> detail_texture = ensure_terrain_detail_texture();
+    Dictionary built = JCMaterialBuilder::build_terrain_ps11_material(
+        base_texture, weight_texture, detail_texture, false, weight_missing,
+        !detail_texture.is_valid());
+    Ref<BaseMaterial3D> material;
+    String material_provenance = String("native");
+    String material_kind = String("standard");
+    String material_reason;
+    if (bool(built.get("built", false))) {
+        material = built["material"];
+        material_provenance = built.get("provenance", String("native"));
+        material_kind = String("shader");
+        ++terrain_shader_materials_;
+    } else {
+        material_reason = built.get("reason", String());
+        Ref<StandardMaterial3D> fallback;
+        fallback.instantiate();
+        fallback->set_texture(BaseMaterial3D::TEXTURE_ALBEDO, base_texture);
+        // The placeholder keeps the W1.5 skeleton policy (cull disabled: the
+        // quad stays visible from every side until the shader material lands).
+        fallback->set_cull_mode(BaseMaterial3D::CULL_DISABLED);
+        material = fallback;
+        ++terrain_fallback_materials_;
+    }
+    MeshInstance3D *node = make_terrain_chunk_node(
+        chunk->first, chunk->second, material, material_provenance, material_kind, material_reason);
     if (node == nullptr) {
-        ++nodes_skipped_; // defensive image-build failure: labelled skip
+        ++nodes_skipped_; // defensive: labelled skip
         return;
     }
     if (parent_ != nullptr) {

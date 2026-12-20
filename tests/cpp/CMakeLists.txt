@@ -399,6 +399,9 @@ add_executable(jc_streaming_wiring_tests
     # -undefined,dynamic_lookup, so a missing TU would segfault at run time).
     ${CMAKE_SOURCE_DIR}/src/extension/material_builder.cpp
     ${CMAKE_SOURCE_DIR}/src/extension/material_plan.cpp
+    # W2.2: the terrain render plan anchors jc_terrain_detail_level0 + the
+    # terrain table/sun seam (a missing TU would segfault at run time).
+    ${CMAKE_SOURCE_DIR}/src/extension/terrain_material_plan.cpp
 )
 jc_enable_warnings(jc_streaming_wiring_tests)
 target_link_libraries(jc_streaming_wiring_tests PRIVATE
@@ -652,6 +655,7 @@ add_executable(jc_game_bridge_tests
     # (which anchors the texture bridge's missing-texture helper).
     ${CMAKE_SOURCE_DIR}/src/extension/material_builder.cpp
     ${CMAKE_SOURCE_DIR}/src/extension/material_plan.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/terrain_material_plan.cpp
     ${CMAKE_SOURCE_DIR}/src/extension/texture_bridge.cpp
 )
 jc_enable_warnings(jc_game_bridge_tests)
@@ -715,6 +719,7 @@ add_executable(jc_mission_assembly_tests
     # W2.1 material plan + builder (see the streaming wiring target note).
     ${CMAKE_SOURCE_DIR}/src/extension/material_builder.cpp
     ${CMAKE_SOURCE_DIR}/src/extension/material_plan.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/terrain_material_plan.cpp
     # The W1.5 streaming adapter (game_bridge.cpp owns the JCStreamingBridge
     # member; the streaming TU anchors the JcArchiveChunkLoader vtable).
     ${CMAKE_SOURCE_DIR}/src/extension/streaming_bridge.cpp
@@ -827,7 +832,12 @@ catch_discover_tests(jc_texture_bridge_tests)
 # census) is an opt-in TEST_CASE that skips itself when JC_GAME_ROOT is unset.
 add_executable(jc_material_plan_tests
     test_material_plan.cpp
+    test_terrain_material_plan.cpp
     ${CMAKE_SOURCE_DIR}/src/extension/material_plan.cpp
+    # W2.2: the terrain render plan (family -> shader, texture slots, sun/
+    # atmosphere seam) is the pure half beside the W2.1 plan; the Godot-side
+    # builders live in material_builder.cpp (smoke + GDScript coverage).
+    ${CMAKE_SOURCE_DIR}/src/extension/terrain_material_plan.cpp
 )
 jc_enable_warnings(jc_material_plan_tests)
 target_link_libraries(jc_material_plan_tests PRIVATE
@@ -854,6 +864,7 @@ add_executable(jc_world_assembler_tests
     # W2.1 material plan + builder (see the streaming wiring target note).
     ${CMAKE_SOURCE_DIR}/src/extension/material_builder.cpp
     ${CMAKE_SOURCE_DIR}/src/extension/material_plan.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/terrain_material_plan.cpp
 )
 jc_enable_warnings(jc_world_assembler_tests)
 target_link_libraries(jc_world_assembler_tests PRIVATE

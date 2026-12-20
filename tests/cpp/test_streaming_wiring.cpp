@@ -652,6 +652,58 @@ TEST_CASE("streaming wiring: the DXT1 span decoder applies the section 4.1 rule"
     REQUIRE(jc_stream_decode_dxt1_span(short_span, 4, 4).error().code == JCErrorCode::malformed);
 }
 
+TEST_CASE("streaming wiring: the DXT5 span decoder applies the section 4.1 rule",
+          "[streaming][wiring][terrain]") {
+    // W2.2 (the section 5.2 t3 material-weight tile): one 4x4 block with
+    // a0 = 200 > a1 = 50, all alpha selectors 0 and colour indices 0 -> every
+    // texel is palette color 0 with alpha a0. The palette/alpha helpers are
+    // the decoded rules (shared with texture_decoder).
+    const DxtColorPalette palette = jc_dxt_color_palette(0xF800, 0x0000, true);
+    Bytes block;
+    block.push_back(200); // alpha0
+    block.push_back(50);  // alpha1
+    for (int i = 0; i < 6; ++i) {
+        block.push_back(0x00); // 48 bits of 3-bit selectors = 0 -> all a0
+    }
+    block.push_back(0x00); // c0 low
+    block.push_back(0xF8); // c0 high (pure red)
+    block.push_back(0x00); // c1 low
+    block.push_back(0x00); // c1 high
+    for (int i = 0; i < 4; ++i) {
+        block.push_back(0x00); // indices word = 0 -> all texels color 0
+    }
+    REQUIRE(block.size() == 16);
+    auto decoded = jc_stream_decode_dxt5_span(block, 4, 4);
+    REQUIRE(decoded.has_value());
+    REQUIRE(decoded.value().size() == 4 * 4 * 4);
+    for (std::size_t pixel = 0; pixel < 16; ++pixel) {
+        const Rgba8 &expected = palette.colors[0];
+        REQUIRE(decoded.value()[pixel * 4 + 0] == expected.r);
+        REQUIRE(decoded.value()[pixel * 4 + 1] == expected.g);
+        REQUIRE(decoded.value()[pixel * 4 + 2] == expected.b);
+        REQUIRE(decoded.value()[pixel * 4 + 3] == 200); // selector 0 -> a0
+    }
+
+    // Alpha selector 1 on pixel 0 (a0 > a1 -> a1 = 50); the rest stay a0.
+    // Pixel 0's alpha is byte 3, pixel 1's alpha is byte 7.
+    Bytes block_sel = block;
+    block_sel[2] = 0x01; // pixel 0 selector = 1
+    auto decoded_sel = jc_stream_decode_dxt5_span(block_sel, 4, 4);
+    REQUIRE(decoded_sel.has_value());
+    REQUIRE(decoded_sel.value()[3] == 50);
+    REQUIRE(decoded_sel.value()[7] == 200);
+
+    // Error paths: bad dimensions (invalid_argument), truncated span
+    // (malformed). Never fabricated pixels.
+    REQUIRE_FALSE(jc_stream_decode_dxt5_span(block, 0, 4).has_value());
+    REQUIRE(jc_stream_decode_dxt5_span(block, 0, 4).error().code == JCErrorCode::invalid_argument);
+    REQUIRE_FALSE(jc_stream_decode_dxt5_span(block, 5, 4).has_value());
+    REQUIRE(jc_stream_decode_dxt5_span(block, 5, 4).error().code == JCErrorCode::invalid_argument);
+    const Bytes short_span(block.begin(), block.begin() + 8);
+    REQUIRE_FALSE(jc_stream_decode_dxt5_span(short_span, 4, 4).has_value());
+    REQUIRE(jc_stream_decode_dxt5_span(short_span, 4, 4).error().code == JCErrorCode::malformed);
+}
+
 TEST_CASE("streaming wiring: the LOD band policy is the documented native set",
           "[streaming][wiring]") {
     // <= 256 m -> level 0; <= 1024 m -> level 1; beyond -> the last level.
@@ -905,4 +957,186 @@ TEST_CASE("corpus: A1M1 terrain chunk streaming when JC_GAME_ROOT is set",
     // Instances chunks fail labelled (no per-cell source) — never fabricated.
     REQUIRE(instance_failures_a > 0);
     SUCCEED("A1M1 terrain chunk streaming is deterministic over the shipped archive");
+}
+
+// --- Opt-in corpus census (W2.2 terrain materials) ---------------------------------
+
+TEST_CASE("corpus: terrain material census when JC_GAME_ROOT is set",
+          "[terrain][material][corpus]") {
+    // Opt-in corpus gate (docs/implementation-plan.md section 10). The
+    // installation is read-only throughout; nothing is written or committed.
+    // Enabled only when JC_GAME_ROOT is set; it skips itself otherwise. The
+    // census counts mapped/unmapped/missing-texture dispositions over the
+    // A1M1 rect's terrain chunks (the W2.2 render inputs: the chunk's DXT1
+    // base + DXT5 weight tiles, the material descriptor's layer grid and the
+    // COLOR3/COLOR4 derivations) plus the shared t1 detail record (section
+    // 5.2, record 3939513569). Unmapped/missing content is counted and
+    // reported, never a failure (the diagnostic checker stands in at render
+    // time); only the structural archive reads are required.
+    const char *root = std::getenv("JC_GAME_ROOT");
+    if (root == nullptr) {
+        INFO("skipped: set JC_GAME_ROOT to an original installation to run "
+             "this test");
+        return;
+    }
+    std::filesystem::path dir(root);
+    if (std::filesystem::exists(dir / "Archives" / "pc.tab")) {
+        dir /= "Archives";
+    }
+    auto opened = ArchiveReader::open_directory(dir);
+    REQUIRE(opened.has_value());
+    const std::shared_ptr<ArchiveReader> reader =
+        std::make_shared<ArchiveReader>(std::move(opened.value()));
+    INFO("game root: " << dir.string());
+
+    // (1) The shared t1 detail record (section 5.2): presence + the container
+    // path that decodes it (DDS vs raw A4R4G4B4). Census: reported, never
+    // required (the render stands the diagnostic checker in when absent).
+    {
+        const auto record = reader->find_record(kJcTerrainDetailRecordId);
+        if (!record.has_value()) {
+            INFO("detail record 3939513569: ABSENT (checker fallback)");
+        } else {
+            auto payload = reader->read_payload(record.value());
+            if (!payload.has_value()) {
+                INFO("detail record 3939513569: unreadable (" << payload.error().format() << ")");
+            } else {
+                auto level0 = jc_terrain_detail_level0(payload.value());
+                if (!level0.has_value()) {
+                    INFO("detail record 3939513569: decode failed (" << level0.error().format()
+                                                                     << ")");
+                } else {
+                    INFO("detail record 3939513569: container="
+                         << level0.value().container << " level0=" << level0.value().width << "x"
+                         << level0.value().height << " (" << level0.value().rgba.size()
+                         << " RGBA bytes)");
+                }
+            }
+        }
+    }
+
+    // (2) The terrain record: table + the A1M1 rect's chunk census.
+    const auto terrain_record = reader->find_record(kTerrainChunkStreamRecordId);
+    REQUIRE(terrain_record.has_value());
+    auto terrain_payload = reader->read_payload(terrain_record.value());
+    REQUIRE(terrain_payload.has_value());
+    auto table = jc_parse_terrain_chunk_table(terrain_payload.value(), "GlobalTerrainData_PC.dat");
+    REQUIRE(table.has_value());
+
+    MissionTerrainRect rect;
+    rect.valid = true;
+    rect.first_sample_x = 443;
+    rect.first_sample_z = 20;
+    rect.last_sample_x = 487;
+    rect.last_sample_z = 44;
+    const std::vector<TerrainWorldChunkRef> rect_chunks =
+        jc_terrain_rect_chunks(rect, kTerrainWorldOriginMeters, kTerrainWorldOriginMeters, 64.0f);
+    REQUIRE_FALSE(rect_chunks.empty());
+    INFO("A1M1 rect chunks: " << rect_chunks.size());
+
+    std::size_t parsed = 0;
+    std::size_t base_ok = 0;
+    std::size_t weight_ok = 0;
+    std::size_t both_ok = 0;
+    std::size_t grid_ok = 0;
+    std::size_t unmapped = 0;
+    std::size_t missing_textures = 0;
+    float first_colour3_x = 0.0f;
+    std::uint8_t first_colour4 = 0;
+    bool first_derived = false;
+    for (const TerrainWorldChunkRef &ref : rect_chunks) {
+        auto chunk = jc_parse_terrain_chunk(table.value(), terrain_payload.value(), ref.index,
+                                            "GlobalTerrainData_PC.dat");
+        if (!chunk.has_value()) {
+            ++unmapped;
+            INFO("chunk " << ref.index << ": parse failed (" << chunk.error().format() << ")");
+            continue;
+        }
+        ++parsed;
+        // The render textures: the DXT1 base + the DXT5 weight tile.
+        bool base_decoded = false;
+        bool weight_decoded = false;
+        if (chunk.value().base.size == kTerrainChunkBaseTileBytes) {
+            const std::span<const std::uint8_t> base_span =
+                jc_terrain_record_span(terrain_payload.value(), chunk.value().base);
+            base_decoded =
+                jc_stream_decode_dxt1_span(base_span, kTerrainChunkTileSide, kTerrainChunkTileSide)
+                    .has_value();
+        }
+        if (chunk.value().normal.size == kTerrainChunkNormalTileBytes) {
+            const std::span<const std::uint8_t> normal_span =
+                jc_terrain_record_span(terrain_payload.value(), chunk.value().normal);
+            weight_decoded = jc_stream_decode_dxt5_span(normal_span, kTerrainChunkTileSide,
+                                                        kTerrainChunkTileSide)
+                                 .has_value();
+        }
+        if (base_decoded) {
+            ++base_ok;
+        }
+        if (weight_decoded) {
+            ++weight_ok;
+        }
+        if (base_decoded && weight_decoded) {
+            ++both_ok;
+        } else {
+            ++missing_textures;
+            INFO("chunk " << ref.index << ": base=" << base_decoded
+                          << " weight=" << weight_decoded);
+        }
+        // The material descriptor: the RLE layer grid + the COLOR3/COLOR4
+        // derivations (section 5.3; the helpers are the W1.3-tested rules).
+        auto grid =
+            jc_terrain_expand_material_rle(chunk.value().material, "GlobalTerrainData_PC.dat");
+        if (!grid.has_value()) {
+            INFO("chunk " << ref.index << ": material grid failed (" << grid.error().format()
+                          << ")");
+            continue;
+        }
+        ++grid_ok;
+        if (!first_derived) {
+            first_derived = true;
+            first_colour3_x = jc_terrain_colour3_x(chunk.value().material.colour[0]);
+            first_colour4 = jc_terrain_colour4(jc_terrain_colour4_neighbour_count(
+                grid.value().layers, 0, 0, grid.value().layers[0]));
+        }
+    }
+    INFO("census: chunks=" << rect_chunks.size() << " parsed=" << parsed << " unmapped=" << unmapped
+                           << " base_ok=" << base_ok << " weight_ok=" << weight_ok
+                           << " both_ok=" << both_ok << " missing_textures=" << missing_textures
+                           << " grid_ok=" << grid_ok);
+    INFO("first chunk COLOR3.x=" << first_colour3_x
+                                 << " COLOR4=" << static_cast<int>(first_colour4));
+    // The shipped corpus guarantees at least one fully resolving chunk; the
+    // rest is census (never a failure on unmapped/missing content).
+    REQUIRE(parsed > 0);
+    REQUIRE(both_ok > 0);
+    SUCCEED("terrain material census complete (mapped/unmapped/missing counted above)");
+
+    // (3) The loader path the Godot attach uses: the weight tile + the shared
+    // detail texture over the landing-area cell.
+    JcArchiveChunkLoader loader(reader);
+    const JcChunkCell landing_cell{209, -224};
+    auto landing_weight = loader.resolve_terrain_weight_rgba(landing_cell);
+    if (landing_weight.has_value()) {
+        INFO("landing weight tile: " << landing_weight.value().size() << " RGBA bytes");
+        REQUIRE(landing_weight.value().size() ==
+                static_cast<std::size_t>(kTerrainChunkTileSide) * kTerrainChunkTileSide * 4);
+    } else {
+        INFO("landing weight tile: " << landing_weight.error().format());
+    }
+    auto landing_detail = loader.resolve_terrain_detail_rgba();
+    if (landing_detail.has_value()) {
+        INFO("landing detail: container=" << landing_detail.value().container << " "
+                                          << landing_detail.value().width << "x"
+                                          << landing_detail.value().height);
+    } else {
+        INFO("landing detail: " << landing_detail.error().format());
+    }
+    // The detail cache: a second call is free (same bytes, no re-read).
+    if (landing_detail.has_value()) {
+        auto landing_detail_again = loader.resolve_terrain_detail_rgba();
+        REQUIRE(landing_detail_again.has_value());
+        REQUIRE(landing_detail_again.value().container == landing_detail.value().container);
+        REQUIRE(landing_detail_again.value().rgba == landing_detail.value().rgba);
+    }
 }

@@ -719,6 +719,22 @@ public:
     // canonical jc_material_plan_table_hash(). Pure and deterministic.
     static Dictionary material_plan();
 
+    // --- W2.2 terrain render report exposure (pure seam; deterministic) --------
+
+    // The W2.2 terrain render report as a Dictionary for tests/UI
+    // (JCMaterialBuilder::terrain_render_report; docs/decoding-reference.md
+    // sections 5.1/5.2/5.3/5.6/5.7/5.10 evidence): "families" maps each
+    // terrain family name (Terrain, TerrainDetailHighEnd) to {shader,
+    // blend_policy, blend_provenance, provenance, note, texture_slots,
+    // vertex_color_flags {color3, color4}, constants, per_chunk_textures,
+    // chunk_uv_denominator, detail_overlay, uniform_gaps}; "family_count"/
+    // "mapped_count" size the table; "hash" is the canonical
+    // jc_terrain_plan_table_hash(); "sun" carries the decoded §5.2 sun, the
+    // native §5.10 sky constants and the DirectionalLight3D setup (the W2.3
+    // seam); "layer_channel_offsets" is the §5.3 table. Loads only the two
+    // terrain shaders. Pure and deterministic.
+    static Dictionary terrain_render_report();
+
 private:
     // Builds the snapshot Dictionary from the session's live public state
     // (fixed field order; see the class comment). Returns a zeroed snapshot
