@@ -771,6 +771,35 @@ public:
     // resulting state. MAIN THREAD ONLY (opens the archive reader).
     Dictionary configure_combat(const Array &weapon_ids);
 
+    // --- W6.4 AI content (docs/playability-plan.md W6.4) -----------------------
+    // Decodes one AI asset by record name and converts it to a Godot Resource.
+    // The stem rule matches the reference: the basename without directory or
+    // extension, then the suffix (.fsm / .bfsm / .spg); the archive matches
+    // basenames against full build paths case-insensitively, first match wins.
+    // Requires an opened content service (content_open or boot()).
+    //
+    // Returns the uniform shape {disposition: "ok"|"miss"|"error", name,
+    // entry, matches, resource, report, error}:
+    // - "ok": resource is a JCBehaviourGraph (load_fsm: authored graph;
+    //   load_bfsm: cooked graph, aligned to the authored same-stem graph when
+    //   it is shipped) or a JCNavGraph (load_ai_graph); report carries the
+    //   counts, canonical hashes and the alignment outcome.
+    // - "miss": no archive entry matches the candidate (resource null).
+    // - "error": no content service, empty name, or a decode failure (the
+    //   structured error names the source and reason).
+    // MAIN THREAD ONLY (creates Godot resources).
+    Dictionary load_fsm(const String &name);
+    Dictionary load_bfsm(const String &name);
+    Dictionary load_ai_graph(const String &name);
+
+    // Same decoders over caller-supplied bytes (no content service needed;
+    // used by the headless GDScript tests with synthetic payloads). Returns
+    // the same shape with entry empty and matches 0. decode_bfsm performs no
+    // authored alignment (there is no authored graph to align to).
+    static Dictionary decode_fsm(const PackedByteArray &bytes, const String &name);
+    static Dictionary decode_bfsm(const PackedByteArray &bytes, const String &name);
+    static Dictionary decode_ai_graph(const PackedByteArray &bytes, const String &name);
+
     // --- W1.5 chunk streaming (docs/playability-plan.md W1.5) -------------------
 
     // Starts the chunk-streaming stack for the current session (the W1.5

@@ -78,6 +78,9 @@ add_library(jc_assets STATIC
     src/assets/rds_reader.cpp
     src/assets/prototype_reader.cpp
     src/assets/weapon_reader.cpp
+    # W6.4: the AI content decoders (authored .fsm, cooked .bfsm, .spg nav graph).
+    src/assets/fsm_reader.cpp
+    src/assets/ai_graph_reader.cpp
 )
 target_include_directories(jc_assets PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(jc_assets PUBLIC jc_core jc_archive)
@@ -632,6 +635,8 @@ jc_enable_warnings(jc_game)
 # just_godot_library_init regardless.
 add_library(just_godot SHARED
     src/extension/actor_bridge.cpp
+    # W6.4: JCBehaviourGraph/JCNavGraph resources + AI resource conversion.
+    src/extension/ai_bridge.cpp
     src/extension/character_bridge.cpp
     src/extension/game_bridge.cpp
     src/extension/game_content.cpp

@@ -56,7 +56,8 @@ func test_api_shape() -> void:
 	if content == null:
 		return
 	for method: String in ["open", "resolve", "has", "resolve_blo", "resolve_lod",
-			"resolve_rbm", "resolve_dds", "resolve_bin", "ready", "cache_key", "archive_info"]:
+			"resolve_rbm", "resolve_dds", "resolve_bin", "resolve_fsm", "resolve_bfsm",
+			"resolve_ai_graph", "ready", "cache_key", "archive_info"]:
 		expect_true(content.has_method(method), "JCGameContent has %s" % method)
 
 
@@ -75,7 +76,8 @@ func test_closed_state_is_graceful() -> void:
 	expect_eq(info.get("arc_count", -1), 0, "archive_info arc_count is zero")
 	expect_eq(info.get("cache_key", "x"), "", "archive_info cache_key is empty")
 	# The typed lookups report the not-open state as a structured error.
-	for method: String in ["resolve_blo", "resolve_lod", "resolve_rbm", "resolve_dds", "resolve_bin"]:
+	for method: String in ["resolve_blo", "resolve_lod", "resolve_rbm", "resolve_dds", "resolve_bin",
+			"resolve_fsm", "resolve_bfsm", "resolve_ai_graph"]:
 		var typed: Dictionary = content.callv(method, ["x"])
 		expect_eq(typed.get("disposition", ""), "error", "%s without open is an error" % method)
 		expect_eq((typed.get("error", {}) as Dictionary).get("code", ""), "unsupported",

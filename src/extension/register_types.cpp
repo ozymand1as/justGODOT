@@ -1,4 +1,5 @@
 #include "extension/actor_bridge.hpp"
+#include "extension/ai_bridge.hpp"
 #include "extension/character_bridge.hpp"
 #include "extension/game_bridge.hpp"
 #include "extension/game_content.hpp"
@@ -42,6 +43,8 @@ void initialize_just_godot_module(ModuleInitializationLevel level) {
     ClassDB::register_class<JCTerrainBridge>();
     ClassDB::register_class<JCTextureBridge>();
     ClassDB::register_class<JCWorldAssembler>();
+    ClassDB::register_class<JCBehaviourGraph>();
+    ClassDB::register_class<JCNavGraph>();
 }
 
 void uninitialize_just_godot_module(ModuleInitializationLevel level) {

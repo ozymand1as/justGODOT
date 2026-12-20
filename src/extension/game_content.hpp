@@ -171,6 +171,17 @@ public:
     // nothing to validate against.
     [[nodiscard]] JCResult<std::optional<std::vector<std::uint8_t>>>
     resolve_bin(std::string_view name) const;
+    // W6.4 AI content: authored behaviour graphs (.fsm), cooked behaviour
+    // caches (.bfsm) and navigation graphs (.spg). Plain delegation like
+    // .blo/.rbm: the behaviour/nav readers (jc_parse_fsm, jc_parse_cooked_fsm,
+    // jc_parse_ai_graph) validate at load time in the game bridge, and a
+    // double parse here would repeat the cooked container scan.
+    [[nodiscard]] JCResult<std::optional<std::vector<std::uint8_t>>>
+    resolve_fsm(std::string_view name) const;
+    [[nodiscard]] JCResult<std::optional<std::vector<std::uint8_t>>>
+    resolve_bfsm(std::string_view name) const;
+    [[nodiscard]] JCResult<std::optional<std::vector<std::uint8_t>>>
+    resolve_ai_graph(std::string_view name) const;
 
     // The narrow additive record-id lookup (W2.1): pc.tab records are opaque
     // ids with no entry name, so name resolution cannot reach records like
@@ -281,6 +292,8 @@ Dictionary jc_game_content_info_dictionary(const just_godot::JCGameContent *cont
 //   name, size, error} — the typed gate over the same bytes resolve() would
 //   return (resolve() for the bytes; the typed result carries the verdict).
 //   resolve_lod reports err(malformed) when the bytes exist but do not parse.
+// - resolve_fsm/resolve_bfsm/resolve_ai_graph(name): the same typed gate for
+//   the W6.4 AI content; the bytes are parsed by JCGameBridge::load_*.
 // - archive_info(): {ready, root, archive_directory, record_count,
 //   arc_count, cache_key} — the diagnostics census (the SARC entry count is
 //   skipped: ArchiveReader does not expose it; see the pure class comment).
@@ -330,6 +343,10 @@ public:
     Dictionary resolve_rbm(const String &name);
     Dictionary resolve_dds(const String &name);
     Dictionary resolve_bin(const String &name);
+    // W6.4 AI content: the same typed lookup gate for .fsm/.bfsm/.spg bytes.
+    Dictionary resolve_fsm(const String &name);
+    Dictionary resolve_bfsm(const String &name);
+    Dictionary resolve_ai_graph(const String &name);
 
     // The narrow additive record-id lookup (W2.1; the pure class's
     // resolve_record): {disposition: "ok"|"miss"|"error", id, size, bytes,

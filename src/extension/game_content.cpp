@@ -216,6 +216,24 @@ JCGameContent::resolve_bin(std::string_view name) const {
 }
 
 JCResult<std::optional<std::vector<std::uint8_t>>>
+JCGameContent::resolve_fsm(std::string_view name) const {
+    // Plain delegation: jc_parse_fsm validates in the game bridge load path.
+    return resolve(name);
+}
+
+JCResult<std::optional<std::vector<std::uint8_t>>>
+JCGameContent::resolve_bfsm(std::string_view name) const {
+    // Plain delegation: the cooked container scan is not repeated here.
+    return resolve(name);
+}
+
+JCResult<std::optional<std::vector<std::uint8_t>>>
+JCGameContent::resolve_ai_graph(std::string_view name) const {
+    // Plain delegation: jc_parse_ai_graph validates in the game bridge load path.
+    return resolve(name);
+}
+
+JCResult<std::optional<std::vector<std::uint8_t>>>
 JCGameContent::resolve_record(std::uint32_t id) const {
     // The narrow additive record-id lookup (W2.1): find_record is the binary
     // search over the sorted pc.tab ids, read_payload the bounded
@@ -496,6 +514,27 @@ Dictionary JCGameContent::resolve_bin(const String &name) {
     return typed_lookup_result(name, content_->resolve_bin(string_to_view(name)));
 }
 
+Dictionary JCGameContent::resolve_fsm(const String &name) {
+    if (content_ == nullptr) {
+        return typed_lookup_result(name, LookupResult::err(not_open_error()));
+    }
+    return typed_lookup_result(name, content_->resolve_fsm(string_to_view(name)));
+}
+
+Dictionary JCGameContent::resolve_bfsm(const String &name) {
+    if (content_ == nullptr) {
+        return typed_lookup_result(name, LookupResult::err(not_open_error()));
+    }
+    return typed_lookup_result(name, content_->resolve_bfsm(string_to_view(name)));
+}
+
+Dictionary JCGameContent::resolve_ai_graph(const String &name) {
+    if (content_ == nullptr) {
+        return typed_lookup_result(name, LookupResult::err(not_open_error()));
+    }
+    return typed_lookup_result(name, content_->resolve_ai_graph(string_to_view(name)));
+}
+
 Dictionary JCGameContent::resolve_record(int64_t id) {
     // {disposition: "ok"|"miss"|"error", id, size, bytes, error}: unlike the
     // typed name lookups, "ok" carries the payload bytes (records have no
@@ -618,6 +657,9 @@ void JCGameContent::_bind_methods() {
     ClassDB::bind_method(D_METHOD("resolve_rbm", "name"), &JCGameContent::resolve_rbm);
     ClassDB::bind_method(D_METHOD("resolve_dds", "name"), &JCGameContent::resolve_dds);
     ClassDB::bind_method(D_METHOD("resolve_bin", "name"), &JCGameContent::resolve_bin);
+    ClassDB::bind_method(D_METHOD("resolve_fsm", "name"), &JCGameContent::resolve_fsm);
+    ClassDB::bind_method(D_METHOD("resolve_bfsm", "name"), &JCGameContent::resolve_bfsm);
+    ClassDB::bind_method(D_METHOD("resolve_ai_graph", "name"), &JCGameContent::resolve_ai_graph);
     ClassDB::bind_method(D_METHOD("resolve_record", "id"), &JCGameContent::resolve_record);
     ClassDB::bind_method(D_METHOD("resolve_sarc_entry", "id", "name"),
                          &JCGameContent::resolve_sarc_entry);

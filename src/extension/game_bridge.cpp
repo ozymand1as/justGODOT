@@ -4,6 +4,7 @@
 #include "assets/blo_reader.hpp"
 #include "assets/fmv_manifest.hpp"
 #include "assets/lod_reader.hpp"
+#include "extension/ai_bridge.hpp"
 #include "extension/game_content.hpp"
 #include "extension/hud_art_bridge.hpp"
 #include "extension/material_builder.hpp"
@@ -31,6 +32,7 @@
 #include <godot_cpp/variant/vector3.hpp>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -391,6 +393,22 @@ Dictionary make_error_dictionary(const just_godot::JCError &error) {
 // offset is always 0 — the error names its cause in the reason.
 just_godot::JCError bridge_error(const std::string &reason) {
     return just_godot::JCError{just_godot::JCErrorCode::invalid_argument, "game_bridge", 0, reason};
+}
+
+// Basename without directory or extension: the stem rule the AI loaders share
+// with the reference (a stem, a bare name, a scene name or a full path all
+// resolve to "<stem>.<suffix>" through the archive's basename matching).
+std::string ai_base_stem(std::string_view spec) {
+    std::string text(spec);
+    const auto slash = text.find_last_of("\\/");
+    if (slash != std::string::npos) {
+        text.erase(0, slash + 1);
+    }
+    const auto dot = text.find_last_of('.');
+    if (dot != std::string::npos) {
+        text.erase(dot);
+    }
+    return text;
 }
 
 // Reads one numeric Dictionary field (INT or FLOAT); missing/NIL/wrongly
@@ -1474,6 +1492,341 @@ String JCGameBridge::content_cache_key() {
 
 Dictionary JCGameBridge::content_info() {
     return jc_game_content_info_dictionary(content_.get());
+}
+
+// --- W6.4 AI content loading -------------------------------------------------
+
+namespace {
+
+// u64 hash -> int64 Variant without changing the bit pattern.
+int64_t hash_to_variant(std::uint64_t hash) {
+    return std::bit_cast<int64_t>(hash);
+}
+
+// The uniform AI loader result: {disposition: "ok"|"miss"|"error", name,
+// entry, matches, resource, report, error}.
+Dictionary ai_result_shape(const String &name) {
+    Dictionary result;
+    result["disposition"] = String("error");
+    result["name"] = name;
+    result["entry"] = String();
+    result["matches"] = static_cast<int64_t>(0);
+    result["resource"] = Variant();
+    result["report"] = Dictionary();
+    result["error"] = Dictionary();
+    return result;
+}
+
+std::string ai_source_name(const String &name, const char *fallback) {
+    const std::string text = string_to_view(name);
+    return text.empty() ? std::string(fallback) : text;
+}
+
+Dictionary cooked_alignment_report(const just_godot::JcCookedAlignment &alignment) {
+    Dictionary report;
+    report["validated"] = alignment.validated;
+    report["exact"] = alignment.exact;
+    report["solutions"] = static_cast<int64_t>(alignment.solutions);
+    report["dropped_input"] = String(alignment.dropped_input.c_str());
+    report["dropped_transition"] = String(alignment.dropped_transition.c_str());
+    report["dropped_source"] = String(alignment.dropped_source.c_str());
+    report["error"] = String(alignment.error.c_str());
+    report["canonical_hash"] = hash_to_variant(alignment.canonical_hash());
+    PackedStringArray states;
+    int64_t unresolved_states = 0;
+    for (const std::string &name : alignment.state_names) {
+        states.append(String(name.c_str()));
+        if (name.empty()) {
+            ++unresolved_states;
+        }
+    }
+    report["state_names"] = states;
+    report["unresolved_states"] = unresolved_states;
+    PackedStringArray inputs;
+    int64_t unresolved_inputs = 0;
+    for (const std::string &name : alignment.input_names) {
+        inputs.append(String(name.c_str()));
+        if (name.empty()) {
+            ++unresolved_inputs;
+        }
+    }
+    report["input_names"] = inputs;
+    report["unresolved_inputs"] = unresolved_inputs;
+    return report;
+}
+
+Dictionary fsm_report(const just_godot::JcFsmGraph &graph) {
+    Dictionary report;
+    report["kind"] = String("authored");
+    report["source"] = String(graph.source_name.c_str());
+    report["variables"] = static_cast<int64_t>(graph.variables.size());
+    report["inputs"] = static_cast<int64_t>(graph.inputs.size());
+    report["states"] = static_cast<int64_t>(graph.states.size());
+    report["transitions"] = static_cast<int64_t>(graph.transitions.size());
+    report["unresolved"] = static_cast<int64_t>(graph.unresolved.size());
+    report["start_state"] = String(graph.start_state.c_str());
+    report["done_state"] = String(graph.done_state.c_str());
+    report["failed_state"] = String(graph.failed_state.c_str());
+    report["action_stems"] = static_cast<int64_t>(just_godot::jc_fsm_action_stems(graph).size());
+    report["canonical_hash"] = hash_to_variant(graph.canonical_hash());
+    return report;
+}
+
+Dictionary cooked_report(const just_godot::JcCookedBehaviour &cooked,
+                         const just_godot::JcCookedAlignment *alignment) {
+    Dictionary report;
+    report["kind"] = String("cooked");
+    report["source"] = String(cooked.source_name.c_str());
+    report["version"] = static_cast<int64_t>(cooked.version);
+    report["states"] = static_cast<int64_t>(cooked.states.size());
+    report["inputs"] = static_cast<int64_t>(cooked.inputs.size());
+    report["actions"] = static_cast<int64_t>(cooked.actions.size());
+    report["transitions"] = static_cast<int64_t>(cooked.transitions.size());
+    report["source_lists"] = static_cast<int64_t>(cooked.source_lists.size());
+    report["variables"] = static_cast<int64_t>(cooked.variables.size());
+    report["constants"] = static_cast<int64_t>(cooked.constants.size());
+    report["groups"] = static_cast<int64_t>(cooked.groups.size());
+    report["action_strings"] = static_cast<int64_t>(cooked.action_strings.size());
+    report["flagged_transitions"] = static_cast<int64_t>(cooked.flagged_transition_count());
+    report["transition_graph_resolved"] = cooked.transition_graph_resolved;
+    report["canonical_hash"] = hash_to_variant(cooked.canonical_hash());
+    report["alignment"] = alignment != nullptr ? cooked_alignment_report(*alignment) : Dictionary();
+    report["aligned"] = alignment != nullptr;
+    return report;
+}
+
+Dictionary nav_report(const just_godot::JcAiGraph &graph) {
+    Dictionary report;
+    report["source"] = String(graph.source_name.c_str());
+    report["nodes"] = static_cast<int64_t>(graph.nodes.size());
+    report["edges"] = static_cast<int64_t>(graph.edges.size());
+    report["hull"] = static_cast<int64_t>(graph.hull.size());
+    report["enter"] = static_cast<int64_t>(graph.enter_count);
+    report["hide"] = static_cast<int64_t>(graph.hide_count);
+    report["crouch"] = static_cast<int64_t>(graph.crouch_count);
+    report["road"] = static_cast<int64_t>(graph.road_count);
+    report["bbox_min"] = Vector3(graph.bbox_min.x, graph.bbox_min.y, graph.bbox_min.z);
+    report["bbox_max"] = Vector3(graph.bbox_max.x, graph.bbox_max.y, graph.bbox_max.z);
+    report["kdtree_bytes"] =
+        static_cast<int64_t>(graph.kdtree_type.size() + graph.kdtree_split.size());
+    report["kdtree_hash"] = hash_to_variant(graph.kdtree_hash());
+    report["canonical_hash"] = hash_to_variant(graph.canonical_hash());
+    // The AStar3D conversion drops self and duplicate edges; count them so the
+    // loss is reported, never silent.
+    int64_t self_edges = 0;
+    int64_t duplicate_edges = 0;
+    int64_t astar_connections = 0;
+    for (std::size_t i = 0; i < graph.nodes.size(); ++i) {
+        std::vector<std::uint16_t> seen;
+        const std::size_t begin = graph.nodes[i].edge_begin;
+        const std::size_t end = begin + graph.nodes[i].edge_count;
+        for (std::size_t e = begin; e < end && e < graph.edges.size(); ++e) {
+            const std::uint16_t destination = graph.edges[e];
+            if (destination == i) {
+                ++self_edges;
+            } else if (std::find(seen.begin(), seen.end(), destination) != seen.end()) {
+                ++duplicate_edges;
+            } else {
+                seen.push_back(destination);
+                ++astar_connections;
+            }
+        }
+    }
+    report["self_edges"] = self_edges;
+    report["duplicate_edges"] = duplicate_edges;
+    report["astar_connections"] = astar_connections;
+    return report;
+}
+
+Dictionary fsm_result_from_bytes(std::span<const std::uint8_t> bytes, const String &name) {
+    Dictionary result = ai_result_shape(name);
+    const std::string source = ai_source_name(name, "fsm");
+    auto parsed = just_godot::jc_parse_fsm(bytes, source);
+    if (!parsed) {
+        result["error"] = make_error_dictionary(parsed.error());
+        return result;
+    }
+    if (!parsed.value().parsed) {
+        result["error"] = make_error_dictionary(just_godot::JCError{
+            just_godot::JCErrorCode::malformed, source, 0, parsed.value().error});
+        return result;
+    }
+    result["resource"] = jc_behaviour_graph_from_fsm(parsed.value());
+    result["report"] = fsm_report(parsed.value());
+    result["disposition"] = String("ok");
+    return result;
+}
+
+Dictionary cooked_result_from_bytes(std::span<const std::uint8_t> bytes, const String &name,
+                                    const just_godot::JcFsmGraph *authored) {
+    Dictionary result = ai_result_shape(name);
+    const std::string source = ai_source_name(name, "bfsm");
+    auto parsed = just_godot::jc_parse_cooked_fsm(bytes, source);
+    if (!parsed) {
+        result["error"] = make_error_dictionary(parsed.error());
+        return result;
+    }
+    just_godot::JcCookedAlignment alignment;
+    bool has_alignment = false;
+    if (authored != nullptr && authored->parsed) {
+        alignment = just_godot::jc_align_cooked_fsm(parsed.value(), *authored);
+        has_alignment = true;
+    }
+    result["resource"] = jc_behaviour_graph_from_cooked(parsed.value(), alignment, has_alignment);
+    result["report"] = cooked_report(parsed.value(), has_alignment ? &alignment : nullptr);
+    result["disposition"] = String("ok");
+    return result;
+}
+
+Dictionary nav_result_from_bytes(std::span<const std::uint8_t> bytes, const String &name) {
+    Dictionary result = ai_result_shape(name);
+    const std::string source = ai_source_name(name, "spg");
+    auto parsed = just_godot::jc_parse_ai_graph(bytes, source);
+    if (!parsed) {
+        result["error"] = make_error_dictionary(parsed.error());
+        return result;
+    }
+    result["resource"] = jc_nav_graph_from_ai_graph(parsed.value());
+    result["report"] = nav_report(parsed.value());
+    result["disposition"] = String("ok");
+    return result;
+}
+
+// One resolved archive entry -> its bytes span.
+std::span<const std::uint8_t> resolved_span(const std::vector<std::uint8_t> &bytes) {
+    return std::span<const std::uint8_t>(bytes.data(), bytes.size());
+}
+
+} // namespace
+
+Dictionary JCGameBridge::load_fsm(const String &name) {
+    Dictionary result = ai_result_shape(name);
+    const std::string stem = ai_base_stem(string_to_view(name));
+    if (stem.empty()) {
+        result["error"] =
+            make_error_dictionary(bridge_error("load_fsm: empty behaviour graph name"));
+        return result;
+    }
+    if (content_ == nullptr) {
+        result["error"] = make_error_dictionary(just_godot::JCError{
+            just_godot::JCErrorCode::unsupported, "game_bridge", 0,
+            "load_fsm: no content service is open (content_open or boot with an install root "
+            "first)"});
+        return result;
+    }
+    const std::string candidate = stem + ".fsm";
+    result["entry"] = String(candidate.c_str());
+    result["matches"] =
+        static_cast<int64_t>(content_->archive_reader()->find_entries(candidate).size());
+    auto resolved = content_->resolve(candidate);
+    if (!resolved) {
+        result["error"] = make_error_dictionary(resolved.error());
+        return result;
+    }
+    if (!resolved.value().has_value()) {
+        result["disposition"] = String("miss");
+        return result;
+    }
+    Dictionary decoded = fsm_result_from_bytes(resolved_span(*resolved.value()), name);
+    decoded["name"] = name;
+    decoded["entry"] = result["entry"];
+    decoded["matches"] = result["matches"];
+    return decoded;
+}
+
+Dictionary JCGameBridge::load_bfsm(const String &name) {
+    Dictionary result = ai_result_shape(name);
+    const std::string stem = ai_base_stem(string_to_view(name));
+    if (stem.empty()) {
+        result["error"] =
+            make_error_dictionary(bridge_error("load_bfsm: empty behaviour graph name"));
+        return result;
+    }
+    if (content_ == nullptr) {
+        result["error"] = make_error_dictionary(just_godot::JCError{
+            just_godot::JCErrorCode::unsupported, "game_bridge", 0,
+            "load_bfsm: no content service is open (content_open or boot with an install root "
+            "first)"});
+        return result;
+    }
+    const std::string candidate = stem + ".bfsm";
+    result["entry"] = String(candidate.c_str());
+    result["matches"] =
+        static_cast<int64_t>(content_->archive_reader()->find_entries(candidate).size());
+    auto resolved = content_->resolve(candidate);
+    if (!resolved) {
+        result["error"] = make_error_dictionary(resolved.error());
+        return result;
+    }
+    if (!resolved.value().has_value()) {
+        result["disposition"] = String("miss");
+        return result;
+    }
+    // The authored graph (same stem) is optional: when it is shipped and
+    // parses, the cooked graph is aligned to it (names recovered structurally,
+    // never guessed).
+    std::optional<just_godot::JcFsmGraph> authored;
+    const std::string authored_candidate = stem + ".fsm";
+    auto authored_bytes = content_->resolve(authored_candidate);
+    if (authored_bytes && authored_bytes.value().has_value()) {
+        auto parsed =
+            just_godot::jc_parse_fsm(resolved_span(*authored_bytes.value()), authored_candidate);
+        if (parsed && parsed.value().parsed) {
+            authored = std::move(parsed.value());
+        }
+    }
+    Dictionary decoded = cooked_result_from_bytes(resolved_span(*resolved.value()), name,
+                                                  authored.has_value() ? &*authored : nullptr);
+    decoded["name"] = name;
+    decoded["entry"] = result["entry"];
+    decoded["matches"] = result["matches"];
+    return decoded;
+}
+
+Dictionary JCGameBridge::load_ai_graph(const String &name) {
+    Dictionary result = ai_result_shape(name);
+    const std::string stem = ai_base_stem(string_to_view(name));
+    if (stem.empty()) {
+        result["error"] = make_error_dictionary(bridge_error("load_ai_graph: empty AI graph name"));
+        return result;
+    }
+    if (content_ == nullptr) {
+        result["error"] = make_error_dictionary(just_godot::JCError{
+            just_godot::JCErrorCode::unsupported, "game_bridge", 0,
+            "load_ai_graph: no content service is open (content_open or boot with an install "
+            "root first)"});
+        return result;
+    }
+    const std::string candidate = stem + ".spg";
+    result["entry"] = String(candidate.c_str());
+    result["matches"] =
+        static_cast<int64_t>(content_->archive_reader()->find_entries(candidate).size());
+    auto resolved = content_->resolve(candidate);
+    if (!resolved) {
+        result["error"] = make_error_dictionary(resolved.error());
+        return result;
+    }
+    if (!resolved.value().has_value()) {
+        result["disposition"] = String("miss");
+        return result;
+    }
+    Dictionary decoded = nav_result_from_bytes(resolved_span(*resolved.value()), name);
+    decoded["name"] = name;
+    decoded["entry"] = result["entry"];
+    decoded["matches"] = result["matches"];
+    return decoded;
+}
+
+Dictionary JCGameBridge::decode_fsm(const PackedByteArray &bytes, const String &name) {
+    return fsm_result_from_bytes(byte_span(bytes), name);
+}
+
+Dictionary JCGameBridge::decode_bfsm(const PackedByteArray &bytes, const String &name) {
+    return cooked_result_from_bytes(byte_span(bytes), name, nullptr);
+}
+
+Dictionary JCGameBridge::decode_ai_graph(const PackedByteArray &bytes, const String &name) {
+    return nav_result_from_bytes(byte_span(bytes), name);
 }
 
 // --- W2.4 water t3 texture resolution -----------------------------------------
@@ -3622,6 +3975,10 @@ void JCGameBridge::_bind_methods() {
                          &JCGameBridge::realize_pending_spawns, DEFVAL(nullptr));
     ClassDB::bind_method(D_METHOD("configure_combat", "weapon_ids"),
                          &JCGameBridge::configure_combat);
+    // W6.4 AI content.
+    ClassDB::bind_method(D_METHOD("load_fsm", "name"), &JCGameBridge::load_fsm);
+    ClassDB::bind_method(D_METHOD("load_bfsm", "name"), &JCGameBridge::load_bfsm);
+    ClassDB::bind_method(D_METHOD("load_ai_graph", "name"), &JCGameBridge::load_ai_graph);
     ClassDB::bind_method(D_METHOD("start_streaming", "parent"), &JCGameBridge::start_streaming,
                          DEFVAL(nullptr));
     ClassDB::bind_method(D_METHOD("stop_streaming"), &JCGameBridge::stop_streaming);
@@ -3663,6 +4020,13 @@ void JCGameBridge::_bind_methods() {
                                 &JCGameBridge::camera_constants);
     ClassDB::bind_static_method("JCGameBridge", D_METHOD("weapon_fire_sound_name", "sound_fire_id"),
                                 &JCGameBridge::weapon_fire_sound_name);
+    // W6.4 AI content decoders over caller-supplied bytes.
+    ClassDB::bind_static_method("JCGameBridge", D_METHOD("decode_fsm", "bytes", "name"),
+                                &JCGameBridge::decode_fsm);
+    ClassDB::bind_static_method("JCGameBridge", D_METHOD("decode_bfsm", "bytes", "name"),
+                                &JCGameBridge::decode_bfsm);
+    ClassDB::bind_static_method("JCGameBridge", D_METHOD("decode_ai_graph", "bytes", "name"),
+                                &JCGameBridge::decode_ai_graph);
     ClassDB::bind_static_method("JCGameBridge", D_METHOD("material_plan"),
                                 &JCGameBridge::material_plan);
     ClassDB::bind_static_method("JCGameBridge", D_METHOD("terrain_render_report"),

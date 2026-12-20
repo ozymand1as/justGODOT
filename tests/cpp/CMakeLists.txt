@@ -110,6 +110,9 @@ add_executable(jc_assets_tests
     test_rds_reader.cpp
     test_prototype_reader.cpp
     test_weapon_reader.cpp
+    # W6.4: AI content decoders (authored .fsm, cooked .bfsm + alignment, .spg).
+    test_fsm_reader.cpp
+    test_ai_graph_reader.cpp
 )
 jc_enable_warnings(jc_assets_tests)
 target_link_libraries(jc_assets_tests PRIVATE jc_assets jc_archive Catch2::Catch2WithMain)
@@ -684,6 +687,8 @@ catch_discover_tests(jc_water_tests)
 add_executable(jc_game_bridge_tests
     test_game_bridge.cpp
     ${CMAKE_SOURCE_DIR}/src/extension/game_bridge.cpp
+    # W6.4: JCGameBridge::load_*/decode_* build the AI Resources (ai_bridge).
+    ${CMAKE_SOURCE_DIR}/src/extension/ai_bridge.cpp
     # The W1.5 streaming adapter: game_bridge.cpp owns the JCStreamingBridge
     # member (start_streaming/stop_streaming), so the streaming translation
     # unit (and the JcArchiveChunkLoader vtable it anchors) must link here.
@@ -746,6 +751,8 @@ catch_discover_tests(jc_game_content_tests)
 add_executable(jc_mission_assembly_tests
     test_mission_world_assembly.cpp
     ${CMAKE_SOURCE_DIR}/src/extension/game_bridge.cpp
+    # W6.4: JCGameBridge::load_*/decode_* build the AI Resources (ai_bridge).
+    ${CMAKE_SOURCE_DIR}/src/extension/ai_bridge.cpp
     ${CMAKE_SOURCE_DIR}/src/extension/game_content.cpp
     ${CMAKE_SOURCE_DIR}/src/extension/world_assembler.cpp
     ${CMAKE_SOURCE_DIR}/src/extension/mesh_bridge.cpp
