@@ -586,6 +586,11 @@ jc_enable_warnings(jc_player_controller)
 add_library(jc_game STATIC
     src/runtime/game_session.cpp
     src/runtime/world_terrain.cpp
+    # W6.4: the agent AI runtime (behaviour interpreter over the decoded
+    # .fsm/.bfsm graphs, the native agent brain and the deterministic stream).
+    # Lives here because it composes jc_assets graphs, the W6.2 combat trace
+    # and the session's registry.
+    src/runtime/agent_ai.cpp
 )
 target_include_directories(jc_game PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(jc_game PUBLIC jc_core jc_mission jc_runtime jc_player_controller jc_physics_world jc_terrain_collision jc_fmv)

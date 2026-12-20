@@ -459,6 +459,13 @@ JCResult<JCSpawnOutcome> JCSpawnRealizer::attempt_spawn(std::size_t point_index,
 
     JCSpawnResult result;
     result.handle = handle.value();
+    // W6.4: seed the registry record's faction from the decoded agent
+    // prototype (0xe2704360) before the record is copied into the result, so
+    // the agent AI reads it from its first tick. Non-agent spawns keep the
+    // registry default (-1, unknown) and are never guessed.
+    if (visuals.agent.has_value()) {
+        (void)registry_.set_actor_faction(point.spawn_index, visuals.agent->faction);
+    }
     const std::optional<ActorRecord> record = registry_.lookup(point.spawn_index);
     result.record = record.value_or(ActorRecord{});
     result.kind = point.kind;

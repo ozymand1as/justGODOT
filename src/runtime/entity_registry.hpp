@@ -149,6 +149,12 @@ struct ActorRecord {
     // (100 health, no armour, alive); the spawn path or a caller configures it
     // from decoded prototype fields. Hashed at the tail of each record.
     JcDamageable damage;
+    // W6.4 faction id from the agent prototype (0xe2704360; -1 = unknown, the
+    // registry default). Additive tail field: the session seeds it from the
+    // decoded prototype when a spawn is realized, and the AI's hostility
+    // policy reads it. Hashed at the tail of each record after the
+    // damageable.
+    std::int32_t faction = -1;
 };
 
 // Actor-factory input (plan 6.4): everything one lifetime needs. The
@@ -314,6 +320,12 @@ public:
     // record.
     JCResult<ActorRecord> set_actor_damageable(SpawnIndex spawn_index, const JcDamageable &damage);
 
+    // W6.4 faction: writes one slot's faction id (the decoded agent prototype
+    // value 0xe2704360; -1 clears it to unknown). Works on live and
+    // tombstoned slots like set_actor_damageable. Errors: out_of_range
+    // (unknown spawn index). Outputs: the updated record.
+    JCResult<ActorRecord> set_actor_faction(SpawnIndex spawn_index, std::int32_t faction);
+
     // W5.6 vehicle teleport: writes one teleport translation into a registered
     // slot's spawn transform (values 9..11). The orientation (values 0..8) is
     // preserved and the authored flag becomes true: the position is authored
@@ -370,7 +382,7 @@ public:
     // appended the damageable hash after it, so every registry hash changed
     // (a legitimate state extension: the fields are always hashed); the
     // determinism tests compare hashes relative to each other, not to pinned
-    // literals.
+    // literals. W6.4 appends the faction id after the damageable.
     std::uint64_t state_hash() const noexcept;
 
 private:

@@ -653,6 +653,41 @@ Dictionary snapshot_dictionary(const JCGameSnapshot &snapshot) {
     combat["last_destroyed_lod"] = string_from_view(snapshot.combat.last_destroyed_lod);
     combat["state_hash"] = static_cast<int64_t>(snapshot.combat.state_hash);
 
+    // W6.4 agent AI read-out: census, per-state counts and minimal rows in
+    // ascending spawn-index order (the presentation driver maps activity to
+    // the animation vocabulary and facing).
+    Dictionary agents;
+    agents["managed"] = static_cast<int64_t>(snapshot.agents.managed);
+    agents["dead"] = static_cast<int64_t>(snapshot.agents.dead);
+    agents["over_budget"] = static_cast<int64_t>(snapshot.agents.over_budget);
+    Array state_counts;
+    for (const std::size_t count : snapshot.agents.state_counts) {
+        state_counts.push_back(static_cast<int64_t>(count));
+    }
+    agents["state_counts"] = state_counts;
+    Array agent_rows;
+    for (const just_godot::JCAgentSnapshotRow &row : snapshot.agents.rows) {
+        Dictionary entry;
+        entry["spawn_index"] = static_cast<int64_t>(row.spawn_index);
+        entry["activity"] = static_cast<int64_t>(row.activity);
+        entry["activity_name"] = string_from_view(just_godot::jc_agent_activity_name(
+            static_cast<just_godot::JcAgentActivity>(row.activity)));
+        entry["faction"] = static_cast<int64_t>(row.faction);
+        entry["faction_name"] = string_from_view(just_godot::jc_faction_name(row.faction));
+        entry["aim_yaw"] = static_cast<double>(row.aim_yaw);
+        entry["aim_pitch"] = static_cast<double>(row.aim_pitch);
+        entry["moving"] = row.moving;
+        entry["firing"] = row.firing;
+        entry["health"] = static_cast<double>(row.health);
+        entry["anim_state"] = static_cast<int64_t>(row.anim_state);
+        entry["anim_state_name"] = string_from_view(
+            just_godot::jc_anim_state_name(static_cast<just_godot::JcAnimState>(row.anim_state)));
+        entry["anim_time"] = static_cast<double>(row.anim_time);
+        agent_rows.push_back(entry);
+    }
+    agents["rows"] = agent_rows;
+    agents["state_hash"] = static_cast<int64_t>(snapshot.agents.state_hash);
+
     Dictionary result;
     result["tick"] = static_cast<int64_t>(snapshot.tick);
     result["flow"] = string_from_view(just_godot::jc_game_flow_state_name(snapshot.flow));
@@ -664,6 +699,7 @@ Dictionary snapshot_dictionary(const JCGameSnapshot &snapshot) {
     result["command_state"] = command_state;
     result["sequence"] = sequence;
     result["combat"] = combat;
+    result["agents"] = agents;
     result["mission"] = mission_hud_dictionary(snapshot.mission_hud);
     result["mission_active"] = snapshot.mission_active;
     result["mission_state_hash"] = static_cast<int64_t>(snapshot.mission_state_hash);

@@ -366,6 +366,12 @@ JCResult<JCGameFlowState> JCGameSession::start_mission(MissionDefinition definit
     // rebuilt below) and restores the player, as on a fresh start. The combat
     // loadout persists (it is equipment, not mission state).
     last_damage_profile_entries_ = 0;
+    // W6.4: a new mission re-seeds the agent population. The behaviour
+    // caches and the attached navigation graph are content, kept across
+    // missions.
+    agents_.clear();
+    agent_over_budget_ = 0;
+    last_agent_scan_entries_ = 0;
     destroyed_actors_ = 0;
     last_destroyed_spawn_index_ = kInvalidSpawnIndex;
     last_destroyed_lod_.clear();
@@ -1181,8 +1187,8 @@ JCResult<ActorRecord> JCGameSession::configure_actor_damage(
     return registry_.set_actor_damageable(spawn_index, damage);
 }
 
-void JCGameSession::apply_spawn_damage_profiles() {
-    // Phase 8 (W6.3): the decoded agent profile of every spawn realized since
+void JCGameSession::apply_spawn_damage_profiles() { // Phase 8 (W6.3): the decoded agent profile of
+                                                    // every spawn realized since
     // the last call seeds the registry record: max health from the prototype
     // field 0x721305f0 and the death token list 0xa0cc3516. The sink report
     // only grows within one mission; a new mission replaces the sink, so a
@@ -1206,6 +1212,358 @@ void JCGameSession::apply_spawn_damage_profiles() {
         (void)configure_actor_damage(entry.result->spawn_index, max_health, std::string(),
                                      std::string(), split_space_tokens(agent.death_tokens));
     }
+}
+
+// --- W6.4 agent AI -----------------------------------------------------------
+
+namespace {
+
+// The authored behaviour reference is an `.xml` stem (possibly with
+// directories); the shipped graph entries are `<stem>.fsm` / `<stem>.bfsm`.
+std::string behaviour_stem(std::string_view reference) {
+    std::string stem(reference);
+    const std::size_t slash = stem.find_last_of("\\/");
+    if (slash != std::string::npos) {
+        stem.erase(0, slash + 1);
+    }
+    const std::size_t dot = stem.find_last_of('.');
+    if (dot != std::string::npos) {
+        stem.erase(dot);
+    }
+    return stem;
+}
+
+float basis_yaw(const ActorTransform &transform) noexcept {
+    // Mission spawn matrix: values 0..2 are the forward row (docs section
+    // 1.3/2.8). A zero row keeps yaw 0 (never guessed).
+    const float x = transform.values[0];
+    const float z = transform.values[2];
+    if (std::abs(x) < 1e-20f && std::abs(z) < 1e-20f) {
+        return 0.0f;
+    }
+    return std::atan2(x, z);
+}
+
+} // namespace
+
+void JCGameSession::attach_agent_behaviour(JcSessionAgent &agent, std::string_view reference) {
+    if (resolver_ == nullptr || reference.empty()) {
+        return;
+    }
+    const std::string stem = behaviour_stem(reference);
+    if (stem.empty()) {
+        return;
+    }
+    const std::string fsm_name = stem + ".fsm";
+    auto cached = fsm_cache_.find(fsm_name);
+    if (cached == fsm_cache_.end()) {
+        std::shared_ptr<const JcFsmGraph> parsed_graph;
+        auto resolved = resolver_->resolve(fsm_name);
+        if (resolved.has_value() && resolved.value().has_value()) {
+            const std::vector<std::uint8_t> &bytes = *resolved.value();
+            auto parsed = jc_parse_fsm(std::span<const std::uint8_t>(bytes), fsm_name);
+            if (parsed.has_value() && parsed.value().parsed) {
+                parsed_graph = std::make_shared<const JcFsmGraph>(std::move(parsed.value()));
+            }
+        }
+        cached = fsm_cache_.emplace(fsm_name, std::move(parsed_graph)).first;
+    }
+    agent.authored = cached->second;
+    if (!agent.authored) {
+        return; // labelled miss: the native state machine stays in charge
+    }
+    const std::string bfsm_name = stem + ".bfsm";
+    auto cooked_cached = bfsm_cache_.find(bfsm_name);
+    if (cooked_cached == bfsm_cache_.end()) {
+        std::shared_ptr<const JcCookedBehaviour> parsed_cooked;
+        auto resolved = resolver_->resolve(bfsm_name);
+        if (resolved.has_value() && resolved.value().has_value()) {
+            const std::vector<std::uint8_t> &bytes = *resolved.value();
+            auto parsed = jc_parse_cooked_fsm(std::span<const std::uint8_t>(bytes), bfsm_name);
+            if (parsed.has_value() && parsed.value().parsed) {
+                parsed_cooked =
+                    std::make_shared<const JcCookedBehaviour>(std::move(parsed.value()));
+            }
+        }
+        cooked_cached = bfsm_cache_.emplace(bfsm_name, std::move(parsed_cooked)).first;
+    }
+    agent.cooked = cooked_cached->second;
+    if (agent.cooked && agent.cooked->transition_graph_resolved) {
+        agent.alignment = jc_align_cooked_fsm(*agent.cooked, *agent.authored);
+        if (!agent.alignment.validated) {
+            agent.cooked.reset(); // non-unique alignment: never guessed
+        }
+    } else {
+        agent.cooked.reset();
+    }
+    agent.behaviour.reset(agent.authored.get(), agent.cooked.get(),
+                          agent.cooked ? &agent.alignment : nullptr);
+}
+
+void JCGameSession::sync_agent_runtime() {
+    if (!spawn_sink_.has_value()) {
+        return;
+    }
+    const std::vector<JCSpawnSinkEntry> &entries = spawn_sink_->report().entries;
+    if (entries.size() < last_agent_scan_entries_) {
+        last_agent_scan_entries_ = 0;
+    }
+    struct Pending {
+        SpawnIndex spawn_index = kInvalidSpawnIndex;
+        Generation generation = kInvalidGeneration;
+        const AgentPrototype *agent = nullptr;
+    };
+    std::vector<Pending> pending;
+    for (; last_agent_scan_entries_ < entries.size(); ++last_agent_scan_entries_) {
+        const JCSpawnSinkEntry &entry = entries[last_agent_scan_entries_];
+        if (entry.status != JCSpawnSinkStatus::spawned || !entry.result.has_value() ||
+            !entry.result->agent.has_value()) {
+            continue;
+        }
+        const auto existing = agents_.find(entry.result->spawn_index);
+        if (existing != agents_.end()) {
+            if (existing->second.generation == entry.result->handle.generation) {
+                continue; // already managed
+            }
+            // Slot reuse (respawn): drop the old lifetime's brain; the new
+            // lifetime is registered below like a first spawn.
+            agents_.erase(existing);
+        }
+        pending.push_back(
+            {entry.result->spawn_index, entry.result->handle.generation, &*entry.result->agent});
+    }
+    // Deterministic cap policy: newly realized agents are registered in
+    // ascending spawn-index order; once kJcAgentPopulationBudget managed
+    // agents exist, the rest stay inert for the mission and are counted.
+    // Sorting the batch makes the outcome independent of command order.
+    std::sort(pending.begin(), pending.end(), [](const Pending &lhs, const Pending &rhs) {
+        return lhs.spawn_index < rhs.spawn_index;
+    });
+    for (const Pending &item : pending) {
+        if (agents_.size() >= kJcAgentPopulationBudget) {
+            ++agent_over_budget_;
+            continue;
+        }
+        auto inserted = agents_.emplace(item.spawn_index, JcSessionAgent{});
+        JcSessionAgent &agent = inserted.first->second;
+        agent.spawn_index = item.spawn_index;
+        agent.generation = item.generation;
+        const std::optional<ActorRecord> record = registry_.lookup(item.spawn_index);
+        agent.faction =
+            record.has_value() && record->faction >= 0 ? record->faction : item.agent->faction;
+        agent.hostile = jc_faction_hostility(agent.faction) != 0;
+        agent.weapon_id = item.agent->weapon_id;
+        agent.yaw = record.has_value() ? basis_yaw(record->transform) : 0.0f;
+        agent.rng_state = jc_agent_rng_seed(agent_world_seed_, item.spawn_index);
+        // Native policy mirrors the reference: squad alert radius is the
+        // sight radius and authored cover is searched within 40 m.
+        agent.config.squad_alert_radius = agent.config.detect_range;
+        agent.config.cover_radius = agent_nav_graph_.has_value() ? 40.0f : 0.0f;
+        if (weapon_table_ != nullptr && agent.weapon_id >= 0) {
+            const JcWeaponRecord *weapon = weapon_table_->by_id(agent.weapon_id);
+            if (weapon != nullptr) {
+                if (weapon->magazine > 0) {
+                    agent.config.magazine = weapon->magazine;
+                }
+                if (weapon->reload_time > 0.0f) {
+                    agent.config.reload_time = weapon->reload_time;
+                }
+                if (weapon->pellets > 0) {
+                    agent.config.pellets = weapon->pellets;
+                }
+                agent.config.area_radius = weapon->area_radius;
+                if (weapon->damage_ai > 0.0f) {
+                    agent.config.damage = weapon->damage_ai;
+                }
+                if (weapon->fire_interval > 0.0f) {
+                    agent.config.fire_interval = weapon->fire_interval;
+                }
+                if (weapon->accuracy_ai > 0.0f) {
+                    agent.config.accuracy = weapon->accuracy_ai;
+                }
+            }
+        }
+        attach_agent_behaviour(agent, item.agent->base_behaviour);
+    }
+}
+
+void JCGameSession::step_agent_runtime(std::uint64_t post_tick) {
+    if (agents_.empty()) {
+        return;
+    }
+    struct SquadSource {
+        std::array<float, 3> position{};
+        std::int32_t faction = -1;
+    };
+    std::vector<SquadSource> squad_sources;
+    for (const auto &[index, agent] : agents_) {
+        if (!agent.hostile || (agent.brain.activity != JcAgentActivity::alert &&
+                               agent.brain.activity != JcAgentActivity::engage)) {
+            continue;
+        }
+        const std::optional<ActorRecord> record = registry_.lookup(index);
+        if (!record.has_value()) {
+            continue;
+        }
+        squad_sources.push_back({{record->transform.values[9], record->transform.values[10],
+                                  record->transform.values[11]},
+                                 agent.faction});
+    }
+    const bool has_player = player_.has_value();
+    std::array<float, 3> target{};
+    bool player_alive = false;
+    if (has_player) {
+        const JCPlayerState &state = player_->state();
+        target = {state.position[0], state.position[1], state.position[2]};
+        player_alive = player_damageable_.health.alive;
+    }
+    const bool ai_sighted = !command_realizer_.has_value() || command_realizer_->flags().ai_sighted;
+    const JCCombatScene scene = build_combat_trace_scene();
+    // LOS world: terrain + static bodies only, so an agent's own capsule (or
+    // any other actor's) never blocks its sight. Documented native rule.
+    JCCombatScene los_scene;
+    los_scene.terrain = scene.terrain;
+    los_scene.terrain_slot = scene.terrain_slot;
+    los_scene.statics = scene.statics;
+    const float dt = static_cast<float>(kJCGameFixedDt);
+    const JcAiGraph *nav = agent_nav_graph_.has_value() ? &*agent_nav_graph_ : nullptr;
+    for (auto &[index, agent] : agents_) {
+        const std::optional<ActorRecord> record_opt = registry_.lookup(index);
+        if (!record_opt.has_value()) {
+            continue;
+        }
+        const ActorRecord &record = *record_opt;
+        const bool alive = record.enabled && record.status == ActorStatus::live &&
+                           record.damage.health.alive && !jc_damageable_destroyed(record.damage);
+        if (!alive) {
+            if (agent.brain.activity != JcAgentActivity::dead) {
+                agent.brain.activity = JcAgentActivity::dead;
+            }
+            agent.moving = false;
+            agent.firing = false;
+            if (agent.anim_state != JcAnimState::Dead) {
+                agent.anim_state = JcAnimState::Dead;
+                agent.anim_time = 0.0f;
+            } else {
+                agent.anim_time += dt;
+            }
+            continue;
+        }
+        const std::array<float, 3> position{record.transform.values[9], record.transform.values[10],
+                                            record.transform.values[11]};
+        // Squad alert before this agent's own acquisition (reference order).
+        if (agent.hostile && agent.config.squad_alert_radius > 0.0f &&
+            agent.brain.activity != JcAgentActivity::alert &&
+            agent.brain.activity != JcAgentActivity::engage) {
+            for (const SquadSource &source : squad_sources) {
+                if (source.faction != agent.faction) {
+                    continue;
+                }
+                const float dx = source.position[0] - position[0];
+                const float dz = source.position[2] - position[2];
+                const float distance = std::sqrt(dx * dx + dz * dz);
+                if (distance > agent.config.squad_alert_radius) {
+                    continue;
+                }
+                jc_agent_alert(agent.brain, target, agent.config.reaction_time);
+                break;
+            }
+        }
+        JcAgentSenses senses;
+        senses.position = position;
+        senses.forward = {std::sin(agent.yaw), 0.0f, std::cos(agent.yaw)};
+        senses.target = target;
+        const float dx = target[0] - position[0];
+        const float dz = target[2] - position[2];
+        const float dy = target[1] - (position[1] + 1.55f);
+        senses.distance = std::sqrt(dx * dx + dz * dz);
+        senses.target_distance2 = dx * dx + dy * dy + dz * dz;
+        senses.target_alive = has_player && player_alive && agent.hostile;
+        senses.ai_sighted = ai_sighted;
+        if (has_player) {
+            const std::array<float, 3> eye{position[0], position[1] + 1.55f, position[2]};
+            const JcCombatHit los = jc_combat_trace(los_scene, eye, target);
+            senses.line_of_sight = !los.hit || los.t >= 0.999f;
+        }
+        const float health_fraction = jc_health_fraction(record.damage.health);
+        const JcAgentDecision decision =
+            jc_agent_step(agent.brain, alive, health_fraction, senses, agent.config, nav, nav,
+                          &agent.behaviour, agent.rng_state, dt);
+        if (decision.has_aim) {
+            agent.aim_yaw = decision.aim_yaw;
+            agent.aim_pitch = decision.aim_pitch;
+            agent.yaw = decision.aim_yaw;
+        }
+        agent.moving = decision.move;
+        agent.firing = decision.fire;
+        if (decision.move) {
+            std::array<float, 3> next = position;
+            next[0] += decision.move_direction[0] * agent.config.move_speed * dt;
+            next[2] += decision.move_direction[2] * agent.config.move_speed * dt;
+            if (collision_world_.terrain() != nullptr) {
+                const auto ground = jc_terrain_sample_bilinear(
+                    *collision_world_.terrain(), next[0], next[2], collision_world_.terrain_slot());
+                if (ground.has_value()) {
+                    next[1] = ground.value();
+                }
+            }
+            (void)registry_.set_actor_position(index, next[0], next[1], next[2]);
+        }
+        if (decision.fire) {
+            const JcWeaponRecord *weapon = weapon_table_ != nullptr && agent.weapon_id >= 0
+                                               ? weapon_table_->by_id(agent.weapon_id)
+                                               : nullptr;
+            const std::array<float, 3> eye{position[0], position[1] + 1.55f, position[2]};
+            const JcAgentShot shot =
+                jc_agent_fire(agent.config, weapon, scene, index, eye, target, agent.rng_state);
+            if (shot.player_hit) {
+                (void)apply_player_damage(shot.damage, JcDamageSource::weapon, post_tick);
+                ++agent.brain.hits;
+                agent.brain.damage_done += shot.damage;
+            } else if (shot.actor_hit != kInvalidSpawnIndex) {
+                (void)apply_actor_damage(shot.actor_hit, shot.damage, JcDamageSource::weapon,
+                                         post_tick);
+            }
+        }
+        JcAnimState next = jc_agent_anim_state(agent.brain.activity);
+        if (agent.brain.activity == JcAgentActivity::engage && !decision.fire) {
+            next = JcAnimState::Aim;
+        }
+        if (next != agent.anim_state) {
+            agent.anim_state = next;
+            agent.anim_time = 0.0f;
+        } else {
+            agent.anim_time += dt;
+        }
+    }
+}
+
+std::uint64_t JCGameSession::agent_runtime_hash() const noexcept {
+    std::uint64_t hash = kFnvOffsetBasis;
+    hash = fnv_feed_u64(hash, agents_.size());
+    hash = fnv_feed_u64(hash, agent_over_budget_);
+    const auto feed_float = [&hash](float value) {
+        hash = fnv_feed(hash, &value, sizeof(value));
+    };
+    for (const auto &[index, agent] : agents_) {
+        hash = fnv_feed_u64(hash, index);
+        hash = fnv_feed_u64(hash,
+                            static_cast<std::uint64_t>(static_cast<std::uint32_t>(agent.faction)));
+        hash = fnv_feed_u64(
+            hash, static_cast<std::uint64_t>(static_cast<std::uint32_t>(agent.weapon_id)));
+        hash = fnv_feed_u8(hash, agent.hostile ? 1u : 0u);
+        hash = fnv_feed_u64(hash, agent.rng_state);
+        hash = fnv_feed_u64(hash, jc_agent_brain_hash(agent.brain));
+        hash = fnv_feed_u64(hash, agent.behaviour.state_hash());
+        feed_float(agent.yaw);
+        feed_float(agent.aim_yaw);
+        feed_float(agent.aim_pitch);
+        hash = fnv_feed_u8(hash, agent.moving ? 1u : 0u);
+        hash = fnv_feed_u8(hash, agent.firing ? 1u : 0u);
+        hash = fnv_feed_u8(hash, static_cast<std::uint8_t>(agent.anim_state));
+        feed_float(agent.anim_time);
+    }
+    return hash;
 }
 
 void JCGameSession::apply_fall_damage(std::uint64_t post_tick) {
@@ -1687,9 +2045,17 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
         }
     }
 
-    // Phases 4-6: AI decisions + spawn commands (owner W6/W5 — VM-emitted
-    // spawns already realized through the phase-2 sinks), vehicle controllers
-    // (owner W7), projectile and effect simulation (owner W6): NO-OP seams.
+    // Phase 4 (W6.4): agent AI decisions. The agent runtime registers newly
+    // realized agent spawns (ascending spawn index, capped by the native
+    // 31-agent population budget), then each managed agent steps once in
+    // ascending spawn-index order: squad alert, perception sample (FOV +
+    // LOS through the combat trace world), the native brain, the optional
+    // behaviour graph and the movement/aim/fire decision. New spawns realized
+    // this tick step from the next tick (their profiles are seeded in phase
+    // 8). Phases 5-6: vehicle controllers (owner W7), projectile and effect
+    // simulation (owner W6): NO-OP seams.
+    sync_agent_runtime();
+    step_agent_runtime(post_tick);
 
     // Phase 7: physics step in stable ordinal order — one fixed Jolt tick
     // when a world is attached; otherwise a labelled no-op seam (owner:
@@ -1904,6 +2270,11 @@ std::uint64_t JCGameSession::compute_state_hash() const noexcept {
     hash = fnv_feed_u64(hash, last_destroyed_spawn_index_);
     hash = fnv_feed_u64(hash, last_destroyed_lod_.size());
     hash = fnv_feed(hash, last_destroyed_lod_.data(), last_destroyed_lod_.size());
+    // W6.4 agent AI: always appended after the combat fields (the documented
+    // tail). The agent runtime hash covers the managed population, the
+    // over-budget census and every agent's brain/behaviour/rng/presentation
+    // state in ascending spawn-index order.
+    hash = fnv_feed_u64(hash, agent_runtime_hash());
     return hash;
 }
 
@@ -2057,6 +2428,35 @@ JCGameSnapshot JCGameSession::build_snapshot() const {
     std::uint64_t combat_hash = fnv_feed_u64(kFnvOffsetBasis, jc_combat_state_hash(combat_));
     combat_hash = fnv_feed_u64(combat_hash, jc_damageable_hash(player_damageable_));
     combat.state_hash = combat_hash;
+    // W6.4 agent AI (tail): census, per-state counts and one minimal row per
+    // managed agent in ascending spawn-index order. The block hash is the
+    // same canonical runtime hash appended to the session hash tail.
+    JCAgentSnapshot &agents = snapshot.agents;
+    agents.managed = agents_.size();
+    agents.over_budget = agent_over_budget_;
+    for (const auto &[index, agent] : agents_) {
+        JCAgentSnapshotRow row;
+        row.spawn_index = index;
+        row.activity = static_cast<std::uint8_t>(agent.brain.activity);
+        row.faction = agent.faction;
+        row.aim_yaw = agent.aim_yaw;
+        row.aim_pitch = agent.aim_pitch;
+        row.moving = agent.moving;
+        row.firing = agent.firing;
+        row.anim_state = static_cast<std::uint8_t>(agent.anim_state);
+        row.anim_time = agent.anim_time;
+        const std::optional<ActorRecord> record = registry_.lookup(index);
+        row.health = record.has_value() ? record->damage.health.current : 0.0f;
+        const std::size_t activity = static_cast<std::size_t>(agent.brain.activity);
+        if (activity < agents.state_counts.size()) {
+            ++agents.state_counts[activity];
+        }
+        if (agent.brain.activity == JcAgentActivity::dead) {
+            ++agents.dead;
+        }
+        agents.rows.push_back(row);
+    }
+    agents.state_hash = agent_runtime_hash();
     return snapshot;
 }
 

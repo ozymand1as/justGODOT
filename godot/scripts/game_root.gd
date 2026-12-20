@@ -645,6 +645,8 @@ func step_once(dt: float) -> void:
 		_drive_command_state()
 		# W6.2/W6.3: combat HUD, muzzle flash, weapon audio and destroyed swap.
 		_drive_combat_state()
+		# W6.4: agent AI presentation (activity/facing/animation vocabulary).
+		_drive_agent_ai()
 		# W11.1: the FMV layer observes the same command state and advances on
 		# the fixed tick (presentation only; finishes are reported, not fed).
 		_drive_movie_layer()
@@ -1837,6 +1839,69 @@ func _index_realized_actors(spawns: Dictionary) -> void:
 		var node: Variant = entry.get("node", null)
 		if node is Node and is_instance_valid(node):
 			_actor_nodes_by_spawn[int(entry.get("spawn_index", -1))] = node
+
+
+## --- W6.4: agent AI presentation -------------------------------------------
+## Presentation only: reads the snapshot's agents block and maps each agent
+## row onto the shared animation vocabulary (the same JcAnimState ordinals the
+## player driver uses). Facing is applied to the realized actor node when one
+## exists; the mapping itself is pure so headless tests can pin it.
+
+## Activity ordinal (JcAgentActivity) -> anim-state ordinal (JcAnimState):
+## idle/patrol/alert/engage/search/dead -> Idle/Walk/Aim/Fire/Walk/Dead.
+const AGENT_ACTIVITY_ANIM := [0, 1, 7, 8, 1, 14]
+
+
+## One presentation row per agent snapshot row (ascending spawn index, the
+## session's order). Guarded: an empty/malformed block yields an empty Array.
+func agent_presentation_rows(block: Dictionary) -> Array:
+	var rows: Array = []
+	var entries: Variant = block.get("rows", [])
+	if not (entries is Array):
+		return rows
+	for entry: Variant in entries:
+		if not (entry is Dictionary):
+			continue
+		var row := entry as Dictionary
+		var activity := int(row.get("activity", 0))
+		var fallback := int(AGENT_ACTIVITY_ANIM[clampi(activity, 0, AGENT_ACTIVITY_ANIM.size() - 1)])
+		rows.append({
+			"spawn_index": int(row.get("spawn_index", -1)),
+			"activity": activity,
+			"activity_name": str(row.get("activity_name", "unknown")),
+			"faction": int(row.get("faction", -1)),
+			"yaw": float(row.get("aim_yaw", 0.0)),
+			"pitch": float(row.get("aim_pitch", 0.0)),
+			"moving": bool(row.get("moving", false)),
+			"firing": bool(row.get("firing", false)),
+			"health": float(row.get("health", 0.0)),
+			"anim_state": int(row.get("anim_state", fallback)),
+		})
+	return rows
+
+
+## Applies the agent presentation rows to the realized actor nodes indexed by
+## spawn index: facing yaw plus activity/animation metadata. Returns the number
+## nodes updated. Headless-safe: no node (or a non-Node3D) is a skip.
+func apply_agent_ai_state(block: Dictionary) -> int:
+	var applied := 0
+	for row: Dictionary in agent_presentation_rows(block):
+		var node: Variant = _actor_nodes_by_spawn.get(row["spawn_index"], null)
+		if not (node is Node3D) or not is_instance_valid(node):
+			continue
+		var actor := node as Node3D
+		actor.rotation.y = row["yaw"]
+		actor.set_meta("ai_activity", row["activity_name"])
+		actor.set_meta("ai_anim_state", row["anim_state"])
+		applied += 1
+	return applied
+
+
+## W6.4 driver: reads last_snapshot["agents"] and refreshes the presentation.
+func _drive_agent_ai() -> void:
+	var agents: Variant = last_snapshot.get("agents", null)
+	if agents is Dictionary:
+		apply_agent_ai_state(agents)
 
 
 ## --- W11.1: FMV playback ---------------------------------------------------------

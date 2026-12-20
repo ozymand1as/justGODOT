@@ -627,6 +627,22 @@ target_link_libraries(jc_combat_tests PRIVATE
 
 catch_discover_tests(jc_combat_tests)
 
+# W6.4b agent AI runtime tests (docs/playability-plan.md W6.4): the behaviour
+# interpreter over authored/cooked graphs, the native agent brain, perception,
+# factions, cover/navigation, fire resolution and the session population
+# budget. Synthetic graphs and one in-memory session; the A1M1 corpus case
+# self-skips without JC_GAME_ROOT. Links jc_game (the session and the runtime).
+add_executable(jc_agent_ai_tests
+    test_agent_ai.cpp
+)
+jc_enable_warnings(jc_agent_ai_tests)
+target_link_libraries(jc_agent_ai_tests PRIVATE
+    jc_game
+    Catch2::Catch2WithMain
+)
+
+catch_discover_tests(jc_agent_ai_tests)
+
 # Freefall + parachute flight controller tests (docs/playability-plan.md W4.4):
 # the pure jc_player_controller controller port of the jcause remaster N11.0
 # native flight controller (src/runtime/parachute.hpp). Synthetic

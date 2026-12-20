@@ -2889,3 +2889,50 @@ Legend for provenance of decisions:
   shaders 17/17; exported symbols unchanged.
 - NEXT: W6.4 agent AI (decode .fsm/.bfsm/.spg -> Godot), W6.5 projectiles/
   explosions, W6.6 ragdoll death.
+
+### P3 Step 30 — W6.4b agent AI runtime
+- src/runtime/agent_ai.{hpp,cpp} (407+1187): JcFsmMachine over the authored
+  graph (reference declarative rule: transitions from the current state
+  whose inputs all hold fire in graph order, last target wins; per-state
+  timer reset on transition) + JcCookedFsmMachine over the resolved cooked
+  graph (cooked order, fired/taken counters, tail records counted skips,
+  chain variables, group thresholds). Input classes evaluated: CTimer/
+  Vision/Proximity/HasTarget/Health/ActionDone/ActionFailed/Event/
+  AgentComms/InterestPoint/ActionPoint/GotPunched/Player; unknown stay
+  false and counted; negation from _neg. Action accounting: PlayAnim =
+  presentation, others inert counted. Tick order documented (native brain,
+  then one graph pass) as NOT original engine tick order.
+- Agent brain (port of step_agent_ai's native path): idle/patrol/alert/
+  engage/search/dead; senses FOV cone, LOS via jc_combat_trace, detect/
+  lose/fire ranges, ai_sighted gate, reaction delay, aim ramp, burst/
+  cooldown, magazine/reload, search timeout, cover (authored + opt-in when
+  hurt), .spg patrol via nearest/next_edge, squad alert. No hearing (the
+  reference agent AI has none). Factions: reference-native policy (3,4,6,7
+  hostile to player; 0,1,2,5 not); CRelationControl stays inert (no decoded
+  matrix). splitmix64 seeded world_seed ^ (spawn_index+1)*const; world seed
+  0 (no shipped constant).
+- Session: phase 4 sync + step; kJcAgentPopulationBudget = 31 (A1M1 ships
+  31 CAgentSpawnPoint roots), admitted in ascending spawn-index order,
+  over-budget spawns inert and counted, slot reuse re-registers the brain.
+  Faction seeded from the decoded .epe 0xe2704360 into ActorRecord::
+  faction (tail). Behaviour graphs via the attached JCAssetResolver; .spg
+  via attach_agent_navigation (the mission carries no .spg name).
+  Snapshot JCAgentSnapshot {managed, dead, over_budget, state_counts[6],
+  rows, state_hash}; session hash tail appends agent_runtime_hash after
+  combat.
+- Presentation: game_root agent_presentation_rows/apply_agent_ai_state/
+  _drive_agent_ai maps activity onto the shared JcAnimState vocabulary,
+  facing yaw + metadata on realized actor nodes. Headless-safe.
+- Corpus: A1M1 behaviour graph + nav graph drives a synthetic agent
+  deterministically; hash 0x4bb0d14732ce108c, final activity engage.
+- Deviations: no hearing; player-only hostility (agent<->agent has no
+  decoded matrix; same faction only squad-alerts); cooked tail VM not
+  executed (counted); threshold resolution native (documented order);
+  explicit nav attach; weapon id from prototype (spawn result has no
+  mission override); LOS ignores other actors; cover radius 40 m native.
+- Tests: +11 C++ (1097 -> 1108), +3 GDScript (201 -> 204).
+- Verification: ctest 1108/1108; corpus green; hygiene 0/0 (346 files);
+  clang-format clean; Godot headless import + run_tests 204/204 + smoke +
+  shaders 17/17; exported symbols unchanged.
+- NEXT: W6.5 projectiles/explosions, W6.6 ragdoll death, then P4 vehicles
+  (W7).

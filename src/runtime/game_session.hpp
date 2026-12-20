@@ -9,6 +9,7 @@
 #include "mission/sequencer.hpp"
 #include "mission/world_command_consumer.hpp"
 #include "physics/jc_physics_world.hpp"
+#include "runtime/agent_ai.hpp"
 #include "runtime/anim_state.hpp"
 #include "runtime/audio_director.hpp"
 #include "runtime/checkpoint_service.hpp"
@@ -349,6 +350,55 @@ struct JCCombatSnapshot {
     }
 };
 
+// W6.4 agent AI read-out (one block on the phase-12 snapshot): the managed
+// population census, per-state counts and one minimal row per agent in
+// ascending spawn-index order. `state_hash` is the canonical hash of the
+// agent runtime state (also appended to the session hash tail).
+struct JCAgentSnapshotRow {
+    std::uint64_t spawn_index = kInvalidSpawnIndex;
+    std::uint8_t activity = 0; // JcAgentActivity
+    std::int32_t faction = -1;
+    float aim_yaw = 0.0f;
+    float aim_pitch = 0.0f;
+    bool moving = false;
+    bool firing = false;
+    float health = 0.0f;
+    std::uint8_t anim_state = 0; // JcAnimState
+    float anim_time = 0.0f;
+
+    friend bool operator==(const JCAgentSnapshotRow &lhs, const JCAgentSnapshotRow &rhs) noexcept {
+        return lhs.spawn_index == rhs.spawn_index && lhs.activity == rhs.activity &&
+               lhs.faction == rhs.faction && lhs.aim_yaw == rhs.aim_yaw &&
+               lhs.aim_pitch == rhs.aim_pitch && lhs.moving == rhs.moving &&
+               lhs.firing == rhs.firing && lhs.health == rhs.health &&
+               lhs.anim_state == rhs.anim_state && lhs.anim_time == rhs.anim_time;
+    }
+};
+
+struct JCAgentSnapshot {
+    std::size_t managed = 0;     // agents with a runtime entry
+    std::size_t dead = 0;        // managed agents whose brain is Dead
+    std::size_t over_budget = 0; // spawned agents left inert by the population cap
+    // Counts by JcAgentActivity ordinal (index 5 = dead).
+    std::array<std::size_t, kJcAgentActivityCount> state_counts{};
+    std::vector<JCAgentSnapshotRow> rows; // ascending spawn index
+    std::uint64_t state_hash = 0;
+
+    friend bool operator==(const JCAgentSnapshot &lhs, const JCAgentSnapshot &rhs) noexcept {
+        if (lhs.managed != rhs.managed || lhs.dead != rhs.dead ||
+            lhs.over_budget != rhs.over_budget || lhs.state_counts != rhs.state_counts ||
+            lhs.state_hash != rhs.state_hash || lhs.rows.size() != rhs.rows.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < lhs.rows.size(); ++i) {
+            if (!(lhs.rows[i] == rhs.rows[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
 // One read-only session snapshot (W0.1 phase 12; the JCGameStepResult
 // analogue at session level). Rendering interpolates from it; it never
 // mutates simulation. `current_objective_key` is the CObjective key of the
@@ -462,6 +512,11 @@ struct JCGameSnapshot {
     // health/armour/death and the destroyed-actor swap census.
     JCCombatSnapshot combat;
 
+    // --- W6.4 agent AI state (tail) ----------------------------------------------
+    // Population census, per-state counts and minimal per-agent rows
+    // (ascending spawn index) from the deterministic agent AI runtime.
+    JCAgentSnapshot agents;
+
     // Value equality on all fields.
     friend bool operator==(const JCGameSnapshot &lhs, const JCGameSnapshot &rhs) noexcept {
         return lhs.tick == rhs.tick && lhs.flow == rhs.flow && lhs.substates == rhs.substates &&
@@ -506,7 +561,8 @@ struct JCGameSnapshot {
                lhs.sequencer_fade == rhs.sequencer_fade &&
                lhs.sequencer_fade_to_black == rhs.sequencer_fade_to_black &&
                lhs.sequencer_fade_alpha == rhs.sequencer_fade_alpha &&
-               lhs.mission_hud == rhs.mission_hud && lhs.combat == rhs.combat;
+               lhs.mission_hud == rhs.mission_hud && lhs.combat == rhs.combat &&
+               lhs.agents == rhs.agents;
     }
 };
 
@@ -547,6 +603,8 @@ struct JCGameSnapshot {
 // damageable hash, the death counter, the destroyed-actor counter and the last
 // destroyed spawn index + `.lod` label. The tail order is: flight, water,
 // sequencer (while active), mission flow (while non-pristine), combat.
+// W6.4 appends the agent AI runtime hash after the combat fields (always), so
+// the tail order is combat, agents.
 // The Jolt world's INTERNAL state has no public hash API, so it contributes
 // only the attached flag + body count (labelled limit; Jolt determinism is
 // gated by the jc_physics_world tests). Identical input sequences produce
@@ -778,6 +836,19 @@ public:
     // it in a member declared before the session). nullptr detaches and
     // disables firing; the combat state keeps its last loadout ids.
     void attach_weapon_table(const JcWeaponTable *table) noexcept { weapon_table_ = table; }
+
+    // Attaches the decoded `.spg` navigation graph (W6.4) the agent AI patrols
+    // and searches cover over. Takes ownership of the parsed graph (a copy is
+    // cheap: positions + edges). Call before or after start_mission; agents
+    // pick it up on their next AI tick. Without a graph agents use the native
+    // random patrol disc and no authored cover.
+    void attach_agent_navigation(JcAiGraph graph) noexcept { agent_nav_graph_ = std::move(graph); }
+
+    // The attached agent navigation graph (nullptr when none). Read-only;
+    // diagnostics/test surface.
+    [[nodiscard]] const JcAiGraph *agent_navigation() const noexcept {
+        return agent_nav_graph_.has_value() ? &*agent_nav_graph_ : nullptr;
+    }
 
     // Sets the player loadout (weapon ids in slot order, each resolved in the
     // attached table). An empty list disables firing. Errors
@@ -1184,6 +1255,50 @@ private:
     // realized spawns (phase 8).
     void apply_spawn_damage_profiles();
 
+    // --- W6.4 agent AI helpers -------------------------------------------------
+    // One managed agent: its brain, config, deterministic stream, behaviour
+    // machines and presentation read-outs. Lives in a std::map so the node
+    // address (and every graph pointer the machines hold) is stable.
+    struct JcSessionAgent {
+        SpawnIndex spawn_index = kInvalidSpawnIndex;
+        Generation generation = kInvalidGeneration; // registry lifetime this brain follows
+        JcAgentBrain brain;
+        JcAgentConfig config;
+        std::uint64_t rng_state = 0;
+        std::int32_t faction = -1;
+        int weapon_id = -1;
+        bool hostile = false;
+        float yaw = 0.0f;
+        float aim_yaw = 0.0f;
+        float aim_pitch = 0.0f;
+        bool moving = false;
+        bool firing = false;
+        JcAnimState anim_state = JcAnimState::Idle;
+        float anim_time = 0.0f;
+        // Behaviour content (shared with the cache) and the name join. The
+        // machines point into these; configure after the map insertion.
+        std::shared_ptr<const JcFsmGraph> authored;
+        std::shared_ptr<const JcCookedBehaviour> cooked;
+        JcCookedAlignment alignment;
+        JcBehaviourRuntime behaviour;
+    };
+
+    // Registers newly realized agent spawns (ascending spawn index, capped by
+    // kJcAgentPopulationBudget) and attaches their behaviour graphs. Called at
+    // the start of the phase-4 AI block.
+    void sync_agent_runtime();
+    // Steps every managed agent once (phase 4): squad alert, senses, brain,
+    // movement, aim and fire resolution against the player/registry.
+    void step_agent_runtime(std::uint64_t post_tick);
+    // Canonical hash of the whole agent runtime in fixed order (ascending
+    // spawn index): the tail contribution of the session hash and the
+    // snapshot's agent block hash.
+    [[nodiscard]] std::uint64_t agent_runtime_hash() const noexcept;
+    // Resolves the authored/cooked behaviour of one agent reference through
+    // the attached asset resolver (content-keyed cache). Misses stay labelled
+    // (no behaviour attached), never fabricated.
+    void attach_agent_behaviour(JcSessionAgent &agent, std::string_view reference);
+
     // Member declaration order matters (destruction is the reverse of
     // declaration, so every borrower outlives its referent):
     //  - collision_world_ precedes player_ (the controller borrows the world);
@@ -1312,6 +1427,20 @@ private:
     std::vector<JCStaticBoxDesc> combat_static_boxes_;
     // Spawn sink entries whose decoded agent damage profile was applied.
     std::size_t last_damage_profile_entries_ = 0;
+
+    // W6.4 agent AI runtime: one entry per managed agent (ascending spawn
+    // index), the content-keyed behaviour caches, the optional decoded `.spg`
+    // navigation graph and the population census. Value state; replay-safe.
+    std::map<SpawnIndex, JcSessionAgent> agents_;
+    std::map<std::string, std::shared_ptr<const JcFsmGraph>> fsm_cache_;
+    std::map<std::string, std::shared_ptr<const JcCookedBehaviour>> bfsm_cache_;
+    std::optional<JcAiGraph> agent_nav_graph_;
+    std::size_t agent_over_budget_ = 0;
+    std::size_t last_agent_scan_entries_ = 0;
+    // World seed of the agent stream: 0 because the shipped data carries no AI
+    // seed constant. The per-agent stream is a pure function of the spawn
+    // index (labelled native), so identical runs reproduce it exactly.
+    std::uint64_t agent_world_seed_ = 0;
 
     JCDiagnostics diagnostics_;    // owned
     std::uint64_t state_hash_ = 0; // the most recent step's hash (0 before)

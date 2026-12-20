@@ -306,6 +306,17 @@ JCResult<ActorRecord> EntityRegistry::set_actor_damageable(SpawnIndex spawn_inde
     return JCResult<ActorRecord>::ok(slot->second);
 }
 
+JCResult<ActorRecord> EntityRegistry::set_actor_faction(SpawnIndex spawn_index,
+                                                        std::int32_t faction) {
+    const auto slot = records_.find(spawn_index);
+    if (slot == records_.end()) {
+        return JCResult<ActorRecord>::err(make_registry_error(
+            JCErrorCode::out_of_range, "spawn index was never registered; no faction"));
+    }
+    slot->second.faction = faction;
+    return JCResult<ActorRecord>::ok(slot->second);
+}
+
 std::vector<CheckpointReconcileEntry>
 EntityRegistry::reconcile_checkpoint(const std::vector<SpawnIndex> &snapshot_indices,
                                      std::uint64_t tick) {
@@ -405,6 +416,9 @@ std::uint64_t EntityRegistry::state_hash() const noexcept {
         // damageable's own canonical hash folded as one u64 field (fixed
         // order, no container iteration).
         mix_u64(hash, jc_damageable_hash(record.damage));
+        // W6.4 faction (tail of the record; always hashed after the
+        // damageable). Signed id fed as its two's-complement u32.
+        mix_u32(hash, static_cast<std::uint32_t>(record.faction));
     }
     return hash;
 }
