@@ -2638,3 +2638,33 @@ Legend for provenance of decisions:
   unchanged.
 - NEXT: W9.2 HUD nodes (HudLayer controls), W9.3 HUD state, W10 audio,
   W11 basics.
+
+### P2 Step 23 — W9.2 HUD nodes + W9.3 HUD state
+- godot/scripts/hud_layer.gd (630, new): HudLayer Control with 20 element
+  nodes (table order = JcHudElementId): minimap (+background/raster/
+  map_icon), compass, altimeter, objective_panel, combat_panel,
+  action_panel, subtitle, info_text, relations, safehouse_info,
+  equip_panel, aim, zone_text, hit_indicator, mission_banner,
+  flight_telemetry, blackscreen. Decoded rects drive positioned elements
+  (minimap_norm, altitude_norm, compass factor, four panel rects,
+  fullscreen); native elements get anchors only (or the legacy (24,24)
+  flight spot) — no invented pixel rects. Art via hud_texture, fonts via
+  hud_font.
+- State consumption (authoritative state stays in the session snapshot):
+  mission objective text + counters + outcome; command_state.hud_visible
+  gates elements (hud_subject kept verbatim, no per-element mapping
+  decoded); flight telemetry; sequence fade alpha (fade is a screen
+  effect, not gated by hide_hud, per the W5.4 contract); objective
+  auto-hide at the decoded 3.0 s = 360 ticks on the fixed tick, exact
+  boundary tested. Legacy labels/CommandHUD/fade folded into HudLayer
+  (lazy build preserves bare-root behaviour).
+- Deviations: layout constants mirrored in GDScript (cannot link
+  hud_layout.hpp; pinned by tests, C++ header stays source of truth);
+  subtitle/dialogue/prompt/health/zone/map_label have no snapshot fields
+  yet (slot APIs tested synthetically); no notification queue exists in
+  the evidence (mission_banner is the notice surface).
+- Tests: +10 GDScript (146 -> 156). ctest unchanged 1025/1025.
+- Verification: ctest 1025/1025; hygiene 0/0 (314 files); Godot headless
+  import + run_tests 156/156 + smoke + shaders 17/17.
+- NEXT: W10 audio playback, W11.1 FMV, W11.3 loading/transition, W11.6
+  save/load/checkpoint, then P3 combat.

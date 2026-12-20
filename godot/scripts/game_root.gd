@@ -5,6 +5,7 @@ const JCDebugLog = preload("res://scripts/debug_log.gd")
 const JCInputBridge = preload("res://scripts/input_bridge.gd")
 const JCCameraRig = preload("res://scripts/camera_rig.gd")
 const JCAnimState = preload("res://scripts/anim_state.gd")
+const JCHudLayer = preload("res://scripts/hud_layer.gd")
 
 ## Composition root for the justGODOT runtime (implementation plan 3.3;
 ## playability plan W0.2/W0.3/W0.5).
@@ -114,6 +115,10 @@ const MISSION_HUD_NODE_NAME: String = "MissionHUD"
 const COMMAND_HUD_NODE_NAME: String = "CommandHUD"
 ## W5.4 sequencer fade overlay node name (a full-rect ColorRect over the HUD).
 const SEQUENCE_FADE_NODE_NAME: String = "SequenceFade"
+## W9.2 HUD node layer: the HudLayer Control under the scene's HudLayer
+## CanvasLayer (main.tscn keeps the CanvasLayer; the Control tree is built
+## lazily on the first HUD update so bare-root runs stay untouched).
+const HUD_ROOT_NODE_NAME: String = "HudRoot"
 
 ## W4.5 flight clip playback: the clip SARC record id (DECODED census: variant
 ## 2, 286 entries, the 12 flight clip names below). Entry names carry the
@@ -274,6 +279,11 @@ var command_hud: Label = null
 ## installation or a successful art build. W9.2 consumes these to build nodes;
 ## this step only loads them.
 var hud_art: Dictionary = {}
+## The W9.2/W9.3 HUD node layer (hud_layer.gd Control) under the scene's
+## HudLayer CanvasLayer. Null until the first HUD update (lazy: bare-root runs
+## and tests that never touch the HUD create nothing). The legacy label
+## members below point into this tree once it exists.
+var hud_control: JCHudLayer = null
 ## W5.4 sequencer fade overlay (full-rect ColorRect under HudLayer). Null
 ## until the first fade request or without a HUD layer.
 var sequence_fade_rect: ColorRect = null
@@ -363,6 +373,9 @@ func initialize(root_path: String = "") -> void:
 	# bridge detaches its streamer + frees its chunk nodes) before the new
 	# services are created.
 	_stop_streaming()
+	# W9.2: drop the HUD node tree from a previous run first (its labels are
+	# the legacy members freed below).
+	_free_hud()
 	# W4.4: drop any canopy/HUD from a previous run (re-initialize is a fresh
 	# composition; the scene nodes below are re-resolved).
 	_free_flight_visuals()
@@ -544,6 +557,7 @@ func shutdown() -> void:
 	initialized = false
 	_free_mission_world()
 	_free_player_character()
+	_free_hud()
 	_free_flight_visuals()
 	_free_mission_hud()
 	_free_command_hud()
@@ -1328,21 +1342,11 @@ func update_flight_hud(flight: Dictionary) -> void:
 		if flight_hud != null:
 			flight_hud.text = ""
 		return
-	if flight_hud == null:
-		if hud_layer == null:
-			return  # no HUD layer (tests/bare root): guarded no-op
-		flight_hud = Label.new()
-		flight_hud.name = FLIGHT_HUD_NODE_NAME
-		flight_hud.position = Vector2(24.0, 24.0)
-		hud_layer.add_child(flight_hud)
-	var text := "%s  ALT %d M  SPD %d M/S" % [
-		str(flight.get("phase_name", "ground")).to_upper(),
-		int(float(flight.get("altitude_agl", 0.0))),
-		int(float(flight.get("speed", 0.0))),
-	]
-	if bool(flight.get("deploy_prompt", false)):
-		text += "\nDEPLOY PARACHUTE [E]"
-	flight_hud.text = text
+	var hud := _ensure_hud()
+	if hud == null:
+		return  # no HUD layer (tests/bare root): guarded no-op
+	flight_hud = hud.labels.get("flight_telemetry") as Label
+	hud.apply_flight(flight)
 
 
 ## W4.4 flight driver: reads last_snapshot["flight"] (render reads only) and
@@ -1385,8 +1389,6 @@ func _drive_flight_visuals() -> void:
 ## canopy rides under World3D or the label under HudLayer.
 func _free_flight_visuals() -> void:
 	_free_canopy()
-	if flight_hud != null:
-		flight_hud.free()
 	flight_hud = null
 
 
@@ -1404,27 +1406,11 @@ func _free_flight_visuals() -> void:
 func update_mission_hud(mission: Dictionary) -> void:
 	if mission.is_empty():
 		return
-	var text: String = ""
-	if bool(mission.get("complete", false)):
-		text = "MISSION COMPLETE"
-	elif str(mission.get("outcome_name", "")) == "failed":
-		text = "MISSION FAILED: %s" % str(mission.get("failure_reason", ""))
-	else:
-		text = str(mission.get("objective_text", ""))
-		for counter: Variant in mission.get("counters", []):
-			if counter is Dictionary:
-				var target: int = int(counter.get("target", -1))
-				if target >= 0:
-					text += "\n%s %d/%d" % [str(counter.get("name", "")),
-						int(counter.get("count", 0)), target]
-	if mission_hud == null:
-		if hud_layer == null:
-			return  # no HUD layer (tests/bare root): guarded no-op
-		mission_hud = Label.new()
-		mission_hud.name = MISSION_HUD_NODE_NAME
-		mission_hud.position = Vector2(24.0, 72.0)
-		hud_layer.add_child(mission_hud)
-	mission_hud.text = text
+	var hud := _ensure_hud()
+	if hud == null:
+		return  # no HUD layer (tests/bare root): guarded no-op
+	mission_hud = hud.labels.get("objective") as Label
+	hud.apply_mission(mission, tick)
 
 
 ## W5.5 driver: reads last_snapshot["mission"] and refreshes the HUD label.
@@ -1436,10 +1422,9 @@ func _drive_mission_hud() -> void:
 		update_mission_hud(mission)
 
 
-## Frees the mission HUD label (shutdown / re-initialize).
+## Frees the mission HUD label reference (the label itself is owned by the
+## HudLayer tree, freed by _free_hud; shutdown / re-initialize).
 func _free_mission_hud() -> void:
-	if mission_hud != null:
-		mission_hud.free()
 	mission_hud = null
 
 
@@ -1468,39 +1453,22 @@ func apply_command_state(command_state: Dictionary) -> void:
 ## INVULNERABLE / AI BLIND lines while those flags are asserted. Empty text
 ## keeps the label hidden.
 func update_command_hud(command_state: Dictionary) -> void:
-	var lines: PackedStringArray = PackedStringArray()
-	var movie_subject: String = str(command_state.get("movie_subject", ""))
-	if bool(command_state.get("movie_playing", false)):
-		lines.append("FMV: %s" % movie_subject)
-	elif int(command_state.get("movie_queue", 0)) > 0:
-		lines.append("FMV queued: %d" % int(command_state.get("movie_queue", 0)))
-	var hud_subject: String = str(command_state.get("hud_subject", ""))
-	if not hud_subject.is_empty():
-		lines.append("HUD: %s" % hud_subject)
-	if not bool(command_state.get("rico_vulnerable", true)):
-		lines.append("INVULNERABLE")
-	if not bool(command_state.get("ai_sighted", true)):
-		lines.append("AI BLIND")
-	if command_hud == null:
-		if hud_layer == null:
-			return  # no HUD layer (tests/bare root): guarded no-op
-		command_hud = Label.new()
-		command_hud.name = COMMAND_HUD_NODE_NAME
-		command_hud.position = Vector2(24.0, 120.0)
-		hud_layer.add_child(command_hud)
-	command_hud.text = "\n".join(lines)
-	command_hud.visible = not lines.is_empty()
+	var hud := _ensure_hud()
+	if hud == null:
+		return  # no HUD layer (tests/bare root): guarded no-op
+	command_hud = hud.command_label
+	hud.set_command_text(command_state)
 
 
 ## Applies the HUD visibility flag to the presentation labels only (never the
 ## fade overlay: a fade is a screen effect, not HUD content).
 func _apply_hud_visibility(visible: bool) -> void:
-	if flight_hud != null:
-		flight_hud.visible = visible
-	if mission_hud != null:
-		mission_hud.visible = visible
-	if command_hud != null and not visible:
-		command_hud.visible = false
+	if hud_control == null:
+		return
+	if visible:
+		hud_control.show_hud()
+	else:
+		hud_control.hide_hud()
 
 
 ## W5.6 driver: reads last_snapshot["command_state"] and refreshes the
@@ -1512,10 +1480,8 @@ func _drive_command_state() -> void:
 		apply_command_state(command_state)
 
 
-## Frees the command-state HUD label (shutdown / re-initialize).
+## Drops the command-state HUD label reference (owned by the HudLayer tree).
 func _free_command_hud() -> void:
-	if command_hud != null:
-		command_hud.free()
 	command_hud = null
 
 
@@ -1547,18 +1513,11 @@ func _apply_sequence_fade(fade: Dictionary, sequence_active: bool) -> void:
 		if sequence_fade_rect != null:
 			sequence_fade_rect.visible = false
 		return
-	if sequence_fade_rect == null:
-		if hud_layer == null:
-			return
-		sequence_fade_rect = ColorRect.new()
-		sequence_fade_rect.name = SEQUENCE_FADE_NODE_NAME
-		sequence_fade_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		sequence_fade_rect.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-		sequence_fade_rect.color = Color(0.0, 0.0, 0.0, 0.0)
-		hud_layer.add_child(sequence_fade_rect)
-	sequence_fade_rect.visible = true
-	sequence_fade_rect.color = Color(
-		0.0, 0.0, 0.0, clampf(float(fade.get("alpha", 0.0)), 0.0, 1.0))
+	var hud := _ensure_hud()
+	if hud == null:
+		return
+	sequence_fade_rect = hud.fade_rect()
+	hud.set_fade(float(fade.get("alpha", 0.0)), true)
 
 
 ## Applies the decoded Matrix4x3 camera override. The authored text is four
@@ -1582,10 +1541,8 @@ func _apply_sequence_camera(camera_state: Dictionary) -> void:
 	camera.global_transform = Transform3D(Basis(right, up, -forward), eye)
 
 
-## Frees the sequencer fade overlay (shutdown / re-initialize).
+## Drops the sequencer fade reference (owned by the HudLayer tree).
 func _free_sequence_visuals() -> void:
-	if sequence_fade_rect != null:
-		sequence_fade_rect.free()
 	sequence_fade_rect = null
 
 
@@ -1791,6 +1748,49 @@ func hud_texture(art_name: String) -> Texture2D:
 func hud_font(family: String) -> Font:
 	var fonts: Dictionary = hud_art.get("fonts", {})
 	return fonts.get(family, null) as Font
+
+
+## W9.2: the HUD node layer under the scene's HudLayer CanvasLayer, built
+## lazily on the first HUD update (idempotent). Without a HudLayer CanvasLayer
+## (bare-root test pattern) this returns null and every caller is a guarded
+## no-op. Art/font resources from hud_art are handed to the layer; a missing
+## resource is a labelled fallback inside hud_layer.gd, never a crash.
+func _ensure_hud() -> JCHudLayer:
+	if hud_layer == null:
+		return null
+	if hud_control != null and is_instance_valid(hud_control) and hud_control.get_parent() == hud_layer:
+		return hud_control
+	_free_hud()
+	var layer := JCHudLayer.new()
+	layer.name = HUD_ROOT_NODE_NAME
+	layer.art_textures = hud_art.get("textures", {})
+	layer.fonts = hud_art.get("fonts", {})
+	hud_layer.add_child(layer)
+	layer.ensure_built()
+	layer.apply_layout(_hud_viewport_size())
+	hud_control = layer
+	return hud_control
+
+
+## W9.2: frees the HUD node tree and the legacy label references into it.
+func _free_hud() -> void:
+	if hud_control != null and is_instance_valid(hud_control):
+		hud_control.free()
+	hud_control = null
+	mission_hud = null
+	flight_hud = null
+	command_hud = null
+	sequence_fade_rect = null
+
+
+## The HUD layout viewport: the live viewport when the scene is in a tree,
+## otherwise the 1280x720 project design size (the decoded panel table).
+func _hud_viewport_size() -> Vector2i:
+	if hud_layer != null and hud_layer.is_inside_tree():
+		var size := hud_layer.get_viewport().get_visible_rect().size
+		if size.x > 0.0 and size.y > 0.0:
+			return Vector2i(size)
+	return Vector2i(1280, 720)
 
 
 ## Resolves the main.tscn scene-node references (playability plan W0.3).
