@@ -73,6 +73,8 @@ func _f32_bits(value: float) -> int:
 			return 0x3F000000
 		0.75:
 			return 0x3F400000
+		16.0:
+			return 0x41800000
 	_fail("fixture float not in the bit table: %f" % value)
 	return 0
 
@@ -3563,16 +3565,42 @@ func _test_game_bridge() -> bool:
 	if not _check(str(bridge.menu_action("to_front_end").get("flow", "")) == "front_end",
 			"game bridge to_front_end"):
 		return false
-	# Save slots: structured not-wired errors, never a fabricated listing.
-	for method: String in ["save_slot", "load_slot", "list_slots"]:
-		var args: Array = [] if method == "list_slots" else [0]
-		var slot_result: Dictionary = bridge.callv(method, args)
-		if not _check(str(slot_result.get("disposition", "")) == "error"
-				and bool(slot_result.get("not_wired", false)) == true
-				and str((slot_result.get("error", {}) as Dictionary).get("code", ""))
-						== "unsupported",
-				"game bridge %s not wired: %s" % [method, slot_result]):
-			return false
+	# Save slots (W11.6): a named error until the caller supplies the user://
+	# home, then a real save/list/load/delete round trip.
+	var unconfigured: Dictionary = bridge.list_slots()
+	if not _check(str(unconfigured.get("disposition", "")) == "error"
+			and str((unconfigured.get("error", {}) as Dictionary).get("reason", ""))
+					== "list_slots: save_directory_not_configured",
+			"game bridge list_slots needs a directory: %s" % unconfigured):
+		return false
+	var slot_dir: String = OS.get_temp_dir().path_join("just_godot_smoke_slots")
+	if not _check(str(bridge.configure_save_directory(slot_dir).get("disposition", "")) == "ok",
+			"game bridge configure_save_directory"):
+		return false
+	var saved: Dictionary = bridge.save_slot(0, "smoke")
+	if not _check(str(saved.get("disposition", "")) == "ok",
+			"game bridge save_slot: %s" % saved):
+		return false
+	var listing: Dictionary = bridge.list_slots()
+	if not _check(str(listing.get("disposition", "")) == "ok"
+			and (listing.get("slots", []) as Array).size() == 1,
+			"game bridge list_slots: %s" % listing):
+		return false
+	var loaded: Dictionary = bridge.load_slot(0)
+	if not _check(str(loaded.get("disposition", "")) == "ok",
+			"game bridge load_slot: %s" % loaded):
+		return false
+	var deleted: Dictionary = bridge.delete_slot(0)
+	if not _check(str(deleted.get("disposition", "")) == "ok"
+			and bool(deleted.get("removed", false)),
+			"game bridge delete_slot: %s" % deleted):
+		return false
+	# The slot file is gone; the directory is caller-owned and may remain.
+	var missing: Dictionary = bridge.load_slot(0)
+	if not _check(str((missing.get("error", {}) as Dictionary).get("reason", ""))
+			== "slot_not_found",
+			"game bridge load_slot after delete: %s" % missing):
+		return false
 	return _test_game_bridge_missions()
 
 

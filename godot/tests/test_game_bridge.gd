@@ -370,18 +370,50 @@ func test_menu_actions() -> void:
 			"front_end rejects mission_complete")
 
 
-func test_save_slots_report_not_wired() -> void:
+func test_save_slots_round_trip_through_a_temp_directory() -> void:
 	var bridge := _bridge_or_skip()
 	if bridge == null:
 		return
 	bridge.boot("")
-	for method: String in ["save_slot", "load_slot", "list_slots"]:
-		var args: Array = [] if method == "list_slots" else [0]
-		var result: Dictionary = bridge.callv(method, args)
-		expect_eq(result.get("disposition", ""), "error", "%s reports an error" % method)
-		expect_eq(result.get("not_wired", false), true, "%s is labelled not_wired" % method)
-		expect_eq((result.get("error", {}) as Dictionary).get("code", ""), "unsupported",
-				"%s error code is unsupported" % method)
+	# Unconfigured: a named error, never a fabricated listing.
+	var unconfigured: Dictionary = bridge.list_slots()
+	expect_eq(unconfigured.get("disposition", ""), "error", "list without a directory errors")
+	expect_eq((unconfigured.get("error", {}) as Dictionary).get("reason", ""),
+			"list_slots: save_directory_not_configured", "the reason names the missing directory")
+	var dir: String = create_temp_dir("game_bridge_slots")
+	if dir.is_empty():
+		return
+	var configured: Dictionary = bridge.configure_save_directory(dir)
+	expect_eq(configured.get("disposition", ""), "ok", "configuring the slot directory succeeds")
+	expect_eq(bridge.save_directory(), dir, "the bridge reports its slot home")
+	var empty: Dictionary = bridge.list_slots()
+	expect_eq(empty.get("disposition", ""), "ok", "an empty directory lists ok")
+	expect_eq((empty.get("slots", []) as Array).size(), 0, "no fabricated slots")
+	# Save the booted session (no mission needed: the session record alone).
+	var saved: Dictionary = bridge.save_slot(2, "Manual")
+	expect_eq(saved.get("disposition", ""), "ok", "save_slot writes the session state")
+	var metadata: Dictionary = saved.get("metadata", {})
+	expect_eq(int(metadata.get("slot", -1)), 2, "the saved metadata carries the slot")
+	expect_eq(str(metadata.get("label", "")), "Manual", "the caller label is kept")
+	var listing: Dictionary = bridge.list_slots()
+	var rows: Array = listing.get("slots", [])
+	expect_eq(rows.size(), 1, "the saved slot is listed")
+	if rows.size() == 1:
+		expect_eq(int((rows[0] as Dictionary).get("slot", -1)), 2, "listed by ascending index")
+	# Load the slot back into the session.
+	var loaded: Dictionary = bridge.load_slot(2)
+	expect_eq(loaded.get("disposition", ""), "ok", "load_slot restores through the gate")
+	expect_true(int(loaded.get("records", 0)) > 0, "at least the session record applied")
+	# Delete.
+	var deleted: Dictionary = bridge.delete_slot(2)
+	expect_eq(deleted.get("disposition", ""), "ok", "delete_slot succeeds")
+	expect_true(bool(deleted.get("removed", false)), "the existing file was removed")
+	expect_eq((bridge.list_slots().get("slots", []) as Array).size(), 0, "the listing is empty again")
+	var missing: Dictionary = bridge.load_slot(2)
+	expect_eq(missing.get("disposition", ""), "error", "loading a removed slot errors")
+	expect_eq((missing.get("error", {}) as Dictionary).get("reason", ""), "slot_not_found",
+			"the missing slot is named")
+	remove_tree(dir)
 
 
 func test_replay_pack_unpack_round_trip() -> void:

@@ -75,12 +75,16 @@
 // walks the .blo inventory itself (W1.4 owns mission scene assembly); the
 // GlobalTerrainData chunk DECODE is W2.2.
 //
-// Save slots (W0.2 save_slot/load_slot/list_slots): NOT WIRED yet. The
-// session exposes the checkpoint service (records/checkpoints), not file save
-// slots; the SaveSystem serialize/deserialize surface needs an install-root
-// content service (plan W1.1) before it can name a slot home. The bridge
-// returns a structured "not_wired" error (code "unsupported") instead of
-// fabricating a slot listing. Owner of the wiring: W1.1 + save integration.
+// Save slots (W11.6 save_slot/load_slot/list_slots/delete_slot): the bridge
+// owns the slot home path the Godot caller configures (configure_save_directory
+// receives the globalized `user://` directory, so slots never live inside the
+// installation) and forwards to the pure JCSaveSlotStore file layer over the
+// versioned record format (src/runtime/save_system.hpp). save captures the
+// session state (mission-flow blob + player/session record), load restores it
+// through the DEFAULT-OFF restore gate (explicitly enabled for a user load),
+// and list returns deterministic metadata (mission, objective, label, tick)
+// with no wall clock. A fresh bridge + registered mission + load is the
+// cross-process restore path.
 //
 // Input quantization (W0.4, complete): a frame Dictionary {move_x, move_z,
 // look_pitch, look_yaw: float in [-1, 1], action bits: int} maps through
@@ -791,19 +795,52 @@ public:
     // the bridge member keeps the stack alive until stop_streaming()).
     RefCounted *streaming_bridge() const { return streaming_.ptr(); }
 
-    // --- save slots: NOT WIRED (see the header comment; owner: W1.1) ---------
+    // --- save slots (W11.6) ---------------------------------------------------
 
-    // Saves to one slot. Always a structured not_wired error today:
-    // {disposition: "error", not_wired: true, flow, error: {code:
-    // "unsupported", reason: "not_wired: ..."}}. Never fabricates a slot.
-    Dictionary save_slot(int64_t slot);
+    // Configures the slot home (the Godot caller passes the globalized
+    // `user://` directory: slots NEVER live inside the installation). Stores
+    // the path for every later slot call; the directory is created on the
+    // first save. Empty path clears the configuration (slot calls then report
+    // save_directory_not_configured). Returns
+    // {disposition, directory, error}. Never fails (the store validates the
+    // path per operation).
+    Dictionary configure_save_directory(const String &directory);
 
-    // Loads one slot. Same not_wired contract as save_slot.
+    // The configured slot directory ("" when unset).
+    String save_directory() const;
+
+    // Saves the current session state to one slot. The metadata is
+    // deterministic session data: the started mission id ("" for the bytes
+    // path), the current objective key, the caller label (empty -> "Slot N")
+    // and the session tick. Returns {disposition, flow, slot, metadata,
+    // error}; "metadata" is the fixed-order summary Dictionary on success.
+    // Errors (invalid_argument unless the slot store forwards one):
+    // save_directory_not_configured, no session, invalid_slot, the save
+    // system's validation reasons, slot_write_failed.
+    Dictionary save_slot(int64_t slot, const String &label = String());
+
+    // Loads one slot into the running session through the save system's
+    // restore gate (restore_enabled is set here because a user load is an
+    // explicit request; wrong-backend/wrong-mission sets still fail closed).
+    // When no mission is running and the slot names a registered mission id,
+    // the bridge starts that mission (flow FrontEnd -> Loading -> Playing)
+    // first: the cross-process path (fresh bridge + registered payload +
+    // slot load). Returns {disposition, flow, slot, metadata, records,
+    // error}. Errors: save_directory_not_configured, no session,
+    // slot_not_found, the slot-format reasons, the restore gate/format
+    // reasons, or a mission that is not registered.
     Dictionary load_slot(int64_t slot);
 
-    // Lists the available slots. Same not_wired contract as save_slot (an
-    // empty listing would be a fabrication while no slot home exists).
+    // Lists the configured slot directory: {disposition, directory, slots:
+    // Array[Dictionary] (ascending slot index, each {slot, mission, label,
+    // objective, tick, payload_size, payload_hash}), invalid_slots:
+    // Array[int], error}. A missing directory lists empty. Errors:
+    // save_directory_not_configured, invalid_directory, slot_read_failed.
     Dictionary list_slots();
+
+    // Deletes one slot file: {disposition, flow, slot, removed, error}.
+    // Errors: save_directory_not_configured, invalid_slot, slot_read_failed.
+    Dictionary delete_slot(int64_t slot);
 
     // Applies one menu action to the session flow (W0.2/W0.6). action: a
     // jc_game_event_name name ("boot_complete", "start_loading",
@@ -812,6 +849,12 @@ public:
     // a state that does not accept the event forwards the session's
     // rejection verbatim. Returns {disposition, flow, error}.
     Dictionary menu_action(const String &action);
+
+    // Replaces the session sub-state mask (W0.6 bits: fmv / paused /
+    // save_load_modal; unknown bits are ignored by the session). The UI driver
+    // mirrors the save/load modal bit here. Returns {disposition, flow,
+    // substates, error}. Errors (invalid_argument): boot() has not run.
+    Dictionary set_substates(int64_t mask);
 
     // --- static replay helpers (W0.5; pure seam exposure) ----------------------
 
@@ -947,9 +990,8 @@ public:
     static Dictionary water_render_report();
 
 private:
-    // Builds the snapshot Dictionary from the session's live public state
-    // (fixed field order; see the class comment). Returns a zeroed snapshot
-    // when no session exists.
+    // Builds the snapshot Dictionary from the session's live public state    // (fixed field order;
+    // see the class comment). Returns a zeroed snapshot when no session exists.
     Dictionary build_snapshot_dictionary() const;
 
     // The structured not_wired error Dictionary shared by the three slot
@@ -1067,6 +1109,14 @@ private:
     // Registered mission payloads: id -> original `.bl`-format bytes.
     // std::map: fixed ordered lookup, no hash-container iteration.
     std::map<std::string, std::vector<std::uint8_t>> missions_;
+
+    // W11.6 save slots: the slot home configured by the Godot caller (the
+    // globalized user:// directory) and the id of the mission started last
+    // ("" when the bytes path started it or none started). The store is
+    // constructed on configure_save_directory; slot files are written only by
+    // save_slot.
+    std::optional<just_godot::JCSaveSlotStore> slot_store_;
+    std::string current_mission_id_;
 
     // The W1.6 spawn realization bridge (lazily created on the first
     // realize_pending_spawns call): owns the actor bridge handle -> node map,

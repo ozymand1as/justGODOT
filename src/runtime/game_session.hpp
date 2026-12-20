@@ -810,6 +810,44 @@ public:
     [[nodiscard]] JCResult<std::size_t> restore_checkpoint(std::uint32_t checkpoint_id,
                                                            const JCStateRestoreGate &gate = {});
 
+    // --- save slots (W11.6) ------------------------------------------------------
+    // Captures the session's record set for a save slot: the caller-provided
+    // checkpoint capture records, the live mission-flow record (flow outcome
+    // + full VM snapshot; replaces any caller-provided mission_flow record)
+    // when a mission is active, and one session_state record (tick, flow,
+    // sub-states, player capsule state, animation cursor, water runtime).
+    // Session-owned records use the reserved stable ids 0 (mission_flow) and
+    // 0xFFFFFFFF (session_state); caller capture records keep their ids.
+    // Deterministic: no wall clock, no map iteration; identical session
+    // state produces an identical set (and jc_state_set_hash).
+    [[nodiscard]] JCStateRecordSet capture_save_state() const;
+
+    // Restores one serialized save-slot record set into this session. The
+    // bytes go through the save system's full restore gate FIRST
+    // (restore_enabled is required; the default gate refuses with
+    // restore_not_requested), so a corrupt, foreign-backend or wrong-mission
+    // set leaves the session untouched. On success the mission-flow record
+    // restores the flow outcome + VM snapshot (the existing W5.5 path; the
+    // W5.4 sequence players are dropped), then the session_state record
+    // restores the fixed tick, flow/sub-state bytes, player capsule state,
+    // animation cursor and water runtime. NOT restored (documented bounds):
+    // an in-progress flight, the W5.4 sequence players, the checkpoint
+    // service store/pending requests and the diagnostics counters. The
+    // synthetic player_state record (health/armour/ammo/weapon) has no
+    // session consumer before the W6 combat wiring: it stays in the set but
+    // is not applied. Errors: the save system's gate/format reasons,
+    // invalid_argument when the set carries mission state without an active
+    // mission or a record's values are out of range (nothing is applied).
+    // Outputs: records applied.
+    [[nodiscard]] JCResult<std::size_t> restore_save_state(std::span<const std::uint8_t> bytes,
+                                                           const JCStateRestoreGate &gate = {});
+
+    // Same restore from an already-decoded record set: re-encodes the set
+    // (validation + payload hash) and forwards to the byte overload, so the
+    // gate applies identically.
+    [[nodiscard]] JCResult<std::size_t> restore_save_records(const JCStateRecordSet &records,
+                                                             const JCStateRestoreGate &gate = {});
+
     // --- audio mapping -----------------------------------------------------------
 
     // Registers one play_audio mapping on the session's command realizer

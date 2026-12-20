@@ -2770,3 +2770,40 @@ Legend for provenance of decisions:
 - Verification: ctest 1033/1033; hygiene 0/0 (322 files); Godot headless
   import + run_tests 187/187 + smoke + shaders 17/17.
 - NEXT: W11.6 save/load/checkpoint (basic) -> P2 exit, then P3 combat.
+
+### P2 Step 27 — W11.6 save/load/checkpoint integration
+- Save slots (native container, labelled: the JC26SAVE layout is not
+  decoded): <dir>/slot_<n>.jcsave, 40-byte LE prefix (JCSL magic, version
+  1, slot, tick, payload size/hash, mission/label/objective sizes) +
+  metadata strings + jc_serialize_state_records payload; atomic
+  .tmp+rename write; full validation on list/load (invalid files land in
+  invalid_slots, never silently dropped); no wall clock. Slot home comes
+  from GDScript (user://saves globalized); C++ accepts any directory and
+  never writes outside it.
+- New JCRecordKind::session_state (appended; reserved id 0xFFFFFFFF) so
+  every baseline serialized-set assertion stays byte-identical;
+  player_state (health/ammo) stays for W6. game_session gains
+  capture_save_state/restore_save_state/restore_save_records.
+- Cross-process restore: process A runs 38 ticks (incl. a VM memorysave
+  checkpoint), saves slot 4, continues 50; process B = fresh session
+  restores slot and continues 50. Both at tick 88: mission hash
+  0xb87b6dbeb0a98b18, flow 0x5872739e3517d8a3, anim cursor
+  0x87568ffffb2d109a, canonical saved subset 0x213b21998630f36e, player
+  state equal. Default gate refusal (restore_not_requested) asserted with
+  the session untouched. Whole-session hash not compared (checkpoint
+  store, diagnostics counters, sequence players, in-progress flight are
+  documented restore bounds).
+- UI: save_load_menu.gd (254) modal (slots list, Save/Load/Delete/Close,
+  first-free-slot rule), pause menu sub-state gating, loading bracket +
+  fade reuse, autosave on new checkpoint.
+- Tests: +6 C++ (1033 -> 1039), +5 GDScript (187 -> 192); smoke slot
+  section updated from not_wired to a real round trip.
+- Verification: ctest 1039/1039; hygiene 0/0 (324 files); clang-format
+  clean; Godot headless import + run_tests 192/192 + smoke + shaders
+  17/17; exported symbols unchanged.
+- MILESTONE P2 COMPLETE (the A1M1 run gate: VM + triggers + spawn +
+  objectives via the authored token stream + checkpoint round-trip; the
+  intro/outro FMV path runs with the labelled webm codec gap; real 5/5
+  route needs P3 combat + input bot; frontend user-run).
+- NEXT: P3 combat (W6.1 weapons data -> W6.2 player combat -> W6.3
+  health/damage -> W6.4 AI -> W6.5/6.6 as planned).

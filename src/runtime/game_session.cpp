@@ -456,6 +456,171 @@ JCResult<std::size_t> JCGameSession::restore_checkpoint(std::uint32_t checkpoint
     return JCResult<std::size_t>::ok(restored.value());
 }
 
+JCStateRecordSet JCGameSession::capture_save_state() const {
+    // The caller capture first (it may carry future combat/agent records),
+    // then the live mission flow and the session fields. Same replacement
+    // rule as checkpoint_capture_for_service: at most one mission_flow.
+    JCStateRecordSet records = checkpoint_capture_;
+    records.erase(std::remove_if(records.begin(), records.end(),
+                                 [](const JCStateRecord &record) {
+        return record.kind == JCRecordKind::mission_flow ||
+               record.kind == JCRecordKind::session_state;
+    }),
+                  records.end());
+    if (mission_.has_value() && mission_flow_.has_value()) {
+        const std::vector<std::uint8_t> blob = mission_flow_->checkpoint_blob(*mission_);
+        if (!blob.empty()) {
+            JCStateRecord record;
+            record.kind = JCRecordKind::mission_flow;
+            record.stable_id = 0;
+            JCMissionFlowRecord payload;
+            std::copy(blob.begin(), blob.end(), payload.bytes.begin());
+            record.payload = std::move(payload);
+            records.push_back(std::move(record));
+        }
+    }
+    JCSessionStateRecord session;
+    session.tick = tick_;
+    session.flow = static_cast<std::uint8_t>(flow_);
+    session.substates = substates_;
+    if (player_.has_value()) {
+        const JCPlayerState &player = player_->state();
+        session.player_flags = player_flag_byte(player);
+        session.position = player.position;
+        session.velocity = player.velocity;
+    }
+    session.anim_state = static_cast<std::uint8_t>(anim_cursor_.state);
+    session.anim_time = anim_cursor_.time_in_state;
+    session.anim_tick = anim_cursor_.tick;
+    if (water_.has_value()) {
+        session.water_present = 1;
+        session.water_state = static_cast<std::uint8_t>(water_->state);
+        session.water_depth = water_->depth;
+        session.water_submerged = water_->submerged ? 1 : 0;
+        session.water_ticks = water_->water_ticks;
+    }
+    JCStateRecord record;
+    record.kind = JCRecordKind::session_state;
+    // Reserved identity: 0 is the mission-flow record; 0xFFFFFFFF is the
+    // session record (the save system requires unique stable ids per set).
+    record.stable_id = 0xFFFFFFFFu;
+    record.payload = session;
+    records.push_back(std::move(record));
+    return records;
+}
+
+JCResult<std::size_t> JCGameSession::restore_save_state(std::span<const std::uint8_t> bytes,
+                                                        const JCStateRestoreGate &gate) {
+    // Gate + validation first: the save system replaces `target` only after
+    // every check passed, so a refused restore leaves the session untouched.
+    JCStateRecordSet target;
+    JCResult<std::size_t> restored = jc_apply_state_restore(target, bytes, gate);
+    if (!restored) {
+        return JCResult<std::size_t>::err(std::move(restored.error()));
+    }
+    // Semantic pre-validation of the session record BEFORE anything applies:
+    // the save system guarantees structure and finite floats, not enum ranges.
+    for (const JCStateRecord &record : target) {
+        if (record.kind != JCRecordKind::session_state) {
+            continue;
+        }
+        const auto *session = std::get_if<JCSessionStateRecord>(&record.payload);
+        if (session == nullptr) {
+            return JCResult<std::size_t>::err(session_error(
+                JCErrorCode::invalid_argument, "session state record has a foreign payload"));
+        }
+        if (session->flow > static_cast<std::uint8_t>(JCGameFlowState::Failed)) {
+            return JCResult<std::size_t>::err(
+                session_error(JCErrorCode::invalid_argument, "session state flow is out of range"));
+        }
+        if (session->anim_state >= kJcAnimStateCount) {
+            return JCResult<std::size_t>::err(session_error(
+                JCErrorCode::invalid_argument, "session state animation state is out of range"));
+        }
+        if (session->water_present != 0 &&
+            session->water_state > static_cast<std::uint8_t>(JcWaterState::Swimming)) {
+            return JCResult<std::size_t>::err(session_error(
+                JCErrorCode::invalid_argument, "session state water state is out of range"));
+        }
+    }
+    // Mission flow first (the existing W5.5 path). A set carrying mission
+    // state needs an active mission; nothing is applied otherwise.
+    bool applied_flow = false;
+    for (const JCStateRecord &record : target) {
+        if (record.kind != JCRecordKind::mission_flow) {
+            continue;
+        }
+        if (!mission_.has_value() || !mission_flow_.has_value()) {
+            return JCResult<std::size_t>::err(
+                session_error(JCErrorCode::invalid_argument, "no mission is active"));
+        }
+        const auto *payload = std::get_if<JCMissionFlowRecord>(&record.payload);
+        if (payload == nullptr) {
+            return JCResult<std::size_t>::err(session_error(
+                JCErrorCode::invalid_argument, "mission checkpoint record has a foreign payload"));
+        }
+        const std::span<const std::uint8_t> blob(payload->bytes.data(), payload->bytes.size());
+        if (!mission_flow_->restore_checkpoint_blob(blob, *mission_)) {
+            return JCResult<std::size_t>::err(
+                session_error(JCErrorCode::invalid_argument, "mission checkpoint blob rejected"));
+        }
+        applied_flow = true;
+    }
+    if (applied_flow) {
+        sequence_players_.clear();
+    }
+    // Session fields. Pre-validated above, so the only assignments here.
+    for (const JCStateRecord &record : target) {
+        if (record.kind != JCRecordKind::session_state) {
+            continue;
+        }
+        const auto *session = std::get_if<JCSessionStateRecord>(&record.payload);
+        if (session == nullptr) {
+            continue; // pre-validation rejected this already
+        }
+        tick_ = session->tick;
+        flow_ = static_cast<JCGameFlowState>(session->flow);
+        substates_ = static_cast<std::uint8_t>(session->substates & kJCGameSubstateAll);
+        last_frame_actions_ = 0;
+        if (player_.has_value()) {
+            JCPlayerState player = player_->state();
+            player.position = session->position;
+            player.velocity = session->velocity;
+            player.grounded = (session->player_flags & 1u) != 0;
+            player.stepped_up = (session->player_flags & 2u) != 0;
+            player.snapped_down = (session->player_flags & 4u) != 0;
+            player.blocked = (session->player_flags & 8u) != 0;
+            player_->set_state(player);
+        }
+        anim_cursor_.state = static_cast<JcAnimState>(session->anim_state);
+        anim_cursor_.time_in_state = session->anim_time;
+        anim_cursor_.tick = session->anim_tick;
+        if (session->water_present != 0) {
+            JcWaterRuntimeState water;
+            water.state = static_cast<JcWaterState>(session->water_state);
+            water.depth = session->water_depth;
+            water.submerged = session->water_submerged != 0;
+            water.water_ticks = session->water_ticks;
+            water_ = water;
+        } else {
+            water_.reset();
+        }
+    }
+    // A restored run re-engages from the restored tick; the cached hash is
+    // refreshed so hash() reads the restored state (not the pre-restore one).
+    state_hash_ = compute_state_hash();
+    return JCResult<std::size_t>::ok(target.size());
+}
+
+JCResult<std::size_t> JCGameSession::restore_save_records(const JCStateRecordSet &records,
+                                                          const JCStateRestoreGate &gate) {
+    JCResult<std::vector<std::uint8_t>> serialized = jc_serialize_state_records(records);
+    if (!serialized) {
+        return JCResult<std::size_t>::err(std::move(serialized.error()));
+    }
+    return restore_save_state(std::span<const std::uint8_t>(serialized.value()), gate);
+}
+
 JCResult<std::size_t> JCGameSession::register_sequence(std::string name,
                                                        std::span<const std::uint8_t> bytes) {
     // Inputs: the mission's authored sequence_file name and the `.seq` bytes.

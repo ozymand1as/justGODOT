@@ -1077,6 +1077,7 @@ Dictionary JCGameBridge::start_mission(const String &mission_id) {
     // W1.6: the new mission built a new spawn sink — the realized-entry
     // count restarts (realize_pending_spawns realizes the fresh report).
     realized_spawn_entries_ = 0;
+    current_mission_id_ = id; // slot metadata (W11.6)
     result["flow"] = string_from_view(just_godot::jc_game_flow_state_name(started.value()));
     result["sequences"] = static_cast<int64_t>(sequences);
     result["disposition"] = String("ok");
@@ -1102,6 +1103,7 @@ Dictionary JCGameBridge::start_mission_bytes(const PackedByteArray &payload) {
     audio_mappings_registered_ = register_mission_audio_mappings();
     // W1.6: the new mission built a new spawn sink — see start_mission.
     realized_spawn_entries_ = 0;
+    current_mission_id_.clear(); // the bytes path has no registered id (W11.6)
     result["flow"] = string_from_view(just_godot::jc_game_flow_state_name(started.value()));
     result["sequences"] = static_cast<int64_t>(sequences);
     result["disposition"] = String("ok");
@@ -2160,35 +2162,175 @@ Dictionary JCGameBridge::stop_streaming() {
     return result;
 }
 
-Dictionary JCGameBridge::not_wired_result(const char *operation) const {
+Dictionary JCGameBridge::configure_save_directory(const String &directory) {
+    // The Godot caller passes the globalized user:// path; the pure store only
+    // ever touches that directory. Empty clears the configuration.
     Dictionary result;
-    result["disposition"] = String("error");
-    result["not_wired"] = true;
-    result["flow"] =
-        session_ != nullptr
-            ? string_from_view(just_godot::jc_game_flow_state_name(session_->flow_state()))
-            : String();
-    just_godot::JCError error{just_godot::JCErrorCode::unsupported, "game_bridge", 0,
-                              std::string("not_wired: ") + operation +
-                                  " needs the save-slot surface, which is not wired yet "
-                                  "(the session exposes the checkpoint service, not file slots; "
-                                  "owner: W1.1 content service + save integration)"};
-    result["error"] = make_error_dictionary(error);
+    result["error"] = Dictionary();
+    const std::string path = string_to_view(directory);
+    if (path.empty()) {
+        slot_store_.reset();
+    } else {
+        slot_store_.emplace(path);
+    }
+    result["directory"] = directory;
+    result["disposition"] = String("ok");
     return result;
 }
 
-Dictionary JCGameBridge::save_slot(int64_t slot) {
-    (void)slot; // recorded intent only; never fabricated into a write.
-    return not_wired_result("save_slot");
+String JCGameBridge::save_directory() const {
+    return slot_store_.has_value() ? string_from_view(slot_store_->directory()) : String();
+}
+
+namespace {
+// Fixed-order slot metadata Dictionary (slot, mission, label, objective,
+// tick). u64 values cross as int64 bit patterns like every other bridge hash.
+Dictionary slot_metadata_dictionary(const just_godot::JCSaveSlotMetadata &metadata) {
+    Dictionary result;
+    result["slot"] = static_cast<int64_t>(metadata.slot);
+    result["mission"] = string_from_view(metadata.mission);
+    result["label"] = string_from_view(metadata.label);
+    result["objective"] = string_from_view(metadata.objective);
+    result["tick"] = static_cast<int64_t>(metadata.tick);
+    return result;
+}
+just_godot::JCError slot_error(const std::string &reason) {
+    return just_godot::JCError{just_godot::JCErrorCode::invalid_argument, "game_bridge", 0, reason};
+}
+} // namespace
+
+Dictionary JCGameBridge::save_slot(int64_t slot, const String &label) {
+    Dictionary result = flow_result(session_.get());
+    if (!slot_store_.has_value()) {
+        return with_error(result, slot_error("save_slot: save_directory_not_configured"));
+    }
+    if (session_ == nullptr) {
+        return with_error(result, slot_error("save_slot: boot() has not run"));
+    }
+    if (slot < 0 || slot > static_cast<int64_t>(just_godot::kSaveSlotMaxIndex)) {
+        return with_error(result, slot_error("save_slot: invalid_slot"));
+    }
+    just_godot::JCSaveSlotMetadata metadata;
+    metadata.slot = static_cast<std::uint32_t>(slot);
+    metadata.tick = session_->tick();
+    metadata.mission = current_mission_id_;
+    const just_godot::JCGameSnapshot snapshot = session_->current_snapshot();
+    metadata.objective = snapshot.current_objective_key;
+    const std::string label_text = string_to_view(label);
+    metadata.label = label_text.empty() ? ("Slot " + std::to_string(slot)) : label_text;
+    auto saved = slot_store_->save(metadata.slot, metadata, session_->capture_save_state());
+    if (!saved.has_value()) {
+        return with_error(result, saved.error());
+    }
+    result["slot"] = slot;
+    result["metadata"] = slot_metadata_dictionary(saved.value().metadata);
+    result["disposition"] = String("ok");
+    return result;
 }
 
 Dictionary JCGameBridge::load_slot(int64_t slot) {
-    (void)slot;
-    return not_wired_result("load_slot");
+    Dictionary result = flow_result(session_.get());
+    if (!slot_store_.has_value()) {
+        return with_error(result, slot_error("load_slot: save_directory_not_configured"));
+    }
+    if (session_ == nullptr) {
+        return with_error(result, slot_error("load_slot: boot() has not run"));
+    }
+    if (slot < 0 || slot > static_cast<int64_t>(just_godot::kSaveSlotMaxIndex)) {
+        return with_error(result, slot_error("load_slot: invalid_slot"));
+    }
+    auto loaded = slot_store_->load(static_cast<std::uint32_t>(slot));
+    if (!loaded.has_value()) {
+        return with_error(result, loaded.error());
+    }
+    const just_godot::JCSaveSlotData &data = loaded.value();
+    // Cross-process path: a fresh bridge has no mission; the slot's mission id
+    // re-starts the registered payload before the restore. A running mission
+    // is restored in place (the mission blob replaces the VM state), but a
+    // slot that names a DIFFERENT mission is refused (never restore one
+    // mission's VM into another).
+    if (session_->mission() != nullptr && !data.metadata.mission.empty() &&
+        !current_mission_id_.empty() && data.metadata.mission != current_mission_id_) {
+        just_godot::JCError error{just_godot::JCErrorCode::invalid_argument, "game_bridge", 0,
+                                  "mission_mismatch: slot is '" + data.metadata.mission +
+                                      "', running '" + current_mission_id_ + "'"};
+        return with_error(result, error);
+    }
+    if (session_->mission() == nullptr && !data.metadata.mission.empty()) {
+        if (!missions_.contains(data.metadata.mission)) {
+            just_godot::JCError error{just_godot::JCErrorCode::out_of_range, "game_bridge", 0,
+                                      "slot names unregistered mission '" + data.metadata.mission +
+                                          "'"};
+            return with_error(result, error);
+        }
+        Dictionary started = start_mission(string_from_view(data.metadata.mission));
+        if (started.get("disposition", String()) != String("ok")) {
+            return started;
+        }
+        Dictionary playing = menu_action("loading_complete");
+        if (playing.get("disposition", String()) != String("ok")) {
+            return playing;
+        }
+    }
+    just_godot::JCStateRestoreGate gate;
+    gate.restore_enabled = true; // explicit user load; backend/mission still checked
+    auto restored = session_->restore_save_state(std::span<const std::uint8_t>(data.payload), gate);
+    if (!restored.has_value()) {
+        return with_error(result, restored.error());
+    }
+    result["flow"] = string_from_view(just_godot::jc_game_flow_state_name(session_->flow_state()));
+    result["slot"] = slot;
+    result["metadata"] = slot_metadata_dictionary(data.metadata);
+    result["records"] = static_cast<int64_t>(restored.value());
+    result["disposition"] = String("ok");
+    return result;
 }
 
 Dictionary JCGameBridge::list_slots() {
-    return not_wired_result("list_slots");
+    Dictionary result = flow_result(session_.get());
+    result["directory"] = save_directory();
+    result["slots"] = Array();
+    result["invalid_slots"] = Array();
+    if (!slot_store_.has_value()) {
+        return with_error(result, slot_error("list_slots: save_directory_not_configured"));
+    }
+    auto listing = slot_store_->list();
+    if (!listing.has_value()) {
+        return with_error(result, listing.error());
+    }
+    Array slots;
+    for (const just_godot::JCSaveSlotEntry &entry : listing.value().slots) {
+        Dictionary item = slot_metadata_dictionary(entry.metadata);
+        item["payload_size"] = static_cast<int64_t>(entry.payload_size);
+        item["payload_hash"] = static_cast<int64_t>(entry.payload_hash);
+        slots.push_back(item);
+    }
+    Array invalid;
+    for (const std::uint32_t index : listing.value().invalid_slots) {
+        invalid.push_back(static_cast<int64_t>(index));
+    }
+    result["slots"] = slots;
+    result["invalid_slots"] = invalid;
+    result["disposition"] = String("ok");
+    return result;
+}
+
+Dictionary JCGameBridge::delete_slot(int64_t slot) {
+    Dictionary result = flow_result(session_.get());
+    if (!slot_store_.has_value()) {
+        return with_error(result, slot_error("delete_slot: save_directory_not_configured"));
+    }
+    if (slot < 0 || slot > static_cast<int64_t>(just_godot::kSaveSlotMaxIndex)) {
+        return with_error(result, slot_error("delete_slot: invalid_slot"));
+    }
+    auto removed = slot_store_->remove(static_cast<std::uint32_t>(slot));
+    if (!removed.has_value()) {
+        return with_error(result, removed.error());
+    }
+    result["slot"] = slot;
+    result["removed"] = removed.value();
+    result["disposition"] = String("ok");
+    return result;
 }
 
 Dictionary JCGameBridge::menu_action(const String &action) {
@@ -2206,6 +2348,17 @@ Dictionary JCGameBridge::menu_action(const String &action) {
         return with_error(result, transitioned.error());
     }
     result["flow"] = string_from_view(just_godot::jc_game_flow_state_name(transitioned.value()));
+    result["disposition"] = String("ok");
+    return result;
+}
+
+Dictionary JCGameBridge::set_substates(int64_t mask) {
+    Dictionary result = flow_result(session_.get());
+    if (session_ == nullptr) {
+        return with_error(result, bridge_error("set_substates: boot() has not run"));
+    }
+    session_->set_substates(static_cast<std::uint8_t>(mask & 0xFF));
+    result["substates"] = static_cast<int64_t>(session_->substates());
     result["disposition"] = String("ok");
     return result;
 }
@@ -3366,10 +3519,16 @@ void JCGameBridge::_bind_methods() {
                          DEFVAL(nullptr));
     ClassDB::bind_method(D_METHOD("stop_streaming"), &JCGameBridge::stop_streaming);
     ClassDB::bind_method(D_METHOD("streaming_bridge"), &JCGameBridge::streaming_bridge);
-    ClassDB::bind_method(D_METHOD("save_slot", "slot"), &JCGameBridge::save_slot);
+    ClassDB::bind_method(D_METHOD("save_slot", "slot", "label"), &JCGameBridge::save_slot,
+                         DEFVAL(String()));
     ClassDB::bind_method(D_METHOD("load_slot", "slot"), &JCGameBridge::load_slot);
     ClassDB::bind_method(D_METHOD("list_slots"), &JCGameBridge::list_slots);
+    ClassDB::bind_method(D_METHOD("delete_slot", "slot"), &JCGameBridge::delete_slot);
+    ClassDB::bind_method(D_METHOD("configure_save_directory", "directory"),
+                         &JCGameBridge::configure_save_directory);
+    ClassDB::bind_method(D_METHOD("save_directory"), &JCGameBridge::save_directory);
     ClassDB::bind_method(D_METHOD("menu_action", "action"), &JCGameBridge::menu_action);
+    ClassDB::bind_method(D_METHOD("set_substates", "mask"), &JCGameBridge::set_substates);
 
     ClassDB::bind_static_method(
         "JCGameBridge",

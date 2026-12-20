@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <variant>
 #include <vector>
@@ -132,6 +133,15 @@ enum class JCRecordKind : std::uint16_t {
     // MissionFlow::restore_checkpoint_blob; schema v1 = the current inner
     // format.
     mission_flow,
+    // W11.6 session state: the fixed-tick clock, the session flow/sub-state
+    // bytes, the player capsule state (position/velocity/flags) and the
+    // phase-9 animation cursor, plus the phase-3 water runtime when one
+    // exists. APPENDED after every earlier kind, so existing kind values and
+    // serialized sets are unchanged. Schema v1 is the field list of
+    // JCSessionStateRecord. Flight in progress and the W5.4 sequence players
+    // are NOT carried (documented restore bounds: a restore drops them; the
+    // mission flow blob restores the VM state that re-engages sequences).
+    session_state,
 };
 // Returns the stable lowercase name of a record kind; out-of-range values
 // return "unknown". Deterministic and allocation-free.
@@ -234,10 +244,37 @@ struct JCRagdollWarmStateRecord {
 struct JCMissionFlowRecord {
     std::array<std::uint8_t, kJCMissionCheckpointBlobBytes> bytes{};
 };
+// Session state record (W11.6): the values a fresh JCGameSession needs to
+// continue an in-progress run deterministically. Field order is the
+// serialization order (fixed little-endian; floats by IEEE-754 bits):
+//   tick u64, flow u8, substates u8, player_flags u8, water_present u8,
+//   position f32 x3, velocity f32 x3, anim_state u8, anim_time f32,
+//   anim_tick u64, water_state u8, water_depth f32, water_submerged u8,
+//   water_ticks u64.
+// `player_flags` packs the JCPlayerState booleans (bit 0 grounded, bit 1
+// stepped_up, bit 2 snapped_down, bit 3 blocked). Zeroed water fields mean
+// "no water runtime". This is a native reimplementation of the session
+// snapshot, not a decoded original save layout (see the file comment).
+struct JCSessionStateRecord {
+    std::uint64_t tick = 0;
+    std::uint8_t flow = 0;
+    std::uint8_t substates = 0;
+    std::uint8_t player_flags = 0;
+    std::uint8_t water_present = 0;
+    std::array<float, 3> position{};
+    std::array<float, 3> velocity{};
+    std::uint8_t anim_state = 0;
+    float anim_time = 0.0F;
+    std::uint64_t anim_tick = 0;
+    std::uint8_t water_state = 0;
+    float water_depth = 0.0F;
+    std::uint8_t water_submerged = 0;
+    std::uint64_t water_ticks = 0;
+};
 using JCStateRecordPayload =
     std::variant<JCMissionCursorRecord, JCPlayerStateRecord, JCSpawnMaskRecord, JCAgentStateRecord,
                  JCVehicleStateRecord, JCRngStateRecord, JCCheckpointRecord,
-                 JCRagdollWarmStateRecord, JCMissionFlowRecord>;
+                 JCRagdollWarmStateRecord, JCMissionFlowRecord, JCSessionStateRecord>;
 // One record: kind, a stable identity unique within the set (agents/
 // vehicles/missions are addressed by stable index/id), and the typed payload.
 struct JCStateRecord {
@@ -301,4 +338,136 @@ const char *jc_restore_refusal_name(JCStateRestoreRefusal refusal) noexcept;
 JCResult<std::size_t> jc_apply_state_restore(JCStateRecordSet &target,
                                              const std::span<const std::uint8_t> bytes,
                                              const JCStateRestoreGate &gate);
+// ---------------------------------------------------------------------------
+// Save slots (W11.6): the file layer over the record format above. A slot is
+// ONE file `<directory>/slot_<index>.jcsave`; the directory is supplied by the
+// caller (the Godot bridge passes the globalized `user://` path, so slots
+// always live outside the game installation; the C++ tests pass a temp dir).
+// This layer never consults an install root, a wall clock or the environment.
+//
+// Slot file (little-endian, 40-byte prefix then the variable parts):
+//   0  u32 magic "JCSL" (kSaveSlotMagic)
+//   4  u16 slot format version (kSaveSlotFormatVersion)
+//   6  u16 prefix size (kSaveSlotPrefixSize)
+//   8  u32 slot index
+//   12 u64 session tick (deterministic, from the saved session)
+//   20 u32 record-set payload size
+//   24 u64 record-set payload hash (the save system's payload hash)
+//   32 u16 mission id size
+//   34 u16 label size
+//   36 u16 objective summary size
+//   38 u16 reserved (must be 0)
+//   40 mission id UTF-8 bytes, label UTF-8 bytes, objective UTF-8 bytes, then
+//      the record-set payload (exactly the jc_serialize_state_records bytes).
+// Metadata is deterministic session data supplied by the caller (mission,
+// objective, label, tick); there is NO wall clock in the format. A slot file is
+// written to `<file>.tmp` and renamed into place, so a crash never leaves a
+// half-written slot under the final name.
+//
+// Provenance: the slot container is a NATIVE REIMPLEMENTATION like the record
+// format (the native remaster save layout is not decoded in this repository;
+// docs/decoding-reference.md section 8.3 names JC26SAVE only). Metadata is
+// presentation/organisation data; the simulation never reads it back (the
+// payload is the record set, validated independently).
+// ---------------------------------------------------------------------------
+inline constexpr std::uint32_t kSaveSlotMagic = 0x4C53434Au; // "JCSL"
+inline constexpr std::uint16_t kSaveSlotFormatVersion = 1;
+inline constexpr std::uint16_t kSaveSlotPrefixSize = 40;
+inline constexpr std::uint32_t kSaveSlotMaxIndex = 9999;
+inline constexpr std::uint16_t kSaveSlotMaxMissionBytes = 96;
+inline constexpr std::uint16_t kSaveSlotMaxLabelBytes = 96;
+inline constexpr std::uint16_t kSaveSlotMaxObjectiveBytes = 96;
+// Named slot-file failure reasons (stable lowercase names carried in
+// JCError::reason).
+enum class JCSaveSlotError : std::uint8_t {
+    none,
+    invalid_directory,     // empty directory string
+    invalid_slot,          // index outside [0, kSaveSlotMaxIndex]
+    slot_not_found,        // no file for the index
+    slot_read_failed,      // the file could not be read
+    slot_write_failed,     // the file/directory could not be written
+    bad_slot_magic,        // not a "JCSL" file
+    unknown_slot_version,  // slot format version not understood
+    bad_slot_prefix,       // prefix size field not kSaveSlotPrefixSize
+    slot_truncated,        // file ends before the declared payload
+    slot_trailing_bytes,   // bytes past the declared payload
+    slot_hash_mismatch,    // payload hash does not match
+    slot_index_mismatch,   // header slot index != file name index
+    slot_metadata_invalid, // label/objective too long or reserved != 0
+    slot_payload_invalid,  // the embedded record set failed validation
+};
+// Returns the stable lowercase name of a slot error; out-of-range "unknown".
+const char *jc_save_slot_error_name(JCSaveSlotError reason) noexcept;
+// One slot's metadata (all deterministic session data; no wall clock).
+struct JCSaveSlotMetadata {
+    std::uint32_t slot = 0;
+    std::uint64_t tick = 0;
+    std::string mission;
+    std::string label;
+    std::string objective;
+};
+// Value equality on all fields.
+inline bool operator==(const JCSaveSlotMetadata &lhs, const JCSaveSlotMetadata &rhs) {
+    return lhs.slot == rhs.slot && lhs.tick == rhs.tick && lhs.mission == rhs.mission &&
+           lhs.label == rhs.label && lhs.objective == rhs.objective;
+}
+// Listing entry: metadata plus the validated payload identity.
+struct JCSaveSlotEntry {
+    JCSaveSlotMetadata metadata;
+    std::uint32_t payload_size = 0;
+    std::uint64_t payload_hash = 0;
+};
+// A loaded slot: metadata, the exact payload bytes and the decoded record set.
+struct JCSaveSlotData {
+    JCSaveSlotMetadata metadata;
+    std::vector<std::uint8_t> payload;
+    JCStateRecordSet records;
+};
+// Deterministic listing: valid slots ascending by index; files that exist but
+// fail validation are reported by index (never silently dropped).
+struct JCSaveSlotListing {
+    std::vector<JCSaveSlotEntry> slots;
+    std::vector<std::uint32_t> invalid_slots;
+};
+// The slot file store over one directory. Every method is deterministic and
+// main-thread friendly; no hidden state beyond the directory string.
+class JCSaveSlotStore {
+public:
+    // directory: the slot home (empty is rejected by every operation with
+    // invalid_directory). The path is stored verbatim; the store never
+    // normalizes it or walks outside it.
+    explicit JCSaveSlotStore(std::string directory);
+    const std::string &directory() const noexcept { return directory_; }
+    // The file path of one slot index ("" when the index is out of range).
+    // Pure string formatting for the caller's UI/debug output.
+    std::string slot_path(std::uint32_t slot) const;
+    // Lists the directory: every `slot_<n>.jcsave` file is validated fully
+    // (prefix, metadata, payload hash, record-set deserialize) and sorted by
+    // index; invalid files land in invalid_slots. A missing directory lists
+    // as empty (not an error). Errors: invalid_directory (empty path) or
+    // slot_read_failed (directory exists but cannot be iterated).
+    JCResult<JCSaveSlotListing> list() const;
+    // Writes one slot atomically (temp file + rename), creating the directory
+    // when missing. Validates the metadata (index range, string bounds) and
+    // the record set first. Errors: invalid_slot, slot_metadata_invalid,
+    // the save system's validation reasons (slot_payload_invalid wrapper
+    // keeps the inner reason), invalid_directory, slot_write_failed.
+    JCResult<JCSaveSlotEntry> save(std::uint32_t slot, const JCSaveSlotMetadata &metadata,
+                                   const JCStateRecordSet &records) const;
+    // Loads one slot fully (metadata + payload + decoded records). Errors:
+    // slot_not_found, slot_read_failed, and every slot-format/validation
+    // reason; nothing is returned on failure.
+    JCResult<JCSaveSlotData> load(std::uint32_t slot) const;
+    // Reads only the validated metadata + payload identity of one slot (the
+    // same validation as load, without keeping the records). Errors as load.
+    JCResult<JCSaveSlotEntry> metadata(std::uint32_t slot) const;
+    // Deletes one slot file. Outputs true when a file existed. Errors:
+    // invalid_slot, invalid_directory, slot_read_failed (filesystem refusal).
+    JCResult<bool> remove(std::uint32_t slot) const;
+    // True when the slot file exists (no validation).
+    bool exists(std::uint32_t slot) const;
+
+private:
+    std::string directory_;
+};
 } // namespace just_godot

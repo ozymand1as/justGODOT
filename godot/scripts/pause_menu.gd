@@ -24,17 +24,21 @@ extends Control
 
 ## Emitted when the Resume button is pressed.
 signal resume_requested
+## Emitted when the Save/Load button is pressed (W11.6 opens the modal).
+signal save_load_requested
 ## Emitted when the Quit-to-desktop button is pressed.
 signal quit_requested
 
 ## Native layout choices (no decoded pause-menu layout exists).
 const TITLE_TEXT: String = "PAUSED"
 const RESUME_TEXT: String = "RESUME"
+const SAVE_LOAD_TEXT: String = "SAVE / LOAD"
 const QUIT_TEXT: String = "QUIT TO DESKTOP"
 const BACKDROP_COLOR := Color(0.0, 0.0, 0.0, 0.6)
 const PANEL_MIN_SIZE := Vector2(280.0, 160.0)
 
 var resume_button: Button = null
+var save_load_button: Button = null
 var quit_button: Button = null
 var panel: PanelContainer = null
 var built: bool = false
@@ -89,6 +93,12 @@ func ensure_built() -> void:
 	resume_button.pressed.connect(_on_resume_pressed)
 	lines.add_child(resume_button)
 
+	save_load_button = Button.new()
+	save_load_button.name = "SaveLoad"
+	save_load_button.text = SAVE_LOAD_TEXT
+	save_load_button.pressed.connect(_on_save_load_pressed)
+	lines.add_child(save_load_button)
+
 	quit_button = Button.new()
 	quit_button.name = "QuitToDesktop"
 	quit_button.text = QUIT_TEXT
@@ -112,6 +122,10 @@ func is_shown() -> bool:
 
 func _on_resume_pressed() -> void:
 	resume_requested.emit()
+
+
+func _on_save_load_pressed() -> void:
+	save_load_requested.emit()
 
 
 func _on_quit_pressed() -> void:

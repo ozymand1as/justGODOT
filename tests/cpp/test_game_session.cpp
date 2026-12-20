@@ -1906,3 +1906,162 @@ TEST_CASE("corpus: A1M1 command stream applies cleanly when JC_GAME_ROOT is set"
     // Determinism across two identical runs.
     CHECK(first == second);
 }
+
+// --- W11.6 save/load integration ------------------------------------------------
+
+namespace {
+
+// A fresh slot temp directory (process-local counter; no wall clock).
+class SessionSlotDir {
+public:
+    SessionSlotDir() {
+        static int counter = 0;
+        path_ = std::filesystem::temp_directory_path() /
+                ("just_godot_session_slot_" + std::to_string(counter++));
+        std::error_code ec;
+        std::filesystem::remove_all(path_, ec);
+        std::filesystem::create_directories(path_, ec);
+    }
+    ~SessionSlotDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path_, ec);
+    }
+    SessionSlotDir(const SessionSlotDir &) = delete;
+    SessionSlotDir &operator=(const SessionSlotDir &) = delete;
+    std::string path() const { return path_.string(); }
+
+private:
+    std::filesystem::path path_;
+};
+
+// One objective plus one timer: the VM has queued timer state at the save
+// point, so a restore must carry the VM snapshot (not just objectives).
+MissionDefinition make_persist_definition() {
+    return make_definition({
+        flow_objective(0, "OBJ_1", {"obj_add"}, {"obj_done"}, MissionVec3{1.0f, 2.0f, 3.0f}),
+        make_timer_object(1, {"timer_start"}, {"timer_fire"}, 0.5f),
+    });
+}
+
+JCSaveSlotMetadata persist_metadata(std::uint32_t slot) {
+    JCSaveSlotMetadata metadata;
+    metadata.slot = slot;
+    metadata.tick = 0;
+    metadata.mission = "A1M1";
+    metadata.label = "cross-process";
+    metadata.objective = "OBJ_1";
+    return metadata;
+}
+
+} // namespace
+
+TEST_CASE("game session: save state carries mission flow, session fields and caller capture") {
+    auto session = create_playing_session(make_definition({
+        flow_objective(0, "OBJ_1", {"add"}, {"done"}, MissionVec3{1.0f, 2.0f, 3.0f}),
+    }));
+    REQUIRE(session->process_token(make_token("add")).has_value());
+    REQUIRE(session->step(pattern_frame(0)).has_value());
+    REQUIRE(session->set_checkpoint_capture(make_capture()).has_value());
+
+    const JCStateRecordSet captured = session->capture_save_state();
+    std::size_t mission_flow_records = 0;
+    std::size_t session_records = 0;
+    std::size_t cursor_records = 0;
+    for (const JCStateRecord &record : captured) {
+        if (record.kind == JCRecordKind::mission_flow) {
+            ++mission_flow_records;
+        } else if (record.kind == JCRecordKind::session_state) {
+            ++session_records;
+            const auto &state = std::get<JCSessionStateRecord>(record.payload);
+            CHECK(state.tick == session->tick());
+            CHECK(state.flow == static_cast<std::uint8_t>(session->flow_state()));
+        } else if (record.kind == JCRecordKind::mission_cursor) {
+            ++cursor_records;
+        }
+    }
+    CHECK(mission_flow_records == 1);
+    CHECK(session_records == 1);
+    CHECK(cursor_records == 1); // the caller capture survived
+
+    // The set serializes and round-trips through the slot store.
+    SessionSlotDir dir;
+    const JCSaveSlotStore store(dir.path());
+    REQUIRE(store.save(2, persist_metadata(2), captured).has_value());
+    const auto loaded = store.load(2);
+    REQUIRE(loaded.has_value());
+    CHECK(jc_state_set_hash(loaded.value().records) == jc_state_set_hash(captured));
+}
+
+TEST_CASE("game session: cross-process restore continues exactly like the uninterrupted run") {
+    // Process A: start, run 37 ticks, let the VM service a checkpoint, save the
+    // slot, then run 50 more ticks as the reference.
+    auto run_a = create_playing_session(make_persist_definition());
+    REQUIRE(run_a->process_token(make_token("obj_add")).has_value());
+    REQUIRE(run_a->process_token(make_token("timer_start")).has_value());
+    for (std::uint64_t i = 0; i < 37; ++i) {
+        REQUIRE(run_a->step(pattern_frame(i)).has_value());
+    }
+    // The VM capture_checkpoint command services on the next fixed step: the
+    // auto-checkpoint path (phase 8 bridge -> phase 10 service).
+    REQUIRE(run_a->process_token(make_token("memorysave")).has_value());
+    REQUIRE(run_a->step(pattern_frame(37)).has_value());
+    REQUIRE(run_a->checkpoint_service().checkpoints().size() == 1);
+    const std::uint64_t saved_mission_hash = run_a->mission()->state_hash();
+    const std::uint64_t saved_flow_hash = run_a->mission_flow()->state_hash();
+    const std::uint64_t saved_tick = run_a->tick();
+
+    // Save the slot (metadata is presentation data; payload is the record set).
+    SessionSlotDir dir;
+    const JCSaveSlotStore store(dir.path());
+    JCSaveSlotMetadata metadata = persist_metadata(4);
+    metadata.tick = saved_tick;
+    REQUIRE(store.save(4, metadata, run_a->capture_save_state()).has_value());
+    const auto slot = store.load(4);
+    REQUIRE(slot.has_value());
+
+    // Reference continuation of process A.
+    for (std::uint64_t i = 38; i < 88; ++i) {
+        REQUIRE(run_a->step(pattern_frame(i)).has_value());
+    }
+    const std::uint64_t reference_mission_hash = run_a->mission()->state_hash();
+    const std::uint64_t reference_flow_hash = run_a->mission_flow()->state_hash();
+    const JCPlayerState reference_player = run_a->player_state();
+    const std::uint64_t reference_tick = run_a->tick();
+    const std::uint64_t reference_anim_hash = jc_anim_cursor_hash(run_a->anim_cursor());
+    const std::uint64_t reference_set_hash = jc_state_set_hash(run_a->capture_save_state());
+
+    // Process B: a NEW session (fresh process semantics) over the same mission
+    // bytes/payload, then the slot load through the restore gate.
+    auto run_b = create_playing_session(make_persist_definition());
+    // The gate is DEFAULT-OFF: an unrequested restore is refused and the
+    // session is untouched.
+    const std::uint64_t before_refusal = jc_state_set_hash(run_b->capture_save_state());
+    const auto refused = run_b->restore_save_state(slot.value().payload);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().reason == "restore_not_requested");
+    CHECK(jc_state_set_hash(run_b->capture_save_state()) == before_refusal);
+
+    JCStateRestoreGate gate;
+    gate.restore_enabled = true;
+    const auto restored = run_b->restore_save_state(slot.value().payload, gate);
+    const std::string restore_info = restored.has_value() ? std::string() : restored.error().reason;
+    INFO(restore_info);
+    REQUIRE(restored.has_value());
+    CHECK(run_b->tick() == saved_tick);
+    CHECK(run_b->mission()->state_hash() == saved_mission_hash);
+    CHECK(run_b->mission_flow()->state_hash() == saved_flow_hash);
+
+    for (std::uint64_t i = 38; i < 88; ++i) {
+        REQUIRE(run_b->step(pattern_frame(i)).has_value());
+    }
+    CHECK(run_b->tick() == reference_tick);
+    CHECK(run_b->mission()->state_hash() == reference_mission_hash);
+    CHECK(run_b->mission_flow()->state_hash() == reference_flow_hash);
+    CHECK(jc_player_state_equal(run_b->player_state(), reference_player));
+    CHECK(jc_anim_cursor_hash(run_b->anim_cursor()) == reference_anim_hash);
+    // The canonical saved subset (mission flow blob + session fields) matches
+    // the uninterrupted run. The whole-session hash is NOT compared: the
+    // checkpoint service store and diagnostics counters are documented
+    // restore bounds (they differ in a fresh session).
+    CHECK(jc_state_set_hash(run_b->capture_save_state()) == reference_set_hash);
+}

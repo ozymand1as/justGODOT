@@ -16,7 +16,11 @@
 #include <catch2/catch_test_macros.hpp>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <limits>
+#include <string>
 #include <vector>
 using namespace just_godot;
 namespace {
@@ -508,4 +512,298 @@ TEST_CASE("Save system: record kind names and schema helpers are deterministic")
     // Unknown schema versions have no payload size (a validation rejection).
     REQUIRE(jc_record_payload_size(JCRecordKind::rng_state, 2) == 0);
     REQUIRE(jc_record_payload_size(JCRecordKind::mission_cursor, 1) == 8);
+}
+
+// --- W11.6: session-state record + save slots --------------------------------
+
+namespace {
+
+// One deterministic JCSessionStateRecord with every field non-default.
+JCSessionStateRecord make_session_record() {
+    JCSessionStateRecord record;
+    record.tick = 4321;
+    record.flow = 3; // Playing (JCGameFlowState)
+    record.substates = 6;
+    record.player_flags = 0x5; // grounded | snapped_down
+    record.position = {12.5F, -3.25F, 900.0F};
+    record.velocity = {1.5F, -0.5F, 0.25F};
+    record.anim_state = 4; // Fall (JcAnimState)
+    record.anim_time = 0.375F;
+    record.anim_tick = 77;
+    record.water_present = 1;
+    record.water_state = 2; // Swimming
+    record.water_depth = 1.75F;
+    record.water_submerged = 1;
+    record.water_ticks = 19;
+    return record;
+}
+
+JCStateRecordSet make_session_set() {
+    JCStateRecord session;
+    session.kind = JCRecordKind::session_state;
+    session.stable_id = 0;
+    session.payload = make_session_record();
+    JCStateRecord mission;
+    mission.kind = JCRecordKind::mission_cursor;
+    mission.stable_id = 100;
+    mission.payload = JCMissionCursorRecord{7, 3};
+    return {session, mission};
+}
+
+// One temp directory per test instance, removed on destruction. No wall clock
+// (a process-local counter names it); tests run sequentially.
+class TempSlotDir {
+public:
+    TempSlotDir() {
+        static int counter = 0;
+        path_ = std::filesystem::temp_directory_path() /
+                ("just_godot_slot_tests_" + std::to_string(counter++));
+        std::error_code ec;
+        std::filesystem::remove_all(path_, ec);
+        std::filesystem::create_directories(path_, ec);
+    }
+    ~TempSlotDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path_, ec);
+    }
+    TempSlotDir(const TempSlotDir &) = delete;
+    TempSlotDir &operator=(const TempSlotDir &) = delete;
+    std::string path() const { return path_.string(); }
+
+private:
+    std::filesystem::path path_;
+};
+
+std::vector<std::uint8_t> read_slot_file(const std::string &path) {
+    std::ifstream stream(path, std::ios::binary);
+    REQUIRE(stream.good());
+    return std::vector<std::uint8_t>(std::istreambuf_iterator<char>(stream),
+                                     std::istreambuf_iterator<char>());
+}
+
+void write_slot_file(const std::string &path, const std::vector<std::uint8_t> &bytes) {
+    std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+    REQUIRE(stream.good());
+    stream.write(reinterpret_cast<const char *>(bytes.data()),
+                 static_cast<std::streamsize>(bytes.size()));
+}
+
+JCSaveSlotMetadata make_slot_metadata(std::uint32_t slot, const char *label) {
+    JCSaveSlotMetadata metadata;
+    metadata.slot = slot;
+    metadata.tick = 100 + slot;
+    metadata.mission = "A1M1";
+    metadata.label = label;
+    metadata.objective = "OBJ_1";
+    return metadata;
+}
+
+} // namespace
+
+TEST_CASE("Save system: the session-state record round-trips field-exact") {
+    const JCStateRecordSet original = make_session_set();
+    const std::vector<std::uint8_t> bytes = serialize_or_fail(original);
+    const JCResult<JCStateRecordSet> decoded = jc_deserialize_state_records(bytes);
+    REQUIRE(decoded.has_value());
+    REQUIRE(decoded.value().size() == 2);
+    REQUIRE(decoded.value()[0].kind == JCRecordKind::session_state);
+    const auto &session = std::get<JCSessionStateRecord>(decoded.value()[0].payload);
+    const JCSessionStateRecord expected = make_session_record();
+    REQUIRE(session.tick == expected.tick);
+    REQUIRE(session.flow == expected.flow);
+    REQUIRE(session.substates == expected.substates);
+    REQUIRE(session.player_flags == expected.player_flags);
+    REQUIRE(session.position == expected.position);
+    REQUIRE(session.velocity == expected.velocity);
+    REQUIRE(session.anim_state == expected.anim_state);
+    REQUIRE(session.anim_time == expected.anim_time);
+    REQUIRE(session.anim_tick == expected.anim_tick);
+    REQUIRE(session.water_present == expected.water_present);
+    REQUIRE(session.water_state == expected.water_state);
+    REQUIRE(session.water_depth == expected.water_depth);
+    REQUIRE(session.water_submerged == expected.water_submerged);
+    REQUIRE(session.water_ticks == expected.water_ticks);
+    // Stable name + schema table entry.
+    REQUIRE(std::string(jc_record_kind_name(JCRecordKind::session_state)) == "session_state");
+    REQUIRE(jc_record_kind_from_name("session_state") == JCRecordKind::session_state);
+    REQUIRE(jc_record_kind_latest_schema_version(JCRecordKind::session_state) == 1);
+    REQUIRE(jc_record_payload_size(JCRecordKind::session_state, 1) == 63);
+    // Non-finite floats are rejected before any bytes are produced.
+    JCStateRecordSet broken = original;
+    std::get<JCSessionStateRecord>(broken[0].payload).velocity[1] =
+        std::numeric_limits<float>::quiet_NaN();
+    REQUIRE_FALSE(jc_serialize_state_records(broken).has_value());
+}
+
+TEST_CASE("Save slots: save/list/load/overwrite/delete round-trip") {
+    const TempSlotDir dir;
+    const JCSaveSlotStore store(dir.path());
+    REQUIRE(store.directory() == dir.path());
+    REQUIRE(store.slot_path(3) == (std::filesystem::path(dir.path()) / "slot_3.jcsave").string());
+    REQUIRE(store.slot_path(kSaveSlotMaxIndex + 1).empty());
+
+    const JCResult<JCSaveSlotListing> empty = store.list();
+    REQUIRE(empty.has_value());
+    REQUIRE(empty.value().slots.empty());
+    REQUIRE(empty.value().invalid_slots.empty());
+
+    const JCStateRecordSet first = make_sample_set();
+    const JCResult<JCSaveSlotEntry> saved_three =
+        store.save(3, make_slot_metadata(3, "Checkpoint"), first);
+    const std::string save_info =
+        saved_three.has_value() ? std::string() : saved_three.error().reason;
+    INFO(save_info);
+    REQUIRE(saved_three.has_value());
+    REQUIRE(saved_three.value().metadata.slot == 3);
+    REQUIRE(saved_three.value().payload_size > 0);
+    REQUIRE(saved_three.value().payload_hash != 0);
+    REQUIRE(store.exists(3));
+    REQUIRE_FALSE(store.exists(1));
+
+    const JCStateRecordSet second = make_session_set();
+    REQUIRE(store.save(1, make_slot_metadata(1, "Manual"), second).has_value());
+
+    const JCResult<JCSaveSlotListing> listed = store.list();
+    REQUIRE(listed.has_value());
+    REQUIRE(listed.value().slots.size() == 2);
+    REQUIRE(listed.value().invalid_slots.empty());
+    REQUIRE(listed.value().slots[0].metadata.slot == 1); // ascending, not fs order
+    REQUIRE(listed.value().slots[1].metadata.slot == 3);
+    REQUIRE(listed.value().slots[1].metadata == make_slot_metadata(3, "Checkpoint"));
+
+    const JCResult<JCSaveSlotData> loaded = store.load(3);
+    REQUIRE(loaded.has_value());
+    REQUIRE(loaded.value().metadata == make_slot_metadata(3, "Checkpoint"));
+    REQUIRE(record_sets_equal(loaded.value().records, first));
+    REQUIRE(loaded.value().payload == serialize_or_fail(first));
+
+    // Overwrite is atomic and replaces the payload.
+    REQUIRE(store.save(3, make_slot_metadata(3, "Replaced"), second).has_value());
+    const JCResult<JCSaveSlotData> replaced = store.load(3);
+    REQUIRE(replaced.has_value());
+    REQUIRE(replaced.value().metadata.label == "Replaced");
+    REQUIRE(record_sets_equal(replaced.value().records, second));
+
+    const JCResult<JCSaveSlotEntry> metadata_only = store.metadata(1);
+    REQUIRE(metadata_only.has_value());
+    REQUIRE(metadata_only.value().metadata.label == "Manual");
+
+    const JCResult<bool> removed = store.remove(3);
+    REQUIRE(removed.has_value());
+    REQUIRE(removed.value());
+    const JCResult<bool> removed_again = store.remove(3);
+    REQUIRE(removed_again.has_value());
+    REQUIRE_FALSE(removed_again.value());
+    REQUIRE_FALSE(store.exists(3));
+
+    // A missing slot is a named failure.
+    const JCResult<JCSaveSlotData> missing = store.load(3);
+    REQUIRE_FALSE(missing.has_value());
+    REQUIRE(missing.error().reason == "slot_not_found");
+}
+
+TEST_CASE("Save slots: invalid directory, slot and metadata are named failures") {
+    const TempSlotDir dir;
+    const JCSaveSlotStore unconfigured("");
+    const JCResult<JCSaveSlotListing> no_dir = unconfigured.list();
+    REQUIRE_FALSE(no_dir.has_value());
+    REQUIRE(no_dir.error().reason == "invalid_directory");
+
+    const JCSaveSlotStore store(dir.path());
+    const JCResult<JCSaveSlotEntry> bad_slot =
+        store.save(kSaveSlotMaxIndex + 1, make_slot_metadata(0, "x"), make_sample_set());
+    REQUIRE_FALSE(bad_slot.has_value());
+    REQUIRE(bad_slot.error().reason == "invalid_slot");
+
+    JCSaveSlotMetadata long_label = make_slot_metadata(0, "x");
+    long_label.label.assign(kSaveSlotMaxLabelBytes + 1, 'L');
+    const JCResult<JCSaveSlotEntry> bad_meta = store.save(0, long_label, make_sample_set());
+    REQUIRE_FALSE(bad_meta.has_value());
+    REQUIRE(bad_meta.error().reason == "slot_metadata_invalid");
+
+    // The metadata slot field must match the requested index.
+    const JCResult<JCSaveSlotEntry> mismatched =
+        store.save(0, make_slot_metadata(1, "x"), make_sample_set());
+    REQUIRE_FALSE(mismatched.has_value());
+    REQUIRE(mismatched.error().reason == "slot_metadata_invalid");
+
+    // An invalid record set is rejected before any file exists.
+    JCStateRecordSet duplicate = make_sample_set();
+    duplicate.push_back(duplicate[0]);
+    const JCResult<JCSaveSlotEntry> bad_records =
+        store.save(0, make_slot_metadata(0, "x"), duplicate);
+    REQUIRE_FALSE(bad_records.has_value());
+    REQUIRE(bad_records.error().reason == "duplicate_identity");
+    REQUIRE_FALSE(store.exists(0));
+}
+
+TEST_CASE("Save slots: corrupt and wrong-version files are rejected cleanly") {
+    const TempSlotDir dir;
+    const JCSaveSlotStore store(dir.path());
+    REQUIRE(store.save(0, make_slot_metadata(0, "Slot"), make_sample_set()).has_value());
+    const std::string path = store.slot_path(0);
+    const std::vector<std::uint8_t> good = read_slot_file(path);
+    REQUIRE(read_u32(good, 0) == kSaveSlotMagic);
+    REQUIRE(read_u16(good, 4) == kSaveSlotFormatVersion);
+
+    // Wrong magic.
+    std::vector<std::uint8_t> corrupt = good;
+    corrupt[0] = 0x00;
+    write_slot_file(path, corrupt);
+    REQUIRE(store.load(0).error().reason == "bad_slot_magic");
+
+    // Wrong version.
+    corrupt = good;
+    corrupt[4] = static_cast<std::uint8_t>(kSaveSlotFormatVersion + 1);
+    write_slot_file(path, corrupt);
+    REQUIRE(store.load(0).error().reason == "unknown_slot_version");
+
+    // Header slot index disagreeing with the file name.
+    corrupt = good;
+    corrupt[8] = 9;
+    write_slot_file(path, corrupt);
+    REQUIRE(store.load(0).error().reason == "slot_index_mismatch");
+
+    // Truncation.
+    corrupt.assign(good.begin(), good.end() - 1);
+    write_slot_file(path, corrupt);
+    REQUIRE(store.load(0).error().reason == "slot_truncated");
+
+    // A flipped payload byte fails the payload hash.
+    corrupt = good;
+    corrupt.back() ^= 0xFF;
+    write_slot_file(path, corrupt);
+    REQUIRE(store.load(0).error().reason == "slot_hash_mismatch");
+
+    // Re-stamped hash over an invalid record set: the inner validation names
+    // the payload failure and nothing decodes.
+    corrupt = good;
+    const std::uint16_t mission_size = read_u16(corrupt, 32);
+    const std::uint16_t label_size = read_u16(corrupt, 34);
+    const std::uint16_t objective_size = read_u16(corrupt, 36);
+    const std::size_t payload_start =
+        kSaveSlotPrefixSize + mission_size + label_size + objective_size;
+    corrupt[payload_start] = 0x00; // break the record-set magic
+    const std::uint64_t repaired =
+        fnv_payload_hash(std::vector<std::uint8_t>(corrupt.begin() + payload_start, corrupt.end()));
+    for (int index = 0; index < 8; ++index) {
+        corrupt[24 + index] = static_cast<std::uint8_t>((repaired >> (8 * index)) & 0xFFu);
+    }
+    write_slot_file(path, corrupt);
+    const JCResult<JCSaveSlotData> rejected = store.load(0);
+    REQUIRE_FALSE(rejected.has_value());
+    REQUIRE(rejected.error().reason.rfind("slot_payload_invalid", 0) == 0);
+
+    // The listing reports the file as invalid (never silently dropped).
+    const JCResult<JCSaveSlotListing> listed = store.list();
+    REQUIRE(listed.has_value());
+    REQUIRE(listed.value().slots.empty());
+    REQUIRE(listed.value().invalid_slots.size() == 1);
+    REQUIRE(listed.value().invalid_slots[0] == 0);
+
+    // A non-slot file in the directory is ignored by the listing.
+    write_slot_file((std::filesystem::path(dir.path()) / "notes.txt").string(), {1, 2, 3});
+    const JCResult<JCSaveSlotListing> listed_again = store.list();
+    REQUIRE(listed_again.has_value());
+    REQUIRE(listed_again.value().invalid_slots.size() == 1);
 }

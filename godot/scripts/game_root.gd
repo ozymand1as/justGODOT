@@ -9,6 +9,7 @@ const JCHudLayer = preload("res://scripts/hud_layer.gd")
 const JCMovieLayer = preload("res://scripts/movie_layer.gd")
 const JCLoadingLayer = preload("res://scripts/loading_layer.gd")
 const JCPauseMenu = preload("res://scripts/pause_menu.gd")
+const JCSaveLoadMenu = preload("res://scripts/save_load_menu.gd")
 const JCTransitionFade = preload("res://scripts/transition_fade.gd")
 
 ## Emitted when the pause menu's Quit-to-desktop action runs (before the tree
@@ -130,12 +131,22 @@ const HUD_ROOT_NODE_NAME: String = "HudRoot"
 ## W11.3 overlay node names (under MenuLayer, else HudLayer, else this root).
 const LOADING_NODE_NAME: String = "LoadingLayer"
 const PAUSE_MENU_NODE_NAME: String = "PauseMenu"
+## W11.6 modal save/load menu node name (child of the overlay parent, above the
+## pause menu).
+const SAVE_LOAD_MENU_NODE_NAME: String = "SaveLoadMenu"
+## W11.6 slot home: a user:// directory, NEVER inside the installation. The
+## bridge receives its globalized absolute path.
+const SAVE_DIRECTORY: String = "user://saves"
+## W11.6 autosave slot written when the mission VM services a checkpoint.
+const AUTOSAVE_SLOT: int = 0
 ## W11.3: the pause action bit (kJCInputActionPause; mirrors input_bridge.gd
 ## ACTION_BITS["jc_pause"] and player_controller.hpp).
 const PAUSE_ACTION_BIT: int = 256
 ## W11.3: the pause sub-state bit of the native snapshot (kJCGameSubstatePaused,
 ## game_session.hpp).
 const SESSION_SUBSTATE_PAUSED: int = 2
+## W11.6: the save/load modal sub-state bit (kJCGameSubstateSaveLoadModal).
+const SESSION_SUBSTATE_SAVE_LOAD: int = 4
 ## W11.3 native transition fade duration in fixed ticks: 24 ticks = 0.2 s at
 ## 120 Hz. No fade duration is decoded (docs/decoding-reference.md is silent).
 const TRANSITION_FADE_TICKS: int = 24
@@ -227,6 +238,16 @@ var loading_layer: JCLoadingLayer = null
 ## the first pause state change; never sets SceneTree.paused (the session keeps
 ## ticking; pause gates input only).
 var pause_menu: JCPauseMenu = null
+## W11.6 modal save/load menu (save_load_menu.gd): the pause gate's
+## save_load_modal sub-state UI. Lazily created when opened; never owns slot
+## files itself (JCGameBridge does).
+var save_load_menu: JCSaveLoadMenu = null
+## W11.6: true while the save/load modal is open (the pause gate stays engaged
+## and the native save_load_modal sub-state bit is mirrored to the session).
+var save_load_modal_open: bool = false
+## W11.6 autosave bookkeeping: the checkpoint count already persisted. Session
+## state like the other drain cursors (replay-safe, no wall clock).
+var last_checkpoints_served: int = 0
 ## W11.3 deterministic transition fade controller (transition_fade.gd) driving
 ## the W9.2 blackscreen element from ticks. Null until the first fade request.
 var transition_fade: JCTransitionFade = null
@@ -483,8 +504,10 @@ func initialize(root_path: String = "") -> void:
 	# previous run (re-initialize is a fresh composition).
 	_free_loading_layer()
 	_free_pause_menu()
+	_free_save_load_menu()
 	_reset_pause_state()
 	transition_fade = null
+	last_checkpoints_served = 0
 	# W5.4: drop the sequencer fade overlay from a previous run.
 	_free_sequence_visuals()
 	# W2.3/W2.4: drop any sky/water from a previous run (re-initialize is a
@@ -509,6 +532,9 @@ func initialize(root_path: String = "") -> void:
 	_check_physics_rate()
 
 	_create_game_bridge(resolved_root)
+	# W11.6: hand the bridge its slot home (the globalized user:// directory,
+	# never the installation). Guarded: without the extension this is a no-op.
+	configure_save_directory()
 	_create_input_bridge()
 	_resolve_scene_nodes()
 	# W11.1: the FMV playback node (needs the resolved MovieLayer parent and
@@ -579,6 +605,9 @@ func step_once(dt: float) -> void:
 		var result: Dictionary = game_bridge.step_input_dict(frame)
 		if result.get("disposition", "") == "ok":
 			last_snapshot = result.get("snapshot", {})
+			# W11.6: a checkpoint serviced by the mission VM is persisted to the
+			# autosave slot (deterministic tick count, no wall clock).
+			maybe_autosave_checkpoint()
 		# W3.3/W3.4: pose the player character from the phase-9 cursor
 		# (advance per fixed tick + cursor->clip/seek mapping; presentation
 		# only — never mutates simulation).
@@ -692,8 +721,10 @@ func shutdown() -> void:
 	_free_movie_layer()
 	_free_loading_layer()
 	_free_pause_menu()
+	_free_save_load_menu()
 	_reset_pause_state()
 	transition_fade = null
+	last_checkpoints_served = 0
 	_free_sequence_visuals()
 	_free_sky()
 	_free_water()
@@ -1780,6 +1811,7 @@ func _ensure_pause_menu() -> JCPauseMenu:
 	_overlay_parent().add_child(menu)
 	menu.ensure_built()
 	menu.resume_requested.connect(_on_pause_resume_requested)
+	menu.save_load_requested.connect(_on_pause_save_load_requested)
 	menu.quit_requested.connect(_on_pause_quit_requested)
 	pause_menu = menu
 	return pause_menu
@@ -1820,6 +1852,7 @@ func pause_game() -> void:
 func resume_game() -> void:
 	if not paused:
 		return
+	close_save_load_menu()
 	_pause_toggle_pulse = true
 	set_paused(false)
 
@@ -1837,13 +1870,13 @@ func apply_pause_input(frame: Dictionary) -> Dictionary:
 	var toggle: bool = false
 	if _pause_toggle_pulse:
 		_pause_toggle_pulse = false
-		toggle = true
-	elif edge:
+		toggle = not save_load_modal_open
+	elif edge and not save_load_modal_open:
 		toggle = true
 		set_paused(not paused)
 	var result: Dictionary = frame.duplicate()
 	var result_actions: int = actions
-	if paused:
+	if paused or save_load_modal_open:
 		result["move_x"] = 0.0
 		result["move_z"] = 0.0
 		result["look_pitch"] = 0.0
@@ -2329,3 +2362,169 @@ func _check_physics_rate() -> void:
 		debug_log.error(
 			"physics/common/physics_ticks_per_second is %d, expected %d" % [configured, FIXED_TICKS_PER_SECOND]
 		)
+
+
+## --- W11.6: save/load slots + modal --------------------------------------------
+## The slot home is a user:// directory (never the installation). The bridge owns
+## the file layer; this root owns the presentation/gating:
+##   - open_save_load_menu() engages the pause gate and the save_load_modal
+##     sub-state, lists the slots and shows the modal;
+##   - Save / Load / Delete forward to JCGameBridge and refresh the list;
+##   - a Load runs inside the W11.3 loading bracket + fade;
+##   - a checkpoint serviced by the mission VM is persisted to the autosave slot.
+## No wall clock is read anywhere in this path.
+
+## Hands the bridge its slot directory (default: the globalized user:// path).
+## Guarded: without the extension nothing happens.
+func configure_save_directory(path: String = "") -> Dictionary:
+	if path.is_empty():
+		path = ProjectSettings.globalize_path(SAVE_DIRECTORY)
+	if game_bridge == null or not game_bridge.has_method("configure_save_directory"):
+		return {"disposition": "skipped", "directory": path, "error": {}}
+	return game_bridge.configure_save_directory(path)
+
+
+## Persists a newly serviced checkpoint to the autosave slot. Returns true when
+## a save ran. Called once per successful step; the checkpoint count is the
+## snapshot read-out (the VM capture_checkpoint path already serviced it).
+func maybe_autosave_checkpoint() -> bool:
+	var served: int = int(last_snapshot.get("checkpoints_served", 0))
+	if served <= last_checkpoints_served:
+		return false
+	last_checkpoints_served = served
+	if game_bridge == null or not game_bridge.has_method("save_slot"):
+		return false
+	var result: Dictionary = game_bridge.save_slot(AUTOSAVE_SLOT, "AUTOSAVE")
+	return result.get("disposition", "") == "ok"
+
+
+## The modal save/load menu, created lazily (save_load_menu.gd).
+func _ensure_save_load_menu() -> JCSaveLoadMenu:
+	if save_load_menu != null and is_instance_valid(save_load_menu):
+		return save_load_menu
+	var menu := JCSaveLoadMenu.new()
+	menu.name = SAVE_LOAD_MENU_NODE_NAME
+	_overlay_parent().add_child(menu)
+	menu.ensure_built()
+	menu.save_requested.connect(_on_save_slot_requested)
+	menu.load_requested.connect(_on_load_slot_requested)
+	menu.delete_requested.connect(_on_delete_slot_requested)
+	menu.closed.connect(_on_save_load_closed)
+	save_load_menu = menu
+	return save_load_menu
+
+
+## Frees the modal menu. Safe when none exists.
+func _free_save_load_menu() -> void:
+	if save_load_menu != null and is_instance_valid(save_load_menu):
+		save_load_menu.free()
+	save_load_menu = null
+	save_load_modal_open = false
+
+
+## Opens the modal: engages the pause gate, mirrors the save_load_modal
+## sub-state to the session (when the bridge exposes set_substates), lists the
+## slots and shows the menu above every other overlay.
+func open_save_load_menu() -> void:
+	var menu := _ensure_save_load_menu()
+	if menu == null:
+		return
+	save_load_modal_open = true
+	set_paused(true)
+	_sync_save_load_native_substate(true)
+	var parent := menu.get_parent()
+	if parent != null:
+		parent.move_child(menu, parent.get_child_count() - 1)
+	menu.open()
+	refresh_save_slots()
+
+
+## Closes the modal (the pause menu stays open behind it; the gate stays on).
+func close_save_load_menu() -> void:
+	save_load_modal_open = false
+	_sync_save_load_native_substate(false)
+	if save_load_menu != null and is_instance_valid(save_load_menu):
+		save_load_menu.close()
+
+
+## Mirrors the native save_load_modal sub-state bit. Guarded: a bridge without
+## set_substates (or no bridge) keeps the pure-GDScript gate only.
+func _sync_save_load_native_substate(active: bool) -> void:
+	if game_bridge == null or not game_bridge.has_method("set_substates"):
+		return
+	var mask: int = int(last_snapshot.get("substates", 0))
+	if active:
+		mask |= SESSION_SUBSTATE_SAVE_LOAD
+	else:
+		mask &= ~SESSION_SUBSTATE_SAVE_LOAD
+	game_bridge.set_substates(mask)
+
+
+## Refreshes the modal's slot rows from the bridge listing. Returns the rows
+## (empty without the extension or on a rejected listing).
+func refresh_save_slots() -> Array:
+	if game_bridge == null or not game_bridge.has_method("list_slots"):
+		return []
+	var result: Dictionary = game_bridge.list_slots()
+	if result.get("disposition", "") != "ok":
+		if debug_log != null:
+			debug_log.warn("slot listing rejected: %s" % str(result.get("error", {})))
+		return []
+	var slots: Array = result.get("slots", [])
+	if save_load_menu != null and is_instance_valid(save_load_menu):
+		save_load_menu.set_slots(slots)
+	return slots
+
+
+## Logs one rejected slot action (the modal keeps the previous rows).
+func _report_slot_result(action: String, result: Dictionary) -> void:
+	if result.get("disposition", "") == "ok":
+		return
+	if debug_log != null:
+		debug_log.warn("save slot %s rejected: %s" % [action, str(result.get("error", {}))])
+
+
+func _on_save_slot_requested(slot: int) -> void:
+	if game_bridge == null or not game_bridge.has_method("save_slot"):
+		return
+	var result: Dictionary = game_bridge.save_slot(slot)
+	_report_slot_result("save", result)
+	refresh_save_slots()
+
+
+## Loads one slot inside the W11.3 loading bracket (begin -> finish fade).
+func _on_load_slot_requested(slot: int) -> void:
+	if game_bridge == null or not game_bridge.has_method("load_slot"):
+		return
+	begin_loading("LOADING SLOT %d" % slot, 1)
+	var result: Dictionary = game_bridge.load_slot(slot)
+	set_loading_progress(1, 1)
+	finish_loading()
+	_report_slot_result("load", result)
+	if result.get("disposition", "") != "ok":
+		return
+	if game_bridge.has_method("snapshot"):
+		last_snapshot = game_bridge.snapshot()
+	last_checkpoints_served = int(last_snapshot.get("checkpoints_served", 0))
+	refresh_save_slots()
+
+
+func _on_delete_slot_requested(slot: int) -> void:
+	if game_bridge == null or not game_bridge.has_method("delete_slot"):
+		return
+	var result: Dictionary = game_bridge.delete_slot(slot)
+	_report_slot_result("delete", result)
+	refresh_save_slots()
+
+
+## The modal's Close signal: clear the sub-state mirror (the pause gate stays
+## engaged because the pause menu is still open).
+func _on_save_load_closed() -> void:
+	save_load_modal_open = false
+	_sync_save_load_native_substate(false)
+
+
+## The pause menu's Save/Load action: open the modal (the pause gate is
+## already engaged).
+func _on_pause_save_load_requested() -> void:
+	open_save_load_menu()
