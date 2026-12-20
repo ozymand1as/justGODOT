@@ -198,6 +198,11 @@ MissionTriggerFields decode_trigger(const RawPropertyNode &root) {
     }
     fields.action_tokens = token_list(root, mission_property::kActionId);
     fields.event_tokens = token_list(root, mission_property::kEventId);
+    // W5.2 geometry: the same common Matrix4x3 the object carries, interpreted
+    // as the trigger OBB (row length is the diameter; jcause N2.4).
+    if (const std::optional<MissionTransform> transform = decode_transform(root)) {
+        fields.volume = mission_trigger_volume(*transform);
+    }
     return fields;
 }
 
@@ -376,6 +381,14 @@ MissionDistanceTriggerFields decode_distance_trigger(const RawPropertyNode &root
             optional_int32(root, mission_property::kTriggerStartEnabledId)) {
         fields.starts_enabled = *enabled != 0;
     }
+    // W5.2 range/source/reset fields: the range decodes only from a Float32
+    // variant (A1M1 root 952 carries 75); the other two only from strings.
+    if (const RawPropertyVariant *range = find_variant(root, mission_property::kDistanceRangeId);
+        range != nullptr && range->type == RawPropertyVariantType::Float32) {
+        fields.range = range->float32_value;
+    }
+    fields.watched = optional_string(root, mission_property::kDistanceWatchedId);
+    fields.reset_tokens = token_list(root, mission_property::kDistanceResetId);
     return fields;
 }
 
@@ -419,6 +432,26 @@ MissionNamedPoint decode_named_point(const RawPropertyNode &root, std::string_vi
 }
 
 } // namespace
+
+std::optional<MissionTriggerVolume> mission_trigger_volume(const MissionTransform &transform) {
+    MissionTriggerVolume volume;
+    volume.centre = transform.position;
+    MissionVec3 *const axes[3] = {&volume.axis_x, &volume.axis_y, &volume.axis_z};
+    float *const extents[3] = {&volume.half_extents.x, &volume.half_extents.y,
+                               &volume.half_extents.z};
+    for (int row = 0; row < 3; ++row) {
+        const float x = transform.values[3 * row + 0];
+        const float y = transform.values[3 * row + 1];
+        const float z = transform.values[3 * row + 2];
+        const float length = std::sqrt(x * x + y * y + z * z);
+        if (length <= MissionTransform::kMissionForwardMinLength) {
+            return std::nullopt; // degenerate row: never inside, never guessed
+        }
+        *axes[row] = MissionVec3{x / length, y / length, z / length};
+        *extents[row] = length * 0.5f;
+    }
+    return volume;
+}
 
 JCResult<MissionDefinition> jc_parse_mission(std::span<const std::uint8_t> bytes,
                                              std::string_view source) {

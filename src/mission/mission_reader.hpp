@@ -196,12 +196,20 @@ inline constexpr std::uint32_t kActionIconShowAltId = 0x46C35D75u;
 inline constexpr std::uint32_t kActionIconHideId = 0x884ED8BBu;
 inline constexpr std::uint32_t kActionIconTokenId = 0xDDC426CAu;
 // CDistanceTrigger: enable 0x39E82511, disable 0x884ED8BB, action 0x3C6FD3B1,
-// linked object 0xC3A589BC, starts-enabled 0xEE2CC81D (distance sampling is
-// W5.2's trigger work; this seam handles the token lists).
+// linked object 0xC3A589BC, starts-enabled 0xEE2CC81D. W5.2 geometry/range
+// fields (A1M1 root 952 `DTrigger_Sheldon`, the only shipped A1M1 instance):
+// range 0x87F9D3FF (Float32 75), watched source 0xCF61424B ("rico_position"),
+// reset/counterpart list 0xC840638C ("a1m1_fail_mission_dialogues_disable").
+// The range is decoded as the distance value it carries; the comparison
+// polarity and the reset list's meaning are native interpretations
+// (mission_runtime.hpp).
 inline constexpr std::uint32_t kDistanceEnableId = 0x39E82511u;
 inline constexpr std::uint32_t kDistanceDisableId = 0x884ED8BBu;
 inline constexpr std::uint32_t kDistanceActionId = 0x3C6FD3B1u;
 inline constexpr std::uint32_t kDistanceLinkedObjectId = 0xC3A589BCu;
+inline constexpr std::uint32_t kDistanceRangeId = 0x87F9D3FFu;   // Float32 range
+inline constexpr std::uint32_t kDistanceWatchedId = 0xCF61424Bu; // watched source
+inline constexpr std::uint32_t kDistanceResetId = 0xC840638Cu;   // reset tokens
 // CDamageableObject / CSimpleRigidObject actor visibility lists (native
 // interpretation, W5.3): hide 0x0DE66400, visibility 0x96190716.
 inline constexpr std::uint32_t kActorHideEventsId = 0x0DE66400u;
@@ -261,15 +269,38 @@ struct MissionObjectiveFields {
     std::vector<std::string> next_tokens;     // 0x4367 7192 (opt-in extras)
 };
 
+// Decoded CTrigger volume (W5.2): the common 0x0ACAEFB1 Matrix4x3 interpreted
+// as an oriented box. Provenance: jcause N2.4 (docs/jc2026-remaster.md
+// "Triggers.") and remaster/gameplay/mission.hpp: the three basis rows are the
+// axes, their length is the DIAMETER (the `50m`/`200m`/`1000m` triggers have
+// X/Z row lengths 100/400/2000), so half_extents = length(row) * 0.5, and the
+// translation row (values 9..11) is the centre. No separate shape-kind variant
+// is evidenced: every shipped CTrigger with a transform is this OBB.
+struct MissionTriggerVolume {
+    MissionVec3 centre{};
+    MissionVec3 axis_x{1.0f, 0.0f, 0.0f};
+    MissionVec3 axis_y{0.0f, 1.0f, 0.0f};
+    MissionVec3 axis_z{0.0f, 0.0f, 1.0f};
+    MissionVec3 half_extents{};
+};
+
+// Derives the OBB from a decoded Matrix4x3. Returns nullopt when any basis row
+// is degenerate (length at or below MissionTransform::kMissionForwardMinLength):
+// such a volume never contains a point, so it is not guessed into a shape.
+std::optional<MissionTriggerVolume> mission_trigger_volume(const MissionTransform &transform);
+
 // Typed CTrigger fields (docs section 8.2.1). `enable_tokens` is the 0xc9094354
 // list; `starts_enabled` is the authored 0xee2cc81d flag (nullopt when the
 // field is absent or not an integer); `action_tokens`/`event_tokens` are the
-// common action/event command strings tokenized for this class.
+// common action/event command strings tokenized for this class. `volume` is
+// the decoded geometry derived from the common transform (nullopt when the
+// transform is absent or degenerate).
 struct MissionTriggerFields {
-    std::vector<std::string> enable_tokens; // 0xC909 4354
-    std::optional<bool> starts_enabled;     // 0xEE2C C81D
-    std::vector<std::string> action_tokens; // common action id
-    std::vector<std::string> event_tokens;  // common event id (0xcd4ec2fa)
+    std::vector<std::string> enable_tokens;     // 0xC909 4354
+    std::optional<bool> starts_enabled;         // 0xEE2C C81D
+    std::vector<std::string> action_tokens;     // common action id
+    std::vector<std::string> event_tokens;      // common event id (0xcd4ec2fa)
+    std::optional<MissionTriggerVolume> volume; // common 0x0ACAEFB1 OBB
 };
 
 // Typed spawn point fields shared by CAgentSpawnPoint and CVehicleSpawnPoint
@@ -415,16 +446,22 @@ struct MissionActionIconFields {
     std::optional<std::string> action_token; // 0xDDC4 26CA
 };
 
-// Typed CDistanceTrigger fields (W5.3 token handling; docs section 8.3).
-// enable 0x39E82511, disable 0x884ED8BB, action 0x3C6FD3B1, linked object
-// 0xC3A589BC, starts-enabled 0xEE2CC81D. Distance sampling is W5.2's trigger
-// work; this VM handles the decoded token lists.
+// Typed CDistanceTrigger fields (docs section 8.3; W5.2 sampling). enable
+// 0x39E82511, disable 0x884ED8BB, action 0x3C6FD3B1, linked object 0xC3A589BC,
+// starts-enabled 0xEE2CC81D, range 0x87F9D3FF (Float32 metres; nullopt when the
+// variant is absent or not Float32), watched 0xCF61424B (the source object the
+// distance is measured against; A1M1 authors "rico_position") and reset tokens
+// 0xC840638C (the counterpart list of the action; A1M1 authors the
+// fail-dialogues disable).
 struct MissionDistanceTriggerFields {
     std::vector<std::string> enable_tokens;   // 0x39E8 2511
     std::vector<std::string> disable_tokens;  // 0x884E D8BB
     std::vector<std::string> action_tokens;   // 0x3C6F D3B1
     std::optional<std::string> linked_object; // 0xC3A5 89BC
     std::optional<bool> starts_enabled;       // 0xEE2C C81D
+    std::optional<float> range;               // 0x87F9 D3FF (f32 metres)
+    std::optional<std::string> watched;       // 0xCF61 424B
+    std::vector<std::string> reset_tokens;    // 0xC840 638C
 };
 
 // Actor visibility token lists on CDamageableObject / CSimpleRigidObject

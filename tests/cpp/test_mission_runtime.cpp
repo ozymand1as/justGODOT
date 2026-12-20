@@ -96,6 +96,29 @@ MissionObject make_trigger(std::size_t index, std::vector<std::string> enable_to
     return object;
 }
 
+MissionObject make_distance_trigger(std::size_t index, std::optional<std::string> linked_object,
+                                    std::optional<float> range,
+                                    std::vector<std::string> enable_tokens = {},
+                                    std::vector<std::string> disable_tokens = {},
+                                    std::vector<std::string> action_tokens = {},
+                                    std::vector<std::string> reset_tokens = {},
+                                    std::optional<bool> starts_enabled = std::nullopt,
+                                    std::optional<MissionTransform> transform = std::nullopt) {
+    MissionObject object =
+        make_object(index, "CDistanceTrigger", "DTrigger" + std::to_string(index));
+    MissionDistanceTriggerFields fields;
+    fields.enable_tokens = std::move(enable_tokens);
+    fields.disable_tokens = std::move(disable_tokens);
+    fields.action_tokens = std::move(action_tokens);
+    fields.linked_object = std::move(linked_object);
+    fields.starts_enabled = starts_enabled;
+    fields.range = range;
+    fields.reset_tokens = std::move(reset_tokens);
+    object.distance_trigger = std::move(fields);
+    object.transform = transform;
+    return object;
+}
+
 MissionObject make_timer(std::size_t index, std::vector<std::string> listen_tokens,
                          std::vector<std::string> fire_tokens,
                          std::optional<float> delay_seconds = std::nullopt,
@@ -498,6 +521,110 @@ TEST_CASE("triggers enable, disable and fire by volume", "[mission][runtime]") {
     REQUIRE(runtime.triggers()[2].inside == false);
     REQUIRE(runtime.triggers()[3].inside == false);
     REQUIRE(runtime.unhandled_report().tokens.empty());
+}
+
+TEST_CASE("trigger sampling uses the decoded volume and a rotated OBB", "[mission][runtime]") {
+    // Decoded volume only (no common transform on the object): the sampling
+    // path reads MissionTriggerFields::volume. Axes are permuted so the test
+    // proves the OBB projection, not an axis-aligned shortcut.
+    MissionObject trigger = make_trigger(0, {}, true, {"act_v"}, {}, std::nullopt);
+    MissionTriggerVolume volume;
+    volume.centre = {10.0f, 0.0f, 0.0f};
+    volume.axis_x = {0.0f, 0.0f, 1.0f}; // half extent 2 along world Z
+    volume.axis_y = {0.0f, 1.0f, 0.0f}; // half extent 3 along world Y
+    volume.axis_z = {1.0f, 0.0f, 0.0f}; // half extent 4 along world X
+    volume.half_extents = {2.0f, 3.0f, 4.0f};
+    trigger.trigger->volume = volume;
+    const MissionDefinition definition =
+        make_definition({std::move(trigger), make_dialog(1, "sob_v", {"act_v"})});
+    MissionRuntime runtime(definition);
+
+    // Outside along the rotated X axis (world Z > 2).
+    REQUIRE(runtime.sample_triggers({10.0f, 0.0f, 2.5f}).empty());
+    REQUIRE_FALSE(runtime.triggers()[0].inside);
+    // Boundary corner (|z|=2, |y|=3, |x-10|=4) counts as inside.
+    const std::vector<WorldCommand> fired = runtime.sample_triggers({14.0f, 3.0f, 2.0f});
+    REQUIRE(runtime.triggers()[0].inside);
+    REQUIRE(fired.size() == 1);
+    REQUIRE(fired[0].kind == WorldCommandKind::play_audio);
+    REQUIRE(fired[0].subject == "sob_v");
+    // Inside is not a new edge.
+    REQUIRE(runtime.sample_triggers({10.0f, 0.0f, 0.0f}).empty());
+}
+
+TEST_CASE("distance triggers sample range edges, toggle and re-arm", "[mission][runtime]") {
+    MissionObject target = make_object(0, "CSimpleRigidObject", "target_actor");
+    target.transform = make_box_volume({0.0f, 0.0f, 0.0f});
+    const MissionDefinition definition = make_definition({
+        std::move(target),
+        make_distance_trigger(1, "target_actor", 10.0f, {"dt_en"}, {"dt_dis"}, {"dt_act"},
+                              {"dt_reset"}, true),
+        make_counter(2, std::nullopt, {"dt_act"}, {}, {}, {}, {"ctr_en"}),
+        make_dialog(3, "sob_reset", {"dt_reset"}),
+    });
+    MissionRuntime runtime(definition);
+    REQUIRE(runtime.distance_triggers().size() == 1);
+    REQUIRE(runtime.distance_triggers()[0].enabled == true); // starts_enabled
+    runtime.process(make_token("ctr_en"));                   // arm the counter
+
+    // Within range: no edge, no command.
+    REQUIRE(runtime.sample_triggers({0.0f, 0.0f, 0.0f}).empty());
+    REQUIRE(runtime.distance_triggers()[0].outside == false);
+
+    // Leaving the range fires the action list (the counter counts it).
+    REQUIRE(runtime.sample_triggers({11.0f, 0.0f, 0.0f}).empty());
+    REQUIRE(runtime.distance_triggers()[0].outside == true);
+    REQUIRE(runtime.counters()[0].count == 1);
+
+    // Staying outside is not a new edge.
+    runtime.sample_triggers({20.0f, 0.0f, 0.0f});
+    REQUIRE(runtime.counters()[0].count == 1);
+
+    // The boundary (distance == range) counts as inside: reset fires.
+    const std::vector<WorldCommand> reset = runtime.sample_triggers({10.0f, 0.0f, 0.0f});
+    REQUIRE(runtime.distance_triggers()[0].outside == false);
+    REQUIRE(reset.size() == 1);
+    REQUIRE(reset[0].kind == WorldCommandKind::play_audio);
+    REQUIRE(reset[0].subject == "sob_reset");
+
+    // Re-armed: leaving again fires the action again.
+    runtime.sample_triggers({11.0f, 0.0f, 0.0f});
+    REQUIRE(runtime.counters()[0].count == 2);
+
+    // Disabled rows are not sampled.
+    runtime.process(make_token("dt_dis"));
+    REQUIRE(runtime.distance_triggers()[0].enabled == false);
+    runtime.sample_triggers({0.0f, 0.0f, 0.0f}); // ignored
+    REQUIRE(runtime.distance_triggers()[0].outside == true);
+    runtime.sample_triggers({50.0f, 0.0f, 0.0f});
+    REQUIRE(runtime.counters()[0].count == 2);
+
+    // Re-enable: the next inside sample resets, then leaving fires again.
+    runtime.process(make_token("dt_en"));
+    REQUIRE(runtime.distance_triggers()[0].enabled == true);
+    runtime.sample_triggers({0.0f, 0.0f, 0.0f});
+    REQUIRE(runtime.distance_triggers()[0].outside == false);
+    runtime.sample_triggers({11.0f, 0.0f, 0.0f});
+    REQUIRE(runtime.counters()[0].count == 3);
+}
+
+TEST_CASE("distance trigger resolves its target and needs a decoded range", "[mission][runtime]") {
+    // The linked object does not resolve: the trigger's own transform is the
+    // fallback target. The second row has no decoded range: it never fires.
+    const MissionDefinition definition = make_definition({
+        make_distance_trigger(0, "missing_actor", 5.0f, {}, {}, {"dt_hit"}, {}, true,
+                              make_box_volume({100.0f, 0.0f, 0.0f})),
+        make_dialog(1, "sob_hit", {"dt_hit"}),
+        make_distance_trigger(2, std::nullopt, std::nullopt, {}, {}, {"dt_none"}, {}, true),
+    });
+    MissionRuntime runtime(definition);
+
+    REQUIRE(runtime.sample_triggers({100.0f, 0.0f, 0.0f}).empty()); // within, no edge
+    const std::vector<WorldCommand> fired = runtime.sample_triggers({106.0f, 0.0f, 0.0f});
+    REQUIRE(fired.size() == 1);
+    REQUIRE(fired[0].subject == "sob_hit");
+    // No range: never fires even far away.
+    REQUIRE(runtime.sample_triggers({1000.0f, 0.0f, 0.0f}).empty());
 }
 
 TEST_CASE("timer delay fires once and repeat stays one-shot", "[mission][runtime]") {
@@ -1023,14 +1150,14 @@ TEST_CASE("state_hash is stable and diagnosable per subsystem", "[mission][runti
 
     // Section names are stable and ordered (W5.3 sections appended at the
     // tail: teleports, movies, sequencers, cyclicals, class_tokens, globals;
-    // W5.5 appends sequencer_end last).
+    // W5.5 appends sequencer_end and W5.2 appends distance_triggers last).
     const auto sections = fresh.subsystem_hashes();
     static constexpr const char *kExpected[] = {
-        "clock",     "objectives",   "triggers",  "timers",       "relays",
-        "counters",  "dialogs",      "music",     "spawns",       "spawned",
-        "pending",   "unhandled",    "teleports", "movies",       "sequencers",
-        "cyclicals", "class_tokens", "globals",   "sequencer_end"};
-    REQUIRE(sections.size() == 19);
+        "clock",     "objectives",   "triggers",  "timers",        "relays",
+        "counters",  "dialogs",      "music",     "spawns",        "spawned",
+        "pending",   "unhandled",    "teleports", "movies",        "sequencers",
+        "cyclicals", "class_tokens", "globals",   "sequencer_end", "distance_triggers"};
+    REQUIRE(sections.size() == 20);
     for (std::size_t index = 0; index < sections.size(); ++index) {
         REQUIRE(sections[index].first == kExpected[index]);
     }
@@ -1267,4 +1394,108 @@ TEST_CASE("corpus: A1M1 VM token surface when JC_GAME_ROOT is set", "[mission][r
     REQUIRE(saw_vehicle);
     REQUIRE(saw_object);
     REQUIRE(saw_start_teleport);
+}
+
+// W5.2 acceptance: real A1M1 geometry and the trigger-1 entry edge. Trigger 1
+// is the second CTrigger in root order (`mission_complete (Trigger)`).
+TEST_CASE("corpus: A1M1 trigger 1 fires when the player enters its volume",
+          "[mission][runtime][corpus]") {
+    const char *root = std::getenv("JC_GAME_ROOT");
+    if (root == nullptr) {
+        INFO("skipped: set JC_GAME_ROOT to an original installation to run this test");
+        return;
+    }
+    std::filesystem::path dir(root);
+    if (std::filesystem::exists(dir / "Archives" / "pc.tab")) {
+        dir /= "Archives";
+    }
+    auto reader = ArchiveReader::open_directory(dir);
+    REQUIRE(reader);
+    const std::vector<SarcMatch> matches = reader.value().find_entries("a1m1_mission.bl");
+    REQUIRE_FALSE(matches.empty());
+    auto payload = reader.value().read_entry(matches.front().record, matches.front().name);
+    REQUIRE(payload);
+    auto parsed = jc_parse_mission(payload.value(), matches.front().name);
+    REQUIRE(parsed.has_value());
+    const MissionDefinition &definition = parsed.value();
+
+    MissionRuntime runtime(definition);
+    REQUIRE(runtime.triggers().size() == definition.objects_of_class("CTrigger").size());
+    REQUIRE(runtime.triggers().size() == 117);
+    REQUIRE(runtime.distance_triggers().size() == 1);
+
+    // Trigger 1 = `mission_complete (Trigger)`: 300/50/300 rows are diameters,
+    // so the decoded half extents are 150/25/150 (jcause N2.4 evidence).
+    const MissionObject &trigger1 = definition.objects[runtime.triggers()[1].object_index];
+    REQUIRE(trigger1.display == "mission_complete (Trigger)");
+    REQUIRE(trigger1.trigger->volume.has_value());
+    const MissionTriggerVolume &volume = *trigger1.trigger->volume;
+    REQUIRE(volume.half_extents.x == Catch::Approx(150.0f));
+    REQUIRE(volume.half_extents.y == Catch::Approx(25.0f));
+    REQUIRE(volume.half_extents.z == Catch::Approx(150.0f));
+
+    // Far away: no entry, no fire.
+    REQUIRE(runtime.sample_triggers({0.0f, 0.0f, 0.0f}).empty());
+    REQUIRE_FALSE(runtime.triggers()[1].inside);
+
+    // An interior point offset along the decoded X axis fires the authored
+    // action list (exact-boundary containment is pinned by the synthetic OBB
+    // test, where the axes are exact).
+    const float offset = volume.half_extents.x * 0.5f;
+    const MissionVec3 interior{volume.centre.x + volume.axis_x.x * offset,
+                               volume.centre.y + volume.axis_x.y * offset,
+                               volume.centre.z + volume.axis_x.z * offset};
+    const std::vector<WorldCommand> fired = runtime.sample_triggers(interior);
+    REQUIRE(runtime.triggers()[1].inside);
+    REQUIRE_FALSE(fired.empty());
+    bool saw_outro_movie = false;
+    for (const WorldCommand &command : fired) {
+        if (command.kind == WorldCommandKind::queue_movie &&
+            command.subject == "A1M1_fmvoutro_relayed_play") {
+            saw_outro_movie = true;
+            REQUIRE(command.enabled == true);
+        }
+    }
+    REQUIRE(saw_outro_movie);
+
+    // Re-sampling inside is not a new entry edge.
+    REQUIRE(runtime.sample_triggers(volume.centre).empty());
+
+    // Leaving clears inside; re-entering fires again (entry edges).
+    runtime.sample_triggers({0.0f, 0.0f, 0.0f});
+    REQUIRE_FALSE(runtime.triggers()[1].inside);
+    runtime.sample_triggers(volume.centre);
+    REQUIRE(runtime.triggers()[1].inside);
+
+    // Diameter evidence on the named 50/200/1000 m triggers: X/Z row length is
+    // the diameter, so the decoded half extent is 50/200/1000.
+    struct NamedExtent {
+        const char *display;
+        float half_extent;
+    };
+    const NamedExtent named[] = {
+        {"50m (Trigger)", 50.0f}, {"200m_(Trigger)", 200.0f}, {"1000m_(Trigger)", 1000.0f}};
+    for (const NamedExtent &entry : named) {
+        INFO("trigger: " << entry.display);
+        const MissionObject *found = nullptr;
+        for (const MissionObject &object : definition.objects) {
+            if (object.trigger.has_value() && object.display == entry.display &&
+                object.trigger->volume.has_value()) {
+                found = &object;
+                break;
+            }
+        }
+        REQUIRE(found != nullptr);
+        REQUIRE(found->trigger->volume->half_extents.x == Catch::Approx(entry.half_extent));
+        REQUIRE(found->trigger->volume->half_extents.z == Catch::Approx(entry.half_extent));
+    }
+
+    // The single A1M1 CDistanceTrigger decodes its authored 75 m range.
+    const MissionObject &distance = definition.objects[runtime.distance_triggers()[0].object_index];
+    REQUIRE(distance.display == "DTrigger_Sheldon");
+    REQUIRE(distance.distance_trigger->range.has_value());
+    REQUIRE(*distance.distance_trigger->range == 75.0f);
+    REQUIRE(distance.distance_trigger->watched == "rico_position");
+    REQUIRE(distance.distance_trigger->linked_object == "a1m1_sheldon");
+    REQUIRE(runtime.distance_triggers()[0].enabled == false); // starts-enabled 0
 }

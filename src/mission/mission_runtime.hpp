@@ -133,6 +133,17 @@ struct MissionTriggerState {
     bool inside = false;  // last volume-sample result
 };
 
+// One CDistanceTrigger row (W5.2). `enabled` follows the authored
+// starts-enabled flag and the decoded enable/disable token lists. `outside`
+// is the last distance-sample edge state: false while within the range,
+// true after leaving it. Leaving fires the action list, returning fires the
+// reset list and re-arms, so the rule repeats (native interpretation).
+struct MissionDistanceTriggerState {
+    std::size_t object_index = 0;
+    bool enabled = false; // starts_enabled (0xee2cc81d) when authored
+    bool outside = false; // last distance-sample result (distance > range)
+};
+
 struct MissionTimerState {
     std::size_t object_index = 0;
     bool started = false;
@@ -267,6 +278,7 @@ struct MissionRuntimeSnapshot {
     std::uint64_t command_sequence = 0;
     std::vector<MissionObjectiveState> objectives;
     std::vector<MissionTriggerState> triggers;
+    std::vector<MissionDistanceTriggerState> distance_triggers;
     std::vector<MissionTimerState> timers;
     std::vector<MissionRelayState> relays;
     std::vector<MissionCounterState> counters;
@@ -399,15 +411,30 @@ public:
     // Returns every command emitted by this call, in emission order.
     std::vector<WorldCommand> process(const MissionToken &token);
 
-    // Volume-samples every enabled trigger that carries a decoded transform
-    // against `position` (docs 2.8: half-extent = matrix row length * 0.5;
-    // the test is the OBB projection onto the three matrix rows; a
-    // degenerate row or a missing transform never contains). Each
-    // outside->inside transition of an enabled trigger fires it: its
+    // Samples every enabled trigger against `position` (the player position),
+    // then every enabled distance trigger, in root order.
+    //
+    // CTrigger (docs 2.8; jcause N2.4): the volume is the decoded OBB
+    // (MissionTriggerVolume: half-extent = matrix row length * 0.5, row length
+    // is the diameter, axes are the normalized rows). A hand-built definition
+    // without the decoded volume falls back to the same OBB test on its common
+    // transform. A degenerate row or a missing transform never contains.
+    // Each outside->inside transition of an enabled trigger fires it: its
     // event_tokens, then its action_tokens, queue in that order (native
     // interpretation). Exiting sets inside=false without firing; re-entering
-    // fires again. Disabled or transform-less triggers never fire. Returns
-    // the emitted commands, then drains the queue.
+    // fires again. Disabled or transform-less triggers never fire.
+    //
+    // CDistanceTrigger (W5.2): the range is the decoded Float32 0x87F9D3FF
+    // (metres, A1M1 75); the target is the linked object 0xC3A589BC resolved
+    // to a world position in root order (display-name transform/marker, then
+    // link marker/transform, then named point), falling back to the trigger's
+    // own transform. A trigger without a decoded range never fires. Native
+    // interpretation: leaving the range (distance > range) fires action_tokens
+    // once per exit edge; returning (distance <= range, boundary inside) fires
+    // reset_tokens (0xC840638C) and re-arms. Disabled distance triggers are not
+    // sampled.
+    //
+    // Returns the emitted commands, then drains the queue.
     std::vector<WorldCommand> sample_triggers(MissionVec3 position);
 
     // W5.5 sequencer end hook: ends one started CSequencerObject row (the
@@ -423,6 +450,9 @@ public:
     const MissionDefinition &definition() const noexcept { return definition_; }
     const std::vector<MissionObjectiveState> &objectives() const noexcept { return objectives_; }
     const std::vector<MissionTriggerState> &triggers() const noexcept { return triggers_; }
+    const std::vector<MissionDistanceTriggerState> &distance_triggers() const noexcept {
+        return distance_triggers_;
+    }
     const std::vector<MissionTimerState> &timers() const noexcept { return timers_; }
     const std::vector<MissionRelayState> &relays() const noexcept { return relays_; }
     const std::vector<MissionCounterState> &counters() const noexcept { return counters_; }
@@ -576,6 +606,7 @@ private:
     void hash_section_into(std::size_t section, std::uint64_t &hash) const;
 
     std::map<std::size_t, std::size_t> trigger_rows_;
+    std::map<std::size_t, std::size_t> distance_trigger_rows_;
     std::map<std::size_t, std::size_t> timer_rows_;
     std::map<std::size_t, std::size_t> relay_rows_;
     std::map<std::size_t, std::size_t> counter_rows_;
@@ -594,6 +625,7 @@ private:
 
     std::vector<MissionObjectiveState> objectives_;
     std::vector<MissionTriggerState> triggers_;
+    std::vector<MissionDistanceTriggerState> distance_triggers_;
     std::vector<MissionTimerState> timers_;
     std::vector<MissionRelayState> relays_;
     std::vector<MissionCounterState> counters_;

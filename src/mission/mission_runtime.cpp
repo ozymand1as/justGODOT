@@ -87,6 +87,8 @@ constexpr const char *kHashSections[] = {
     "globals",
     // W5.5 tail section: mixed into state_hash() only when it carries state.
     "sequencer_end",
+    // W5.2 distance trigger rows (same opt-in mixing rule).
+    "distance_triggers",
 };
 constexpr std::size_t kHashSectionCount = sizeof(kHashSections) / sizeof(kHashSections[0]);
 
@@ -172,6 +174,60 @@ bool trigger_volume_contains(const MissionTransform &transform, MissionVec3 poin
     return true;
 }
 
+// OBB point test on the decoded volume (W5.2): axes are unit rows and
+// half_extents are already row length / 2, so the test is a plain projection.
+// The boundary counts as inside, matching the transform test above.
+bool trigger_volume_contains(const MissionTriggerVolume &volume, MissionVec3 point) {
+    const MissionVec3 delta{point.x - volume.centre.x, point.y - volume.centre.y,
+                            point.z - volume.centre.z};
+    const MissionVec3 axes[3] = {volume.axis_x, volume.axis_y, volume.axis_z};
+    const float extents[3] = {volume.half_extents.x, volume.half_extents.y, volume.half_extents.z};
+    for (int row = 0; row < 3; ++row) {
+        const float projection =
+            delta.x * axes[row].x + delta.y * axes[row].y + delta.z * axes[row].z;
+        if (std::abs(projection) > extents[row]) {
+            return false; // outside this axis
+        }
+    }
+    return true;
+}
+
+// Resolves a mission object reference to a world position for distance
+// sampling (native interpretation; CDistanceTrigger's linked object is an
+// authored name). Priority, each pass in root order: a display-name match
+// (transform, else marker), a link match (marker, else transform), then a named
+// point. A1M1 `a1m1_sheldon` resolves through the objective link marker at
+// (14694.705, 71.658, -13808.998).
+std::optional<MissionVec3> resolve_mission_object_position(const MissionDefinition &definition,
+                                                           std::string_view name) {
+    for (const MissionObject &object : definition.objects) {
+        if (object.display.has_value() && *object.display == name) {
+            if (object.transform.has_value()) {
+                return object.transform->position;
+            }
+            if (object.marker.has_value()) {
+                return object.marker;
+            }
+        }
+    }
+    for (const MissionObject &object : definition.objects) {
+        if (object.link.has_value() && *object.link == name) {
+            if (object.marker.has_value()) {
+                return object.marker;
+            }
+            if (object.transform.has_value()) {
+                return object.transform->position;
+            }
+        }
+    }
+    for (const MissionNamedPoint &point : definition.named_points) {
+        if (point.name == name && point.has_transform) {
+            return point.transform.position;
+        }
+    }
+    return std::nullopt;
+}
+
 } // namespace
 
 // --- construction -------------------------------------------------------------
@@ -244,10 +300,19 @@ MissionRuntime::MissionRuntime(const MissionDefinition &definition) : definition
             }
             cyclicals_.push_back(state);
             index_cyclical_lists(object);
-        } else if (class_name == kClassActionIcon || class_name == kClassDistanceTrigger ||
-                   class_name == kClassSimpleRigid || class_name == kClassDamageable ||
-                   class_name == kClassDayCycle || class_name == kClassForcePulse ||
-                   class_name == kClassRelationControl ||
+        } else if (class_name == kClassDistanceTrigger) {
+            // W5.2: a sampled row plus the W5.3 class-token bookkeeping its
+            // enable/disable/action/reset lists already index.
+            const MissionDistanceTriggerFields &fields = *object.distance_trigger;
+            distance_trigger_rows_[index] = distance_triggers_.size();
+            distance_triggers_.push_back(
+                MissionDistanceTriggerState{index, fields.starts_enabled.value_or(false), false});
+            class_token_rows_[index] = class_tokens_.size();
+            class_tokens_.push_back(MissionClassTokenState{index, 0, std::string()});
+            index_class_lists(object);
+        } else if (class_name == kClassActionIcon || class_name == kClassSimpleRigid ||
+                   class_name == kClassDamageable || class_name == kClassDayCycle ||
+                   class_name == kClassForcePulse || class_name == kClassRelationControl ||
                    class_name == kClassFactionRelationSetter || class_name == kClassGroupSpawner ||
                    class_name == kClassGrenadeManager || class_name == kClassCreationMsg ||
                    class_name == kClassMapIcon || class_name == kClassItemDropHandler ||
@@ -468,6 +533,7 @@ void MissionRuntime::index_class_lists(const MissionObject &object) {
         add(object.distance_trigger->enable_tokens);
         add(object.distance_trigger->disable_tokens);
         add(object.distance_trigger->action_tokens);
+        add(object.distance_trigger->reset_tokens); // 0xC840638C (W5.2)
     }
     if (object.actor_visibility.has_value()) {
         add(object.actor_visibility->hide_tokens);
@@ -564,16 +630,58 @@ std::vector<WorldCommand> MissionRuntime::sample_triggers(MissionVec3 position) 
     command_sink_.clear();
     for (MissionTriggerState &state : triggers_) {
         const MissionObject &object = definition_.objects[state.object_index];
-        if (!state.enabled || !object.transform.has_value()) {
-            continue; // disabled or volume-less triggers never fire
+        if (!state.enabled) {
+            continue; // disabled triggers never fire
         }
-        const bool inside = trigger_volume_contains(*object.transform, position);
+        const MissionTriggerFields &fields = *object.trigger;
+        bool inside = false;
+        if (fields.volume.has_value()) {
+            inside = trigger_volume_contains(*fields.volume, position);
+        } else if (object.transform.has_value()) {
+            // Hand-built definition without the decoded volume: same OBB rule
+            // on the common transform (native fallback, never a different shape).
+            inside = trigger_volume_contains(*object.transform, position);
+        }
         if (inside && !state.inside) {
             // Entering an enabled trigger fires it once per entry transition.
             state.inside = true;
             fire_trigger(state.object_index);
         } else if (!inside && state.inside) {
             state.inside = false;
+        }
+    }
+    for (MissionDistanceTriggerState &state : distance_triggers_) {
+        const MissionObject &object = definition_.objects[state.object_index];
+        const MissionDistanceTriggerFields &fields = *object.distance_trigger;
+        if (!state.enabled || !fields.range.has_value()) {
+            continue; // disabled, or no decoded range: never fires
+        }
+        std::optional<MissionVec3> target;
+        if (fields.linked_object.has_value()) {
+            target = resolve_mission_object_position(definition_, *fields.linked_object);
+        }
+        if (!target.has_value() && object.transform.has_value()) {
+            target = object.transform->position;
+        }
+        if (!target.has_value()) {
+            continue; // nothing to measure against
+        }
+        const float dx = position.x - target->x;
+        const float dy = position.y - target->y;
+        const float dz = position.z - target->z;
+        const float range = *fields.range;
+        const bool outside = dx * dx + dy * dy + dz * dz > range * range;
+        if (outside == state.outside) {
+            continue; // no edge
+        }
+        state.outside = outside;
+        // Native interpretation: leaving the range fires the action list,
+        // returning fires the reset list and re-arms (boundary is inside).
+        const std::vector<std::string> &tokens =
+            outside ? fields.action_tokens : fields.reset_tokens;
+        const std::string origin = object.display.value_or(std::string());
+        for (const std::string &token : tokens) {
+            queue_token(token, origin);
         }
     }
     drain_pending();
@@ -1071,6 +1179,18 @@ bool MissionRuntime::apply_class_token(const MissionToken &token, std::size_t ob
         }
         // Action token: recorded, no command.
     }
+    if (object.distance_trigger.has_value()) {
+        // W5.2: the decoded enable/disable lists gate distance sampling; the
+        // action/reset lists are fired by range in sample_triggers.
+        const MissionDistanceTriggerFields &fields = *object.distance_trigger;
+        MissionDistanceTriggerState &state =
+            distance_triggers_[distance_trigger_rows_.at(object_index)];
+        if (list_contains(fields.enable_tokens, token.text)) {
+            state.enabled = true;
+        } else if (list_contains(fields.disable_tokens, token.text)) {
+            state.enabled = false;
+        }
+    }
     if (object.actor_visibility.has_value()) {
         // Native interpretation (documented): hide wins over visibility when
         // one token sits in both decoded lists.
@@ -1083,10 +1203,10 @@ bool MissionRuntime::apply_class_token(const MissionToken &token, std::size_t ob
                  true);
         }
     }
-    // Every other class list (distance trigger toggles/actions, day cycle,
-    // force pulse, relation control, group spawner, grenade manager, creation
-    // msg, map icon, item drop, particle) is a documented inert disposition:
-    // the token is recognized and recorded, never invented into an effect.
+    // Every other class list (day cycle, force pulse, relation control,
+    // group spawner, grenade manager, creation msg, map icon, item drop,
+    // particle) is a documented inert disposition: the token is recognized
+    // and recorded, never invented into an effect.
     return true;
 }
 
@@ -1238,6 +1358,7 @@ MissionRuntimeSnapshot MissionRuntime::capture_state() const {
     snapshot.command_sequence = command_sequence_;
     snapshot.objectives = objectives_;
     snapshot.triggers = triggers_;
+    snapshot.distance_triggers = distance_triggers_;
     snapshot.timers = timers_;
     snapshot.relays = relays_;
     snapshot.counters = counters_;
@@ -1262,8 +1383,10 @@ bool MissionRuntime::restore_state(const MissionRuntimeSnapshot &snapshot) {
     // Validate FIRST: fixed row counts are definition-derived, objective rows
     // must name decoded CObjective objects uniquely, and the current/last
     // cursors must address captured objectives. A mismatch changes nothing.
-    if (snapshot.triggers.size() != triggers_.size() || snapshot.timers.size() != timers_.size() ||
-        snapshot.relays.size() != relays_.size() || snapshot.counters.size() != counters_.size() ||
+    if (snapshot.triggers.size() != triggers_.size() ||
+        snapshot.distance_triggers.size() != distance_triggers_.size() ||
+        snapshot.timers.size() != timers_.size() || snapshot.relays.size() != relays_.size() ||
+        snapshot.counters.size() != counters_.size() ||
         snapshot.dialogs.size() != dialogs_.size() || snapshot.spawns.size() != spawns_.size() ||
         snapshot.teleports.size() != teleports_.size() ||
         snapshot.movies.size() != movies_.size() ||
@@ -1304,6 +1427,9 @@ bool MissionRuntime::restore_state(const MissionRuntimeSnapshot &snapshot) {
     for (std::size_t index = 0; index < triggers_.size(); ++index) {
         restored.triggers[index].object_index = triggers_[index].object_index;
     }
+    for (std::size_t index = 0; index < distance_triggers_.size(); ++index) {
+        restored.distance_triggers[index].object_index = distance_triggers_[index].object_index;
+    }
     for (std::size_t index = 0; index < timers_.size(); ++index) {
         restored.timers[index].object_index = timers_[index].object_index;
     }
@@ -1340,6 +1466,7 @@ bool MissionRuntime::restore_state(const MissionRuntimeSnapshot &snapshot) {
     command_sequence_ = restored.command_sequence;
     objectives_ = restored.objectives;
     triggers_ = restored.triggers;
+    distance_triggers_ = restored.distance_triggers;
     timers_ = restored.timers;
     relays_ = restored.relays;
     counters_ = restored.counters;
@@ -1543,6 +1670,14 @@ void MissionRuntime::hash_section_into(std::size_t section, std::uint64_t &hash)
         }
         break;
     }
+    case 19: { // distance triggers (W5.2; mixed only when non-empty)
+        mix_u64(hash, distance_triggers_.size());
+        for (const MissionDistanceTriggerState &state : distance_triggers_) {
+            mix_bool(hash, state.enabled);
+            mix_bool(hash, state.outside);
+        }
+        break;
+    }
     default:
         break; // unknown section: hashes as empty
     }
@@ -1553,7 +1688,8 @@ std::uint64_t MissionRuntime::state_hash() const noexcept {
     for (std::size_t section = 0; section < kHashSectionCount; ++section) {
         // W5.5: the sequencer_end section is appended to the encoding ONLY when
         // it carries state, so a mission that never ended a sequence keeps its
-        // pre-W5.5 hash bit for bit.
+        // pre-W5.5 hash bit for bit. W5.2's distance_triggers section uses the
+        // same opt-in rule.
         if (section == 18) {
             bool any_finished = false;
             for (const MissionSequencerState &state : sequencers_) {
@@ -1565,6 +1701,9 @@ std::uint64_t MissionRuntime::state_hash() const noexcept {
             if (!any_finished) {
                 continue;
             }
+        }
+        if (section == 19 && distance_triggers_.empty()) {
+            continue;
         }
         mix_text(hash, kHashSections[section]);
         hash_section_into(section, hash);

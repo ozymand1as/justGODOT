@@ -55,7 +55,8 @@ void mix_optional_u64(std::uint64_t &hash, const std::optional<std::uint64_t> &v
 // --- blob writer/reader (little-endian, bounds-checked) -----------------------
 
 constexpr std::uint32_t kBlobMagic = 0x464D434Au; // "JCMF"
-constexpr std::uint16_t kBlobVersion = 1;
+// Version 2 (W5.2) appends the CDistanceTrigger rows to the VM snapshot.
+constexpr std::uint16_t kBlobVersion = 2;
 constexpr std::uint16_t kBlobHeaderSize = 20; // magic, version, header, size, hash
 constexpr std::uint32_t kNoIndex = 0xFFFFFFFFu;
 // Defensive allocation caps for restored row lists: a blob is at most
@@ -221,6 +222,11 @@ void write_runtime_snapshot(BlobWriter &writer, const MissionRuntimeSnapshot &sn
         writer.boolean(row.enabled);
         writer.boolean(row.inside);
     }
+    writer.u32(static_cast<std::uint32_t>(snapshot.distance_triggers.size()));
+    for (const MissionDistanceTriggerState &row : snapshot.distance_triggers) {
+        writer.boolean(row.enabled);
+        writer.boolean(row.outside);
+    }
     writer.u32(static_cast<std::uint32_t>(snapshot.timers.size()));
     for (const MissionTimerState &row : snapshot.timers) {
         writer.boolean(row.started);
@@ -346,6 +352,15 @@ bool read_runtime_snapshot(BlobReader &reader, MissionRuntimeSnapshot &snapshot)
     snapshot.triggers.resize(count);
     for (MissionTriggerState &row : snapshot.triggers) {
         if (!reader.boolean(row.enabled) || !reader.boolean(row.inside)) {
+            return false;
+        }
+    }
+    if (!reader.count(count)) {
+        return false;
+    }
+    snapshot.distance_triggers.resize(count);
+    for (MissionDistanceTriggerState &row : snapshot.distance_triggers) {
+        if (!reader.boolean(row.enabled) || !reader.boolean(row.outside)) {
             return false;
         }
     }

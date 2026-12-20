@@ -2534,3 +2534,37 @@ Legend for provenance of decisions:
   133/133 + smoke + shaders 17/17; exported symbols unchanged.
 - NEXT: W5.1/W5.2 session loop + trigger volumes, W5.6 side effects, W9
   HUD, W10 audio, W11 basics; P3 combat unlocks the real route.
+
+### P2 Step 20 — W5.2 trigger volumes + producers
+- CTrigger geometry DECODED: volume = common 0x0ACAEFB1 Matrix4x3 OBB
+  (basis rows = axes, row length = diameter, half extents = length/2,
+  centre = translation). Evidence jcause mission.hpp:43-47 + N2.4
+  "Triggers" (50/200/1000 m X/Z row lengths 100/400/2000), confirmed in
+  A1M1 corpus (117 CTrigger, all with transforms; no sphere kind
+  evidenced). New MissionTriggerVolume + volume field (no new .bl ids).
+- CDistanceTrigger decoded fields (A1M1 root 952 raw variants):
+  0x87F9D3FF range = 75, 0xCF61424B watched = "rico_position",
+  0xC840638C reset list.
+- Sampling (mission_runtime): OBB projection, boundary inside, entry edge
+  fires event then action tokens, one fire per entry, re-arms on exit
+  (native rule, documented); starts_enabled at load; enable/relay-disable
+  gating unchanged. Distance trigger: range decoded; target resolved in
+  root order (marker/transform -> named point, own transform fallback);
+  NATIVE exit (> range) fires action, return fires reset and re-arms.
+  Session wiring verified (phase-2 sample with player position).
+- Checkpoint blob version 1 -> 2 (distance-trigger rows in the snapshot;
+  old blobs reject cleanly).
+- A1M1 corpus: trigger 1 = mission_complete (Trigger) half extents
+  150/25/150; entry fires queue_movie A1M1_fmvoutro_relayed_play; resample
+  is not a new edge; re-entry fires again; 11/11 -R A1M1 pass.
+- Deviations: mission_flow.cpp touched (snapshot rows + blob version);
+  CTrigger 0xCD4EC2FA keeps the W5.3 entry-fire interpretation (jcause
+  calls it a disable list; changing it would alter W5.3 behavior, not
+  required here); distance-trigger watched stored but sampling uses the
+  player position.
+- Tests: +6 C++ (1001 -> 1007).
+- Verification: ctest 1007/1007; corpus green; hygiene 0/0 (306 files);
+  clang-format clean; Godot headless run_tests 133/133 + smoke + shaders
+  17/17; exported symbols unchanged.
+- NEXT: W5.6 world-command side effects in Godot, W5.1 loop polish, W9
+  HUD, W10 audio, W11 basics.

@@ -426,6 +426,87 @@ TEST_CASE("mission reader decodes CTrigger enable, start-enabled and action/even
     REQUIRE(mission.class_census[0].count == 3);
 }
 
+TEST_CASE("mission reader decodes CTrigger volume geometry from the common transform",
+          "[mission]") {
+    Bytes bytes;
+    // Basis rows of length 10/20/30 are diameters: half extents 5/10/15.
+    const std::array<float, 12> matrix = {10.0f, 0.0f, 0.0f,  0.0f,   20.0f,  0.0f,
+                                          0.0f,  0.0f, 30.0f, 100.0f, 200.0f, 300.0f};
+    append(bytes, mission_root({
+                      class_field("CTrigger"),
+                      HashedField{mission_property::kTransformId, var_matrix4x3(matrix)},
+                  }));
+    // No transform: no volume, never guessed.
+    append(bytes, mission_root({class_field("CTrigger")}));
+    // Degenerate basis row: no volume.
+    const std::array<float, 12> degenerate = {0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f,
+                                              0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f};
+    append(bytes, mission_root({
+                      class_field("CTrigger"),
+                      HashedField{mission_property::kTransformId, var_matrix4x3(degenerate)},
+                  }));
+
+    auto parsed = jc_parse_mission(span_of(bytes), "trigger_volume.bl");
+    REQUIRE(parsed);
+    const MissionDefinition &mission = parsed.value();
+
+    REQUIRE(mission.objects[0].trigger->volume.has_value());
+    const MissionTriggerVolume &volume = *mission.objects[0].trigger->volume;
+    REQUIRE(volume.centre.x == 100.0f);
+    REQUIRE(volume.centre.y == 200.0f);
+    REQUIRE(volume.centre.z == 300.0f);
+    REQUIRE(volume.half_extents.x == 5.0f);
+    REQUIRE(volume.half_extents.y == 10.0f);
+    REQUIRE(volume.half_extents.z == 15.0f);
+    REQUIRE(volume.axis_x.x == 1.0f);
+    REQUIRE(volume.axis_y.y == 1.0f);
+    REQUIRE(volume.axis_z.z == 1.0f);
+    // The common transform is still decoded beside the derived volume.
+    REQUIRE(mission.objects[0].transform.has_value());
+
+    REQUIRE_FALSE(mission.objects[1].trigger->volume.has_value());
+    REQUIRE_FALSE(mission.objects[2].trigger->volume.has_value());
+}
+
+TEST_CASE("mission reader decodes CDistanceTrigger range, watched object and reset list",
+          "[mission]") {
+    Bytes bytes;
+    append(bytes,
+           mission_root({
+               class_field("CDistanceTrigger"),
+               HashedField{mission_property::kDistanceEnableId, var_string("dt_en")},
+               HashedField{mission_property::kDistanceDisableId, var_string("dt_dis")},
+               HashedField{mission_property::kDistanceActionId, var_string("dt_act")},
+               HashedField{mission_property::kDistanceLinkedObjectId, var_string("a1m1_sheldon")},
+               HashedField{mission_property::kTriggerStartEnabledId, var_i32(1)},
+               HashedField{mission_property::kDistanceRangeId, var_float(75.0f)},
+               HashedField{mission_property::kDistanceWatchedId, var_string("rico_position")},
+               HashedField{mission_property::kDistanceResetId, var_string("dt_reset_a dt_reset_b")},
+           }));
+    // Wrongly typed range stays raw: nullopt, never coerced.
+    append(bytes, mission_root({
+                      class_field("CDistanceTrigger"),
+                      HashedField{mission_property::kDistanceRangeId, var_i32(75)},
+                  }));
+
+    auto parsed = jc_parse_mission(span_of(bytes), "distance_trigger.bl");
+    REQUIRE(parsed);
+    const MissionDefinition &mission = parsed.value();
+
+    const MissionDistanceTriggerFields &fields = *mission.objects[0].distance_trigger;
+    REQUIRE(fields.enable_tokens == std::vector<std::string>{"dt_en"});
+    REQUIRE(fields.disable_tokens == std::vector<std::string>{"dt_dis"});
+    REQUIRE(fields.action_tokens == std::vector<std::string>{"dt_act"});
+    REQUIRE(fields.linked_object == "a1m1_sheldon");
+    REQUIRE(fields.starts_enabled == true);
+    REQUIRE(fields.range.has_value());
+    REQUIRE(*fields.range == 75.0f);
+    REQUIRE(fields.watched == "rico_position");
+    REQUIRE(fields.reset_tokens == std::vector<std::string>{"dt_reset_a", "dt_reset_b"});
+
+    REQUIRE_FALSE(mission.objects[1].distance_trigger->range.has_value());
+}
+
 TEST_CASE("mission reader decodes spawn point transforms, templates and spawn triggers",
           "[mission]") {
     Bytes bytes;
