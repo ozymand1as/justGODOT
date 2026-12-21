@@ -3771,3 +3771,15 @@ Legend for provenance of decisions:
   `tests/cpp/test_release_gate.cpp`; no simulation change, no hash pins
   moved.
 - NEXT: Wave A2–A6 (decision closures A2–A5, native island counter A6).
+
+### Wave A2 — close minimap.vehicle_icons by decision (W14.2)
+- Removed `minimap.vehicle_icons` from `docs/known-gaps.txt` and recorded it
+  in `docs/known-gaps-closed.txt`. Evidence: 25 `CGuiMapIconType` records
+  (indices 160..179) carry no vehicle type, the oracle plots no vehicle
+  markers, and `src/runtime/minimap_plan.cpp` already labels the vehicle
+  rule `native` with `original_plots = false`; the only marker path is the
+  opt-in `native_vehicle_markers` flag. Decision text added to
+  `docs/playability-plan.md` §7.7.
+- Open list: 28 -> 27; closed registry: 0 -> 1. Registry union still 28.
+- Verification: ctest 1315/1315; hygiene 0/0; no code or hash change.
+- NEXT: Wave A3 (`save.native_layout_undecoded` evidence sweep).

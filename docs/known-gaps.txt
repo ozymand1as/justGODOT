@@ -30,7 +30,6 @@ frontend.roi_rects|plan §7 remaining unknowns|ROI screen rects are APPROX and f
 frontend.settings_values|decision §7.6 (user decision)|Settings values and persistence are deferred: the pages render and navigate, but the values are not persisted.
 frontend.shader_pixels|decision §7.4|All 17 shaders parse headless, but no pixel output is verified without a GPU frontend run.
 minimap.tile_bake|decision §7.7|The guest 8x8 render-target tile bake is undecoded (M79, behind [0xd4d3d8]); the minimap is the labelled decoded equivalent (height ramp + road raster + mask + PDA icons).
-minimap.vehicle_icons|decision §7.7|No vehicle icon type is decoded, so the minimap draws no vehicle markers; only objective/player/objective-clamped markers from decoded icon assets are drawn.
 mission.level_hint_semantics|decision §7.1|mission.level (0x6b7d9fdd) is consumed as a hint only; its full semantics are not decoded and it never selects a world.
 mission.relay_extra_lists|plan §7.5 + W13 migration|Relay extra_enable/extra_disable tokens are recognized but inert: the reference toggles relay state, and the pinned checkpoint format carries only `fired`. Modelling the state is save-migration work.
 mission_vm.blocked_missions|decision §7.5|78 of 201 shipped missions stop before the completion definition (64 vm_no_objectives, 11 vm_failed, 3 vm_objectives_active, 30 vm_missing_tokens); every one prints its exact class:token list.

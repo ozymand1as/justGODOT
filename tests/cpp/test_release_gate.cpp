@@ -426,7 +426,6 @@ std::vector<std::string> current_red_gates() {
         "frontend.settings_values",
         "frontend.shader_pixels",
         "minimap.tile_bake",
-        "minimap.vehicle_icons",
         "mission.level_hint_semantics",
         "mission.relay_extra_lists",
         "mission_vm.blocked_missions",

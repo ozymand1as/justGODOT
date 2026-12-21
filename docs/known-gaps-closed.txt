@@ -15,3 +15,5 @@
 # A closed gate that turns red again fails the gate until its entry is removed
 # and the gate is re-opened in docs/known-gaps.txt. Never close a gap with a
 # partial fix: split the entry first, then close the half that is proven.
+
+minimap.vehicle_icons|W14.2|decided in docs/playability-plan.md §7.7: the 25 CGuiMapIconType records carry no vehicle type and the oracle plots none; src/runtime/minimap_plan.cpp keeps the opt-in marker off (original_plots=false), pinned by tests/cpp/test_minimap_plan.cpp [minimap]

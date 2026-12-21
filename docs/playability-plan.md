@@ -868,7 +868,12 @@ User answers + jcause investigation. Each resolution names its evidence.
    `clamp(1.3−(hspeed−3)/20,…)`, lerp 1.2/s in / 0.1/s out, radius
    `(rect_w/2)*4096/z`); rect `CGuiMiniMap (0.874,0.00995,0.112,0.16)`.
    Tuned against oracle captures at the m78 transforms (targets m77:
-   14.08 dB / SSIM 0.513 / MAD 32.7).
+   14.08 dB / SSIM 0.513 / MAD 32.7). Vehicle markers: recorded decision
+   (A2, `known-gaps-closed.txt`) — no decoded vehicle map-icon type exists
+   among the 25 `CGuiMapIconType` records and the oracle shows none, so the
+   original plots no vehicle icons; the opt-in native marker in
+   `src/runtime/minimap_plan.cpp` stays off (`original_plots = false`) and no
+   gap remains.
 8. **Frontend verification — RESOLVED: compare Godot screenshots to the
    jcause SW renderer** (user: "idk, compare godot screenshots to jcause SW
    renderer"). Capture pipeline + shot list in §6; Godot side renders at the
