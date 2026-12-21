@@ -743,7 +743,10 @@ TEST_CASE("corpus: every shipped mission runs the acceptance route when JC_GAME_
     // inputs plus the corpus MemorySave spelling: unhandled 1504 -> 832,
     // commands 5494 -> 5278 (the trigger event list is no longer fired on
     // entry); every other census value is unchanged and A1M1 still completes
-    // 5/5.
+    // 5/5. W14.B1 (ASCII case-insensitive decoded token matching) lowered
+    // unhandled 832 -> 828 (the only newly matched variants are
+    // a2m07_objective02_activate x2 and a2m08_objectivetrain_activate x2);
+    // commands, objectives, walk tokens and A1M1 are unchanged.
     CHECK(census.missions == 201);
     CHECK(census.complete == 123);
     CHECK(census.outro == 0);
@@ -754,7 +757,7 @@ TEST_CASE("corpus: every shipped mission runs the acceptance route when JC_GAME_
     CHECK(census.objectives_satisfied == 338);
     CHECK(census.walk_tokens == 13444);
     CHECK(census.commands == 5278);
-    CHECK(census.unhandled <= 832);
+    CHECK(census.unhandled <= 828);
     // Aggregation invariants (never a silent skip): every mission has one
     // status, and every retained token has one class.
     CHECK(census.complete + census.outro + census.playing + census.failed == census.missions);
@@ -817,7 +820,10 @@ TEST_CASE("corpus: every shipped mission runs the acceptance route when JC_GAME_
     CHECK(sweep_census.world_resolved == 43);
     CHECK(sweep_census.fallback_worlds == 158);
     CHECK(sweep_census.renderable == 201);
-    CHECK(sweep_census.report_hash == 0x945c1c18ce9244baull);
+    // W14.B1 moved the sweep hash deliberately (per-mission missing-token
+    // rows lost the four case-variant tokens above); every aggregate count is
+    // unchanged.
+    CHECK(sweep_census.report_hash == 0x54966079cedcd17eull);
     // The sweep census is deterministic over the same records.
     CHECK(jc_mission_sweep_census(sweep).report_hash == sweep_census.report_hash);
     // Every non-playable mission is blocked with at least one reason and

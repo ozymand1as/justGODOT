@@ -58,14 +58,17 @@ constexpr GlobalTokenRule kGlobalTokenRules[] = {
     {"memorysave", WorldCommandKind::capture_checkpoint, true},
     {"delayedmemorysave", WorldCommandKind::capture_checkpoint, true},
     // The shipped corpus also spells the checkpoint request `MemorySave`
-    // (A1M25, A3M15, SETTINGS). Matching is exact, so the spelling is its own
-    // row, not a case-folding rule (docs 8.3 family).
+    // (A1M25, A3M15, SETTINGS). W14.B1 deliberate exception: this native
+    // global-state table matches exact case, so `MemorySave` is its own row
+    // and never aliases `memorysave`; decoded authored lists are ASCII
+    // case-insensitive, this table is not.
     {"MemorySave", WorldCommandKind::capture_checkpoint, true},
 };
 
 // W12.2 global engine-event rows: authored mission tokens that address game
-// systems outside the mission VM. Exact, case-sensitive matching (no prefix
-// or case folding is invented); each row carries the documented handled
+// systems outside the mission VM. W14.B1: matched ASCII case-insensitively
+// like every decoded token list (no prefix matching); each row carries the
+// documented handled
 // disposition "routed to <system>, no mission-VM state effect" because the
 // addressed engine system is not modelled in this seam. The row order is the
 // class order of the census report, alphabetical within a class.
@@ -210,9 +213,11 @@ void mix_optional_u64(std::uint64_t &hash, const std::optional<std::uint64_t> &v
 
 // --- token list helper -------------------------------------------------------
 
+// W14.B1: decoded token lists match ASCII case-insensitively (the reference
+// MissionRuntime::contains_token rule). `text` is the incoming token verbatim.
 bool list_contains(const std::vector<std::string> &tokens, std::string_view text) {
     for (const std::string &token : tokens) {
-        if (token == text) {
+        if (jc_token_equals_ascii_ci(token, text)) {
             return true;
         }
     }
@@ -318,7 +323,7 @@ std::span<const MissionGlobalEventRule> jc_global_mission_event_rules() noexcept
 
 std::string_view jc_global_mission_event_system(std::string_view token) noexcept {
     for (const MissionGlobalEventRule &rule : kGlobalEventRules) {
-        if (rule.token == token) {
+        if (jc_token_equals_ascii_ci(rule.token, token)) {
             return rule.system;
         }
     }
@@ -453,38 +458,42 @@ void MissionRuntime::index_object_lists(const MissionObject &object) {
     const MissionObjectiveFields &fields = *object.objective;
     const std::size_t index = object.root_index;
     for (const std::string &token : fields.add_tokens) {
-        handled_[token].push_back(TokenMatch{System::objective, index});
+        handled_[jc_token_fold_ascii_ci(token)].push_back(TokenMatch{System::objective, index});
     }
     for (const std::string &token : fields.complete_tokens) {
-        handled_[token].push_back(TokenMatch{System::objective, index});
+        handled_[jc_token_fold_ascii_ci(token)].push_back(TokenMatch{System::objective, index});
     }
     for (const std::string &token : fields.force_tokens) {
-        handled_[token].push_back(TokenMatch{System::objective, index});
+        handled_[jc_token_fold_ascii_ci(token)].push_back(TokenMatch{System::objective, index});
     }
     for (const std::string &token : fields.next_tokens) {
-        handled_[token].push_back(TokenMatch{System::objective, index});
+        handled_[jc_token_fold_ascii_ci(token)].push_back(TokenMatch{System::objective, index});
     }
 }
 
 void MissionRuntime::index_trigger_lists(const MissionObject &object) {
     for (const std::string &token : object.trigger->enable_tokens) {
-        handled_[token].push_back(TokenMatch{System::trigger, object.root_index});
+        handled_[jc_token_fold_ascii_ci(token)].push_back(
+            TokenMatch{System::trigger, object.root_index});
     }
     // W12.3: 0xcd4ec2fa is the disable list (jcause N2.4), consumed like the
     // enable list.
     for (const std::string &token : object.trigger->event_tokens) {
-        handled_[token].push_back(TokenMatch{System::trigger, object.root_index});
+        handled_[jc_token_fold_ascii_ci(token)].push_back(
+            TokenMatch{System::trigger, object.root_index});
     }
 }
 
 void MissionRuntime::index_timer_lists(const MissionObject &object) {
     for (const std::string &token : object.timer->listen_tokens) {
-        handled_[token].push_back(TokenMatch{System::timer, object.root_index});
+        handled_[jc_token_fold_ascii_ci(token)].push_back(
+            TokenMatch{System::timer, object.root_index});
     }
     // start-by-name is the command field the runtime listens to (jcause N3.4):
     // it starts the timer like a listen token.
     for (const std::string &token : object.timer->start_by_name_tokens) {
-        handled_[token].push_back(TokenMatch{System::timer, object.root_index});
+        handled_[jc_token_fold_ascii_ci(token)].push_back(
+            TokenMatch{System::timer, object.root_index});
     }
 }
 
@@ -492,13 +501,16 @@ void MissionRuntime::index_relay_lists(const MissionObject &object) {
     // In and the two extra lists are all inputs the relay reacts to; out is
     // produced by the relay itself when it fires.
     for (const std::string &token : object.relay->in_tokens) {
-        handled_[token].push_back(TokenMatch{System::relay, object.root_index});
+        handled_[jc_token_fold_ascii_ci(token)].push_back(
+            TokenMatch{System::relay, object.root_index});
     }
     for (const std::string &token : object.relay->extra_enable_tokens) {
-        handled_[token].push_back(TokenMatch{System::relay, object.root_index});
+        handled_[jc_token_fold_ascii_ci(token)].push_back(
+            TokenMatch{System::relay, object.root_index});
     }
     for (const std::string &token : object.relay->extra_disable_tokens) {
-        handled_[token].push_back(TokenMatch{System::relay, object.root_index});
+        handled_[jc_token_fold_ascii_ci(token)].push_back(
+            TokenMatch{System::relay, object.root_index});
     }
 }
 
@@ -506,19 +518,19 @@ void MissionRuntime::index_counter_lists(const MissionObject &object) {
     const MissionCounterFields &fields = *object.counter;
     const std::size_t index = object.root_index;
     for (const std::string &token : fields.enable_events) {
-        handled_[token].push_back(TokenMatch{System::counter, index});
+        handled_[jc_token_fold_ascii_ci(token)].push_back(TokenMatch{System::counter, index});
     }
     for (const std::string &token : fields.add_events) {
-        handled_[token].push_back(TokenMatch{System::counter, index});
+        handled_[jc_token_fold_ascii_ci(token)].push_back(TokenMatch{System::counter, index});
     }
     for (const std::string &token : fields.remove_events) {
-        handled_[token].push_back(TokenMatch{System::counter, index});
+        handled_[jc_token_fold_ascii_ci(token)].push_back(TokenMatch{System::counter, index});
     }
     for (const std::string &token : fields.complete_events) {
-        handled_[token].push_back(TokenMatch{System::counter, index});
+        handled_[jc_token_fold_ascii_ci(token)].push_back(TokenMatch{System::counter, index});
     }
     for (const std::string &token : fields.reset_events) {
-        handled_[token].push_back(TokenMatch{System::counter, index});
+        handled_[jc_token_fold_ascii_ci(token)].push_back(TokenMatch{System::counter, index});
     }
 }
 
@@ -526,21 +538,21 @@ void MissionRuntime::index_dialog_lists(const MissionObject &object) {
     const MissionDialogFields &fields = *object.dialog;
     const std::size_t index = object.root_index;
     for (const std::string &token : fields.start_tokens) {
-        handled_[token].push_back(TokenMatch{System::dialog, index});
+        handled_[jc_token_fold_ascii_ci(token)].push_back(TokenMatch{System::dialog, index});
     }
     for (const std::string &token : fields.finish_tokens) {
-        handled_[token].push_back(TokenMatch{System::dialog, index});
+        handled_[jc_token_fold_ascii_ci(token)].push_back(TokenMatch{System::dialog, index});
     }
     // stop/abort/action are decoded (8.2) and now handled: stop/abort end an
     // active dialog; action is recognized with no runtime effect.
     for (const std::string &token : fields.stop_tokens) {
-        handled_[token].push_back(TokenMatch{System::dialog, index});
+        handled_[jc_token_fold_ascii_ci(token)].push_back(TokenMatch{System::dialog, index});
     }
     for (const std::string &token : fields.abort_tokens) {
-        handled_[token].push_back(TokenMatch{System::dialog, index});
+        handled_[jc_token_fold_ascii_ci(token)].push_back(TokenMatch{System::dialog, index});
     }
     for (const std::string &token : fields.action_tokens) {
-        handled_[token].push_back(TokenMatch{System::dialog, index});
+        handled_[jc_token_fold_ascii_ci(token)].push_back(TokenMatch{System::dialog, index});
     }
 }
 
@@ -548,10 +560,10 @@ void MissionRuntime::index_music_lists(const MissionObject &object) {
     const MissionMusicFields &fields = *object.music;
     const std::size_t index = object.root_index;
     for (const std::string &token : fields.start_tokens) {
-        handled_[token].push_back(TokenMatch{System::music, index});
+        handled_[jc_token_fold_ascii_ci(token)].push_back(TokenMatch{System::music, index});
     }
     for (const std::string &token : fields.stop_switch_tokens) {
-        handled_[token].push_back(TokenMatch{System::music, index});
+        handled_[jc_token_fold_ascii_ci(token)].push_back(TokenMatch{System::music, index});
     }
 }
 
@@ -559,18 +571,18 @@ void MissionRuntime::index_spawn_lists(const MissionObject &object) {
     const MissionSpawnFields &fields = *object.spawn;
     const std::size_t index = object.root_index;
     for (const std::string &token : fields.spawn_trigger_tokens) {
-        handled_[token].push_back(TokenMatch{System::spawn, index});
+        handled_[jc_token_fold_ascii_ci(token)].push_back(TokenMatch{System::spawn, index});
     }
     // Lifecycle lists are inputs from the world (the actor spawned/destroyed/
     // killed) as well as produced events; indexing them makes them handled.
     for (const std::string &token : fields.spawned_tokens) {
-        handled_[token].push_back(TokenMatch{System::spawn, index});
+        handled_[jc_token_fold_ascii_ci(token)].push_back(TokenMatch{System::spawn, index});
     }
     for (const std::string &token : fields.destroy_tokens) {
-        handled_[token].push_back(TokenMatch{System::spawn, index});
+        handled_[jc_token_fold_ascii_ci(token)].push_back(TokenMatch{System::spawn, index});
     }
     for (const std::string &token : fields.killed_tokens) {
-        handled_[token].push_back(TokenMatch{System::spawn, index});
+        handled_[jc_token_fold_ascii_ci(token)].push_back(TokenMatch{System::spawn, index});
     }
 }
 
@@ -579,7 +591,8 @@ void MissionRuntime::index_teleport_lists(const MissionObject &object) {
         return;
     }
     for (const std::string &token : object.teleport->event_tokens) {
-        handled_[token].push_back(TokenMatch{System::teleport, object.root_index});
+        handled_[jc_token_fold_ascii_ci(token)].push_back(
+            TokenMatch{System::teleport, object.root_index});
     }
 }
 
@@ -590,13 +603,13 @@ void MissionRuntime::index_movie_lists(const MissionObject &object) {
     const MissionMovieFields &fields = *object.movie;
     const std::size_t index = object.root_index;
     for (const std::string &token : fields.play_tokens) {
-        handled_[token].push_back(TokenMatch{System::movie, index});
+        handled_[jc_token_fold_ascii_ci(token)].push_back(TokenMatch{System::movie, index});
     }
     for (const std::string &token : fields.stop_tokens) {
-        handled_[token].push_back(TokenMatch{System::movie, index});
+        handled_[jc_token_fold_ascii_ci(token)].push_back(TokenMatch{System::movie, index});
     }
     for (const std::string &token : fields.skip_event_tokens) {
-        handled_[token].push_back(TokenMatch{System::movie, index});
+        handled_[jc_token_fold_ascii_ci(token)].push_back(TokenMatch{System::movie, index});
     }
 }
 
@@ -605,7 +618,8 @@ void MissionRuntime::index_sequencer_lists(const MissionObject &object) {
         return;
     }
     for (const std::string &token : object.sequencer->start_tokens) {
-        handled_[token].push_back(TokenMatch{System::sequencer, object.root_index});
+        handled_[jc_token_fold_ascii_ci(token)].push_back(
+            TokenMatch{System::sequencer, object.root_index});
     }
 }
 
@@ -616,10 +630,10 @@ void MissionRuntime::index_cyclical_lists(const MissionObject &object) {
     const MissionCyclicalFields &fields = *object.cyclical;
     const std::size_t index = object.root_index;
     for (const std::string &token : fields.next_tokens) {
-        handled_[token].push_back(TokenMatch{System::cyclical, index});
+        handled_[jc_token_fold_ascii_ci(token)].push_back(TokenMatch{System::cyclical, index});
     }
     for (const std::string &token : fields.stop_tokens) {
-        handled_[token].push_back(TokenMatch{System::cyclical, index});
+        handled_[jc_token_fold_ascii_ci(token)].push_back(TokenMatch{System::cyclical, index});
     }
 }
 
@@ -627,14 +641,15 @@ void MissionRuntime::index_class_lists(const MissionObject &object) {
     const std::size_t index = object.root_index;
     auto add = [&](const std::vector<std::string> &tokens) {
         for (const std::string &token : tokens) {
-            handled_[token].push_back(TokenMatch{System::class_token, index});
+            handled_[jc_token_fold_ascii_ci(token)].push_back(
+                TokenMatch{System::class_token, index});
         }
     };
     if (object.action_icon.has_value()) {
         add(object.action_icon->show_tokens);
         add(object.action_icon->hide_tokens);
         if (object.action_icon->action_token.has_value()) {
-            handled_[*object.action_icon->action_token].push_back(
+            handled_[jc_token_fold_ascii_ci(*object.action_icon->action_token)].push_back(
                 TokenMatch{System::class_token, index});
         }
     }
@@ -683,13 +698,14 @@ void MissionRuntime::index_class_lists(const MissionObject &object) {
 }
 
 void MissionRuntime::index_global_lists() {
-    for (const GlobalTokenRule &rule : kGlobalTokenRules) {
-        handled_[std::string(rule.token)].push_back(TokenMatch{System::global, 0});
-    }
-    // W12.2 engine events share the global system: recognized, routed by
-    // class, no mission state effect.
+    // W14.B1: the native global STATE table (kGlobalTokenRules) is not part
+    // of the folded decoded-list index. It is matched exact-case by
+    // apply_global() for every token, so its spellings stay distinct rows
+    // (memorysave, delayedmemorysave and MemorySave never alias).
+    // W12.2 engine events are decoded authored tokens like any other list:
+    // they take a folded key and are routed by class, no mission state effect.
     for (const MissionGlobalEventRule &rule : kGlobalEventRules) {
-        handled_[std::string(rule.token)].push_back(TokenMatch{System::global, 0});
+        handled_[jc_token_fold_ascii_ci(rule.token)].push_back(TokenMatch{System::global, 0});
     }
 }
 
@@ -866,67 +882,80 @@ MissionMovieFinish MissionRuntime::finish_movie(bool skipped) {
 // --- token application -------------------------------------------------------------
 
 bool MissionRuntime::apply_token(const MissionToken &token) {
-    const auto matches = handled_.find(token.text);
-    if (matches == handled_.end()) {
-        // W12.2: the object-scoped {GUID}::event addressing form has no
-        // per-token index (the GUID set is open); it is recognized by shape
-        // and routed to the addressed game object, which this seam does not
-        // model: handled, no mission state effect.
-        if (!jc_global_mission_event_system(token.text).empty()) {
-            return true;
-        }
-        record_unhandled(token);
-        return false;
-    }
-    // Fixed application order: bucket order is the constructor's first-seen
-    // order (root order, list order), which is deterministic.
-    for (const TokenMatch &match : matches->second) {
-        switch (match.system) {
-        case System::objective:
-            apply_objective(token, match.object_index);
-            break;
-        case System::trigger:
-            apply_trigger(token, match.object_index);
-            break;
-        case System::timer:
-            apply_timer_listen(token, match.object_index);
-            break;
-        case System::relay:
-            apply_relay_in(token, match.object_index);
-            break;
-        case System::counter:
-            apply_counter(token, match.object_index);
-            break;
-        case System::dialog:
-            apply_dialog(token, match.object_index);
-            break;
-        case System::music:
-            apply_music(token, match.object_index);
-            break;
-        case System::spawn:
-            apply_spawn_trigger(token, match.object_index);
-            break;
-        case System::teleport:
-            apply_teleport(token, match.object_index);
-            break;
-        case System::movie:
-            apply_movie(token, match.object_index);
-            break;
-        case System::sequencer:
-            apply_sequencer(token, match.object_index);
-            break;
-        case System::cyclical:
-            apply_cyclical(token, match.object_index);
-            break;
-        case System::class_token:
-            apply_class_token(token, match.object_index);
-            break;
-        case System::global:
-            apply_global(token, match.object_index);
-            break;
+    // W14.B1: decoded list buckets are keyed by the ASCII-folded token, so a
+    // case variant reaches the same decoded lists (the reference
+    // contains_token rule). The native global state table is the deliberate
+    // exception: apply_global() matches its rows exact-case and is called for
+    // every token not already dispatched as a global event row.
+    const auto matches = handled_.find(jc_token_fold_ascii_ci(token.text));
+    bool global_event_applied = false;
+    if (matches != handled_.end()) {
+        // Fixed application order: bucket order is the constructor's first-seen
+        // order (root order, list order), which is deterministic.
+        for (const TokenMatch &match : matches->second) {
+            switch (match.system) {
+            case System::objective:
+                apply_objective(token, match.object_index);
+                break;
+            case System::trigger:
+                apply_trigger(token, match.object_index);
+                break;
+            case System::timer:
+                apply_timer_listen(token, match.object_index);
+                break;
+            case System::relay:
+                apply_relay_in(token, match.object_index);
+                break;
+            case System::counter:
+                apply_counter(token, match.object_index);
+                break;
+            case System::dialog:
+                apply_dialog(token, match.object_index);
+                break;
+            case System::music:
+                apply_music(token, match.object_index);
+                break;
+            case System::spawn:
+                apply_spawn_trigger(token, match.object_index);
+                break;
+            case System::teleport:
+                apply_teleport(token, match.object_index);
+                break;
+            case System::movie:
+                apply_movie(token, match.object_index);
+                break;
+            case System::sequencer:
+                apply_sequencer(token, match.object_index);
+                break;
+            case System::cyclical:
+                apply_cyclical(token, match.object_index);
+                break;
+            case System::class_token:
+                apply_class_token(token, match.object_index);
+                break;
+            case System::global:
+                global_event_applied = true;
+                apply_global(token, match.object_index);
+                break;
+            }
         }
     }
-    return true;
+    bool global_state_applied = false;
+    if (!global_event_applied) {
+        global_state_applied = apply_global(token, 0);
+    }
+    if (matches != handled_.end() || global_state_applied) {
+        return true;
+    }
+    // W12.2: the object-scoped {GUID}::event addressing form has no per-token
+    // index (the GUID set is open); it is recognized by shape and routed to
+    // the addressed game object, which this seam does not model: handled, no
+    // mission state effect.
+    if (!jc_global_mission_event_system(token.text).empty()) {
+        return true;
+    }
+    record_unhandled(token);
+    return false;
 }
 
 bool MissionRuntime::apply_objective(const MissionToken &token, std::size_t object_index) {
@@ -1173,7 +1202,7 @@ bool MissionRuntime::apply_music(const MissionToken &token, std::size_t object_i
     }
     if (list_contains(fields.stop_switch_tokens, token.text)) {
         matched = true;
-        if (music_.has_value() && music_->second == token.text) {
+        if (music_.has_value() && jc_token_equals_ascii_ci(music_->second, token.text)) {
             // Stop clears only when the token names the active asset (8.2).
             emit(WorldCommandKind::stop_music, music_->second, music_->first);
             music_.reset();
@@ -1410,9 +1439,10 @@ bool MissionRuntime::apply_global(const MissionToken &token, std::size_t /*objec
         }
         return true;
     }
-    // W12.2: an engine event (exact row or {GUID}::event form) is recognized
-    // and routed by class; the addressed system is outside this seam, so no
-    // mission state changes and no command is emitted.
+    // W12.2: an engine event (row or {GUID}::event form) is recognized and
+    // routed by class; the addressed system is outside this seam, so no
+    // mission state changes and no command is emitted. W14.B1: the event
+    // table and the {GUID}::event shape match ASCII case-insensitively.
     return !jc_global_mission_event_system(token.text).empty();
 }
 

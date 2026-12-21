@@ -97,7 +97,10 @@ namespace just_godot {
 //  - global state tokens (8.3): show_hud/hide_hud, invulnerable_rico/
 //    vulnerable_rico, ai_blind_all/ai_unblind_all, memorysave/
 //    delayedmemorysave/MemorySave (capture_checkpoint; the delay is not
-//    modelled).
+//    modelled). W14.B1: decoded authored token lists match ASCII
+//    case-insensitively (the reference contains_token rule); this native
+//    global state table is the deliberate exact-case exception, so
+//    `MemorySave` stays its own row and never aliases `memorysave`.
 //  - global engine events (W12.2): authored tokens that address game systems
 //    outside the mission VM (wanted, world streaming, population, province,
 //    HUD messages, faction forcing, side-mission lifecycle, traffic, support
@@ -276,11 +279,12 @@ struct MissionGlobalState {
 };
 
 // One global engine-event row (W12.2): an authored mission token that
-// addresses a game system outside the mission VM. `token` is matched exactly
-// (case-sensitive, like every mission token); `system` names the addressed
-// engine system ("wanted", "world_streaming", "population", "province",
-// "hud_message", "faction", "side_mission", "traffic", "support",
-// "inventory"). Rows carry a documented handled disposition: the VM
+// addresses a game system outside the mission VM. W14.B1: `token` matches
+// ASCII case-insensitively like every decoded mission token list (the
+// reference contains_token rule); `system` names the addressed engine system
+// ("wanted", "world_streaming", "population", "province", "hud_message",
+// "faction", "side_mission", "traffic", "support", "inventory"). Rows carry a
+// documented handled disposition: the VM
 // recognizes the token and changes no mission state (the engine system is not
 // modelled in this seam), exactly like a class row without a decoded runtime
 // effect. The table is deterministic, immutable data in fixed row order.
@@ -294,11 +298,12 @@ struct MissionGlobalEventRule {
 // archive access, no wall clock.
 std::span<const MissionGlobalEventRule> jc_global_mission_event_rules() noexcept;
 
-// Engine system name for a mission token: the exact row's system, or
-// "object_event" for the object-scoped `{GUID}::event` addressing form (the
-// engine's object-reference syntax: a braced 8-4-4-4-12 GUID, `::`, a
-// non-empty event name), or an empty view when the token is not a recognized
-// engine event. Deterministic and allocation-free.
+// Engine system name for a mission token: the row's system (matched ASCII
+// case-insensitively, W14.B1), or "object_event" for the object-scoped
+// `{GUID}::event` addressing form (the engine's object-reference syntax: a
+// braced 8-4-4-4-12 GUID, `::`, a non-empty event name), or an empty view
+// when the token is not a recognized engine event. Deterministic and
+// allocation-free.
 std::string_view jc_global_mission_event_system(std::string_view token) noexcept;
 
 // One retained unhandled token (plan 6.3: retained in full, never truncated).
@@ -620,7 +625,10 @@ private:
 
     // Decoded token lists, built once in the constructor. `handled_` drives
     // process(); after W5.3 every decoded category is handled, so a token
-    // that matches nothing here is the unknown retention path. std::map
+    // that matches nothing here is the unknown retention path. W14.B1: keys
+    // are ASCII-folded tokens (jc_token_fold_ascii_ci), so every case variant
+    // reaches the same bucket; the native global state table stays out of
+    // this map and is matched exact-case by apply_global(). std::map
     // (ordered): iteration never depends on hash order.
     std::map<std::string, std::vector<TokenMatch>> handled_;
 

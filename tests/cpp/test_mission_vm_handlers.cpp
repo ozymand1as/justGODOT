@@ -283,6 +283,35 @@ TEST_CASE("W5.3 movie: play queues and chains events; stop/skip end it", "[missi
     REQUIRE(runtime.unhandled_report().tokens.empty());
 }
 
+TEST_CASE("W14.B1 movie play/skip/stop match ASCII case-insensitively", "[mission][vm][w14b1]") {
+    const MissionDefinition definition = make_definition({
+        make_movie(0, {"movie_play"}, {"movie_stop"}, {"movie_skip"}, {"hide_hud"}, {"show_hud"},
+                   true),
+    });
+    MissionRuntime runtime(definition);
+
+    const std::vector<WorldCommand> played = runtime.process(make_token("MOVIE_PLAY"));
+    REQUIRE(played.size() == 2);
+    REQUIRE(played[0].kind == WorldCommandKind::queue_movie);
+    REQUIRE(played[0].enabled);
+    REQUIRE(runtime.movies()[0].playing);
+
+    const std::vector<WorldCommand> skipped = runtime.process(make_token("Movie_Skip"));
+    REQUIRE(skipped.size() == 2);
+    REQUIRE(skipped[0].kind == WorldCommandKind::queue_movie);
+    REQUIRE_FALSE(skipped[0].enabled);
+    REQUIRE_FALSE(runtime.movies()[0].playing);
+
+    REQUIRE(runtime.process(make_token("movie_play")).size() == 2);
+    REQUIRE(runtime.movies()[0].playing);
+    const std::vector<WorldCommand> stopped = runtime.process(make_token("MOVIE_STOP"));
+    REQUIRE(stopped.size() == 2);
+    REQUIRE(stopped[0].kind == WorldCommandKind::queue_movie);
+    REQUIRE_FALSE(stopped[0].enabled);
+    REQUIRE_FALSE(runtime.movies()[0].playing);
+    REQUIRE(runtime.unhandled_report().tokens.empty());
+}
+
 // --- checkpoint request ----------------------------------------------------------
 
 TEST_CASE("W5.3 checkpoint: request tokens emit every time", "[mission][vm][w53]") {
@@ -302,7 +331,8 @@ TEST_CASE("W5.3 checkpoint: request tokens emit every time", "[mission][vm][w53]
     REQUIRE(delayed.size() == 1);
     REQUIRE(delayed[0].kind == WorldCommandKind::capture_checkpoint);
     REQUIRE(delayed[0].subject == "delayedmemorysave");
-    // The corpus spelling MemorySave is its own exact row (no case folding).
+    // W14.B1: the corpus spelling MemorySave is its own exact row; the
+    // native global-state table is the deliberate exact-case exception.
     const std::vector<WorldCommand> corpus = runtime.process(make_token("MemorySave"));
     REQUIRE(corpus.size() == 1);
     REQUIRE(corpus[0].kind == WorldCommandKind::capture_checkpoint);

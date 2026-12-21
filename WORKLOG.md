@@ -3866,3 +3866,45 @@ Legend for provenance of decisions:
 - Closed `physics.islands_caller_fed`: open list 24 -> 23, closed registry
   5 -> 6. `docs/user-guide.md` gap bullet updated.
 - NEXT: Wave C (presentation parity), starting with C1 `water.coverage_4230`.
+
+### Wave B1 — ASCII case-insensitive mission token matching (W14.7)
+- The mission VM now matches decoded tokens the way the reference
+  `MissionRuntime::contains_token` does (`jcause/remaster/gameplay/
+  mission.cpp:3515`, `std::tolower` per byte). `src/mission/mission_tokens.hpp`
+  adds `jc_token_equals_ascii_ci` (allocation-free ASCII fold; non-ASCII bytes
+  compare verbatim) and `jc_token_fold_ascii_ci`.
+- `MissionRuntime` keys every decoded bucket in `handled_` by the folded
+  token, so case variants reach the same handlers. `list_contains`, the global
+  engine-event table lookup (`jc_global_mission_event_system`), and the music
+  stop asset compare are ASCII case-insensitive. Objective add/complete/force/
+  next, trigger enable/event, relay in/out plus extra lists, timer listen/
+  start-by-name, dialog start/finish/stop/abort/action, movie play/stop/skip
+  and `{GUID}::event` are covered.
+- Deliberate exact-case exception: the native global state table
+  (`kGlobalTokenRules`) is not folded. `memorysave`, `delayedmemorysave` and
+  `MemorySave` stay distinct documented rows; `MEMORYSAVE`/`Memorysave`/
+  `SHOW_HUD` stay unhandled instead of aliasing a different spelling. SARC and
+  record lookups stay exact (flat case-sensitive inventory); recorded as
+  decision item 11 in `docs/playability-plan.md` §7.
+- Tests: +5 C++ cases (1317 -> 1322). Unit cases for the fold helpers; one
+  runtime case covering every decoded list kind plus global events and
+  `{GUID}::event`; the native global-table exception; a two-run determinism
+  case; and movie play/skip/stop variants in `test_mission_vm_handlers.cpp`.
+- Corpus pins moved deliberately: unhandled 832 -> 828. The only newly
+  matched tokens are `a2m07_objective02_activate` x2 and
+  `a2m08_objectivetrain_activate` x2 (A2M07/A2M08 sweep rows). Commands 5278,
+  walk tokens 13444, objectives 349/338 and playable 123/201 are unchanged.
+  Sweep report hash `0x945c1c18ce9244ba` -> `0x54966079cedcd17e`; census
+  aggregate `0x648a63271610a8c9` -> `0x6f97e6120c3bca55` (printed, not pinned).
+  A1M1 is unchanged: complete 5/5, 68 unhandled, 290 commands,
+  token=`90e8dd6399dde8f3` command=`a4f4f011e53ddd64` state=`59abc51e161fcf25`
+  stages=`0d87f914c6fef6e6`; the A1M1 authored-surface ceiling stays 49.
+- Verification: ctest 1322/1322 non-corpus; mission corpus 12/12 (1843
+  assertions); `[known-gaps]` 124 assertions; hygiene 0/0; clang-format clean.
+  Full `JC_GAME_ROOT` ctest: 1322/1322 passed in 1447.22 s.
+- Closed `content.case_sensitive_matching`: open list 23 -> 22, closed
+  registry 5 -> 6. Evidence: `src/mission/mission_tokens.hpp`,
+  `src/mission/mission_runtime.cpp`, `tests/cpp/test_mission_runtime.cpp`,
+  `tests/cpp/test_mission_vm_handlers.cpp`.
+- NEXT: Wave B2 (`mission.relay_extra_lists` -> relay state machine + save
+  migration).

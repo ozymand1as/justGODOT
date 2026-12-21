@@ -173,7 +173,7 @@ original installation is untouched.
   Blocked reasons: `vm_no_objectives` 64, `vm_failed` 11,
   `vm_objectives_active` 3, `vm_missing_tokens` 30. Every blocked mission
   prints its exact `class:token` list; nothing is silently skipped.
-- The remaining 832 unhandled VM tokens are mostly producer-only events with
+- The remaining 828 unhandled VM tokens are mostly producer-only events with
   no decoded consumer in the reference either (`CTrigger.action`,
   `CRelay.out`, `CTimerObject.fire` origins). High-volume undecoded classes
   are listed in the W12 worklog entry.

@@ -20,7 +20,6 @@ ai.npc_heading_residual|decision §7.3|NPC heading keeps a residual of about 9 d
 ai.spg_kdtree|decision §7.3|The .spg kdtree bytes are opaque and unused; only the node/edge graph is interpreted, so spatial queries are linear over the decoded graph.
 audio.frontend_unverified|plan §6 frontend gates|Headless CI has no audio device: banks, director events and music/dialogue routing are tested as data, but nothing is ever heard. Audio parity stays user-run.
 ci.cross_platform_unverified|plan W13.3|The Linux version script, the Windows .def and the CI matrix were added but never executed here (no runner): only the macOS extension is built and smoke-tested on this host.
-content.case_sensitive_matching|plan §8|SARC and mission lookups match exact case, mirroring the decoded MissionToken/reader rule; no case-insensitive fallback exists for oddly-cased installations.
 fmv.playback_frontend_unverified|plan W11.1|The movie layer (manifest-driven video + audio, skip input, never advancing mission state on decode) has no headless playback test: actual FMV presentation is user-run on the frontend.
 fmv.webm_codec|plan W11.1|The shipped converter writes VP8 .webm and Godot 4.4's VideoStreamPlayer decodes Theora .ogv only, so playback reports a labelled unsupported video stream (audio still loads). Re-encode with a Theora-capable FFmpeg.
 frontend.frame4230_psnr|decision §7.4|The frame-4230 comparison does not reach the oracle target (16.3561 dB PSNR / 0.604380 SSIM / 19.6193 composition+sun); captures are user-run on a desktop GPU, never in headless CI.
@@ -32,7 +31,7 @@ minimap.tile_bake|decision §7.7|The guest 8x8 render-target tile bake is undeco
 mission.level_hint_semantics|decision §7.1|mission.level (0x6b7d9fdd) is consumed as a hint only; its full semantics are not decoded and it never selects a world.
 mission.relay_extra_lists|plan §7.5 + W13 migration|Relay extra_enable/extra_disable tokens are recognized but inert: the reference toggles relay state, and the pinned checkpoint format carries only `fired`. Modelling the state is save-migration work.
 mission_vm.blocked_missions|decision §7.5|78 of 201 shipped missions stop before the completion definition (64 vm_no_objectives, 11 vm_failed, 3 vm_objectives_active, 30 vm_missing_tokens); every one prints its exact class:token list.
-mission_vm.unhandled_tokens|decision §7.5|832 VM tokens remain unhandled overall (A1M1 acceptance walk: 68; the A1M1 runtime token-surface walk ceiling is 49). Mostly producer-only events with no decoded consumer, as in the reference.
+mission_vm.unhandled_tokens|decision §7.5|828 VM tokens remain unhandled overall (A1M1 acceptance walk: 68; the A1M1 runtime token-surface walk ceiling is 49). Mostly producer-only events with no decoded consumer, as in the reference.
 movie.queue_drops_no_producer|plan §8|The movie-queue-drop diagnostics counter has no producer yet; it is counted and reported but never fabricated.
 navigation.interior_ceiling|plan §7 remaining unknowns|Interiors and multi-level navigation are not supported beyond the current single-level ceiling (next-steps step 13).
 shadows.projected_mask|plan §8|Shadows are off in the baseline captures; the projected mask is a labelled diagnostic placeholder until the decoded projection lands.

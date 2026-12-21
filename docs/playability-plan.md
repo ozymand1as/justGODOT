@@ -912,6 +912,18 @@ User answers + jcause investigation. Each resolution names its evidence.
     `docs/native-policy-register.md` with site, value, reason and the
     evidence that would promote each one. None is promoted to decoded.
 
+11. **Case sensitivity — RESOLVED (B1, W14.7).** Mission VM token matching is
+    ASCII case-insensitive per the reference `MissionRuntime::contains_token`
+    (`jcause/remaster/gameplay/mission.cpp:3515`): decoded token lists, global
+    engine-event rows, the `{GUID}::event` shape and the music stop asset
+    compare use `jc_token_equals_ascii_ci` (`src/mission/mission_tokens.hpp`).
+    The native global state table (`kGlobalTokenRules`) is the deliberate
+    exact-case exception: `memorysave`, `delayedmemorysave` and `MemorySave`
+    stay distinct rows and variants of them stay unhandled. SARC/record
+    lookups stay exact: the archive is a flat case-sensitive inventory in the
+    shipped data, with no case-folded fallback. Recorded as decision §7 item
+    11; closed in `docs/known-gaps-closed.txt`.
+
 **Remaining unknowns (non-blocking, tracked in code/docs):** interior /
 multi-level navigation ceiling (next-steps step 13); `.spg` kdtree bytes
 (opaque, unused); `mission.level` semantics beyond hint; guest static-

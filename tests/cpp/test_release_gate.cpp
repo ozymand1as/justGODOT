@@ -416,7 +416,6 @@ std::vector<std::string> current_red_gates() {
         "ai.spg_kdtree",
         "audio.frontend_unverified",
         "ci.cross_platform_unverified",
-        "content.case_sensitive_matching",
         "fmv.playback_frontend_unverified",
         "fmv.webm_codec",
         "frontend.frame4230_psnr",

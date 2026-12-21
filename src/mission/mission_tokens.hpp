@@ -1,7 +1,9 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 namespace just_godot {
 
@@ -13,12 +15,52 @@ namespace just_godot {
 // layout. Both types are plain value types: no Godot types, no engine state,
 // no hidden globals, deterministic field order, stable identifiers.
 
+// ASCII case-insensitive token equality (the reference contains_token rule).
+// Allocation-free: bytes 'A'..'Z' fold to 'a'..'z', every other byte compares
+// verbatim, and unequal lengths are never equal. Provenance: decoded reference
+// rule (docs/known-gaps-plan.md B1; jcause remaster/gameplay/mission.cpp
+// MissionRuntime::contains_token uses std::tolower per byte; restricting the
+// fold to ASCII keeps it locale-independent and deterministic).
+[[nodiscard]] inline bool jc_token_equals_ascii_ci(std::string_view lhs,
+                                                   std::string_view rhs) noexcept {
+    if (lhs.size() != rhs.size()) {
+        return false;
+    }
+    for (std::size_t index = 0; index < lhs.size(); ++index) {
+        auto fold = [](char character) noexcept -> unsigned char {
+            const unsigned char byte = static_cast<unsigned char>(character);
+            return byte >= 'A' && byte <= 'Z' ? static_cast<unsigned char>(byte - 'A' + 'a') : byte;
+        };
+        if (fold(lhs[index]) != fold(rhs[index])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// ASCII-folded copy of a token (`'A'..'Z'` -> `'a'..'z'`, other bytes kept).
+// Used as the canonical lookup key for the VM's decoded token lists so every
+// case variant reaches the same handlers.
+[[nodiscard]] inline std::string jc_token_fold_ascii_ci(std::string_view text) {
+    std::string folded(text);
+    for (char &character : folded) {
+        if (character >= 'A' && character <= 'Z') {
+            character = static_cast<char>(character - 'A' + 'a');
+        }
+    }
+    return folded;
+}
+
 // One typed mission event (plan 6.3): the only event input MissionRuntime
 // consumes.
 //
-// `text` is the token string verbatim as authored/decoded. Matching is exact
-// and case-sensitive (no case folding is invented, mirroring the reader's
-// objective-key rule). `origin` names the emitting object — its decoded
+// `text` is the token string verbatim as authored/decoded. Matching is ASCII
+// case-insensitive, mirroring the reference MissionRuntime::contains_token
+// rule (jcause remaster/gameplay/mission.cpp:3515): bytes 'A'..'Z' fold to
+// 'a'..'z', every other byte compares verbatim. Locale-independent and
+// deterministic. The one deliberate exception is the native global state
+// table (see mission_runtime.cpp): its rows, notably the MemorySave spelling,
+// match exact case. `origin` names the emitting object — its decoded
 // display name, empty for external callers and for producers without a
 // display. `sequence` is the emission order: runtime-synthesized tokens get
 // a strictly increasing runtime-internal counter; external callers may keep

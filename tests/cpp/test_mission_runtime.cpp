@@ -340,6 +340,23 @@ TEST_CASE("world command kinds have stable names and value equality", "[mission]
     REQUIRE_FALSE(token_a == token_b);
 }
 
+TEST_CASE("ASCII token matching folds only ASCII case", "[mission][runtime]") {
+    REQUIRE(jc_token_equals_ascii_ci("add_case", "ADD_CASE"));
+    REQUIRE(jc_token_equals_ascii_ci("", ""));
+    REQUIRE(jc_token_equals_ascii_ci("A_z-09", "a_Z-09"));
+    REQUIRE_FALSE(jc_token_equals_ascii_ci("add_case", "add_cas"));
+    REQUIRE_FALSE(jc_token_equals_ascii_ci("add_case", "add_case "));
+
+    // Bytes outside ASCII never fold (no locale-dependent tolower).
+    const std::string upper_a_grave("\xC0", 1);
+    const std::string lower_a_grave("\xE0", 1);
+    REQUIRE(jc_token_equals_ascii_ci(upper_a_grave, upper_a_grave));
+    REQUIRE_FALSE(jc_token_equals_ascii_ci(upper_a_grave, lower_a_grave));
+
+    REQUIRE(jc_token_fold_ascii_ci("AbC-9_y") == "abc-9_y");
+    REQUIRE(jc_token_fold_ascii_ci(upper_a_grave + "Z") == upper_a_grave + "z");
+}
+
 TEST_CASE("runtime indexes decoded objects and starts from authored state", "[mission][runtime]") {
     const MissionDefinition definition = make_definition({
         make_objective(0, "OBJ_A", {"add_a"}), make_trigger(1, {"en_t1"}, true),
@@ -1104,6 +1121,194 @@ TEST_CASE("determinism: identical inputs produce identical commands and hashes",
     REQUIRE(commutative.state_hash() == commutative_reverse.state_hash());
 }
 
+TEST_CASE("W14.B1 case-variant tokens match decoded lists ASCII case-insensitively",
+          "[mission][runtime]") {
+    const MissionDefinition definition = make_definition({
+        // 0, 1: objective add/complete/force/next lists.
+        make_objective(0, "OBJ_A", {"add_a"}, {"done_a"}, {"force_a"}, {"next_a"}),
+        make_objective(1, "OBJ_B", {"add_b"}, {"done_b"}, {"force_b"}, {"next_b"}),
+        // 2: trigger enable / action / disable lists.
+        make_trigger(2, {"en_trig"}, false, {"ACT_TRIG"}, {"evt_trig"},
+                     make_box_volume({0.0f, 0.0f, 0.0f})),
+        // 3: dialog consumes the variant action token.
+        make_dialog(3, "sob_trig", {"act_trig"}),
+        // 4: relay in/out and extra lists; out token case differs from consumer.
+        make_relay(4, {"relay_in"}, {"RELAY_OUT"}, {"extra_en"}, {"extra_dis"}),
+        make_objective(5, "OBJ_R", {"obj_add"}, {"relay_out"}),
+        // 6: timer listen list and fire token case; 7 consumes the fire token.
+        make_timer(6, {"timer_listen"}, {"TIMER_FIRE"}, 0.5f, std::nullopt),
+        make_dialog(7, "sob_timer", {"timer_fire"}),
+        // 8: timer started by name via its start_by_name list.
+        make_timer(8, {}, {}, std::nullopt, std::nullopt, {"timer_start_name"}),
+        // 9..11: dialog event lists.
+        make_dialog(9, "sob_dialog", {"d_start"}, {"d_finish"}, {"d_stop"}, {"d_abort"},
+                    {"d_action"}),
+        make_dialog(10, "sob_dialog2", {"d2_start"}, {"d2_finish"}, {"d2_stop"}, {"d2_abort"}),
+        make_dialog(11, "sob_dialog3", {"d3_start"}, {"d3_finish"}, {"d3_stop"}, {"d3_abort"}),
+        // 12: music start list and stop token naming the active asset.
+        make_music(12, "MUSIC_CI", {"m_start"}, {"MUSIC_CI"}),
+    });
+    MissionRuntime runtime(definition);
+
+    // Objective add / next / complete / force case variants.
+    REQUIRE(runtime.process(make_token("ADD_A")).empty());
+    REQUIRE(runtime.process(make_token("ADD_B")).empty());
+    REQUIRE(runtime.objectives().size() == 2);
+    REQUIRE(runtime.current_objective() == 1);
+    REQUIRE(runtime.process(make_token("NEXT_B")).empty());
+    REQUIRE_FALSE(runtime.current_objective().has_value());
+    REQUIRE(runtime.process(make_token("DONE_A")).empty());
+    REQUIRE(runtime.objectives()[0].status == MissionObjectiveStatus::completed);
+    REQUIRE(runtime.process(make_token("FORCE_B")).empty());
+    REQUIRE(runtime.objectives()[1].status == MissionObjectiveStatus::force_completed);
+
+    // Trigger enable list variant, then the variant action token reaches the
+    // dialog list; the event list variant disables the trigger.
+    REQUIRE(runtime.process(make_token("EN_TRIG")).empty());
+    REQUIRE(runtime.triggers()[0].enabled);
+    const std::vector<WorldCommand> fired = runtime.sample_triggers({0.0f, 0.0f, 0.0f});
+    REQUIRE(fired.size() == 1);
+    REQUIRE(fired[0].kind == WorldCommandKind::play_audio);
+    REQUIRE(fired[0].subject == "sob_trig");
+    REQUIRE(runtime.dialogs()[0].status == MissionDialogStatus::active);
+    REQUIRE(runtime.process(make_token("EVT_TRIG")).empty());
+    REQUIRE_FALSE(runtime.triggers()[0].enabled);
+
+    // Relay in variant; variant out token completes the objective; extra
+    // enable/disable list variants are handled inputs.
+    REQUIRE(runtime.process(make_token("OBJ_ADD")).empty());
+    REQUIRE(runtime.process(make_token("RELAY_IN")).empty());
+    REQUIRE(runtime.relays()[0].fired);
+    REQUIRE(runtime.objectives()[2].status == MissionObjectiveStatus::completed);
+    REQUIRE(runtime.process(make_token("EXTRA_EN")).empty());
+    REQUIRE(runtime.process(make_token("EXTRA_DIS")).empty());
+
+    // Timer listen and start-by-name variants; the uppercase fire token fires
+    // into the lowercase dialog list.
+    REQUIRE(runtime.process(make_token("TIMER_LISTEN")).empty());
+    REQUIRE(runtime.timers()[0].started);
+    REQUIRE(runtime.timers()[0].deadline_tick == 60);
+    REQUIRE(runtime.process(make_token("TIMER_START_NAME")).empty());
+    REQUIRE(runtime.timers()[1].started);
+    const std::vector<WorldCommand> timed = runtime.advance(60);
+    REQUIRE(timed.size() == 1);
+    REQUIRE(timed[0].kind == WorldCommandKind::play_audio);
+    REQUIRE(timed[0].subject == "sob_timer");
+    REQUIRE(runtime.dialogs()[1].status == MissionDialogStatus::active);
+
+    // Dialog start / finish / stop / abort / action variants.
+    REQUIRE(runtime.process(make_token("D_START")).size() == 1);
+    REQUIRE(runtime.dialogs()[2].status == MissionDialogStatus::active);
+    REQUIRE(runtime.process(make_token("D_ACTION")).empty());
+    REQUIRE(runtime.dialogs()[2].status == MissionDialogStatus::active);
+    REQUIRE(runtime.process(make_token("D_FINISH")).empty());
+    REQUIRE(runtime.dialogs()[2].status == MissionDialogStatus::finished);
+    REQUIRE(runtime.process(make_token("D2_START")).size() == 1);
+    REQUIRE(runtime.process(make_token("D2_STOP")).empty());
+    REQUIRE(runtime.dialogs()[3].status == MissionDialogStatus::finished);
+    REQUIRE(runtime.process(make_token("D3_START")).size() == 1);
+    REQUIRE(runtime.process(make_token("D3_ABORT")).empty());
+    REQUIRE(runtime.dialogs()[4].status == MissionDialogStatus::finished);
+
+    // Music start list variant, then a stop variant naming the active asset.
+    const std::vector<WorldCommand> music_on = runtime.process(make_token("M_START"));
+    REQUIRE(music_on.size() == 1);
+    REQUIRE(music_on[0].kind == WorldCommandKind::start_music);
+    REQUIRE(music_on[0].subject == "MUSIC_CI");
+    REQUIRE(runtime.current_music().has_value());
+    const std::vector<WorldCommand> music_off = runtime.process(make_token("music_ci"));
+    REQUIRE(music_off.size() == 1);
+    REQUIRE(music_off[0].kind == WorldCommandKind::stop_music);
+    REQUIRE(music_off[0].subject == "MUSIC_CI");
+    REQUIRE_FALSE(runtime.current_music().has_value());
+
+    // Global engine-event rows and the object-scoped {GUID}::event form.
+    REQUIRE(jc_global_mission_event_system("Activate_Wanted") == "wanted");
+    REQUIRE(jc_global_mission_event_system("{12345678-9ABC-DEF0-1234-56789ABCDEF0}::Off") ==
+            "object_event");
+    REQUIRE(runtime.process(make_token("ACTIVATE_WANTED")).empty());
+    REQUIRE(runtime.process(make_token("activate_wanted")).empty());
+    REQUIRE(runtime.process(make_token("{12345678-9ABC-DEF0-1234-56789ABCDEF0}::Off")).empty());
+    REQUIRE(runtime.unhandled_report().tokens.empty());
+}
+
+TEST_CASE("W14.B1 native global state rows keep exact spelling", "[mission][runtime]") {
+    const MissionDefinition definition = make_definition({});
+    MissionRuntime runtime(definition);
+
+    // The three documented checkpoint request spellings are distinct rows.
+    const std::vector<WorldCommand> lower = runtime.process(make_token("memorysave"));
+    REQUIRE(lower.size() == 1);
+    REQUIRE(lower[0].kind == WorldCommandKind::capture_checkpoint);
+    REQUIRE(lower[0].subject == "memorysave");
+    const std::vector<WorldCommand> corpus = runtime.process(make_token("MemorySave"));
+    REQUIRE(corpus.size() == 1);
+    REQUIRE(corpus[0].kind == WorldCommandKind::capture_checkpoint);
+    REQUIRE(corpus[0].subject == "MemorySave");
+    const std::vector<WorldCommand> delayed = runtime.process(make_token("delayedmemorysave"));
+    REQUIRE(delayed.size() == 1);
+    REQUIRE(delayed[0].kind == WorldCommandKind::capture_checkpoint);
+    REQUIRE(delayed[0].subject == "delayedmemorysave");
+    REQUIRE(runtime.unhandled_report().tokens.empty());
+
+    // Variants of the exception row and of every native global row stay
+    // unhandled; they never alias a different documented spelling.
+    REQUIRE(runtime.process(make_token("MEMORYSAVE")).empty());
+    REQUIRE(runtime.process(make_token("Memorysave")).empty());
+    REQUIRE(runtime.process(make_token("SHOW_HUD")).empty());
+    REQUIRE(runtime.unhandled_report().tokens.size() == 3);
+    REQUIRE(runtime.unhandled_report().tokens[0].token.text == "MEMORYSAVE");
+    REQUIRE(runtime.unhandled_report().tokens[1].token.text == "Memorysave");
+    REQUIRE(runtime.unhandled_report().tokens[2].token.text == "SHOW_HUD");
+
+    // Exact global state tokens still work.
+    REQUIRE(runtime.process(make_token("hide_hud")).size() == 1);
+    REQUIRE_FALSE(runtime.globals().hud_visible);
+}
+
+TEST_CASE("W14.B1 case-variant token matching is deterministic across runs", "[mission][runtime]") {
+    auto build = [] {
+        return make_definition({
+            make_objective(0, "OBJ_CASE_D", {"add_d"}, {"done_d"}),
+            make_trigger(1, {"en_d"}, false, {"act_d"}, {"evt_d"},
+                         make_box_volume({0.0f, 0.0f, 0.0f})),
+            make_dialog(2, "sob_d", {"act_d"}),
+            make_timer(3, {"listen_d"}, {"DONE_D"}, 0.5f, std::nullopt),
+            make_relay(4, {"relay_d"}, {"DONE_D"}),
+            make_music(5, "MUSIC_D", {"music_d"}, {"MUSIC_D"}),
+        });
+    };
+    auto run = [](const MissionDefinition &definition) {
+        MissionRuntime runtime(definition);
+        std::vector<std::vector<WorldCommand>> all_commands;
+        std::vector<std::uint64_t> hashes;
+        auto record = [&](std::vector<WorldCommand> commands) {
+            all_commands.push_back(std::move(commands));
+            hashes.push_back(runtime.state_hash());
+        };
+        record(runtime.process(make_token("ADD_D")));
+        record(runtime.process(make_token("EN_D")));
+        record(runtime.sample_triggers({0.0f, 0.0f, 0.0f}));
+        record(runtime.process(make_token("EVT_D")));
+        record(runtime.process(make_token("LISTEN_D")));
+        record(runtime.advance(60));
+        record(runtime.process(make_token("RELAY_D")));
+        record(runtime.process(make_token("MUSIC_D")));
+        record(runtime.process(make_token("music_d")));
+        record(runtime.process(make_token("DONE_D")));
+        record(runtime.process(make_token("MEMORYSAVE"))); // exact-row variant: unhandled
+        record(runtime.process(make_token("{12345678-9ABC-DEF0-1234-56789ABCDEF0}::off")));
+        return std::pair<std::vector<std::vector<WorldCommand>>, std::vector<std::uint64_t>>{
+            std::move(all_commands), std::move(hashes)};
+    };
+
+    const auto first = run(build());
+    const auto second = run(build());
+    REQUIRE(first.second == second.second);
+    REQUIRE(first.first == second.first);
+    REQUIRE_FALSE(first.first.empty());
+}
+
 TEST_CASE("VM runs on a definition parsed from Raw Property bytes", "[mission][runtime]") {
     Bytes bytes;
     append_root(bytes,
@@ -1375,7 +1580,9 @@ TEST_CASE("corpus: A1M1 VM token surface when JC_GAME_ROOT is set", "[mission][r
     // The A1M1 ceiling after W12.3: only the unknown retention path remains
     // (49 for this authored-surface walk; 77 after W12.2, 154 after W5.3).
     // W12.3 lowered the trigger disable list (0xcd4ec2fa) and the relay extra
-    // lists to consumed inputs. Monotone: never raise.
+    // lists to consumed inputs. W14.B1 (ASCII case-insensitive matching) left
+    // this A1M1 surface unchanged: it carries no case-variant token. Monotone:
+    // never raise.
     constexpr std::size_t kA1M1UnhandledCeiling = 49;
     INFO("A1M1 unhandled: " << first.unhandled);
     REQUIRE(first.unhandled <= kA1M1UnhandledCeiling);
