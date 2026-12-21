@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <utility>
 
@@ -66,6 +67,135 @@ JCError make_error(std::string_view source, std::size_t offset, std::string reas
     return JCError{JCErrorCode::malformed, std::string(source), offset, std::move(reason)};
 }
 
+// --- native spatial index (docs/known-gaps-plan.md B5) ----------------------
+
+// Cell count along the long axis: roughly one cell per node up to a bound, so
+// both tiny graphs and the 498-node shipped graph get a useful resolution.
+constexpr std::size_t kSpatialIndexMaxAxisCells = 64;
+
+std::uint32_t cell_coordinate(float value, float origin, float cell_size,
+                              std::uint32_t cells) noexcept {
+    if (!(value > origin)) {
+        return 0; // also maps NaN to the first cell
+    }
+    const float scaled = (value - origin) / cell_size;
+    if (!(scaled < static_cast<float>(cells))) {
+        return cells - 1;
+    }
+    // scaled >= 0, so truncation is floor.
+    return static_cast<std::uint32_t>(scaled);
+}
+
+std::uint32_t node_cell(const JcAiSpatialIndex &index, const JcVec3f &position) noexcept {
+    const std::uint32_t x =
+        cell_coordinate(position.x, index.origin.x, index.cell_size, index.width);
+    const std::uint32_t z =
+        cell_coordinate(position.z, index.origin.z, index.cell_size, index.height);
+    return z * index.width + x;
+}
+
+// Fills the CSR buckets in place (no allocation): counting sort with node index
+// as the insertion order. The cell metadata must already describe the nodes.
+void fill_spatial_buckets(JcAiSpatialIndex &index,
+                          const std::vector<JcAiGraphNode> &nodes) noexcept {
+    const std::size_t cells = static_cast<std::size_t>(index.width) * index.height;
+    if (index.cell_size <= 0.0f || index.cell_begin.size() != cells + 1 ||
+        index.items.size() != nodes.size()) {
+        return;
+    }
+    std::fill(index.cell_begin.begin(), index.cell_begin.end(), 0u);
+    for (const JcAiGraphNode &node : nodes) {
+        ++index.cell_begin[static_cast<std::size_t>(node_cell(index, node.position)) + 1];
+    }
+    for (std::size_t cell = 0; cell < cells; ++cell) {
+        index.cell_begin[cell + 1] += index.cell_begin[cell];
+    }
+    // Backwards insertion keeps ascending node order inside every cell. After
+    // it, cell_begin[c + 1] holds the start of cell c, so shift the offsets
+    // left by one and restore the CSR invariant cell_begin[cell]..cell_begin[cell+1].
+    for (std::size_t i = nodes.size(); i-- > 0;) {
+        const std::size_t cell = node_cell(index, nodes[i].position);
+        index.items[--index.cell_begin[cell + 1]] = static_cast<std::uint32_t>(i);
+    }
+    for (std::size_t cell = 0; cell < cells; ++cell) {
+        index.cell_begin[cell] = index.cell_begin[cell + 1];
+    }
+    index.cell_begin[cells] = static_cast<std::uint32_t>(nodes.size());
+}
+
+// Ring search over the grid. `accept` filters candidates and `max_squared` is
+// the linear scan's inclusion bound; the (distance, index) order matches the
+// linear scan exactly, including the lowest-index tie break.
+template <typename Accept>
+std::size_t spatial_nearest(const JcAiSpatialIndex &index, const std::vector<JcAiGraphNode> &nodes,
+                            const JcVec3f &position, float max_squared, Accept accept) noexcept {
+    std::size_t best = nodes.size();
+    float best_distance = 0.0f;
+    const auto consider = [&](std::uint32_t cell) {
+        for (std::uint32_t slot = index.cell_begin[cell]; slot < index.cell_begin[cell + 1];
+             ++slot) {
+            const std::size_t i = index.items[slot];
+            if (!accept(nodes[i])) {
+                continue;
+            }
+            const float dx = nodes[i].position.x - position.x;
+            const float dz = nodes[i].position.z - position.z;
+            const float distance = dx * dx + dz * dz;
+            if (distance > max_squared) {
+                continue;
+            }
+            if (best == nodes.size() || distance < best_distance ||
+                (distance == best_distance && i < best)) {
+                best = i;
+                best_distance = distance;
+            }
+        }
+    };
+
+    const std::uint32_t query_x =
+        cell_coordinate(position.x, index.origin.x, index.cell_size, index.width);
+    const std::uint32_t query_z =
+        cell_coordinate(position.z, index.origin.z, index.cell_size, index.height);
+    consider(query_z * index.width + query_x);
+
+    const std::uint32_t max_ring =
+        std::max({query_x, query_z, index.width - 1 - query_x, index.height - 1 - query_z});
+    const std::int64_t width = index.width;
+    const std::int64_t height = index.height;
+    for (std::uint32_t ring = 1; ring <= max_ring; ++ring) {
+        // Any cell on this ring or beyond is at least (ring - 1) cells away.
+        const double bound = static_cast<double>(ring - 1) * static_cast<double>(index.cell_size);
+        const double limit = best == nodes.size() ? static_cast<double>(max_squared)
+                                                  : static_cast<double>(best_distance);
+        if (bound > 0.0 && bound * bound > limit * (1.0 + 1e-6) + 1e-6) {
+            break; // strict margin: equal distances still need the ring
+        }
+        const std::int64_t x0 = static_cast<std::int64_t>(query_x) - ring;
+        const std::int64_t x1 = static_cast<std::int64_t>(query_x) + ring;
+        const std::int64_t z0 = static_cast<std::int64_t>(query_z) - ring;
+        const std::int64_t z1 = static_cast<std::int64_t>(query_z) + ring;
+        const auto visit = [&](std::int64_t x, std::int64_t z) {
+            if (x < 0 || z < 0 || x >= width || z >= height) {
+                return;
+            }
+            consider(static_cast<std::uint32_t>(z) * index.width + static_cast<std::uint32_t>(x));
+        };
+        for (std::int64_t x = x0; x <= x1; ++x) {
+            visit(x, z0);
+            if (z1 != z0) {
+                visit(x, z1);
+            }
+        }
+        for (std::int64_t z = z0 + 1; z < z1; ++z) {
+            visit(x0, z);
+            if (x1 != x0) {
+                visit(x1, z);
+            }
+        }
+    }
+    return best;
+}
+
 } // namespace
 
 void JcAiGraph::translate(const JcVec3f &delta) noexcept {
@@ -80,9 +210,63 @@ void JcAiGraph::translate(const JcVec3f &delta) noexcept {
     bbox_max.x += delta.x;
     bbox_max.y += delta.y;
     bbox_max.z += delta.z;
+    // The grid extent moves with the nodes; the buckets are refilled in place
+    // so cell membership stays exact after the shift.
+    spatial_index.origin.x += delta.x;
+    spatial_index.origin.z += delta.z;
+    if (!spatial_index.cell_begin.empty()) {
+        fill_spatial_buckets(spatial_index, nodes);
+    }
+}
+
+void JcAiGraph::rebuild_spatial_index() {
+    spatial_index = JcAiSpatialIndex{};
+    if (nodes.empty()) {
+        return;
+    }
+    float min_x = nodes.front().position.x;
+    float max_x = min_x;
+    float min_z = nodes.front().position.z;
+    float max_z = min_z;
+    for (const JcAiGraphNode &node : nodes) {
+        min_x = std::min(min_x, node.position.x);
+        max_x = std::max(max_x, node.position.x);
+        min_z = std::min(min_z, node.position.z);
+        max_z = std::max(max_z, node.position.z);
+    }
+    const float extent_x = max_x - min_x;
+    const float extent_z = max_z - min_z;
+    const float extent = std::max(extent_x, extent_z);
+    const std::size_t target = std::clamp<std::size_t>(
+        static_cast<std::size_t>(std::ceil(std::sqrt(static_cast<double>(nodes.size())))), 1,
+        kSpatialIndexMaxAxisCells);
+    float cell_size = extent > 0.0f ? extent / static_cast<float>(target) : 1.0f;
+    if (!(cell_size > 0.0f)) {
+        cell_size = 1.0f;
+    }
+    const auto axis_cells = [cell_size](float axis_extent) {
+        if (!(axis_extent > 0.0f)) {
+            return 1u;
+        }
+        const auto count = static_cast<std::uint32_t>(std::ceil(axis_extent / cell_size));
+        return std::max(1u, count);
+    };
+    spatial_index.origin = {min_x, 0.0f, min_z};
+    spatial_index.cell_size = cell_size;
+    spatial_index.width = axis_cells(extent_x);
+    spatial_index.height = axis_cells(extent_z);
+    const std::size_t cells = static_cast<std::size_t>(spatial_index.width) * spatial_index.height;
+    spatial_index.cell_begin.assign(cells + 1, 0u);
+    spatial_index.items.resize(nodes.size());
+    fill_spatial_buckets(spatial_index, nodes);
 }
 
 std::size_t JcAiGraph::nearest(const JcVec3f &position) const noexcept {
+    if (!spatial_index.empty()) {
+        return spatial_nearest(spatial_index, nodes, position,
+                               std::numeric_limits<float>::infinity(),
+                               [](const JcAiGraphNode &) { return true; });
+    }
     std::size_t best = nodes.size();
     float best_distance = 0.0f;
     for (std::size_t i = 0; i < nodes.size(); ++i) {
@@ -98,9 +282,14 @@ std::size_t JcAiGraph::nearest(const JcVec3f &position) const noexcept {
 }
 
 std::size_t JcAiGraph::nearest_cover(const JcVec3f &position, float max_distance) const noexcept {
+    const float max_squared = max_distance * max_distance;
+    if (!spatial_index.empty()) {
+        return spatial_nearest(
+            spatial_index, nodes, position, max_squared,
+            [](const JcAiGraphNode &node) { return node.crouch || node.hide != 0xff; });
+    }
     std::size_t best = nodes.size();
     float best_distance = 0.0f;
-    const float max_squared = max_distance * max_distance;
     for (std::size_t i = 0; i < nodes.size(); ++i) {
         if (!nodes[i].crouch && nodes[i].hide == 0xff) {
             continue;
@@ -382,6 +571,9 @@ JCResult<JcAiGraph> jc_parse_ai_graph(std::span<const std::uint8_t> bytes,
         out.nodes[i].edge_begin = begin;
         out.nodes[i].edge_count = length;
     }
+    // Labelled native acceleration structure over the decoded positions (B5).
+    // The opaque KDTREE bytes above are neither read nor reinterpreted here.
+    out.rebuild_spatial_index();
     return JCResult<JcAiGraph>::ok(std::move(out));
 }
 

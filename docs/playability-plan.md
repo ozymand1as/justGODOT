@@ -937,7 +937,8 @@ User answers + jcause investigation. Each resolution names its evidence.
 
 **Remaining unknowns (non-blocking, tracked in code/docs):** interior /
 multi-level navigation ceiling (next-steps step 13); `.spg` kdtree bytes
-(opaque, unused); `mission.level` semantics beyond hint; guest static-
+(opaque, retained and hashed; a labelled native grid answers spatial queries,
+B5 closed); `mission.level` semantics beyond hint; guest static-
 placement re-grounding (moot under rule §7.2); ROI screen rects (APPROX,
 frontend-confirmable).
 

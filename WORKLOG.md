@@ -4016,3 +4016,37 @@ Legend for provenance of decisions:
   `tests/cpp/test_entity_registry.cpp`,
   `tests/cpp/test_mission_world_assembly.cpp`.
 - NEXT: Wave B5 (`ai.spg_kdtree`).
+
+### Wave B5 — native spatial index for the decoded AI graph (W14.11)
+- `JcAiSpatialIndex` in `src/assets/ai_graph_reader.hpp` is a labelled native
+  uniform grid over the decoded node XZ positions: cell size from the graph
+  extent (`ceil(sqrt(nodes))` cells on the long axis, capped at 64), CSR
+  buckets filled by counting sort in node order. `JcAiGraph::spatial_index` is
+  derived data and stays out of the canonical hash.
+- `nearest` and `nearest_cover` use a deterministic ring search over the grid;
+  the (squared distance, node index) order is exactly the linear scan's,
+  including the lowest-index tie break. Pruning only when the ring lower bound
+  exceeds the current best (with a float margin for equal distances). An empty
+  index (hand-built graphs) falls back to the old linear scan. `translate`
+  refills the buckets in place, so the index follows a graph shift.
+- `next_edge` is unchanged: it is O(1) index arithmetic over the decoded edge
+  lists with no spatial candidate search, so there is nothing for the grid to
+  accelerate without changing the pinned salt semantics.
+- The shipped `KDTREE TYPE/SPLIT` bytes are untouched: still retained byte for
+  byte, still length-prefixed FNV-1a hashed, never read by the index.
+- Corpus: shipped `.spg` payloads are bundles of AI-GRAPH blobs
+  (`sp_gen_camp2.spg` carries 7), so the corpus gate splits at validated magic
+  boundaries. 650 `.spg` entries -> 3,072 graph blobs (3 shipped empty
+  placeholders), 519,572 nodes. Grid equals the linear scan for 279,327
+  nearest queries and 1,117,308 nearest-cover comparisons (same node ids,
+  same squared-distance bits); a second parse reproduces every bucket.
+- Timing (debug build, this host, measurement only): nearest 398.5 ms linear
+  -> 189.2 ms grid (2.1x); nearest-cover 1,479.2 ms -> 654.7 ms (2.3x).
+- Verification: `cmake --build --preset debug`; `ctest --preset debug`
+  1332/1332; `JC_GAME_ROOT` `[spg][corpus]` and `jc_agent_ai_tests [corpus]`
+  pass; `python3 tools/check_hygiene.py` 0 errors / 0 warnings; clang-format
+  18.1.8 clean; `git diff --check` clean.
+- Closed `ai.spg_kdtree`: open list 19 -> 18, closed registry 9 -> 10. The
+  release-gate red set drops it and the open/closed fixture now uses
+  `water.coverage_4230`.
+- NEXT: Wave C (`water.coverage_4230`).

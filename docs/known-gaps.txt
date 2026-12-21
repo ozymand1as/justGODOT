@@ -16,7 +16,6 @@
 # The two lists are disjoint and their union is the full gap registry, so a gap
 # cannot silently vanish from both.
 
-ai.spg_kdtree|decision §7.3|The .spg kdtree bytes are opaque and unused; only the node/edge graph is interpreted, so spatial queries are linear over the decoded graph.
 audio.frontend_unverified|plan §6 frontend gates|Headless CI has no audio device: banks, director events and music/dialogue routing are tested as data, but nothing is ever heard. Audio parity stays user-run.
 ci.cross_platform_unverified|plan W13.3|The Linux version script, the Windows .def and the CI matrix were added but never executed here (no runner): only the macOS extension is built and smoke-tested on this host.
 fmv.playback_frontend_unverified|plan W11.1|The movie layer (manifest-driven video + audio, skip input, never advancing mission state on decode) has no headless playback test: actual FMV presentation is user-run on the frontend.

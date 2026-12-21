@@ -10,6 +10,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -17,6 +19,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace just_godot;
@@ -129,6 +132,152 @@ std::span<const std::uint8_t> span_of(const Bytes &bytes) {
     return std::span<const std::uint8_t>(bytes.data(), bytes.size());
 }
 
+// A denser synthetic graph: `count` nodes on a deterministic LCG layout, some
+// cover nodes, no edges. Exercises a multi-cell grid.
+Bytes dense_spg(std::size_t count) {
+    Bytes out;
+    const char magic[12] = {'A', 'I', '-', 'G', 'R', 'A', 'P', 'H', '-', '9', 0, 0};
+    out.insert(out.end(), magic, magic + 12);
+    put_u32(out, 12); // reserved
+
+    Bytes positions;
+    Bytes hide;
+    Bytes crouch;
+    std::uint32_t state = 0x12345678u;
+    const auto next = [&state]() {
+        state = state * 1664525u + 1013904223u;
+        return state;
+    };
+    for (std::size_t i = 0; i < count; ++i) {
+        const float x = static_cast<float>(next() & 0xffffu) / 65535.0f * 320.0f - 160.0f;
+        const float z = static_cast<float>(next() & 0xffffu) / 65535.0f * 320.0f - 160.0f;
+        put_f32(positions, x);
+        put_f32(positions, 0.0f);
+        put_f32(positions, z);
+        hide.push_back(static_cast<std::uint8_t>(i % 11 == 0 ? 3 : 0xff));
+        crouch.push_back(static_cast<std::uint8_t>(i % 7 == 0 ? 1 : 0));
+    }
+    Bytes edge_index(count * 4, 0);
+    Bytes edge_count(count, 0);
+    const Bytes parts[] = {
+        section("NODE POS", positions),        section("NODE ISHIDE", hide),
+        section("NODE ISCROUC", crouch),       section("KDTREE TYPE", {1, 2, 3}),
+        section("KDTREE SPLIT", Bytes(12, 0)), section("NODE EDGEIND", edge_index),
+        section("NODE EDGECNT", edge_count),   section("EDGE NODEIND", Bytes{}),
+    };
+    for (const Bytes &part : parts) {
+        out.insert(out.end(), part.begin(), part.end());
+    }
+    return out;
+}
+
+// Independent linear reference: the exact scan the grid must reproduce.
+struct ScanHit {
+    std::size_t index = 0;
+    float distance = 0.0f;
+};
+
+ScanHit linear_nearest(const JcAiGraph &graph, const JcVec3f &position) {
+    ScanHit hit{graph.nodes.size(), 0.0f};
+    for (std::size_t i = 0; i < graph.nodes.size(); ++i) {
+        const float dx = graph.nodes[i].position.x - position.x;
+        const float dz = graph.nodes[i].position.z - position.z;
+        const float distance = dx * dx + dz * dz;
+        if (hit.index == graph.nodes.size() || distance < hit.distance) {
+            hit = {i, distance};
+        }
+    }
+    return hit;
+}
+
+ScanHit linear_cover(const JcAiGraph &graph, const JcVec3f &position, float max_distance) {
+    ScanHit hit{graph.nodes.size(), 0.0f};
+    const float max_squared = max_distance * max_distance;
+    for (std::size_t i = 0; i < graph.nodes.size(); ++i) {
+        if (!graph.nodes[i].crouch && graph.nodes[i].hide == 0xff) {
+            continue;
+        }
+        const float dx = graph.nodes[i].position.x - position.x;
+        const float dz = graph.nodes[i].position.z - position.z;
+        const float distance = dx * dx + dz * dz;
+        if (distance > max_squared) {
+            continue;
+        }
+        if (hit.index == graph.nodes.size() || distance < hit.distance) {
+            hit = {i, distance};
+        }
+    }
+    return hit;
+}
+
+float squared_xz(const JcAiGraph &graph, std::size_t node, const JcVec3f &position) {
+    if (node >= graph.nodes.size()) {
+        return 0.0f;
+    }
+    const float dx = graph.nodes[node].position.x - position.x;
+    const float dz = graph.nodes[node].position.z - position.z;
+    return dx * dx + dz * dz;
+}
+
+bool same_bits(float first, float second) {
+    std::uint32_t a = 0;
+    std::uint32_t b = 0;
+    std::memcpy(&a, &first, sizeof(a));
+    std::memcpy(&b, &second, sizeof(b));
+    return a == b;
+}
+
+// Deterministic query cloud: node positions, an LCG cloud around the bbox and
+// far points outside it.
+std::vector<JcVec3f> query_cloud(const JcAiGraph &graph, std::size_t limit) {
+    std::vector<JcVec3f> queries;
+    const std::size_t stride =
+        std::max<std::size_t>(1, graph.nodes.size() / std::max<std::size_t>(1, limit));
+    for (std::size_t i = 0; i < graph.nodes.size() && queries.size() < limit; i += stride) {
+        queries.push_back(graph.nodes[i].position);
+    }
+    JcVec3f minimum{};
+    JcVec3f maximum{};
+    if (!graph.nodes.empty()) {
+        minimum = graph.nodes.front().position;
+        maximum = minimum;
+        for (const JcAiGraphNode &node : graph.nodes) {
+            minimum.x = std::min(minimum.x, node.position.x);
+            minimum.z = std::min(minimum.z, node.position.z);
+            maximum.x = std::max(maximum.x, node.position.x);
+            maximum.z = std::max(maximum.z, node.position.z);
+        }
+    }
+    std::uint32_t state = 0x9e3779b9u;
+    const auto next = [&state]() {
+        state = state * 1664525u + 1013904223u;
+        return static_cast<float>(state & 0xffffu) / 65535.0f;
+    };
+    const float span_x = std::max(1.0f, maximum.x - minimum.x);
+    const float span_z = std::max(1.0f, maximum.z - minimum.z);
+    for (int i = 0; i < 32; ++i) {
+        queries.push_back({minimum.x - span_x * 0.25f + next() * span_x * 1.5f, 0.0f,
+                           minimum.z - span_z * 0.25f + next() * span_z * 1.5f});
+    }
+    queries.push_back({100000.0f, 0.0f, -100000.0f});
+    queries.push_back({-100000.0f, 0.0f, 100000.0f});
+    return queries;
+}
+
+bool has_spg_extension(std::string_view name) {
+    const std::size_t dot = name.find_last_of('.');
+    if (dot == std::string_view::npos) {
+        return false;
+    }
+    std::string extension(name.substr(dot));
+    for (char &character : extension) {
+        if (character >= 'A' && character <= 'Z') {
+            character = static_cast<char>(character - 'A' + 'a');
+        }
+    }
+    return extension == ".spg";
+}
+
 } // namespace
 
 TEST_CASE("spg: synthetic navigation graph decodes nodes, edges and flags", "[spg]") {
@@ -192,6 +341,80 @@ TEST_CASE("spg: nearest, cover and deterministic edge selection", "[spg]") {
     CHECK(shifted.nodes[0].position.x == -5.0f);
     CHECK(shifted.nodes[0].position.y == 1.0f);
     CHECK(shifted.bbox_min.x == -4.0f);
+}
+
+TEST_CASE("spg: the native grid returns exactly the linear scan results", "[spg]") {
+    auto parsed = jc_parse_ai_graph(span_of(dense_spg(257)), "dense.spg");
+    REQUIRE(parsed);
+    const JcAiGraph &graph = parsed.value();
+    REQUIRE(graph.nodes.size() == 257);
+    REQUIRE_FALSE(graph.spatial_index.empty());
+    CHECK(graph.spatial_index.items.size() == graph.nodes.size());
+    CHECK(graph.spatial_index.cell_begin.size() ==
+          static_cast<std::size_t>(graph.spatial_index.width) * graph.spatial_index.height + 1);
+    CHECK(graph.spatial_index.cell_begin.front() == 0u);
+    CHECK(graph.spatial_index.cell_begin.back() == graph.spatial_index.items.size());
+    // Every node is indexed exactly once.
+    std::vector<std::uint32_t> seen(graph.nodes.size(), 0);
+    for (const std::uint32_t item : graph.spatial_index.items) {
+        REQUIRE(item < seen.size());
+        ++seen[item];
+    }
+    for (std::size_t i = 0; i < seen.size(); ++i) {
+        INFO("node " << i);
+        CHECK(seen[i] == 1u);
+    }
+
+    const std::vector<JcVec3f> queries = query_cloud(graph, 257);
+    REQUIRE(!queries.empty());
+    for (const JcVec3f &query : queries) {
+        const ScanHit linear = linear_nearest(graph, query);
+        const std::size_t grid = graph.nearest(query);
+        CHECK(grid == linear.index);
+        CHECK(same_bits(squared_xz(graph, grid, query), linear.distance));
+        CHECK(graph.nearest(query) == grid); // repeat is bit-identical
+        for (const float radius : {0.0f, 2.0f, 10.0f, 50.0f, 1000.0f}) {
+            INFO("radius " << radius);
+            const ScanHit cover = linear_cover(graph, query, radius);
+            const std::size_t cover_grid = graph.nearest_cover(query, radius);
+            CHECK(cover_grid == cover.index);
+            CHECK(same_bits(squared_xz(graph, cover_grid, query), cover.distance));
+        }
+    }
+}
+
+TEST_CASE("spg: the native grid is deterministic and follows translate", "[spg]") {
+    const Bytes bytes = dense_spg(129);
+    auto first = jc_parse_ai_graph(span_of(bytes), "dense.spg");
+    auto second = jc_parse_ai_graph(span_of(bytes), "dense.spg");
+    REQUIRE(first);
+    REQUIRE(second);
+    const JcAiSpatialIndex &a = first.value().spatial_index;
+    const JcAiSpatialIndex &b = second.value().spatial_index;
+    CHECK(a.origin.x == b.origin.x);
+    CHECK(a.origin.z == b.origin.z);
+    CHECK(same_bits(a.cell_size, b.cell_size));
+    CHECK(a.width == b.width);
+    CHECK(a.height == b.height);
+    CHECK(a.cell_begin == b.cell_begin);
+    CHECK(a.items == b.items);
+    const std::vector<JcVec3f> queries = query_cloud(first.value(), 129);
+    for (const JcVec3f &query : queries) {
+        CHECK(first.value().nearest(query) == second.value().nearest(query));
+    }
+
+    // A uniform shift moves the grid extent with the nodes; the refilled
+    // buckets must still match the linear scan on the shifted graph.
+    JcAiGraph shifted = first.value();
+    shifted.translate({-40.0f, 5.0f, 17.0f});
+    CHECK(shifted.spatial_index.origin.x == a.origin.x - 40.0f);
+    CHECK(shifted.spatial_index.origin.z == a.origin.z + 17.0f);
+    for (const JcVec3f &query : queries) {
+        const JcVec3f moved{query.x - 40.0f, query.y + 5.0f, query.z + 17.0f};
+        const ScanHit linear = linear_nearest(shifted, moved);
+        CHECK(shifted.nearest(moved) == linear.index);
+        CHECK(same_bits(squared_xz(shifted, shifted.nearest(moved), moved), linear.distance));
+    }
 }
 
 TEST_CASE("spg: canonical and kdtree hashes are deterministic", "[spg]") {
@@ -281,4 +504,244 @@ TEST_CASE("spg: the shipped A1M1 beach graph has 498 nodes and 2866 edges", "[sp
     REQUIRE(again);
     CHECK(again.value().canonical_hash() == graph.value().canonical_hash());
     CHECK(again.value().kdtree_hash() == graph.value().kdtree_hash());
+}
+
+// Shipped `.spg` payloads are bundles: one or more complete AI-GRAPH blobs back
+// to back (sp_gen_camp2.spg carries 7). The reader's unit is one graph payload,
+// so the corpus gate splits at validated magic boundaries and checks every blob.
+std::vector<std::span<const std::uint8_t>> spg_blobs(std::span<const std::uint8_t> payload) {
+    std::vector<std::size_t> starts;
+    for (std::size_t offset = 0; offset + 16 <= payload.size(); offset += 4) {
+        if (std::memcmp(payload.data() + offset, "AI-GRAPH-", 9) != 0) {
+            continue;
+        }
+        std::uint32_t reserved = 0;
+        std::memcpy(&reserved, payload.data() + offset + 12, sizeof(reserved));
+        if (reserved == 12) {
+            starts.push_back(offset);
+        }
+    }
+    std::vector<std::span<const std::uint8_t>> blobs;
+    if (starts.empty()) {
+        blobs.push_back(payload);
+        return blobs;
+    }
+    for (std::size_t i = 0; i < starts.size(); ++i) {
+        const std::size_t begin = starts[i];
+        const std::size_t end = i + 1 < starts.size() ? starts[i + 1] : payload.size();
+        blobs.push_back(payload.subspan(begin, end - begin));
+    }
+    return blobs;
+}
+
+// True for the shipped empty graphs: a NODE POS section with no nodes (the
+// reader rejects a zero-node graph, as does the reference).
+bool has_empty_node_pos(std::span<const std::uint8_t> payload) {
+    std::size_t offset = 16;
+    while (offset + 16 <= payload.size()) {
+        char name[13] = {};
+        std::memcpy(name, payload.data() + offset, 12);
+        std::uint32_t size = 0;
+        std::memcpy(&size, payload.data() + offset + 12, sizeof(size));
+        if (std::string_view(name) == "NODE POS" && size == 0) {
+            return true;
+        }
+        offset = offset + 16 + size;
+        offset = (offset + 3) & ~static_cast<std::size_t>(3);
+    }
+    return false;
+}
+
+// Every shipped `.spg` graph blob: the native grid must return exactly what
+// the linear scan returns (same node id, same squared distance bits), the index
+// must be a permutation of the nodes and a second parse must reproduce it.
+// Timing is reported, not asserted: it is a measurement, not a release gate.
+TEST_CASE("corpus: every shipped .spg grid query equals the linear scan", "[spg][corpus]") {
+    const char *root = std::getenv("JC_GAME_ROOT");
+    if (root == nullptr) {
+        INFO("skipped: set JC_GAME_ROOT to an original installation to run this test");
+        return;
+    }
+    std::filesystem::path dir(root);
+    if (std::filesystem::exists(dir / "Archives" / "pc.tab")) {
+        dir /= "Archives";
+    }
+    auto reader = ArchiveReader::open_directory(dir);
+    REQUIRE(reader);
+
+    std::size_t files = 0;
+    std::size_t graphs = 0;
+    std::size_t empty_graphs = 0;
+    std::size_t nodes_total = 0;
+    std::size_t queries_total = 0;
+    std::size_t cover_comparisons = 0;
+    std::size_t mismatches = 0;
+    double nearest_linear_ms = 0.0;
+    double nearest_grid_ms = 0.0;
+    double cover_linear_ms = 0.0;
+    double cover_grid_ms = 0.0;
+    std::vector<std::string> first_failures;
+    const auto note = [&first_failures](const std::string &failure) {
+        if (first_failures.size() < 8) {
+            first_failures.push_back(failure);
+        }
+    };
+
+    const auto check_graph = [&](std::span<const std::uint8_t> payload, const std::string &source) {
+        auto parsed = jc_parse_ai_graph(payload, source);
+        if (!parsed) {
+            if (has_empty_node_pos(payload)) {
+                ++empty_graphs; // shipped placeholder with no nodes
+                return;
+            }
+            ++mismatches;
+            note(source + ": " + parsed.error().format());
+            return;
+        }
+        const JcAiGraph &graph = parsed.value();
+        ++graphs;
+        nodes_total += graph.nodes.size();
+
+        const JcAiSpatialIndex &index = graph.spatial_index;
+        bool structure_ok =
+            index.items.size() == graph.nodes.size() && !index.cell_begin.empty() &&
+            index.cell_begin.size() == static_cast<std::size_t>(index.width) * index.height + 1 &&
+            index.cell_begin.front() == 0u && index.cell_begin.back() == index.items.size();
+        std::vector<std::uint8_t> seen(graph.nodes.size(), 0);
+        for (const std::uint32_t item : index.items) {
+            if (item >= seen.size() || seen[item] != 0) {
+                structure_ok = false;
+                break;
+            }
+            seen[item] = 1;
+        }
+        for (const std::uint8_t count : seen) {
+            if (count != 1) {
+                structure_ok = false;
+            }
+        }
+        // Determinism: a second parse of the same bytes builds the same
+        // buckets and metadata.
+        auto again = jc_parse_ai_graph(payload, source);
+        if (!again) {
+            structure_ok = false;
+        } else {
+            const JcAiSpatialIndex &other = again.value().spatial_index;
+            structure_ok = structure_ok && other.origin.x == index.origin.x &&
+                           other.origin.z == index.origin.z &&
+                           same_bits(other.cell_size, index.cell_size) &&
+                           other.width == index.width && other.height == index.height &&
+                           other.cell_begin == index.cell_begin && other.items == index.items;
+        }
+        if (!structure_ok) {
+            ++mismatches;
+            note(source + ": spatial index structure or determinism");
+        }
+
+        const std::vector<JcVec3f> queries = query_cloud(graph, 96);
+        queries_total += queries.size();
+        std::vector<ScanHit> expected(queries.size());
+        std::vector<ScanHit> measured(queries.size());
+        const auto linear_start = std::chrono::steady_clock::now();
+        for (std::size_t i = 0; i < queries.size(); ++i) {
+            expected[i] = linear_nearest(graph, queries[i]);
+        }
+        const auto linear_end = std::chrono::steady_clock::now();
+        const auto grid_start = std::chrono::steady_clock::now();
+        for (std::size_t i = 0; i < queries.size(); ++i) {
+            const std::size_t got = graph.nearest(queries[i]);
+            measured[i] = {got, squared_xz(graph, got, queries[i])};
+        }
+        const auto grid_end = std::chrono::steady_clock::now();
+        for (std::size_t i = 0; i < queries.size(); ++i) {
+            if (measured[i].index != expected[i].index ||
+                !same_bits(measured[i].distance, expected[i].distance)) {
+                ++mismatches;
+                note(source + ": nearest mismatch");
+            }
+        }
+        nearest_linear_ms +=
+            std::chrono::duration<double, std::milli>(linear_end - linear_start).count();
+        nearest_grid_ms += std::chrono::duration<double, std::milli>(grid_end - grid_start).count();
+
+        const float extent =
+            static_cast<float>(std::max(index.width, index.height)) * index.cell_size;
+        for (const float radius : {0.0f, index.cell_size, extent * 0.25f, extent}) {
+            const auto cover_linear_start = std::chrono::steady_clock::now();
+            for (std::size_t i = 0; i < queries.size(); ++i) {
+                expected[i] = linear_cover(graph, queries[i], radius);
+            }
+            const auto cover_linear_end = std::chrono::steady_clock::now();
+            const auto cover_grid_start = std::chrono::steady_clock::now();
+            for (std::size_t i = 0; i < queries.size(); ++i) {
+                const std::size_t got = graph.nearest_cover(queries[i], radius);
+                measured[i] = {got, squared_xz(graph, got, queries[i])};
+            }
+            const auto cover_grid_end = std::chrono::steady_clock::now();
+            for (std::size_t i = 0; i < queries.size(); ++i) {
+                if (measured[i].index != expected[i].index ||
+                    !same_bits(measured[i].distance, expected[i].distance)) {
+                    ++mismatches;
+                    note(source + ": nearest_cover mismatch");
+                }
+                ++cover_comparisons;
+            }
+            cover_linear_ms +=
+                std::chrono::duration<double, std::milli>(cover_linear_end - cover_linear_start)
+                    .count();
+            cover_grid_ms +=
+                std::chrono::duration<double, std::milli>(cover_grid_end - cover_grid_start)
+                    .count();
+        }
+    };
+
+    for (const PcTabRecord &record : reader.value().table().records()) {
+        auto is_sarc = reader.value().is_sarc_record(record);
+        REQUIRE(is_sarc);
+        if (!is_sarc.value()) {
+            continue;
+        }
+        // Entry tables are bounded reads; only records that carry a `.spg`
+        // entry are read in full.
+        auto listed = reader.value().list_sarc(record);
+        REQUIRE(listed);
+        bool carries_spg = false;
+        for (const SarcEntry &entry : listed.value()) {
+            if (entry.size > 0 && has_spg_extension(entry.name)) {
+                carries_spg = true;
+                break;
+            }
+        }
+        if (!carries_spg) {
+            continue;
+        }
+        auto sarc = reader.value().read_sarc(record);
+        REQUIRE(sarc);
+        for (const SarcEntry &entry : sarc.value().entries()) {
+            if (entry.size == 0 || !has_spg_extension(entry.name)) {
+                continue;
+            }
+            ++files;
+            const std::span<const std::uint8_t> payload = sarc.value().entry_data(entry.index);
+            const std::vector<std::span<const std::uint8_t>> blobs = spg_blobs(payload);
+            for (std::size_t blob = 0; blob < blobs.size(); ++blob) {
+                check_graph(blobs[blob], "sarc:" + std::to_string(record.id) + "/" + entry.name +
+                                             "#" + std::to_string(blob));
+            }
+        }
+    }
+
+    std::string failure_report;
+    for (const std::string &failure : first_failures) {
+        failure_report += failure + "\n";
+    }
+    INFO("files: " << files << ", graphs: " << graphs << ", empty graphs: " << empty_graphs
+                   << ", nodes: " << nodes_total << ", queries: " << queries_total
+                   << ", cover comparisons: " << cover_comparisons);
+    INFO("nearest: linear " << nearest_linear_ms << " ms, grid " << nearest_grid_ms << " ms");
+    INFO("nearest_cover: linear " << cover_linear_ms << " ms, grid " << cover_grid_ms << " ms");
+    INFO("failures:\n" << failure_report);
+    REQUIRE(files > 0);
+    REQUIRE(graphs > 0);
+    REQUIRE(mismatches == 0);
 }

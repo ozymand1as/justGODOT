@@ -43,13 +43,34 @@ namespace just_godot {
 //
 // Only the navigation fields are interpreted. KDTREE TYPE/SPLIT are kept as
 // opaque bytes (with a length-prefixed hash) and the hull is retained but not
-// used. Provenance: decoded (jcause); no conversion choice is made here.
+// used. Spatial queries use the native uniform grid below over the decoded
+// node positions; the KDTREE bytes are never interpreted.
+// Provenance: decoded (jcause); no conversion choice is made here.
 // ---------------------------------------------------------------------------
 
 struct JcVec3f {
     float x = 0.0f;
     float y = 0.0f;
     float z = 0.0f;
+};
+
+// Native deterministic uniform grid over the node XZ positions
+// (docs/known-gaps-plan.md B5). This is OUR acceleration structure, labelled
+// native: it is not an interpretation of the shipped KDTREE TYPE/SPLIT bytes,
+// which stay opaque and are only retained and hashed. Cell size comes from the
+// graph extent and nodes are inserted in node order, so equal inputs always
+// produce equal buckets.
+struct JcAiSpatialIndex {
+    JcVec3f origin{};         // min XZ corner of the indexed extent
+    float cell_size = 1.0f;   // metres per cell, from the graph extent
+    std::uint32_t width = 0;  // cells along X
+    std::uint32_t height = 0; // cells along Z
+    // CSR buckets: cell (z * width + x) owns items[cell_begin[cell] ..
+    // cell_begin[cell + 1]); items are node indices, ascending inside a cell.
+    std::vector<std::uint32_t> cell_begin;
+    std::vector<std::uint32_t> items;
+
+    bool empty() const noexcept { return items.empty(); }
 };
 
 struct JcAiGraphNode {
@@ -78,6 +99,10 @@ struct JcAiGraph {
     // Opaque kdtree payloads, retained byte for byte.
     std::vector<std::uint8_t> kdtree_type;
     std::vector<std::uint8_t> kdtree_split;
+    // Native grid index over `nodes` (B5). Derived data: not part of the
+    // canonical hash. The parser builds it; translate() keeps it in sync;
+    // direct node edits require rebuild_spatial_index().
+    JcAiSpatialIndex spatial_index;
 
     std::size_t node_count() const noexcept { return nodes.size(); }
     std::size_t edge_count() const noexcept { return edges.size(); }
@@ -86,8 +111,13 @@ struct JcAiGraph {
     // Shifts every node position and the bbox (world -> scene origin).
     void translate(const JcVec3f &delta) noexcept;
 
+    // Rebuilds the native grid from the current node positions. Called by the
+    // parser; call it again after editing node positions directly.
+    void rebuild_spatial_index();
+
     // Nearest node by squared XZ distance; ties break to the lower index.
-    // Returns `nodes.size()` when the graph is empty.
+    // Returns `nodes.size()` when the graph is empty. Uses the native grid
+    // when it is populated; the result is identical to the linear scan.
     std::size_t nearest(const JcVec3f &position) const noexcept;
 
     // Nearest authored cover node (crouch or hide slot) within
@@ -96,6 +126,8 @@ struct JcAiGraph {
 
     // Deterministic outgoing edge selection. `salt` is the caller's stable
     // per-agent/seed value; the same node and salt always pick the same edge.
+    // This is O(1) index arithmetic over the decoded edge lists, so it has no
+    // spatial candidate search for the grid to accelerate.
     std::size_t next_edge(std::size_t node, std::uint32_t salt) const noexcept;
 
     // Length-prefixed FNV-1a 64 over the opaque kdtree bytes (both sections).
@@ -106,8 +138,10 @@ struct JcAiGraph {
     std::uint64_t canonical_hash() const noexcept;
 };
 
-// Parses one `.spg` payload.
-// Inputs: `bytes` is the whole payload; `source` labels errors.
+// Parses one `.spg` graph blob.
+// Inputs: `bytes` is one AI-GRAPH blob (shipped `.spg` payloads may bundle
+// several of them back to back; this reader decodes one blob per call);
+// `source` labels errors.
 // Outputs: on success the typed graph.
 // Errors (malformed): bad magic, a truncated section, inconsistent
 // node/edge/flag sizes or out-of-range edge indices.
