@@ -6,6 +6,7 @@
 #include "assets/lod_reader.hpp"
 #include "assets/texture_decoder.hpp"
 #include "extension/ai_bridge.hpp"
+#include "extension/frontend_art_bridge.hpp"
 #include "extension/game_content.hpp"
 #include "extension/hud_art_bridge.hpp"
 #include "extension/material_builder.hpp"
@@ -18,6 +19,7 @@
 #include "extension/world_assembler.hpp"
 #include "mission/mission_world_map.hpp"
 #include "runtime/combat.hpp"
+#include "runtime/frontend_plan.hpp"
 #include "runtime/world_terrain.hpp"
 
 #include <godot_cpp/classes/audio_server.hpp>
@@ -4040,6 +4042,48 @@ Dictionary JCGameBridge::hud_art() {
     return jc_hud_art_report(content_.get());
 }
 
+Dictionary JCGameBridge::frontend_plan() {
+    // W11.2: the nine-page front-end plan over the opened content service
+    // (shipped frontend_pc.bl anchors joined with frontend.csv).
+    return jc_frontend_plan_report(content_.get());
+}
+
+Dictionary JCGameBridge::frontend_art() {
+    // W11.2: shipped front-end textures and the two bitmap fonts built from
+    // their .abc sidecars. Main-thread resource creation at this boundary.
+    return jc_frontend_art_report(content_.get());
+}
+
+Dictionary JCGameBridge::frontend_navigate(const Dictionary &state, const String &event,
+                                           int64_t dynamic_rows) {
+    // W11.2: one navigator event over the pure page graph (stateless: the
+    // caller owns the state Dictionary).
+    return jc_frontend_navigate_report(state, event, dynamic_rows);
+}
+
+PackedStringArray JCGameBridge::list_missions() {
+    // W11.5: the registered mission ids in the bridge's deterministic map
+    // order; the front end orders them naturally for the next-mission flow.
+    PackedStringArray ids;
+    for (const auto &[mission_id, payload] : missions_) {
+        (void)payload;
+        ids.push_back(String(mission_id.c_str()));
+    }
+    return ids;
+}
+
+String JCGameBridge::frontend_next_mission(const PackedStringArray &mission_ids,
+                                           const String &current) {
+    // W11.5: natural campaign order (A1M2 before A1M10), wrapping.
+    std::vector<std::string> ids;
+    ids.reserve(static_cast<std::size_t>(mission_ids.size()));
+    for (int i = 0; i < mission_ids.size(); ++i) {
+        ids.push_back(std::string(mission_ids[i].utf8().get_data()));
+    }
+    return String(
+        just_godot::jc_frontend_next_mission(ids, std::string(current.utf8().get_data())).c_str());
+}
+
 Dictionary JCGameBridge::minimap_state(const Dictionary &snapshot) {
     // W9.4: minimap plan + one composed frame from the caller snapshot.
     return jc_minimap_report(content_.get(), snapshot);
@@ -5050,6 +5094,15 @@ void JCGameBridge::_bind_methods() {
                                 &JCGameBridge::shadow_receiver_uv);
     ClassDB::bind_method(D_METHOD("hud_plan"), &JCGameBridge::hud_plan);
     ClassDB::bind_method(D_METHOD("hud_art"), &JCGameBridge::hud_art);
+    // W11.2/W11.5 front end.
+    ClassDB::bind_method(D_METHOD("frontend_plan"), &JCGameBridge::frontend_plan);
+    ClassDB::bind_method(D_METHOD("frontend_art"), &JCGameBridge::frontend_art);
+    ClassDB::bind_method(D_METHOD("frontend_navigate", "state", "event", "dynamic_rows"),
+                         &JCGameBridge::frontend_navigate, DEFVAL(0));
+    ClassDB::bind_method(D_METHOD("list_missions"), &JCGameBridge::list_missions);
+    ClassDB::bind_static_method("JCGameBridge",
+                                D_METHOD("frontend_next_mission", "mission_ids", "current"),
+                                &JCGameBridge::frontend_next_mission);
     ClassDB::bind_method(D_METHOD("minimap_state", "snapshot"), &JCGameBridge::minimap_state);
     // W10 audio.
     ClassDB::bind_method(D_METHOD("audio_load_bank", "name"), &JCGameBridge::audio_load_bank);

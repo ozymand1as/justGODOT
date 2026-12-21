@@ -261,6 +261,9 @@ add_library(jc_runtime STATIC
     src/runtime/hud_layout.cpp
     src/runtime/hud_plan.cpp
     src/runtime/minimap_plan.cpp
+    # W11.2/W11.5: the front-end data/action plan (frontend_pc.bl + frontend.csv
+    # join, page graph, navigator) consumed by the Godot menu layer.
+    src/runtime/frontend_plan.cpp
     src/runtime/world_command_realizer.cpp
     src/runtime/diagnostics.cpp
     # W6.5/W6.6: persistent projectiles + explosive placement + material
@@ -672,6 +675,7 @@ add_library(just_godot SHARED
     src/extension/character_bridge.cpp
     src/extension/game_bridge.cpp
     src/extension/game_content.cpp
+    src/extension/frontend_art_bridge.cpp
     src/extension/hud_art_bridge.cpp
     src/extension/jc_extension.cpp
     src/extension/material_builder.cpp

@@ -621,3 +621,97 @@ func test_snapshot_command_state_fields() -> void:
 	expect_eq(str(command_state.get("movie_subject", "x")), "", "no movie subject yet")
 	expect_eq(int(command_state.get("movie_queue", -1)), 0, "empty movie queue")
 	expect_eq(int(command_state.get("actors_disabled", -1)), 0, "no actors before a mission")
+
+
+## --- W11.2/W11.5 front end -------------------------------------------------------
+
+
+func test_frontend_plan_report_shape() -> void:
+	var bridge := _bridge_or_skip()
+	if bridge == null:
+		return
+	bridge.boot("")
+	var report: Dictionary = bridge.frontend_plan()
+	expect_eq(report.get("disposition", "missing"), "missing", "plan report has no disposition field")
+	expect_eq(int(report.get("page_count", 0)), 9, "nine logical pages")
+	var pages: Array = report.get("pages", [])
+	expect_eq(pages.size(), 9, "one page record per Page id")
+	var names: Array = []
+	for page: Dictionary in pages:
+		names.append(str(page.get("page", "")))
+		expect_not_empty(str(page.get("title", "")), "page %s has a title" % str(page.get("page", "")))
+		expect_true(page.get("items", []) is Array, "page has an items array")
+	expect_eq(names, ["main", "options", "saveload", "missions", "general", "hud", "video", "audio", "controls"],
+			"page order is the reference enum order")
+	expect_true(int(report.get("hash", 0)) != 0, "plan hash is non-zero")
+	var census: Dictionary = report.get("census", {})
+	expect_true(int(census.get("logical_items", 0)) > 0, "census counts the logical rows")
+	expect_eq(bool(report.get("content", true)), false, "no content service in a bare bridge")
+
+
+func test_frontend_navigation_state() -> void:
+	var bridge := _bridge_or_skip()
+	if bridge == null:
+		return
+	bridge.boot("")
+	var state := {"page": "main", "selected": 1, "slot_mode": 0, "quit": false}
+	var result: Dictionary = bridge.frontend_navigate(state, "accept", 0)
+	expect_eq(result.get("disposition", ""), "ok", "accept navigates")
+	expect_eq(str(result.get("page", "")), "options", "Settings opens Options")
+	expect_eq(str(result.get("action", "")), "options", "action reported")
+	var moved: Dictionary = result.get("state", {})
+	expect_eq(str(moved.get("page", "")), "options", "state out carries the page")
+	var back: Dictionary = bridge.frontend_navigate(moved, "back", 0)
+	expect_eq(str(back.get("page", "")), "main", "back returns to Main")
+	expect_eq(int(back.get("selected", -1)), 1, "the opening row is selected")
+	var invalid: Dictionary = bridge.frontend_navigate(state, "nope", 0)
+	expect_eq(invalid.get("disposition", ""), "error", "unknown event is a structured error")
+	expect_true((invalid.get("error", {}) as Dictionary).has("reason"), "error names the reason")
+	# Down wraps over the six Main rows.
+	var wrapped: Dictionary = bridge.frontend_navigate({"page": "main", "selected": 0}, "up", 0)
+	expect_eq(int(wrapped.get("selected", -1)), 5, "up from row 0 wraps to the last row")
+
+
+func test_frontend_next_mission_and_registered_list() -> void:
+	var bridge := _bridge_or_skip()
+	if bridge == null:
+		return
+	bridge.boot("")
+	var ids := PackedStringArray(["A1M10", "A1M2", "A1M1"])
+	expect_eq(str(bridge.frontend_next_mission(ids, "A1M1")), "A1M2", "natural order")
+	expect_eq(str(bridge.frontend_next_mission(ids, "A1M2")), "A1M10", "A1M10 follows A1M2")
+	expect_eq(str(bridge.frontend_next_mission(ids, "A1M10")), "A1M1", "the last wraps")
+	expect_eq(str(bridge.frontend_next_mission(PackedStringArray(), "A1M1")), "",
+			"empty list has no next")
+	# Registered missions list in the bridge's deterministic map order.
+	expect_eq(bridge.list_missions().size(), 0, "nothing registered yet")
+	bridge.register_mission("b_mission", _synthetic_mission_bytes())
+	bridge.register_mission("a_mission", _synthetic_mission_bytes())
+	var listed: PackedStringArray = bridge.list_missions()
+	expect_eq(listed.size(), 2, "both registered missions listed")
+	expect_eq(str(listed[0]), "a_mission", "map order is deterministic (a first)")
+	expect_eq(str(listed[1]), "b_mission", "map order is deterministic (b second)")
+
+
+func test_frontend_art_class_helpers() -> void:
+	if not ClassDB.class_exists("JCFrontendArt"):
+		return
+	var instance := ClassDB.instantiate("JCFrontendArt") as RefCounted
+	var report: Dictionary = instance.plan_report()
+	expect_eq(int(report.get("page_count", 0)), 9, "the pure plan report has nine pages")
+	var nav: Dictionary = instance.navigate({"page": "main", "selected": 1}, "accept", 0)
+	expect_eq(str(nav.get("page", "")), "options", "the pure navigator opens Options")
+	expect_eq(str(nav.get("action", "")), "options", "the pure navigator reports the action")
+	expect_eq(str(instance.next_mission(PackedStringArray(["A1M2", "A1M10"]), "A1M2")),
+			"A1M10", "natural mission order through the helper class")
+
+
+func test_frontend_art_skips_without_content() -> void:
+	var bridge := _bridge_or_skip()
+	if bridge == null:
+		return
+	bridge.boot("")
+	var art: Dictionary = bridge.frontend_art()
+	expect_eq(str(art.get("disposition", "")), "skipped", "no content service: art is skipped")
+	expect_eq(int(art.get("texture_count", -1)), 0, "no textures without content")
+	expect_eq(int(art.get("font_count", -1)), 0, "no fonts without content")

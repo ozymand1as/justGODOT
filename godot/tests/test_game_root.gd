@@ -427,3 +427,68 @@ func test_vehicle_actor_node_structure() -> void:
 	plain.free()
 	actor.free()
 	game_root.free()
+
+
+## --- W11.2/W11.5 front end ---------------------------------------------------
+
+
+## A minimal bridge stand-in for the mission result wiring: only the methods
+## _update_mission_result()/_on_frontend_result_continue_requested() call.
+class FakeFrontendBridge extends RefCounted:
+	var flow: String = "playing"
+	var actions: Array = []
+
+	func flow_state() -> String:
+		return flow
+
+	func menu_action(action: String) -> Dictionary:
+		actions.append(action)
+		if action == "mission_complete":
+			flow = "complete"
+		elif action == "mission_failed":
+			flow = "failed"
+		elif action == "to_front_end":
+			flow = "front_end"
+		return {"disposition": "ok", "flow": flow}
+
+	func list_missions() -> PackedStringArray:
+		return PackedStringArray(["A1M1", "A1M2"])
+
+	func frontend_next_mission(_ids: PackedStringArray, _current: String) -> String:
+		return "A1M2"
+
+
+func test_frontend_menu_created_at_boot() -> void:
+	var root := JCGameRoot.new()
+	root.initialize()
+	expect_true(root.frontend_menu != null, "front end created at boot")
+	if root.frontend_menu != null:
+		expect_eq(root.frontend_menu.current_page, "main", "front end starts on Main")
+		expect_true(root.frontend_menu.is_shown(), "front end is shown at boot")
+		expect_true(root.frontend_menu.get_node_or_null("Pages/PageMissions") != null,
+				"native Missions page exists")
+	root.shutdown()
+	expect_true(root.frontend_menu == null, "shutdown frees the front end")
+	root.free()
+
+
+func test_frontend_mission_result_flow() -> void:
+	var root := JCGameRoot.new()
+	root.initialize()
+	var fake := FakeFrontendBridge.new()
+	root.game_bridge = fake
+	root.active_mission_id = "A1M1"
+	root.last_snapshot = {"mission": {"outcome_name": "complete"}}
+	root._update_mission_result()
+	expect_eq(fake.actions, ["mission_complete"], "the complete outcome drives the flow event once")
+	expect_true(root.frontend_menu.result_visible, "the result screen is shown")
+	expect_eq(root.frontend_menu.result_next_mission(), "A1M2", "the next mission is resolved")
+	# A second tick does not repeat the transition or the screen.
+	root._update_mission_result()
+	expect_eq(fake.actions.size(), 1, "the result is shown once per mission")
+	root._on_frontend_result_continue_requested()
+	expect_eq(str(fake.actions.back()), "to_front_end", "Continue returns to the front end")
+	expect_false(root.frontend_menu.result_visible, "the result screen hides")
+	expect_eq(root.frontend_menu.current_page, "main", "Continue lands on Main")
+	root.shutdown()
+	root.free()

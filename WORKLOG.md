@@ -3429,3 +3429,46 @@ Legend for provenance of decisions:
   shaders 17/17; exported symbols unchanged.
 - NEXT: W11.2 front-end (match original menus), W11.5 mission complete/
   fail screens; then P7 (W12 all missions, W13 hardening).
+
+### P6 Step 44 — W11.2 front-end + W11.5 mission screens
+- src/runtime/frontend_plan.{hpp,cpp} (541+1785): frontend_pc.bl parsed via
+  Raw Property (177 objects: 7 CGuiMenuWindow, 25 CGuiTextObject, 16
+  CGuiRadioBtnGrp, 3 CGuiSpinner, 2 CGuiLoadSave, 11 CGuiAnimatedWindow,
+  2 CGuiWindowObject, 13 page containers), frontend.csv join (English
+  column, unresolved keys kept raw), 9-page action graph (Main, Options,
+  SaveLoad, Missions, General, Hud, Video, Audio, Controls), navigator,
+  16:9 fraction math, natural mission order (A1M2 < A1M10), canonical
+  FNV-1a hash. Per-field provenance (authored/native/missing); Missions
+  page native (no authored page evidence).
+- Corpus census: shipped pages 8, logical items 57 (authored rows 31),
+  commands 30 mapped / 1 unmapped (Credits), strings 109 resolved / 12
+  missing (composite {GUI_...} formats + literals like 640x480), art
+  font_pda, font_pda_small, frontend_beta_arrow, terminal_9 all present.
+- src/extension/frontend_art_bridge.{hpp,cpp} (91+673): plan report, art
+  resolver (largest decoded copy wins; record id/payload/RGBA hashes),
+  navigator report, JCFrontendArt (6 textures + 2 FontFiles in Godot).
+- godot/scripts/frontend_menu.gd (1069): page renderer from the authored
+  fractions, navigation matching the action graph, SaveLoad/Missions
+  runtime rows, mission result screens. game_root (262 added) creates the
+  front-end and wires W11.5: outcome_name -> menu action once -> result
+  overlay (MISSION COMPLETE/FAILED banner, Retry / Next mission /
+  Continue; next id from frontend_next_mission in natural order; Retry
+  restarts active_mission_id; Continue -> front end Main).
+- game_bridge: frontend_plan(), frontend_art(), frontend_navigate(),
+  list_missions(), static frontend_next_mission().
+- Deviations: Controls page object class differs from the reference
+  (shipped CGuiAnimatedWindow, accepted either; row metrics native); the
+  second empty CGuiLoadSave parsed but unassigned; parent_fe_startgame
+  rows folded into Play/Continue/SaveLoad; settings values are UI-only
+  cycling (W11.4 deferred, nothing persisted); arrow is the font glyph
+  '>' (shipped arrow texture exposed, not composited); frontend.csv
+  first archive match (350 keys) mirroring the reference; oracle shots
+  user-run.
+- Tests: +9 C++ (1255 -> 1264), +18 GDScript (260 -> 278).
+- Verification: ctest 1264/1264; corpus 8/8 -R frontend; hygiene 0/0
+  (401 files); clang-format clean; Godot headless import + run_tests
+  278/278 + smoke + shaders 17/17; exported symbols unchanged.
+- P6 essentially complete (W11.4 settings persistence deferred per
+  decision; oracle/frontend comparisons user-run).
+- NEXT: P7 — W12 all shipped missions playable (mandatory), W13
+  performance/hardening/release.

@@ -1,6 +1,7 @@
 #include "extension/actor_bridge.hpp"
 #include "extension/ai_bridge.hpp"
 #include "extension/character_bridge.hpp"
+#include "extension/frontend_art_bridge.hpp"
 #include "extension/game_bridge.hpp"
 #include "extension/game_content.hpp"
 #include "extension/hud_art_bridge.hpp"
@@ -34,6 +35,7 @@ void initialize_just_godot_module(ModuleInitializationLevel level) {
     ClassDB::register_class<JCGameBridge>();
     ClassDB::register_class<JCGameContent>();
     ClassDB::register_class<JCHudArt>();
+    ClassDB::register_class<JCFrontendArt>();
     ClassDB::register_class<JCMaterialBuilder>();
     ClassDB::register_class<JCMeshBridge>();
     ClassDB::register_class<JCMissionBridge>();
@@ -59,6 +61,7 @@ extern "C" {
 
 // GDExtension entry point named by godot/just_godot.gdextension. Registers
 // JCProbe, JCActorBridge, JCCharacterBridge, JCGameBridge, JCGameContent, JCHudArt,
+// JCFrontendArt,
 // JCMaterialBuilder, JCMeshBridge, JCMissionBridge, JCPhysicsBridge,
 // JCSpawnBridge, JCStreamingBridge, JCTerrainBridge, JCTextureBridge and
 // JCWorldAssembler with the scene-level ClassDB and reports initialization

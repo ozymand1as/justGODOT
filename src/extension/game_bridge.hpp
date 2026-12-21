@@ -13,6 +13,7 @@
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
+#include <godot_cpp/variant/packed_string_array.hpp>
 #include <godot_cpp/variant/transform3d.hpp>
 #include <godot_cpp/variant/vector3.hpp>
 
@@ -1055,6 +1056,40 @@ public:
     // texture. "skipped" without content. Creates Godot resources: MAIN
     // THREAD ONLY, headless-safe.
     Dictionary hud_art();
+
+    // --- W11.2/W11.5 front-end exposure -----------------------------------------
+
+    // The front-end plan report (src/runtime/frontend_plan.hpp and
+    // src/extension/frontend_art_bridge.hpp): the nine menu pages with the
+    // shipped frontend_pc.bl anchors/titles/hints/rows, the frontend.csv
+    // string join, per-field provenance, the class census and the canonical
+    // plan hash. Works without content: every page is then a labelled native
+    // composition.
+    Dictionary frontend_plan();
+
+    // The front-end art resources Dictionary: the shipped menu textures and
+    // the two bitmap fonts (font_pda, font_pda_small) built from their `.abc`
+    // sidecars. Copy selection is the reference rule (largest decoded pixel
+    // area wins; the chosen record id/payload size/decoded hashes are
+    // reported). "skipped" without content. Creates Godot resources: MAIN
+    // THREAD ONLY, headless-safe.
+    Dictionary frontend_art();
+
+    // One navigator event over the front-end plan, state Dictionary in and
+    // out ({page, selected, slot_mode, quit}). event: up/down/left/right/
+    // accept/back. dynamic_rows: runtime rows of the SaveLoad/Missions pages.
+    // Pure; no session state is touched.
+    Dictionary frontend_navigate(const Dictionary &state, const String &event,
+                                 int64_t dynamic_rows = 0);
+
+    // The ids of the missions registered in this bridge, in the bridge's
+    // deterministic map order. Empty when none is registered.
+    PackedStringArray list_missions();
+
+    // W11.5 next-mission order: the id after `current` in natural campaign
+    // order (A1M2 before A1M10; wraps), or "" when the list is empty.
+    static String frontend_next_mission(const PackedStringArray &mission_ids,
+                                        const String &current);
 
     // The W9.4 minimap report (src/runtime/minimap_plan.hpp; the W9.1 decoded
     // gui_pc.bl records): the draw-ordered icon type table, the marker category

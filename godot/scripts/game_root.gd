@@ -9,6 +9,7 @@ const JCHudLayer = preload("res://scripts/hud_layer.gd")
 const JCMovieLayer = preload("res://scripts/movie_layer.gd")
 const JCLoadingLayer = preload("res://scripts/loading_layer.gd")
 const JCPauseMenu = preload("res://scripts/pause_menu.gd")
+const JCFrontendMenu = preload("res://scripts/frontend_menu.gd")
 const JCSaveLoadMenu = preload("res://scripts/save_load_menu.gd")
 const JCTransitionFade = preload("res://scripts/transition_fade.gd")
 const JCWaterFx = preload("res://scripts/water_fx.gd")
@@ -165,6 +166,9 @@ const PAUSE_MENU_NODE_NAME: String = "PauseMenu"
 ## W11.6 modal save/load menu node name (child of the overlay parent, above the
 ## pause menu).
 const SAVE_LOAD_MENU_NODE_NAME: String = "SaveLoadMenu"
+## W11.2 front-end menu node (frontend_menu.gd) under MenuLayer (or this root
+## when the scene has none).
+const FRONTEND_MENU_NODE_NAME: String = "FrontendMenu"
 ## W11.6 slot home: a user:// directory, NEVER inside the installation. The
 ## bridge receives its globalized absolute path.
 const SAVE_DIRECTORY: String = "user://saves"
@@ -276,6 +280,14 @@ var save_load_menu: JCSaveLoadMenu = null
 ## W11.6: true while the save/load modal is open (the pause gate stays engaged
 ## and the native save_load_modal sub-state bit is mirrored to the session).
 var save_load_modal_open: bool = false
+## W11.2 front-end menu (frontend_menu.gd) under MenuLayer. Lazily created by
+## _ensure_frontend_menu() and shown at boot / after a mission.
+var frontend_menu: JCFrontendMenu = null
+## The mission started last from the front end (Retry/next-mission flow).
+var active_mission_id: String = ""
+## W11.5: true once the complete/fail screen was shown for the current mission
+## (reset when a mission starts).
+var _mission_result_shown: bool = false
 ## W11.6 autosave bookkeeping: the checkpoint count already persisted. Session
 ## state like the other drain cursors (replay-safe, no wall clock).
 var last_checkpoints_served: int = 0
@@ -644,6 +656,7 @@ func initialize(root_path: String = "") -> void:
 	_free_loading_layer()
 	_free_pause_menu()
 	_free_save_load_menu()
+	_free_frontend_menu()
 	_reset_pause_state()
 	transition_fade = null
 	last_checkpoints_served = 0
@@ -686,6 +699,10 @@ func initialize(root_path: String = "") -> void:
 	configure_save_directory()
 	_create_input_bridge()
 	_resolve_scene_nodes()
+	# W11.2: the front-end menu layer (the authored menu surface, separate
+	# from the W11.3 pause overlay). Guarded: without the scene it still builds
+	# under this root with the native fallback plan.
+	_create_frontend()
 	# W11.1: the FMV playback node (needs the resolved MovieLayer parent and
 	# the optional bridge as its pure timing-helper source).
 	_create_movie_layer()
@@ -791,6 +808,8 @@ func step_once(dt: float) -> void:
 		_drive_movie_layer()
 	else:
 		_update_mouse_capture()
+	# W11.5: the mission outcome drives the complete/fail screen once.
+	_update_mission_result()
 
 
 ## Mouse capture policy (W0.4 frontend): CAPTURED while the session flow is
@@ -889,6 +908,7 @@ func shutdown() -> void:
 	_free_loading_layer()
 	_free_pause_menu()
 	_free_save_load_menu()
+	_free_frontend_menu()
 	_reset_pause_state()
 	transition_fade = null
 	last_checkpoints_served = 0
@@ -3400,6 +3420,241 @@ func build_mission_world(mission_id: String) -> Dictionary:
 	return result
 
 
+## --- W11.2: front-end menu layer + W11.5 mission result ----------------------
+## The front end is the menu surface of the original game (frontend_pc.bl pages
+## joined with frontend.csv through the bridge's frontend_plan report). It is
+## separate from the W11.3 in-game pause overlay and the W11.6 modal: this one
+## owns the Main/Options/SaveLoad/Missions/settings pages and the mission
+## complete/fail screens. Every hook is guarded: without the extension the
+## menu runs on its labelled native fallback table, and no call crashes.
+
+## The node that owns the front end: MenuLayer when the scene has one, else
+## this root (bare-root tests).
+func _menu_parent() -> Node:
+	if menu_layer != null:
+		return menu_layer
+	return self
+
+
+## The front-end menu, created lazily (frontend_menu.gd).
+func _ensure_frontend_menu() -> JCFrontendMenu:
+	if frontend_menu != null and is_instance_valid(frontend_menu):
+		return frontend_menu
+	var menu := JCFrontendMenu.new()
+	menu.name = FRONTEND_MENU_NODE_NAME
+	_menu_parent().add_child(menu)
+	menu.ensure_built()
+	menu.play_requested.connect(_on_frontend_play_requested)
+	menu.continue_requested.connect(_on_frontend_continue_requested)
+	menu.quit_requested.connect(_on_frontend_quit_requested)
+	menu.mission_requested.connect(_on_frontend_mission_requested)
+	menu.slot_save_requested.connect(_on_frontend_slot_save_requested)
+	menu.slot_load_requested.connect(_on_frontend_slot_load_requested)
+	menu.setting_adjusted.connect(_on_frontend_setting_adjusted)
+	menu.settings_reset.connect(_on_frontend_settings_reset)
+	menu.retry_requested.connect(_on_frontend_retry_requested)
+	menu.next_mission_requested.connect(_on_frontend_next_mission_requested)
+	menu.result_continue_requested.connect(_on_frontend_result_continue_requested)
+	frontend_menu = menu
+	return frontend_menu
+
+
+## Frees the front-end menu. Safe when none exists.
+func _free_frontend_menu() -> void:
+	if frontend_menu != null and is_instance_valid(frontend_menu):
+		frontend_menu.free()
+	frontend_menu = null
+	active_mission_id = ""
+	_mission_result_shown = false
+
+
+## Creates and opens the front end (boot / return from a mission).
+func _create_frontend() -> void:
+	var menu := _ensure_frontend_menu()
+	if menu == null:
+		return
+	refresh_frontend_data()
+	menu.open()
+
+
+## Reloads the plan, art and runtime rows into the menu (guarded bridge calls).
+func refresh_frontend_data() -> void:
+	var menu := _ensure_frontend_menu()
+	if menu == null:
+		return
+	var plan: Dictionary = {}
+	var art: Dictionary = {}
+	if game_bridge != null:
+		if game_bridge.has_method("frontend_plan"):
+			plan = game_bridge.frontend_plan()
+		if game_bridge.has_method("frontend_art"):
+			art = game_bridge.frontend_art()
+	menu.configure(plan, art)
+	_refresh_frontend_runtime_data()
+
+
+## Reloads the mission and slot rows (the bridge's deterministic lists).
+func _refresh_frontend_runtime_data() -> void:
+	var menu := _ensure_frontend_menu()
+	if menu == null:
+		return
+	var mission_rows: Array = []
+	if game_bridge != null and game_bridge.has_method("list_missions"):
+		for mission_id: Variant in game_bridge.list_missions():
+			mission_rows.append(str(mission_id))
+	menu.set_missions(mission_rows)
+	var slot_rows: Array = []
+	if game_bridge != null and game_bridge.has_method("list_slots"):
+		var listing: Dictionary = game_bridge.list_slots()
+		var entries: Variant = listing.get("entries", [])
+		if entries is Array:
+			slot_rows = entries
+	menu.set_slots(slot_rows)
+	menu.set_can_continue(not slot_rows.is_empty())
+
+
+## Leaves the current flow state for a mission start: Boot -> FrontEnd, or
+## Complete/Failed -> FrontEnd. Playing keeps its state (a mission start is
+## rejected there by the session, never forced).
+func _frontend_prepare_flow() -> void:
+	if game_bridge == null:
+		return
+	var flow: String = str(game_bridge.flow_state())
+	if flow == "boot":
+		game_bridge.menu_action("boot_complete")
+	elif flow == "complete" or flow == "failed":
+		game_bridge.menu_action("to_front_end")
+
+
+## Starts one mission from the front end (Play/Retry/Next/mission row).
+func _start_frontend_mission(mission_id: String) -> void:
+	if game_bridge == null or mission_id.is_empty():
+		return
+	_frontend_prepare_flow()
+	if frontend_menu != null and is_instance_valid(frontend_menu):
+		frontend_menu.hide_mission_result()
+		frontend_menu.close()
+	begin_mission(mission_id)
+
+
+func _on_frontend_play_requested() -> void:
+	var mission_ids: PackedStringArray = PackedStringArray()
+	if game_bridge != null and game_bridge.has_method("list_missions"):
+		mission_ids = game_bridge.list_missions()
+	if mission_ids.is_empty():
+		if frontend_menu != null:
+			frontend_menu.set_notice("NO MISSIONS REGISTERED")
+		return
+	_start_frontend_mission(str(mission_ids[0]))
+
+
+func _on_frontend_continue_requested() -> void:
+	_load_frontend_slot(-1)
+
+
+func _on_frontend_slot_load_requested(slot: int) -> void:
+	_load_frontend_slot(slot)
+
+
+## Loads one slot (slot < 0: the first listed occupied slot). The front end
+## closes on success and keeps the notice on a structured error.
+func _load_frontend_slot(slot: int) -> void:
+	if game_bridge == null or not game_bridge.has_method("load_slot"):
+		return
+	var target: int = slot
+	if target < 0:
+		var listing: Dictionary = game_bridge.list_slots()
+		var entries: Variant = listing.get("entries", [])
+		if not (entries is Array) or (entries as Array).is_empty():
+			if frontend_menu != null:
+				frontend_menu.set_notice("NO SAVES")
+			return
+		target = int((entries as Array)[0].get("slot", 0))
+	_frontend_prepare_flow()
+	var loaded: Dictionary = game_bridge.load_slot(target)
+	if loaded.get("disposition", "") == "ok":
+		if frontend_menu != null and is_instance_valid(frontend_menu):
+			frontend_menu.close()
+		active_mission_id = str(loaded.get("mission", active_mission_id))
+		_mission_result_shown = false
+	else:
+		if frontend_menu != null:
+			frontend_menu.set_notice("LOAD FAILED: %s" % str(loaded.get("error", {})))
+	_refresh_frontend_runtime_data()
+
+
+func _on_frontend_slot_save_requested(slot: int) -> void:
+	if game_bridge == null or not game_bridge.has_method("save_slot"):
+		return
+	var saved: Dictionary = game_bridge.save_slot(slot, "FRONTEND")
+	if frontend_menu != null and saved.get("disposition", "") != "ok":
+		frontend_menu.set_notice("SAVE FAILED: %s" % str(saved.get("error", {})))
+	_refresh_frontend_runtime_data()
+
+
+func _on_frontend_mission_requested(mission_id: String) -> void:
+	_start_frontend_mission(mission_id)
+
+
+func _on_frontend_quit_requested() -> void:
+	request_quit_to_desktop()
+
+
+func _on_frontend_setting_adjusted(setting_id: int, delta: int) -> void:
+	# W11.4 (deferred): the menu only cycles the authored option list; nothing
+	# is persisted. Keep the hook so the wiring is complete.
+	if debug_log != null:
+		debug_log.info("frontend setting %d adjusted by %d (not persisted, W11.4)" % [setting_id, delta])
+
+
+func _on_frontend_settings_reset(page: String) -> void:
+	if debug_log != null:
+		debug_log.info("frontend settings page '%s' reset in the UI (not persisted, W11.4)" % page)
+
+
+func _on_frontend_retry_requested() -> void:
+	_start_frontend_mission(active_mission_id)
+
+
+func _on_frontend_next_mission_requested() -> void:
+	if frontend_menu == null:
+		return
+	_start_frontend_mission(frontend_menu.result_next_mission())
+
+
+func _on_frontend_result_continue_requested() -> void:
+	if game_bridge != null:
+		game_bridge.menu_action("to_front_end")
+	if frontend_menu != null and is_instance_valid(frontend_menu):
+		frontend_menu.hide_mission_result()
+		frontend_menu.show_page("main")
+		frontend_menu.open()
+
+
+## W11.5: once the mission outcome is complete/failed, ask the session for the
+## matching flow event and show the result screen exactly once per mission.
+func _update_mission_result() -> void:
+	if frontend_menu == null or game_bridge == null:
+		return
+	var mission: Variant = last_snapshot.get("mission", null)
+	var outcome: String = ""
+	if mission is Dictionary:
+		outcome = str(mission.get("outcome_name", ""))
+	var flow: String = str(game_bridge.flow_state())
+	if flow == "playing" and (outcome == "complete" or outcome == "failed"):
+		game_bridge.menu_action("mission_complete" if outcome == "complete" else "mission_failed")
+		flow = str(game_bridge.flow_state())
+	if (flow != "complete" and flow != "failed") or _mission_result_shown:
+		return
+	_mission_result_shown = true
+	var next_id: String = ""
+	if game_bridge.has_method("list_missions") and not active_mission_id.is_empty():
+		var ids: PackedStringArray = game_bridge.list_missions()
+		if ids.size() > 0:
+			next_id = str(game_bridge.frontend_next_mission(ids, active_mission_id))
+	frontend_menu.show_mission_result(flow, active_mission_id, next_id)
+
+
 ## Starts one mission end to end (W1.4/W1.6 shell driver): starts the
 ## registered mission on the bridge, moves the flow Loading -> Playing,
 ## builds the mission world under World3D and realizes the pending spawns
@@ -3408,6 +3663,13 @@ func build_mission_world(mission_id: String) -> Dictionary:
 ## structured Dictionary (never a crash, never a partial silent state).
 ## W11.3: the loading overlay brackets the load (fades out on later ticks).
 func begin_mission(mission_id: String) -> Dictionary:
+	# W11.2/W11.5: a started mission owns the screen: the front end and the
+	# previous result screen close, and the retry/next bookkeeping resets.
+	active_mission_id = mission_id
+	_mission_result_shown = false
+	if frontend_menu != null and is_instance_valid(frontend_menu):
+		frontend_menu.hide_mission_result()
+		frontend_menu.close()
 	# W11.3: the loading overlay covers the synchronous load; it fades out on
 	# the following fixed ticks once the mission world is attached.
 	begin_loading("Mission %s" % mission_id, 4)

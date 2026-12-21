@@ -614,6 +614,20 @@ target_link_libraries(jc_hud_plan_tests PRIVATE jc_runtime Catch2::Catch2WithMai
 
 catch_discover_tests(jc_hud_plan_tests)
 
+# Front-end plan tests (docs/playability-plan.md W11.2/W11.5;
+# src/runtime/frontend_plan.hpp): synthetic frontend_pc.bl Raw Property bytes
+# and a synthetic frontend.csv, the nine-page action graph, the string join,
+# viewport fraction math, the navigator, natural mission order and plan
+# determinism. The corpus census at the end of the file is opt-in via
+# JC_GAME_ROOT and skips itself when unset.
+add_executable(jc_frontend_plan_tests
+    test_frontend_plan.cpp
+)
+jc_enable_warnings(jc_frontend_plan_tests)
+target_link_libraries(jc_frontend_plan_tests PRIVATE jc_runtime Catch2::Catch2WithMain)
+
+catch_discover_tests(jc_frontend_plan_tests)
+
 # Minimap plan/state tests (docs/playability-plan.md W9.4;
 # src/runtime/minimap_plan.hpp): synthetic icon records only, the draw-order
 # table, category policy, raster stack provenance, world->map UV, height ramp,
