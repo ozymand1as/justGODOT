@@ -8,7 +8,9 @@
 #include <deque>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -93,6 +95,15 @@ namespace just_godot {
 //  - global state tokens (8.3): show_hud/hide_hud, invulnerable_rico/
 //    vulnerable_rico, ai_blind_all/ai_unblind_all, memorysave/
 //    delayedmemorysave (capture_checkpoint; the delay is not modelled).
+//  - global engine events (W12.2): authored tokens that address game systems
+//    outside the mission VM (wanted, world streaming, population, province,
+//    HUD messages, faction forcing, side-mission lifecycle, traffic, support
+//    (dropoff/extraction), inventory) and object-scoped `{GUID}::event`
+//    tokens. Each is recognized as handled and routed by class
+//    (jc_global_mission_event_system); the addressed engine system is not
+//    modelled in this seam, so recognition changes no mission state and emits
+//    no command - the same documented-inert disposition as a class row with
+//    no decoded runtime effect, never an invented effect.
 //
 // Deferred to the unhandled report (8.3): only tokens no decoded list matches
 // (token.unmatched.unknown). Every category the reader exposes is handled.
@@ -260,6 +271,32 @@ struct MissionGlobalState {
     bool rico_invulnerable = false;
     bool ai_blind = false;
 };
+
+// One global engine-event row (W12.2): an authored mission token that
+// addresses a game system outside the mission VM. `token` is matched exactly
+// (case-sensitive, like every mission token); `system` names the addressed
+// engine system ("wanted", "world_streaming", "population", "province",
+// "hud_message", "faction", "side_mission", "traffic", "support",
+// "inventory"). Rows carry a documented handled disposition: the VM
+// recognizes the token and changes no mission state (the engine system is not
+// modelled in this seam), exactly like a class row without a decoded runtime
+// effect. The table is deterministic, immutable data in fixed row order.
+struct MissionGlobalEventRule {
+    std::string_view token;
+    std::string_view system;
+};
+
+// The complete global engine-event table, in fixed class order (rows within a
+// class in vocabulary order). Deterministic: the same table every call; no
+// archive access, no wall clock.
+std::span<const MissionGlobalEventRule> jc_global_mission_event_rules() noexcept;
+
+// Engine system name for a mission token: the exact row's system, or
+// "object_event" for the object-scoped `{GUID}::event` addressing form (the
+// engine's object-reference syntax: a braced 8-4-4-4-12 GUID, `::`, a
+// non-empty event name), or an empty view when the token is not a recognized
+// engine event. Deterministic and allocation-free.
+std::string_view jc_global_mission_event_system(std::string_view token) noexcept;
 
 // One retained unhandled token (plan 6.3: retained in full, never truncated).
 // `system` attributes the token when a decoded list names it; after W5.3 every

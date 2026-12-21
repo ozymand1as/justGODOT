@@ -66,6 +66,12 @@ catch_discover_tests(jc_archive_tests)
 # synthetic definitions and synthetic .blo bytes; the A1M1 mapping pin
 # (st_sea_puertoprimobeach.blo, matched_positions=31, distance=1.276) is an
 # opt-in corpus TEST_CASE that skips itself when JC_GAME_ROOT is unset.
+# mission_acceptance_harness.cpp + test_mission_census.cpp cover W12.2: the
+# per-mission acceptance route (authored token walk + scripted trigger
+# positions + completion definition + unhandled census + command/state hashes),
+# the W12.2 global engine-event rows (each class has its own test: routed,
+# handled, no mission-VM state effect) and the opt-in full 201-mission census
+# (catalog order, two runs per mission identical, aggregate pins).
 add_executable(jc_mission_tests
     test_mission_reader.cpp
     test_mission_csv.cpp
@@ -76,6 +82,8 @@ add_executable(jc_mission_tests
     test_mission_world_map.cpp
     test_sequencer.cpp
     test_mission_flow.cpp
+    mission_acceptance_harness.cpp
+    test_mission_census.cpp
 )
 jc_enable_warnings(jc_mission_tests)
 target_link_libraries(jc_mission_tests PRIVATE jc_mission Catch2::Catch2WithMain)

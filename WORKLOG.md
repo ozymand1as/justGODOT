@@ -3496,3 +3496,40 @@ Legend for provenance of decisions:
   shaders 17/17; exported symbols unchanged.
 - NEXT: W12.2 per-mission acceptance (named routes, token gates),
   W12.3 mission-specific classes, W12.4 playability sweep.
+
+### P7 Step 46 — W12.2 per-mission acceptance
+- Harness tests/cpp/mission_acceptance_harness.{hpp,cpp} (163+454):
+  per-mission route (authored token walk in root order, scripted positions
+  at objective markers / trigger volume centres / distance-trigger range
+  edges, 600-tick settle, FMV outro end), completion definition, unhandled
+  census by system and class, exact retained list, token/command/state
+  hashes, two-run evidence, 201-mission aggregation with aggregate hash.
+- Token lowering: 32 exact rows + 1 shape class (wanted, world_streaming,
+  population, province, hud_message, faction, side_mission, traffic,
+  support, inventory, object-scoped {GUID}::event) as documented handled
+  dispositions routed to the named engine system (no invented command,
+  no VM state effect; each class tested: unhandled empty, no command,
+  state hash unchanged). Coverage base table now sized by initializer.
+- Census (all 201 missions, two runs identical): unhandled 3561 ->
+  1504 (-2057, -57.8%); aggregate hash 71cdca84f4e2e080 ->
+  0bc371e9415aa7eb. 123 complete, 0 outro, 67 stopped playing (66
+  objective-less), 11 failed (shipped gameover tokens fired by the
+  exhaustive walk), objectives 338/349 satisfied, 13444 tokens, 5494
+  commands. Remaining classes: mission_local 571, unknown 933 (no engine
+  class remains).
+- A1M1: route 5/5 complete, unhandled 336 -> 200 (aggregate walk);
+  W5.3 narrow walk ceiling 154 -> 77 (deliberate pin update).
+- Notes: remaining vocabulary is mission-local (a1m1_*, a2m07_*,
+  a3m17_*, m6_*, race/safehouse verbs) + GUID events already routed; the
+  decoded consumer lists should be preferred over prefix heuristics.
+  MemorySave stays unhandled deliberately (exact case-sensitive matching
+  is the decoded rule). 66 objective-less missions need a documented
+  mission-complete-token definition before the sweep can call them
+  playable; the 11 failures are exhaustive-walk artifacts (fail tokens
+  fed), not route failures.
+- Tests: +21 C++ (1271 -> 1292).
+- Verification: ctest 1292/1292; corpus census green; hygiene 0/0 (405
+  files); clang-format clean; Godot headless run_tests 281/281 + smoke +
+  shaders 17/17.
+- NEXT: W12.3 mission-specific classes, W12.4 playability sweep, W13
+  hardening.

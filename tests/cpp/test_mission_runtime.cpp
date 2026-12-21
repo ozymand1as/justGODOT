@@ -1358,11 +1358,12 @@ TEST_CASE("corpus: A1M1 VM token surface when JC_GAME_ROOT is set", "[mission][r
     // identical canonical VM hash.
     REQUIRE(first == second);
 
-    // The A1M1 ceiling after W5.3: only the unknown retention path remains
-    // (154 for this authored-surface walk; before W5.3 the same narrower walk
-    // over the then-exposed lists reported 313, dominated by deferred
-    // dialog/timer/cyclical/teleport/spawn tokens). Monotone: never raise.
-    constexpr std::size_t kA1M1UnhandledCeiling = 154;
+    // The A1M1 ceiling after W12.2: only the unknown retention path remains
+    // (77 for this authored-surface walk; 154 after W5.3, halved by the
+    // W12.2 engine-event rows - wanted/worldsim/HUD/... tokens now route with
+    // a documented no-effect disposition, and mission-local names remain).
+    // Monotone: never raise.
+    constexpr std::size_t kA1M1UnhandledCeiling = 77;
     INFO("A1M1 unhandled: " << first.unhandled);
     REQUIRE(first.unhandled <= kA1M1UnhandledCeiling);
     REQUIRE(first.unhandled_systems.size() == 1);

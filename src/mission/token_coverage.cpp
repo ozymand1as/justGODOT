@@ -55,7 +55,7 @@ std::uint64_t hash_rows(std::span<const MissionTokenCoverageRow> rows) noexcept 
 constexpr MissionTokenDisposition kHandled = MissionTokenDisposition::handled;
 constexpr MissionTokenDisposition kUnhandled = MissionTokenDisposition::unhandled_named;
 
-const std::array<MissionTokenCoverageRow, 63> kBaseRows = {
+const MissionTokenCoverageRow kBaseRows[] = {
     // --- WorldCommandKind rows (mission_tokens.hpp, enum order) --------------
     MissionTokenCoverageRow{"command.spawn_agent", kHandled, "world_command",
                             "emitted by MissionRuntime from CAgentSpawnPoint cues (present in "
@@ -267,6 +267,59 @@ const std::array<MissionTokenCoverageRow, 63> kBaseRows = {
                             "CObjectSpawnPoint shares the spawn ids "
                             "0x8EB5AFF2/0x6D9A2C64 -> command.spawn_object "
                             "(W5.3)"},
+    // --- W12.2 global engine-event rows (routed, no mission-VM effect) ------
+    MissionTokenCoverageRow{"token.global.wanted", kHandled, "global",
+                            "engine wanted/heat requests (activate_wanted, "
+                            "captured_target, deactivate_wanted, "
+                            "enable_medium_wanted, enable_mission_wanted, "
+                            "enable_target_escaping2): recognized and routed to "
+                            "the wanted system; no mission-VM state effect"},
+    MissionTokenCoverageRow{"token.global.world_streaming", kHandled, "global",
+                            "world-simulation streaming toggles "
+                            "(deactivate_area_worldsim, disable_default_worldsim, "
+                            "unload_worldsim): routed to the streaming system; "
+                            "no mission-VM state effect"},
+    MissionTokenCoverageRow{"token.global.population", kHandled, "global",
+                            "civilian population toggles (activate_civilians, "
+                            "deactivate_civilians, despawn_civilians): routed to "
+                            "the population system; no mission-VM state effect"},
+    MissionTokenCoverageRow{"token.global.province", kHandled, "global",
+                            "province activation (activate_province, "
+                            "deactivate_province): routed to the province/wanted "
+                            "region system; no mission-VM state effect"},
+    MissionTokenCoverageRow{"token.global.hud_message", kHandled, "global",
+                            "front-end message/dialog button/icon requests "
+                            "(disable_info_mess, enable_dialog_button, "
+                            "show_dialog_icon, show_interest_points_tutorial, "
+                            "show_new_gue_safehouse_text, "
+                            "show_switch_target_tutorial): routed to the HUD "
+                            "system; no mission-VM state effect"},
+    MissionTokenCoverageRow{"token.global.faction", kHandled, "global",
+                            "Rico faction forcing (_force_rico_faction, "
+                            "_unforce_rico_faction): routed to the faction "
+                            "system; no mission-VM state effect"},
+    MissionTokenCoverageRow{"token.global.side_mission", kHandled, "global",
+                            "side-mission lifecycle/driver requests "
+                            "(complete_sidemission, driver_attack_sidemission, "
+                            "driver_flee_sidemission, fail_sidemission): routed "
+                            "to the side-mission system; no mission-VM effect"},
+    MissionTokenCoverageRow{"token.global.traffic", kHandled, "global",
+                            "ambient traffic toggles (disable_default_traffic, "
+                            "enable_default_traffic): routed to the traffic "
+                            "system; no mission-VM state effect"},
+    MissionTokenCoverageRow{"token.global.support", kHandled, "global",
+                            "support service requests (disable_dropoff, "
+                            "disable_extraction, enable_extraction): routed to "
+                            "the support system; no mission-VM state effect"},
+    MissionTokenCoverageRow{"token.global.inventory", kHandled, "global",
+                            "inventory exchange request (exchange_stuff): "
+                            "routed to the inventory system; no mission-VM "
+                            "state effect"},
+    MissionTokenCoverageRow{"token.global.object_event", kHandled, "global",
+                            "object-scoped {GUID}::event tokens (braced "
+                            "8-4-4-4-12 GUID, '::', non-empty event): routed to "
+                            "the addressed game object; the mission VM owns no "
+                            "GUID registry, so no mission-VM state effect"},
     MissionTokenCoverageRow{"token.unmatched.unknown", kUnhandled, "unknown",
                             "catch-all: a token no decoded list matches is "
                             "retained IN FULL and attributed to system "
@@ -276,7 +329,7 @@ const std::array<MissionTokenCoverageRow, 63> kBaseRows = {
 } // namespace
 
 std::span<const MissionTokenCoverageRow> jc_token_coverage_base() noexcept {
-    return std::span<const MissionTokenCoverageRow>(kBaseRows.data(), kBaseRows.size());
+    return std::span<const MissionTokenCoverageRow>(kBaseRows);
 }
 
 JCResult<MissionTokenCoverageAudit>

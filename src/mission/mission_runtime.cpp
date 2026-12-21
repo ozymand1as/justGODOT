@@ -59,6 +59,82 @@ constexpr GlobalTokenRule kGlobalTokenRules[] = {
     {"delayedmemorysave", WorldCommandKind::capture_checkpoint, true},
 };
 
+// W12.2 global engine-event rows: authored mission tokens that address game
+// systems outside the mission VM. Exact, case-sensitive matching (no prefix
+// or case folding is invented); each row carries the documented handled
+// disposition "routed to <system>, no mission-VM state effect" because the
+// addressed engine system is not modelled in this seam. The row order is the
+// class order of the census report, alphabetical within a class.
+constexpr MissionGlobalEventRule kGlobalEventRules[] = {
+    // wanted / heat requests.
+    {"activate_wanted", "wanted"},
+    {"captured_target", "wanted"},
+    {"deactivate_wanted", "wanted"},
+    {"enable_medium_wanted", "wanted"},
+    {"enable_mission_wanted", "wanted"},
+    {"enable_target_escaping2", "wanted"},
+    // world-simulation streaming toggles.
+    {"deactivate_area_worldsim", "world_streaming"},
+    {"disable_default_worldsim", "world_streaming"},
+    {"unload_worldsim", "world_streaming"},
+    // civilian population toggles.
+    {"activate_civilians", "population"},
+    {"deactivate_civilians", "population"},
+    {"despawn_civilians", "population"},
+    // province (wanted region) activation.
+    {"activate_province", "province"},
+    {"deactivate_province", "province"},
+    // front-end message / dialog button / icon requests.
+    {"disable_info_mess", "hud_message"},
+    {"enable_dialog_button", "hud_message"},
+    {"show_dialog_icon", "hud_message"},
+    {"show_interest_points_tutorial", "hud_message"},
+    {"show_new_gue_safehouse_text", "hud_message"},
+    {"show_switch_target_tutorial", "hud_message"},
+    // Rico faction forcing.
+    {"_force_rico_faction", "faction"},
+    {"_unforce_rico_faction", "faction"},
+    // side-mission lifecycle and driver behaviour requests.
+    {"complete_sidemission", "side_mission"},
+    {"driver_attack_sidemission", "side_mission"},
+    {"driver_flee_sidemission", "side_mission"},
+    {"fail_sidemission", "side_mission"},
+    // ambient traffic toggles.
+    {"disable_default_traffic", "traffic"},
+    {"enable_default_traffic", "traffic"},
+    // support services (dropoff / extraction).
+    {"disable_dropoff", "support"},
+    {"disable_extraction", "support"},
+    {"enable_extraction", "support"},
+    // inventory exchange.
+    {"exchange_stuff", "inventory"},
+};
+
+// Object-scoped `{GUID}::event` addressing form: '{', a 36-character GUID
+// (8-4-4-4-12 hex with '-' at 8/13/18/23), '}', "::" and a non-empty event.
+bool is_object_event_token(std::string_view token) noexcept {
+    constexpr std::size_t kGuidOffset = 1;
+    constexpr std::size_t kGuidLength = 36;
+    constexpr std::size_t kClose = kGuidOffset + kGuidLength;
+    constexpr std::size_t kSeparator = kClose + 1;
+    constexpr std::size_t kEvent = kSeparator + 2;
+    if (token.size() <= kEvent || token.front() != '{' || token[kClose] != '}' ||
+        token[kSeparator] != ':' || token[kSeparator + 1] != ':') {
+        return false;
+    }
+    for (std::size_t index = 0; index < kGuidLength; ++index) {
+        const char character = token[kGuidOffset + index];
+        const bool dash = index == 8 || index == 13 || index == 18 || index == 23;
+        const bool hex = (character >= '0' && character <= '9') ||
+                         (character >= 'a' && character <= 'f') ||
+                         (character >= 'A' && character <= 'F');
+        if (dash ? character != '-' : !hex) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // --- canonical hash helpers (FNV-1a, plan 9.3) ------------------------------
 
 constexpr std::uint64_t kFnvOffsetBasis = 0xcbf29ce484222325ull;
@@ -229,6 +305,24 @@ std::optional<MissionVec3> resolve_mission_object_position(const MissionDefiniti
 }
 
 } // namespace
+
+// --- global engine-event table (W12.2) ------------------------------------------
+
+std::span<const MissionGlobalEventRule> jc_global_mission_event_rules() noexcept {
+    return std::span<const MissionGlobalEventRule>(kGlobalEventRules);
+}
+
+std::string_view jc_global_mission_event_system(std::string_view token) noexcept {
+    for (const MissionGlobalEventRule &rule : kGlobalEventRules) {
+        if (rule.token == token) {
+            return rule.system;
+        }
+    }
+    if (is_object_event_token(token)) {
+        return "object_event";
+    }
+    return {};
+}
 
 // --- construction -------------------------------------------------------------
 
@@ -577,6 +671,11 @@ void MissionRuntime::index_global_lists() {
     for (const GlobalTokenRule &rule : kGlobalTokenRules) {
         handled_[std::string(rule.token)].push_back(TokenMatch{System::global, 0});
     }
+    // W12.2 engine events share the global system: recognized, routed by
+    // class, no mission state effect.
+    for (const MissionGlobalEventRule &rule : kGlobalEventRules) {
+        handled_[std::string(rule.token)].push_back(TokenMatch{System::global, 0});
+    }
 }
 
 // --- public entry points ---------------------------------------------------------
@@ -754,6 +853,13 @@ MissionMovieFinish MissionRuntime::finish_movie(bool skipped) {
 bool MissionRuntime::apply_token(const MissionToken &token) {
     const auto matches = handled_.find(token.text);
     if (matches == handled_.end()) {
+        // W12.2: the object-scoped {GUID}::event addressing form has no
+        // per-token index (the GUID set is open); it is recognized by shape
+        // and routed to the addressed game object, which this seam does not
+        // model: handled, no mission state effect.
+        if (!jc_global_mission_event_system(token.text).empty()) {
+            return true;
+        }
         record_unhandled(token);
         return false;
     }
@@ -1284,7 +1390,10 @@ bool MissionRuntime::apply_global(const MissionToken &token, std::size_t /*objec
         }
         return true;
     }
-    return false;
+    // W12.2: an engine event (exact row or {GUID}::event form) is recognized
+    // and routed by class; the addressed system is outside this seam, so no
+    // mission state changes and no command is emitted.
+    return !jc_global_mission_event_system(token.text).empty();
 }
 
 void MissionRuntime::fire_timer(std::size_t timer_index) {
