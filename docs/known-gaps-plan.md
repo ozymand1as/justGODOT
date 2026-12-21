@@ -1,0 +1,518 @@
+# Closing the known-gaps allowlist — detailed plan
+
+Status: plan, not yet executed. Baseline at `06701ba`: ctest **1313/1313**
+(61 corpus cases), GDScript **300/300**, shaders **17/17**, hygiene **0/0**,
+exported symbols `_just_godot_library_init` only, two A1M1 acceptance runs
+byte-identical (`0d87f914c6fef6e6`).
+
+Scope: `docs/known-gaps.txt`, **28 open entries**. This plan closes 22 of them
+and leaves 6 open, all of which require an action no headless agent can take
+(audible output, a desktop-GPU capture comparison against the jcause SW
+renderer, or a CI runner on another OS). Each remaining entry gets a harness
+first, so "open" means "waiting for the user's run", never "unbuilt".
+
+---
+
+## 0. How the gate works today (read before changing anything)
+
+`docs/known-gaps.txt` is a `gate|owner|reason` list, strictly sorted.
+`tests/cpp/test_release_gate.cpp` asserts:
+
+1. the file parses, is unique and sorted (`[release][known-gaps]`);
+2. the file equals the current red set **exactly** — a new red fails until it
+   is listed, and a stale entry fails until it is removed;
+3. every red observed by the corpus A1M1 route is a subset of the list.
+
+Consequence: a gap can never be closed by editing the file alone. Closing
+requires (a) the underlying gate to stop being red, and (b) the line removed in
+the same commit.
+
+### 0.1 Gate plumbing change (Wave A step 1)
+
+Add a second registry so "closed" is a claim with evidence, not a deletion:
+
+* `docs/known-gaps-closed.txt` — `gate|closed-in|evidence` (`closed-in` = commit
+  or step id, `evidence` = the test name or report that proves it).
+* `tests/cpp/test_release_gate.cpp` gains:
+  * parse of the closed list with the same strictness (unique, sorted);
+  * **disjointness**: no gate may appear in both lists;
+  * **registry union** = the 28 gate ids recorded here in section 1 (a
+    compile-time array in the test), so a gap cannot silently disappear from
+    both lists;
+  * **non-regression**: for every closed gate that has a machine gate (all
+    except the 6 user-run ones), the corresponding assertion is reachable by
+    name; a re-red must re-enter the open list.
+* No simulation change, no hash change. One commit.
+
+---
+
+## 1. The 28 entries, classified
+
+Legend — class: **A** = closable headless by code+tests; **B** = harness can be
+built headless, final pass needs a desktop GPU / audio device / CI runner;
+**C** = permanent non-goal or decision re-scope (the red is a recorded decision,
+not a defect). Effort in agent steps (1 step = one bounded subagent like the
+P0–P7 campaign).
+
+| # | gate | class | wave | effort | closure target |
+|---|---|---|---|---|---|
+| 1 | `ai.npc_heading_residual` | A | B4 | 1–2 | residual < 1° vs oracle states, or the term is identified and decoded |
+| 2 | `ai.spg_kdtree` | A | B5 | 1 | native grid index, query results identical to linear scan |
+| 3 | `audio.frontend_unverified` | B | E3 | 1 | headless probe proves routing/advance; audible parity stays user-run |
+| 4 | `ci.cross_platform_unverified` | B | E5 | 1 | CI matrix green on Linux + Windows runners |
+| 5 | `content.case_sensitive_matching` | A (split) | B1 | 2 | VM token match ASCII case-insensitive (reference rule); SARC exactness becomes a recorded decision |
+| 6 | `fmv.playback_frontend_unverified` | B | E2 | 1 | headless playback probe over the new frame backend |
+| 7 | `fmv.webm_codec` | A | E1 | 2 | codec-free frame-sequence backend; real M01Intro/Outro play |
+| 8 | `frontend.frame4230_psnr` | B | C4 | 3–5 | gate PASS (target 16.3561 dB / 0.604380 SSIM / 19.6193) |
+| 9 | `frontend.menu_oracle_shots` | B | C7 | 2 | 9-page capture + oracle compare, threshold recorded |
+| 10 | `frontend.missions_page` | C | A4 | 1 | evidence sweep; either authored layout found or decision recorded |
+| 11 | `frontend.roi_rects` | B | C3 | 1 | rects frozen with derivation from oracle rows |
+| 12 | `frontend.settings_values` | A | E4 | 2 | decoded spinner/radio ranges + `user://` persistence |
+| 13 | `frontend.shader_pixels` | A/B | C6 | 2 | 17-shader pixel probe with recorded hashes on this host |
+| 14 | `minimap.tile_bake` | A/B | C5 | 3 | world-data bake replacing the height ramp; oracle crop compare |
+| 15 | `minimap.vehicle_icons` | C | A2 | 0.5 | decision: the original plots no vehicle icons |
+| 16 | `mission.level_hint_semantics` | A/C | D4 | 1 | semantics decoded from corpus + reference, or decision |
+| 17 | `mission.relay_extra_lists` | A | B2 | 2 | relay enabled state + JCMF v3 + migration |
+| 18 | `mission_vm.blocked_missions` | A | D3 | 3 | per-category completion; parity with the reference's 129-objective set |
+| 19 | `mission_vm.unhandled_tokens` | A | D2 | 3–4 | 832 → documented floor; every remaining class named with its reason |
+| 20 | `movie.queue_drops_no_producer` | A | B3 | 1 | real drop producer wired into diagnostics |
+| 21 | `native_policy.values` | C (split) | A5 | 1 | decode-able sub-items closed; the rest move to a native-policy register |
+| 22 | `navigation.interior_ceiling` | A/C | D5 | 1–3 | evidence: do shipped missions need interiors? then implement or record |
+| 23 | `physics.islands_caller_fed` | A | A6 | 1 | native deterministic island count from our own contact graph |
+| 24 | `save.native_layout_undecoded` | C | A3 | 1 | evidence sweep on original saves; else decision (native format is deliberate) |
+| 25 | `shadows.projected_mask` | A/B | C2 | 2 | real casters + mask on in the baseline capture |
+| 26 | `terrain.regrounding_unproven` | A | D6 | 1–2 | rule proven from corpus geometry, switch + test |
+| 27 | `water.coverage_4230` | A | C1 | 2–3 | §5.5 clipmap geometry; frame4230 tile/triangle counts match |
+| 28 | `world_mapping.fallback_scene` | A | D1 | 2 | scene selection matches the reference for all 201 |
+
+Waves run in this order because later waves depend on earlier ones: C4 (PSNR)
+needs C1 (water), C2 (shadows) and C3 (ROI); D3 (blocked missions) needs D1
+(correct worlds) and D2 (token vocabulary); E2 needs E1; B2 (relay) must land
+before any checkpoint-format work in D.
+
+---
+
+## 2. Per-entry closure cards
+
+### Wave A — plumbing and decisions (no simulation risk)
+
+#### A1. Gate plumbing (`docs/known-gaps-closed.txt` + test)
+Files: `docs/known-gaps-closed.txt` (new), `tests/cpp/test_release_gate.cpp`,
+`docs/playability-plan.md` §7.9 (one paragraph recording the closure protocol).
+Tests: parse strictness, disjointness, registry union, sorted order.
+Accept: `ctest -R "release gate"` green; `known-gaps.txt` still 28 entries.
+
+#### A2. `minimap.vehicle_icons` → closed by decision
+Evidence already in tree: `src/runtime/minimap_plan.cpp:132` — "vehicles are
+explicitly not plotted by the original (no decoded vehicle icon type; the
+oracle shows none)". The 25 `CGuiMapIconType` records (indices 160..179) carry
+no vehicle category.
+Action: record the decision in §7.7 ("no vehicle markers, matching the
+original"), keep the marker code path behind the existing opt-in flag, remove
+the entry. No code change beyond the decision text.
+Accept: registry union still 28; the minimap test still asserts 25 icon types.
+
+#### A3. `save.native_layout_undecoded` → evidence sweep, then decision
+Sweep: `$JC_GAME_ROOT` for `save*.dat`, `*.sav`, `SaveGame/`; grep the jcause
+tree for any original-save decode (`docs/*.md`, `remaster/save/`). Known
+already: `JC26SAVE` is the reference's **own** native format
+(`docs/jc2026-remaster.md:2058`), so the original layout was never decoded
+anywhere.
+Outcome: if no bytes exist → decision entry: "original save layout is a
+recorded non-goal; the port's versioned native format is the fidelity target".
+If bytes exist → 1 extra step to decode a container + a reader test.
+Accept: decision text cites the sweep result (paths searched, count found).
+
+#### A4. `frontend.missions_page` → evidence sweep, then decision
+Sweep: re-read `frontend_pc.bl` for any page container not yet assigned (the
+W11.2 work left one empty `CGuiLoadSave` unassigned); grep the shipped
+`frontend.csv` for mission-list keys (`SELECT MISSION`, mission names); check
+`we_cou_*`/`si_*` GUI records. If authored rows exist → build the page from
+them (1 step, same parser). If not → decision: "native composition, no authored
+evidence" and remove the entry.
+Accept: evidence cited by record id or the decision recorded.
+
+#### A5. `native_policy.values` → split
+Decode-able sub-items (real work):
+* LOD distances — `docs/decoding-reference.md` §2.3 calls `.lod` float
+  semantics unknown; attempt a decode over the shipped `.lod` files (they carry
+  a distance table); if decoded, replace the 256/1024 m bands in
+  `streaming_bridge`/`prop_batch_layer.gd` and in the vegetation plan.
+* clutch `max(derived,100)` and ragdoll masses — check the reference formulas
+  for a decoded source; if present, promote with a citation.
+Remaining sub-items (FMV bitrate, sky/atmosphere constants, motion-7 = static,
+vehicle defaults) move to `docs/native-policy-register.md` with one row each:
+site, value, why native, what would decode it. The register is the closure.
+Accept: `known-gaps.txt` loses the entry; register file exists and is linked
+from §7; any decoded promotion carries a section cite.
+
+#### A6. `physics.islands_caller_fed` → real producer
+Jolt does not expose an island count, but our simulation does own the contact
+graph. Add a deterministic union-find over body pairs that are in contact
+(AABB overlap + the existing collision filters) inside `JCPhysicsWorld`, exposed
+as `island_count()`; feed it into `diagnostics` as `physics_islands`.
+Files: `src/physics/jc_physics_world.{hpp,cpp}`, `src/runtime/game_session.cpp`
+(diagnostics feed), `tests/cpp/test_diagnostics.cpp`, `test_physics_bridge.cpp`.
+Accept: two runs identical count; a two-body stack reports 1 island, two
+separated bodies report 2; the caller-fed path is deleted (not just unused).
+
+---
+
+### Wave B — determinism and fidelity
+
+#### B1. `content.case_sensitive_matching` (split into two claims)
+Evidence: reference `MissionRuntime::contains_token`
+(`jcause/remaster/gameplay/mission.cpp:3515`) compares with
+`std::tolower` per byte — **ASCII case-insensitive**. Our VM compares with
+`token == text` (`src/mission/mission_runtime.cpp:215`, `:321`).
+Work:
+1. Add `jc_token_equals_ascii_ci` and use it for every mission token match:
+   objective `add/complete/force/next` lists, trigger action/event lists, relay
+   in/out, timer start/stop, dialog events, movie play/stop/skip, `{GUID}::event`.
+2. Keep the *exact* rule where the decoded data requires it: `MemorySave` row
+   matching (documented exact spelling) stays exact — record this as a
+   deliberate exception in the header comment.
+3. Hash pins move. Update every pinned mission hash **deliberately**, list them
+   in the commit message (A1M1 acceptance state hash, stage sequence, coverage
+   ceilings, census aggregate). Expect A1M1 unhandled to drop (case variants
+   start matching).
+4. SARC/record lookups stay exact (the archive is a flat case-sensitive
+   inventory in the shipped data) → this half becomes a decision line inside
+   the same entry's closure note, not an open red.
+Tests: case-variant token completes the objective; `MemorySave` vs
+`memorysave` still does not; two-run determinism.
+Accept: entry closed; census numbers re-pinned and reported.
+
+#### B2. `mission.relay_extra_lists` → relay state machine + migration
+Evidence: `CRelay.extra_enable/extra_disable` (0x39e82511/0x884ed8bb), reference
+`start_relay_token` toggles relay state; our `MissionRelayState` carries only
+`fired` (`src/mission/mission_runtime.hpp:169`).
+Work:
+1. `MissionRelayState` gains `enabled` (native default: enabled) and
+   `out_fired` bookkeeping; `extra_enable` sets enabled=true, `extra_disable`
+   sets false; a disabled relay never fires its out list; enabling after firing
+   is a no-op (one-shot in→out rule preserved, 8.3).
+2. Serialization: JCMF blob `kBlobVersion` 2 → 3 (`mission_flow.cpp:59`) with a
+   **v2 read path** that defaults `enabled = true` (the pre-W-relay behaviour),
+   plus the `mission_flow` save record schema 1 → 2
+   (`jc_record_kind_latest_schema_version`). Both directions tested.
+3. Hash pins: the relay state joins the mission state hash (it is simulation
+   state); update deliberately.
+Tests: enable/disable gating, disabled relay inert, re-enable after fire inert,
+v2 blob restores, v1 record still rejects, round-trip determinism.
+Accept: corpus census shows relay tokens consumed (not "inert"), unhandled
+drops again (was −160 occurrences when inert).
+
+#### B3. `movie.queue_drops_no_producer`
+The diagnostics counter exists with no producer. Add it where a drop really
+happens: `movie_layer.gd` counts a movie replaced or skipped before its first
+frame, and `game_bridge` forwards it through `note_instrumentation`
+(presentation-only category, outside the canonical hash).
+Tests: three queued movies with one replaced → `movie_drops = 1`; diagnostics
+canonical hash unchanged by the counter.
+Accept: entry closed; counter has a caller in production code.
+
+#### B4. `ai.npc_heading_residual`
+Current: NPC heading keeps ~9° residual against recovered oracle states; the
+conversion is decoded, the last orientation term is not.
+Work: take the oracle agent states in the jcause tree (`out/…` recovered
+states), compute per-agent `yaw_ours − yaw_oracle`, histogram the residual, and
+look for a constant or per-prototype offset — candidates: model forward axis
+(`.rbm` bind pose), a skeleton root rotation, the `0x0acaefb1` matrix row
+convention, or a heading-from-velocity vs heading-from-transform difference.
+Fix at the identified site (likely `agent_ai` facing or the actor transform
+composition), add a regression test pinning the residual per prototype, and
+record the residual statistic in the test output.
+Accept: residual < 1° on the oracle set, or the missing term is named and the
+entry is re-scoped to that term with evidence.
+
+#### B5. `ai.spg_kdtree` → native spatial index
+The `.spg` kdtree bytes are opaque; queries are linear today. Build a
+deterministic uniform grid over the node positions (cell size from the graph
+extent, insertion order = node index) inside `ai_graph_reader`, and use it for
+`nearest`/`nearest_cover`/`next_edge` candidates.
+Tests: for every corpus graph, grid results equal the linear scan exactly
+(same node ids, same distances); determinism; timing improvement reported.
+Accept: entry closed — the opaque bytes stay retained and hashed, the
+interpretation is a labelled native index, and behaviour is proven identical.
+
+---
+
+### Wave C — presentation parity (frontend-decisive)
+
+#### C1. `water.coverage_4230` → decoded clipmap geometry
+This is the root blocker for `frontend.frame4230_psnr`. Today:
+`src/extension/water_render_plan.cpp:108` returns a **single** 40960 m plane at
+y = 70, while the decoded plan already in the same file
+(`jc_water_geometry_plan`) carries the real rule: levels 5..12 (32 m..4096 m),
+8×8 cells, window −4..+3, recentre 32 m, 112 m proximity split, N=17 / N=5
+strips (`primitive_count = 2N²−6`), captured 406 tiles / 26,432 real triangles
+at frame 4230 and 375 tiles / 31,200 triangles at the default start.
+Work:
+1. Implement the clipmap in pure C++ (`water_render_plan` or a new
+   `water_clipmap.{hpp,cpp}`): tile set for a camera position, per-level
+   quads, degenerate stitch strips, deterministic ordering, canonical hash.
+2. Camera-relative recentring at the decoded 32 m step; coverage follows the
+   player/camera instead of the world origin.
+3. Mission scene-local water level: A1M1's is −4.217 (source origin Y 74.217),
+   not the global 70 — take the level from the mission world assembly, with the
+   global sea level as the fallback for scenes without a local level.
+4. Godot: build the tile mesh from the plan (`ArrayMesh`), keep the existing
+   `jc_water` material; hide the single-plane path behind a labelled fallback.
+5. Report the tile/triangle counts through `water_render_report`.
+Accept (hard, headless): frame-4230 camera → **406 tiles / 26,432 real
+triangles**; default start → **375 / 31,200**; plan hash deterministic across
+two runs; then the water ROI in `tools/frame4230_gate.py --roi-stats` reports a
+band mean within the oracle tolerance instead of a 20 km miss.
+
+#### C2. `shadows.projected_mask`
+The mask pass exists (W2.5) but casters are placeholder proxies and the mask is
+off in the baseline. Work: feed real casters (world-assembler instances with
+meshes, agents, vehicles) through the decoded 64 m follow cell; enable the mask
+in the frame-4230 capture; A/B toggle keeps the simulation hash identical.
+Accept: mask renders with the decoded 1024² X8R8G8B8/white-clear contract, the
+receiver UV rows are unchanged, A/B simulation hash equal, and the gate's shadow
+ROI is diagnostic-only (documented) until a screen projection is decoded.
+
+#### C3. `frontend.roi_rects`
+After C1/C2, re-derive each ROI from oracle row scans
+(`tools/frame4230_gate.py --roi-stats` already prints band means): freeze the
+rects with a comment per rect naming the scan that produced it (row range, mean
+luma, boundary). Remove the APPROX marker for every rect that is now derived.
+Accept: rect table has a derivation comment per row; the gate's own Python
+suite pins the table.
+
+#### C4. `frontend.frame4230_psnr`
+Sequence after C1–C3: run
+`--frame4230` capture → `tools/frame4230_gate.py --rendered … --reference …`
+with `$JC_FRAME4230_REFERENCE` (oracle `oracle-sw-4230.ppm`). Iterate the
+highest-error ROIs in order (water, terrain, sky/atmosphere, player silhouette,
+props). Target the recorded oracle numbers: 16.3561 dB PSNR / 0.604380 SSIM /
+19.6193 composition+sun.
+Accept: gate PASS on this host, capture path documented in `docs/user-guide.md`.
+If a residual remains, split it: close the entry only when the gate passes; a
+residual becomes its own named entry with the ROI and the measured number.
+
+#### C5. `minimap.tile_bake`
+The guest 8×8 render-target bake is undecodable (M79 behind `[0xd4d3d8]`, no
+M80 trace) — do not fabricate it. Replace the labelled "height ramp" with a
+**world-data bake**, which is what the guest bake effectively renders:
+* terrain height + slope shading from the assembled heightfield,
+* roads from the `.rds` graph,
+* water from the mask/coverage,
+* building footprints from the assembled instances,
+baked into the decoded 512-texel / 64 m-per-cell grid (origin −16384, span
+32768) at camera-relative tile positions, deterministic hash.
+Accept: headless bake hash stable across runs; icon/raster alignment unchanged
+(25 icon types still placed at the decoded rect); a desktop capture of the
+minimap compared against an oracle minimap crop within a recorded tolerance.
+Residual, if any, is re-labelled as a bake-fidelity number, not "undecoded".
+
+#### C6. `frontend.shader_pixels`
+Build `godot/tests/shader_pixels.gd` + a `--shader-pixels` capture mode: render
+each of the 17 shaders on a fixed quad/plane with fixed uniforms at 256×256,
+save PNGs under `build/shader_pixels/`, and record per-shader 64-bit hashes in
+the test output plus a coarse sanity assertion (non-black, expected dominant
+channel for sky/water/emissive).
+Accept: 17/17 render, hashes recorded in the commit message; entry closed as
+"machine-verified on this host", with cross-GPU variance explicitly out of
+scope.
+
+#### C7. `frontend.menu_oracle_shots`
+Build `tools/capture_frontend.gd` (page arg + deterministic navigation) and
+`tools/frontend_oracle_compare.py` (image compare with per-page thresholds).
+Generate the oracle shots with the jcause SW renderer (`remaster` frontend
+screenshot path) into an external directory; record the command in the tool
+docstring.
+Accept: 9 pages captured; comparison report per page with a threshold; the
+entry closes when the report exists and passes on this host (or narrows to the
+failing pages with numbers).
+
+---
+
+### Wave D — content coverage
+
+#### D1. `world_mapping.fallback_scene`
+Today: 158/201 fallback, 43 resolved; we resolve A1M25 where the reference
+falls back, and A2M10 reports 45/44 queries/matches vs the reference 16/15.
+Both divergences point at the same thing: our position extraction is broader
+than the reference's. Work:
+1. Diff the position sets: reference terrain rects come from objective markers,
+   trigger centres, vehicle spawns and weapon positions only
+   (`docs/jc2026-remaster.md` N2.5). Exclude whatever we add beyond that
+   (likely nested-record positions).
+2. Re-derive with the reference's exact rule and the ≥2-covered-positions
+   acceptance; verify A1M25 falls back and A2M10 reports 15/16 @ 1.73 m.
+3. Produce a per-mission scene report and compare against the reference's
+   `--mission-list=verbose` totals (201 entries, 129 with objectives, 356
+   objectives / 720 triggers / 109 vehicle spawns).
+Accept: scene selection matches the reference for all 201 (or every mismatch is
+listed with its cause); the fallback count changes and is re-pinned; the entry
+closes with the new number in the reason column.
+
+#### D2. `mission_vm.unhandled_tokens` (832 → documented floor)
+Order by occurrence, decode the consumer in the reference first, then implement:
+`CGroupSpawner` (2,723 roots), `CInfoMessage` (476), `CBookMark` (425),
+`CItemPickup` (164), `CCreationMsg` (141), `CCheckPoint` (118),
+`CUserInputObject` (121), `CGuiTimerWindow` (36), `CTrain`/`CTrainWagon` (23),
+`CSplineAnimation` (5). Each class: field decode in `mission_reader` (with ids
+and cites), a VM handler or a documented handled disposition, a coverage row, a
+unit test, and a census delta.
+Rules: never invent a consumer; producer-only events with no reference consumer
+stay counted and are listed by name with that reason.
+Accept: unhandled drops materially (target ≤ 300 overall, ≤ 20 in A1M1); every
+remaining class has a named reason; the A1M1 ceiling is re-pinned deliberately.
+
+#### D3. `mission_vm.blocked_missions` (78)
+Breakdown: 64 `vm_no_objectives`, 11 `vm_failed`, 3 `vm_objectives_active`,
+30 `vm_missing_tokens` (reasons overlap). Work:
+1. Per-category completion: activities are not objective missions. Use their
+   own decoded completion mechanics (safehouse capture, race finish, item
+   pickup, checkpoint) once D2 lands; the reference itself never completes a
+   zero-objective mission via `refresh_current` (`all_complete = !states_.empty()`),
+   so the sweep definition must be per-category, not a faked objective.
+2. The 11 `vm_failed` are exhaustive-walk artifacts (fail tokens fed by the
+   walk). Add a walk mode that does not feed `gameover`/fail tokens unless the
+   mission's own state machine asks for them.
+3. Report playable per category and match the reference's 129-entry
+   "has objectives" set as the target for story/activity entries.
+Accept: playable count rises with each cause documented; the sweep prints a
+per-category table; blocked entries still print exact `class:token` lists.
+
+#### D4. `mission.level_hint_semantics`
+`0x6b7d9fdd` (level) is consumed as a hint only. Sweep: correlate the value
+across all 201 missions with scene/terrain/agent spawn heights; check the
+reference consumer list (`mission.hpp:265`, `:659` mention it for agent spawn
+points and particle resources). If it selects an editor layer or a spawn tier,
+decode it and use it; if it is editor metadata, record the decision.
+Accept: either a decoded meaning with a cite and a consumer, or a decision line.
+
+#### D5. `navigation.interior_ceiling`
+Evidence first: enumerate shipped missions whose objective/trigger positions
+fall inside building footprints (interior worlds). If none of the 201 requires
+interiors, record the decision and close. If some do, implement multi-level nav:
+per-level `.spg` + portal/teleport links + the existing distance-trigger
+mechanics, with a route test per level.
+Accept: either the evidence list is empty (decision) or one interior mission
+routes end-to-end.
+
+#### D6. `terrain.regrounding_unproven`
+Decide the rule from data: compare authored static-placement Y against terrain
+height at building/road positions across several scenes; if authored Y is
+consistently the ground contact, the rule is "keep authored" (prove with a
+tolerance distribution); if it drifts, implement re-grounding with a switch and
+a report. Either way the entry closes with the measured distribution.
+Accept: test prints the per-scene Y residual histogram and pins the chosen rule.
+
+---
+
+### Wave E — media, platform, settings
+
+#### E1. `fmv.webm_codec`
+Verified locally: `ffmpeg` here has `libvpx`/`libvpx-vp9` and **no**
+`libtheora`, and Godot 4.4 ships only `VideoStreamTheora`. Work:
+1. Add a codec-free **frame-sequence backend**: `tools/convert_fmv.py
+   --frames` decodes to `frames/%05d.jpg` at a documented size/fps + a manifest
+   entry (`backend: "frames"`, frame count, per-frame hashes); `movie_layer.gd`
+   gains a frame backend that maps the mission tick to a frame index and swaps
+   an `ImageTexture` (preloaded window of N frames to bound memory).
+2. Keep the Theora path when an encoder exists (`ffmpeg -encoders | grep
+   theora`), documented as the preferred backend.
+3. Audio stays as today (per-track WAV on the W10 buses).
+4. Conversion: M01Intro 2470 frames / 82.4157 s, M01Outro 1563 / 52.1522 s,
+   2997/100 fps, 5 tracks each — verify both convert and play.
+Accept: frame backend plays in a desktop run with no codec warning; timing
+helpers unchanged (`wall_start` still a tick-derived parameter); skip input ends
+the movie through the existing `movie_finish` path.
+
+#### E2. `fmv.playback_frontend_unverified`
+Headless probe: with the frame backend, assert in a skip-guarded test that the
+manifest parses, the tick→frame mapping is monotonic and clamped, the audio
+tracks load as `AudioStreamWAV`, and the layer reports `playing` then
+`finished` without touching mission state (the existing invariant test).
+Accept: probe green; the remaining claim ("it looks right") stays user-run and
+is stated as such in the closure evidence.
+
+#### E3. `audio.frontend_unverified`
+Headless probe with Godot's dummy audio driver: assert bus layout
+(Master/SFX/Music/Dialogue), that a resolved bank clip starts a player on the
+right bus, that `playback_position` advances while `playing`, that music
+replacement retires the previous voice, and that a missing clip produces a
+counted skip. Machine-verifies routing; audible parity stays user-run.
+Accept: probe green; entry narrowed to the audible claim and then closed with
+that evidence.
+
+#### E4. `frontend.settings_values`
+Decoded inputs: `frontend_pc.bl` has 3 `CGuiSpinner` (step/width/height) and 16
+`CGuiRadioBtnGrp` (option lists); W11.2 already renders them with cycling
+values. Work: build a settings model (page → item → type/range/default, decoded
+where authored, native default otherwise), persist to `user://settings.cfg`
+(never the install), apply what is wired today (HUD on/off, music/SFX volume,
+LOD/shadow toggles), and label undecoded semantics per value.
+Accept: round-trip persistence test; a fresh profile loads defaults; no write
+outside `user://`; entry closed (value *semantics* stay labelled native where
+the original is silent).
+
+#### E5. `ci.cross_platform_unverified`
+Push a branch and let the matrix run (Linux build + symbol check, Windows build
++ `.def` check, macOS extension smoke). Requires runners; no local substitute
+beyond the linker-level checks already done.
+Accept: three jobs green on the remote; the entry closes with the run URL.
+
+---
+
+## 3. Commit and verification protocol (per step, same as P0–P7)
+
+Every step is one bounded subagent plus an orchestrator verify/commit:
+
+1. subagent implements, runs build + its tests, reports numbers;
+2. orchestrator: `cmake --build --preset debug`, `ctest --preset debug`,
+   corpus run when the step touches mission content
+   (`JC_GAME_ROOT=/Users/ozymand1as/Documents/Personal_projects/jcause/game`,
+   full corpus ≈ 1450 s), `python3 tools/check_hygiene.py`,
+   clang-format dry-run on changed C++ (direct binary:
+   `/tmp/jg_cf/lib/python3.15/site-packages/clang_format/data/bin/clang-format`),
+   Godot headless `--import` + `run_tests.gd` + smoke + `shader_library.gd`
+   (17/17);
+3. the same commit removes the gap line and adds the closed line — never a
+   commit that leaves the allowlist partially closed;
+4. `WORKLOG.md` entry with the before/after numbers and the deliberate hash-pin
+   list.
+
+Hash discipline: any pin update is listed explicitly in the commit message.
+Simulation-affecting steps (B1, B2, D2, D3, D6) expect pin churn; presentation
+steps (C, E) must not move a simulation hash — assert it.
+
+---
+
+## 4. Expected end state
+
+| Class | entries | after |
+|---|---|---|
+| A — code-closable | 16 | closed |
+| B — harness built, user run pending | 6 | 2–3 closed on this host (C4, C7 if the oracle render is produced), remainder open with a harness |
+| C — decisions | 6 | closed by recorded decision |
+
+Concrete targets:
+* `known-gaps.txt` 28 → **≤ 6**;
+* `mission_vm.unhandled_tokens` 832 → **≤ 300**, A1M1 ≤ 20;
+* playable missions 123 → **≥ 160**, with the reference's 129-objective set as
+  the hard floor;
+* fallback worlds 158 → **reference parity** (expected to drop sharply once the
+  position extraction matches);
+* frame-4230 gate: FAIL (PSNR 9.95) → **PASS** at 16.3561 dB / 0.604380 SSIM /
+  19.6193, with water coverage proven by 406 tiles / 26,432 triangles;
+* all other gates stay green: ctest baseline grows, GDScript grows, shaders
+  17/17, hygiene 0/0, exported symbols unchanged.
+
+## 5. Risks and mitigations
+
+| risk | mitigation |
+|---|---|
+| Case-insensitive matching (B1) moves many pins at once | land it alone, list every pin, re-run the full corpus census and diff the aggregate before/after |
+| Relay state (B2) changes the checkpoint blob | v2 read path + record schema bump, both tested; old saves stay loadable |
+| Water clipmap (C1) is real geometry work | acceptance is numeric (406/26,432 and 375/31,200) before any visual claim; keep the plane as a labelled fallback |
+| Minimap bake (C5) cannot match an undecodable guest bake | define a measured tolerance, re-label the residual as fidelity, never claim decode |
+| Token lowering (D2) can invent consumers | decode the reference consumer first; producer-only events stay counted with a named reason |
+| PSNR (C4) may plateau below target | split the residual by ROI into its own named entries rather than editing the target |
+| Decisions (A2/A3/A4/A5) could look like hiding reds | each decision cites evidence (paths searched, record ids) and lives in the closed registry with the decision reference |
