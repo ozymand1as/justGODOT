@@ -4148,6 +4148,24 @@ Legend for provenance of decisions:
   the oracle crop (recorded tolerance: per-channel MAE <= 24/255, p95 <= 48/255).
   `docs/known-gaps.txt` keeps `minimap.tile_bake`.
 
+### Wave C6 headless part — shader pixel harness (W14.16, gate stays open)
+- New `godot/scripts/shader_pixel_probe.gd` renders each of the 17 shaders on a
+  fixed 256x256 quad with deterministic sampler textures and a fixed uniform
+  table, hashes the RGBA with FNV-1a (64-bit, 16 hex digits), runs the coarse
+  sanity checks (non-black, coverage, dominant channel) and writes PNGs plus
+  `hashes.txt`. `godot/tests/shader_pixels.gd` covers arg parsing, 17/17 shader
+  load and uniform coverage, a golden FNV value and the render-or-skip path.
+- `game_root.gd` gains `--shader-pixels[=DIR]` beside `--frame4230`: a
+  rendering host captures per frame and writes the manifest; the headless
+  dummy renderer prints a labelled SKIP.
+- Headless result: 17/17 shaders load, 0 rendered / 17 would render (dummy
+  renderer). No hashes are fabricated.
+- Verification: `ctest --preset debug` 1348/1348; Godot headless 310/310;
+  hygiene 0/0 (429 files); `git diff --check` clean.
+- Gate NOT closed: the 17/17 pixel render needs a desktop GPU run
+  (`Godot --path godot -- --shader-pixels`); `frontend.shader_pixels` stays in
+  `docs/known-gaps.txt`.
+
 ### Wave C3 — ROI rects frozen from oracle row scans (W14.14)
 - `tools/frame4230_gate.py` DEFAULT_ROIS: terrain and water lost the APPROX
   label and became `derived`, each provenance naming the scan: rows 0..159

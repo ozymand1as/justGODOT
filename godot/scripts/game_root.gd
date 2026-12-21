@@ -17,6 +17,7 @@ const JCVegetationLayer = preload("res://scripts/vegetation_layer.gd")
 const JCPropBatchLayer = preload("res://scripts/prop_batch_layer.gd")
 const JCParticleLayer = preload("res://scripts/particle_layer.gd")
 const JCShadowCasterSet = preload("res://scripts/shadow_caster_set.gd")
+const JCShaderPixelProbe = preload("res://scripts/shader_pixel_probe.gd")
 
 ## Emitted when the pause menu's Quit-to-desktop action runs (before the tree
 ## actually quits). Tests observe it without a tree; a real run then quits.
@@ -130,6 +131,16 @@ signal quit_requested
 ## the followed 64 m cell. The printed gate command
 ## is tools/frame4230_gate.py with the reference from
 ## $JC_FRAME4230_REFERENCE (the oracle PPM is external, never committed).
+##
+## C6 shader pixel probe: `godot --path godot -- --shader-pixels[=DIR]`
+## renders each of the 17 M13 shaders (godot/shaders/*.gdshader) on one fixed
+## quad at 256x256 into DIR (default build/shader_pixels/, ignored), prints the
+## 64-bit FNV-1a hash of each RGBA image and a coarse sanity check (non-black;
+## dominant channel for the sky/env-cube, water and emissive families) and
+## writes DIR/hashes.txt. Headless-safe: without a rendering driver it prints
+## a labelled SKIP with the user-run command and writes nothing. Cross-GPU
+## variance is out of scope: a hash is evidence for one host, never a pinned
+## golden.
 
 ## W13.4 diagnostics dump: `godot --path godot -- --diagnostics[=PATH]` writes
 ## the W13.2 canonical text report (jc_diagnostics + the presentation-only
@@ -152,6 +163,13 @@ const FRAME4230_FLAG: String = "--frame4230"
 const FRAME4230_DEFAULT_OUTPUT: String = "res://../build/frame4230_capture.png"
 const FRAME4230_DEFAULT_WARMUP: int = 8
 const FRAME4230_DEFAULT_SIZE: Vector2i = Vector2i(640, 480)
+
+## --- C6 shader pixel probe -------------------------------------------------
+## `--shader-pixels[=DIR]` renders the 17 shaders offscreen (256x256 each) into
+## DIR (default build/shader_pixels/, ignored) and records 64-bit hashes plus
+## the coarse sanity assertions.
+const SHADER_PIXELS_FLAG: String = "--shader-pixels"
+const SHADER_PIXELS_DEFAULT_OUTPUT_DIR: String = "res://../build/shader_pixels"
 
 ## --- W13.4 diagnostics dump ------------------------------------------------
 ## `godot --path godot -- --diagnostics[=PATH]` writes the W13.2 canonical
@@ -584,6 +602,19 @@ var frame4230_capture_active: bool = false
 var frame4230_capture_options: Dictionary = {}
 var _frame4230_warmup_left: int = 0
 
+## C6 shader pixel probe: active while the offscreen 17-shader capture runs,
+## the parsed options, the probe viewport/quad, the fixed sampler inputs, the
+## next shader index, whether the current material was already configured (one
+## rendered frame per shader) and the recorded entries.
+var shader_pixels_capture_active: bool = false
+var shader_pixels_capture_options: Dictionary = {}
+var _shader_pixels_viewport: SubViewport = null
+var _shader_pixels_quad: MeshInstance3D = null
+var _shader_pixels_textures: Dictionary = {}
+var _shader_pixels_index: int = 0
+var _shader_pixels_configured: bool = false
+var _shader_pixels_entries: Array[Dictionary] = []
+
 ## W13.4 diagnostics dump: enabled by the user-arg flag, the output path
 ## (res://, user:// or absolute), the periodic interval in fixed ticks
 ## (0 = boot + exit only) and how many dumps were written.
@@ -596,6 +627,7 @@ var diagnostics_dump_count: int = 0
 func _ready() -> void:
 	initialize()
 	_maybe_start_frame4230_capture()
+	_maybe_start_shader_pixels()
 	_maybe_start_diagnostics()
 
 
@@ -608,9 +640,9 @@ func _exit_tree() -> void:
 
 
 func _physics_process(delta: float) -> void:
-	# Capture mode freezes the simulation: the camera and the world are a
+	# Capture modes freeze the simulation: the camera and the world are a
 	# still frame, so the PNG is deterministic (no wall clock, no ticks).
-	if frame4230_capture_active:
+	if frame4230_capture_active or shader_pixels_capture_active:
 		return
 	step_once(delta)
 
@@ -623,6 +655,9 @@ func _physics_process(delta: float) -> void:
 ## JCInputFrame or the canonical hash. The aim FOV variant mirrors the jc_aim
 ## input action (frontend wiring; headless reads it as not held).
 func _process(delta: float) -> void:
+	if shader_pixels_capture_active:
+		_shader_pixels_capture_tick()
+		return
 	if frame4230_capture_active:
 		# Capture owns the camera: no rig, no sequencer override. Streaming
 		# still drains so the mission chunks materialize behind the camera.
@@ -4661,6 +4696,159 @@ func _frame4230_instructions() -> String:
 		+ "(drop --frame4230-mission=A1M1 to capture whatever scene is loaded)\n"
 		+ "then run the gate:\n"
 		+ "  " + _frame4230_gate_command("build/frame4230_capture.png"))
+
+
+## --- C6 shader pixel probe ------------------------------------------------
+
+
+## Parses the shader-pixel flags out of a user-arg list (the args after `--`).
+## `--shader-pixels[=DIR]` (or `--shader-pixels DIR`) enables the probe;
+## unknown args are ignored, like the frame-4230 parser. Pure: no engine
+## state, identical input -> identical Dictionary.
+static func parse_shader_pixels_args(args: PackedStringArray) -> Dictionary:
+	var options: Dictionary = {
+		"enabled": false,
+		"output_dir": SHADER_PIXELS_DEFAULT_OUTPUT_DIR,
+	}
+	var index: int = 0
+	while index < args.size():
+		var arg: String = args[index]
+		if arg == SHADER_PIXELS_FLAG:
+			options["enabled"] = true
+			if index + 1 < args.size() and not args[index + 1].begins_with("--"):
+				options["output_dir"] = args[index + 1]
+				index += 1
+		elif arg.begins_with(SHADER_PIXELS_FLAG + "="):
+			options["enabled"] = true
+			var value: String = arg.substr(SHADER_PIXELS_FLAG.length() + 1)
+			if not value.is_empty():
+				options["output_dir"] = value
+		index += 1
+	return options
+
+
+## Starts the probe from _ready when the flag is present (frame-4230 wins if
+## both are passed: one capture owns the frame at a time).
+func _maybe_start_shader_pixels() -> void:
+	if frame4230_capture_active:
+		return
+	var options := parse_shader_pixels_args(OS.get_cmdline_user_args())
+	if not bool(options.get("enabled", false)):
+		return
+	start_shader_pixels_capture(options, true)
+
+
+## Starts the offscreen 17-shader capture and returns the preparation report.
+## Headless-safe: without a rendering driver it prints a labelled skip with
+## the user-run command and writes nothing. quit_when_done is false in tests.
+func start_shader_pixels_capture(options: Dictionary, quit_when_done: bool = true) -> Dictionary:
+	var report: Dictionary = {
+		"disposition": "skipped",
+		"reason": "",
+		"label": "",
+		"instructions": "",
+		"rendered": 0,
+		"manifest": "",
+	}
+	if not JCShaderPixelProbe.rendering_available():
+		var count: int = JCShaderPixelProbe.shaders().size()
+		report["reason"] = JCShaderPixelProbe.skip_reason()
+		report["label"] = "shader pixels: SKIP (%s): %d/%d shaders parse; 0 rendered, %d would render" % [
+			report["reason"], count, count, count]
+		report["instructions"] = _shader_pixels_instructions()
+		print(String(report["label"]))
+		print(String(report["instructions"]))
+		if quit_when_done and is_inside_tree():
+			get_tree().quit(0)
+		return report
+	var scene: Dictionary = JCShaderPixelProbe.build_probe_scene(self)
+	_shader_pixels_viewport = scene["viewport"]
+	_shader_pixels_quad = scene["quad"]
+	_shader_pixels_textures = JCShaderPixelProbe.make_probe_textures()
+	_shader_pixels_index = 0
+	_shader_pixels_configured = false
+	_shader_pixels_entries = []
+	shader_pixels_capture_active = true
+	shader_pixels_capture_options = options.duplicate()
+	shader_pixels_capture_options["quit"] = quit_when_done
+	print("shader pixels: rendering %d shaders at %dx%d into %s" % [
+		JCShaderPixelProbe.shaders().size(),
+		JCShaderPixelProbe.PROBE_SIZE.x, JCShaderPixelProbe.PROBE_SIZE.y,
+		str(options.get("output_dir", SHADER_PIXELS_DEFAULT_OUTPUT_DIR))])
+	report["disposition"] = "ready"
+	report["label"] = "shader pixels: ready"
+	return report
+
+
+## One rendered frame per shader: configure the material, wait a frame, then
+## read the viewport image and record it. Never reads before a frame with the
+## material was drawn (no stale or fabricated hash).
+func _shader_pixels_capture_tick() -> void:
+	var paths: Array[String] = JCShaderPixelProbe.shaders()
+	if (_shader_pixels_viewport == null or _shader_pixels_quad == null
+			or _shader_pixels_index >= paths.size()):
+		_finish_shader_pixels_capture()
+		return
+	var path: String = paths[_shader_pixels_index]
+	if not _shader_pixels_configured:
+		var shader := load(path) as Shader
+		if shader == null:
+			_shader_pixels_entries.append({
+				"shader": path.get_file(), "png": "", "path": "", "hash": 0,
+				"hash_hex": "", "sanity": {"ok": false, "failures": ["shader failed to load"]},
+				"ok": false, "error": "shader failed to load",
+			})
+			_shader_pixels_index += 1
+			return
+		_shader_pixels_quad.material_override = JCShaderPixelProbe.build_material(
+			shader, path, _shader_pixels_textures)
+		_shader_pixels_configured = true
+		return
+	var image: Image = _shader_pixels_viewport.get_texture().get_image()
+	var output_dir: String = JCShaderPixelProbe.output_dir_absolute(
+		str(shader_pixels_capture_options.get("output_dir", SHADER_PIXELS_DEFAULT_OUTPUT_DIR)))
+	var entry: Dictionary = JCShaderPixelProbe.capture_entry(path, image, output_dir)
+	_shader_pixels_entries.append(entry)
+	var sanity: Dictionary = entry.get("sanity", {})
+	var state: String = "ok" if bool(entry.get("ok", false)) else str(sanity.get("failures", []))
+	print("shader pixels: %s %s %s" % [entry.get("png", ""), entry.get("hash_hex", ""), state])
+	_shader_pixels_index += 1
+	_shader_pixels_configured = false
+
+
+## Writes the hash manifest, prints the summary and quits (0 only when all 17
+## rendered and every sanity check passed).
+func _finish_shader_pixels_capture() -> void:
+	var paths: Array[String] = JCShaderPixelProbe.shaders()
+	var output_dir: String = JCShaderPixelProbe.output_dir_absolute(
+		str(shader_pixels_capture_options.get("output_dir", SHADER_PIXELS_DEFAULT_OUTPUT_DIR)))
+	var manifest: String = JCShaderPixelProbe.write_manifest(output_dir, _shader_pixels_entries)
+	var rendered: int = 0
+	var failed: int = 0
+	for entry: Dictionary in _shader_pixels_entries:
+		if not String(entry.get("hash_hex", "")).is_empty():
+			rendered += 1
+		if not bool(entry.get("ok", false)):
+			failed += 1
+	print("shader pixels: %d/%d rendered, %d sanity failure(s)" % [rendered, paths.size(), failed])
+	if not manifest.is_empty():
+		print("shader pixels manifest: %s" % manifest)
+	shader_pixels_capture_active = false
+	if _shader_pixels_viewport != null:
+		_shader_pixels_viewport.free()
+		_shader_pixels_viewport = null
+	_shader_pixels_quad = null
+	if bool(shader_pixels_capture_options.get("quit", true)) and is_inside_tree():
+		get_tree().quit(1 if failed > 0 or rendered < paths.size() else 0)
+
+
+## Frontend instructions printed by the headless skip (the probe needs a real
+## rendering driver, so CI cannot close C6).
+func _shader_pixels_instructions() -> String:
+	return ("shader pixels need a GPU-presented frame; run without --headless on a desktop:\n"
+		+ "  godot --path godot -- --shader-pixels\n"
+		+ "PNGs and the 64-bit hashes go to build/shader_pixels/ (ignored);\n"
+		+ "the same harness runs in the test suite: godot/tests/shader_pixels.gd")
 
 
 ## --- W13.4 diagnostics dump ------------------------------------------------
