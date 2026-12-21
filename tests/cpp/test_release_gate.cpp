@@ -434,7 +434,6 @@ std::vector<std::string> current_red_gates() {
         "native_policy.values",
         "navigation.interior_ceiling",
         "physics.islands_caller_fed",
-        "save.native_layout_undecoded",
         "shadows.projected_mask",
         "terrain.regrounding_unproven",
         "water.coverage_4230",

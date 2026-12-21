@@ -38,7 +38,6 @@ movie.queue_drops_no_producer|plan §8|The movie-queue-drop diagnostics counter 
 native_policy.values|plan §8|Values with no decoded source stay labelled native policy: FMV bitrate/codec/warm-up, LOD distances, clutch max(derived,100), motion-7 = static, ragdoll masses/damping, vehicle defaults and sky/atmosphere. Each site documents its label.
 navigation.interior_ceiling|plan §7 remaining unknowns|Interiors and multi-level navigation are not supported beyond the current single-level ceiling (next-steps step 13).
 physics.islands_caller_fed|plan §8|Jolt exposes no island count, so physics_islands is caller-fed and never invented by the diagnostics block.
-save.native_layout_undecoded|plan §8|The native JC26SAVE layout is not decoded; the save/checkpoint format is a native reimplementation with a version policy, a fidelity target and never a byte-identity claim.
 shadows.projected_mask|plan §8|Shadows are off in the baseline captures; the projected mask is a labelled diagnostic placeholder until the decoded projection lands.
 terrain.regrounding_unproven|decision §7.2|Guest static-placement re-grounding is unproven; authored transforms are kept as-is under the resolved rule, so no re-grounding switch exists.
 water.coverage_4230|plan §8 (D4 gate)|The water surface is a fixed plane at the world origin, about 20 km from the frame-4230 eye, so the water ROI cannot match until coverage is camera/player-relative.

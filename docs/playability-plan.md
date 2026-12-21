@@ -881,6 +881,19 @@ User answers + jcause investigation. Each resolution names its evidence.
    carry eye/target/FOV/viewport); the user runs the frontend captures,
    the batch gate scores them headlessly.
 
+9. **Save format — RESOLVED (recorded non-goal for the original layout).**
+   Original Just Cause saves were never decoded and are a recorded non-goal:
+   the jcause guest loader is `FUN_00492320` (16 KiB profile at offset 0,
+   slot *n* at `n*0x14000 + 0x4000`, length `0x14000`; the only
+   `JCSaves.sav` in the install is guest-written by our own runs, no shipped
+   save exists), and the jcause remaster decision (N6.0,
+   `jcause/remaster/save/save_file.hpp`, `docs/jc2026-remaster.md` §N6.0)
+   is explicitly "never read or claim the original `save*.dat` format".
+   The remaster's own versioned format is the fidelity target: per-kind
+   schema versions (`src/runtime/save_system.hpp`), a JCMF blob version
+   policy for checkpoints, and a reader that rejects unknown schemas
+   cleanly. No byte-identity with the original is claimed or required.
+
 **Remaining unknowns (non-blocking, tracked in code/docs):** interior /
 multi-level navigation ceiling (next-steps step 13); `.spg` kdtree bytes
 (opaque, unused); `mission.level` semantics beyond hint; guest static-

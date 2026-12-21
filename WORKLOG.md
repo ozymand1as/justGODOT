@@ -3783,3 +3783,19 @@ Legend for provenance of decisions:
 - Open list: 28 -> 27; closed registry: 0 -> 1. Registry union still 28.
 - Verification: ctest 1315/1315; hygiene 0/0; no code or hash change.
 - NEXT: Wave A3 (`save.native_layout_undecoded` evidence sweep).
+
+### Wave A3 — close save.native_layout_undecoded by decision (W14.3)
+- Evidence sweep: the guest save loader is `FUN_00492320` (16 KiB profile at
+  offset 0, slot n at `n*0x14000 + 0x4000`, length `0x14000`); the only
+  `JCSaves.sav` in the install is guest-written by our own runs (98,304 B =
+  0x4000 + 0x14000), no shipped save sample exists, and the jcause remaster
+  decision N6.0 (`remaster/save/save_file.hpp`, `docs/jc2026-remaster.md`)
+  explicitly does not read or claim the original `save*.dat` format.
+- Recorded as item 9 of `docs/playability-plan.md` §7: the original layout
+  is a non-goal; the native versioned format is the fidelity target (per-kind
+  schema versions, JCMF blob version policy, clean unknown-schema reject).
+- Removed from `docs/known-gaps.txt`, added to `docs/known-gaps-closed.txt`
+  (evidence: `src/runtime/save_system.hpp`, `tests/cpp/test_save_system.cpp`).
+- Open list: 27 -> 26; closed registry: 1 -> 2.
+- Verification: ctest 1315/1315; hygiene 0/0; no code or hash change.
+- NEXT: Wave A4 (`frontend.missions_page` evidence sweep).

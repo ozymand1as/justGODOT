@@ -17,3 +17,4 @@
 # partial fix: split the entry first, then close the half that is proven.
 
 minimap.vehicle_icons|W14.2|decided in docs/playability-plan.md §7.7: the 25 CGuiMapIconType records carry no vehicle type and the oracle plots none; src/runtime/minimap_plan.cpp keeps the opt-in marker off (original_plots=false), pinned by tests/cpp/test_minimap_plan.cpp [minimap]
+save.native_layout_undecoded|W14.3|decided in docs/playability-plan.md §7 item 9: original save layout undocumented (guest loader FUN_00492320 only, no shipped sample) and a recorded non-goal; native versioned format contract in src/runtime/save_system.hpp pinned by tests/cpp/test_save_system.cpp
