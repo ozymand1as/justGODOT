@@ -614,6 +614,20 @@ target_link_libraries(jc_hud_plan_tests PRIVATE jc_runtime Catch2::Catch2WithMai
 
 catch_discover_tests(jc_hud_plan_tests)
 
+# Minimap plan/state tests (docs/playability-plan.md W9.4;
+# src/runtime/minimap_plan.hpp): synthetic icon records only, the draw-order
+# table, category policy, raster stack provenance, world->map UV, height ramp,
+# zoom/projection composition, placeholder labels and plan/state determinism.
+# The corpus census at the end of the file is opt-in via JC_GAME_ROOT and
+# skips itself when unset.
+add_executable(jc_minimap_plan_tests
+    test_minimap_plan.cpp
+)
+jc_enable_warnings(jc_minimap_plan_tests)
+target_link_libraries(jc_minimap_plan_tests PRIVATE jc_runtime Catch2::Catch2WithMain)
+
+catch_discover_tests(jc_minimap_plan_tests)
+
 # World-command realizer tests (docs/next-steps.md step 2, WORLD COMMAND
 # CONSUMER -> REAL SIDE EFFECTS, the remaining sinks;
 # src/runtime/world_command_realizer.cpp): synthetic sound providers (injected

@@ -4040,6 +4040,11 @@ Dictionary JCGameBridge::hud_art() {
     return jc_hud_art_report(content_.get());
 }
 
+Dictionary JCGameBridge::minimap_state(const Dictionary &snapshot) {
+    // W9.4: minimap plan + one composed frame from the caller snapshot.
+    return jc_minimap_report(content_.get(), snapshot);
+}
+
 // --- W10 audio: bank library, stream construction and player bridge --------------
 
 namespace {
@@ -5045,6 +5050,7 @@ void JCGameBridge::_bind_methods() {
                                 &JCGameBridge::shadow_receiver_uv);
     ClassDB::bind_method(D_METHOD("hud_plan"), &JCGameBridge::hud_plan);
     ClassDB::bind_method(D_METHOD("hud_art"), &JCGameBridge::hud_art);
+    ClassDB::bind_method(D_METHOD("minimap_state", "snapshot"), &JCGameBridge::minimap_state);
     // W10 audio.
     ClassDB::bind_method(D_METHOD("audio_load_bank", "name"), &JCGameBridge::audio_load_bank);
     ClassDB::bind_method(D_METHOD("audio_load_sobs"), &JCGameBridge::audio_load_sobs);

@@ -260,6 +260,7 @@ add_library(jc_runtime STATIC
     src/runtime/chunk_streamer.cpp
     src/runtime/hud_layout.cpp
     src/runtime/hud_plan.cpp
+    src/runtime/minimap_plan.cpp
     src/runtime/world_command_realizer.cpp
     src/runtime/diagnostics.cpp
     # W6.5/W6.6: persistent projectiles + explosive placement + material

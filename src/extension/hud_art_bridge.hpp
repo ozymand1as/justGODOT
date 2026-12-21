@@ -60,6 +60,17 @@ Dictionary jc_hud_plan_report(just_godot::JCGameContent *content);
 //   placeholder_count, placeholders, decode_failed, census, error
 Dictionary jc_hud_art_report(just_godot::JCGameContent *content);
 
+// The W9.4 minimap report Dictionary: the draw-ordered icon type table (decoded
+// CGuiMapIconType fields + native role), the marker category policy, the raster
+// source stack with the decoded world bounds, the art presence census and one
+// composed frame from `snapshot` (all keys optional: viewport, player position/
+// velocity, heading, hspeed, dt, zoom_z, orientation, markers, native actor/
+// vehicle marker opt-ins). Fixed field order:
+//   hash, content, icon_type_count, icons, categories, raster, art,
+//   icon_art_present, provenance, frame, error
+// Works without content (empty icon table, fixed tables only).
+Dictionary jc_minimap_report(just_godot::JCGameContent *content, const Dictionary &snapshot);
+
 // Godot-facing HUD art helpers. The class owns no state: every method is a
 // pure conversion or a main-thread resource construction.
 class JCHudArt : public RefCounted {

@@ -4,12 +4,15 @@
 #include "assets/texture_decoder.hpp"
 #include "extension/game_content.hpp"
 #include "extension/texture_bridge.hpp"
+#include "runtime/minimap_plan.hpp"
 
 #include <godot_cpp/classes/atlas_texture.hpp>
 #include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/variant/array.hpp>
+#include <godot_cpp/variant/char_string.hpp>
 #include <godot_cpp/variant/vector2.hpp>
 #include <godot_cpp/variant/vector2i.hpp>
+#include <godot_cpp/variant/vector3.hpp>
 
 #include <algorithm>
 #include <cctype>
@@ -18,6 +21,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -708,6 +712,383 @@ void JCHudArt::_bind_methods() {
     ClassDB::bind_static_method("JCHudArt",
                                 D_METHOD("placeholder_texture", "width", "height", "colour"),
                                 &JCHudArt::placeholder_texture);
+}
+
+// --- W9.4 minimap report -----------------------------------------------------
+
+namespace {
+
+bool variant_number(const Variant &value, double &out) {
+    if (value.get_type() == Variant::INT) {
+        out = static_cast<double>(static_cast<int64_t>(value));
+        return true;
+    }
+    if (value.get_type() == Variant::FLOAT) {
+        out = static_cast<double>(value);
+        return true;
+    }
+    return false;
+}
+
+double dict_number(const Dictionary &dict, const char *key, double fallback) {
+    double value = 0.0;
+    return variant_number(dict.get(StringName(key), Variant()), value) ? value : fallback;
+}
+
+bool dict_bool(const Dictionary &dict, const char *key, bool fallback) {
+    const Variant value = dict.get(StringName(key), Variant());
+    return value.get_type() == Variant::BOOL ? static_cast<bool>(value) : fallback;
+}
+
+std::string dict_string(const Dictionary &dict, const char *key) {
+    const Variant value = dict.get(StringName(key), Variant());
+    if (value.get_type() != Variant::STRING) {
+        return {};
+    }
+    const String text = static_cast<String>(value);
+    const CharString utf8 = text.utf8();
+    return std::string(utf8.get_data());
+}
+
+// One world position (x, z) from a Vector3 or a 3-number Array.
+bool variant_xz(const Variant &value, double &x, double &z) {
+    if (value.get_type() == Variant::VECTOR3) {
+        const Vector3 position = value;
+        x = position.x;
+        z = position.z;
+        return true;
+    }
+    if (value.get_type() != Variant::ARRAY) {
+        return false;
+    }
+    const Array array = value;
+    if (array.size() < 3) {
+        return false;
+    }
+    double vx = 0.0;
+    double vy = 0.0;
+    double vz = 0.0;
+    if (!variant_number(array[0], vx) || !variant_number(array[1], vy) ||
+        !variant_number(array[2], vz)) {
+        return false;
+    }
+    x = vx;
+    z = vz;
+    return true;
+}
+
+just_godot::JcViewport viewport_from_snapshot(const Dictionary &snapshot) {
+    const Variant value = snapshot.get(StringName("viewport"), Variant());
+    if (value.get_type() == Variant::ARRAY) {
+        const Array array = value;
+        double width = 0.0;
+        double height = 0.0;
+        if (array.size() >= 2 && variant_number(array[0], width) &&
+            variant_number(array[1], height)) {
+            return just_godot::JcViewport{static_cast<std::int32_t>(width),
+                                          static_cast<std::int32_t>(height)};
+        }
+    }
+    if (value.get_type() == Variant::VECTOR2I) {
+        const Vector2i size = value;
+        return just_godot::JcViewport{size.x, size.y};
+    }
+    if (value.get_type() == Variant::VECTOR2) {
+        const Vector2 size = value;
+        return just_godot::JcViewport{static_cast<std::int32_t>(size.x),
+                                      static_cast<std::int32_t>(size.y)};
+    }
+    return just_godot::JcViewport{1280, 720};
+}
+
+just_godot::JcMinimapMarkerCategory category_from_variant(const Variant &value) {
+    using Category = just_godot::JcMinimapMarkerCategory;
+    if (value.get_type() == Variant::INT) {
+        const int64_t raw = static_cast<int64_t>(value);
+        if (raw >= 0 && raw < static_cast<int64_t>(Category::count)) {
+            return static_cast<Category>(raw);
+        }
+        return Category::objective;
+    }
+    if (value.get_type() == Variant::STRING) {
+        const String text = static_cast<String>(value);
+        for (int i = 0; i < static_cast<int>(Category::count); ++i) {
+            const Category category = static_cast<Category>(i);
+            if (text == String(just_godot::jc_minimap_marker_category_name(category))) {
+                return category;
+            }
+        }
+    }
+    return Category::objective;
+}
+
+Dictionary minimap_icon_dictionary(const just_godot::JcMinimapIcon &icon) {
+    Dictionary row;
+    row["index"] = static_cast<int64_t>(icon.index);
+    row["name"] = to_godot_string(icon.name);
+    row["display_name"] = to_godot_string(icon.display_name);
+    row["texture"] = to_godot_string(icon.texture);
+    row["half_width"] = static_cast<double>(icon.half_width);
+    row["half_height"] = static_cast<double>(icon.half_height);
+    row["category"] = static_cast<int64_t>(icon.category);
+    row["offset"] = static_cast<double>(icon.offset);
+    row["draw_order"] = static_cast<double>(icon.draw_order);
+    row["starts_enabled"] = icon.starts_enabled;
+    row["role"] = just_godot::jc_minimap_icon_role_name(icon.role);
+    row["record_order"] = static_cast<int64_t>(icon.record_order);
+    row["draw_rank"] = static_cast<int64_t>(icon.draw_rank);
+    return row;
+}
+
+Dictionary minimap_category_dictionary(const just_godot::JcMinimapCategoryRule &rule) {
+    Dictionary row;
+    row["id"] = static_cast<int64_t>(rule.category);
+    row["name"] = to_godot_string(rule.name);
+    row["provenance"] = just_godot::jc_hud_provenance_name(rule.provenance);
+    row["original_plots"] = rule.original_plots;
+    row["default_icon_name"] = to_godot_string(rule.default_icon_name);
+    row["evidence"] = to_godot_string(rule.evidence);
+    return row;
+}
+
+Dictionary minimap_frame_dictionary(const just_godot::JcMinimapState &state) {
+    Dictionary frame;
+    Dictionary minimap;
+    minimap["x"] = static_cast<int64_t>(state.minimap_px.x);
+    minimap["y"] = static_cast<int64_t>(state.minimap_px.y);
+    minimap["w"] = static_cast<int64_t>(state.minimap_px.w);
+    minimap["h"] = static_cast<int64_t>(state.minimap_px.h);
+    frame["minimap"] = minimap;
+    frame["zoom_z"] = state.zoom_z;
+    frame["radius_m"] = state.radius_m;
+    frame["rotation_rad"] = state.map_rotation_rad;
+    frame["icon_y_up"] = state.icon_y_up;
+    Array north;
+    north.push_back(state.north_sx);
+    north.push_back(state.north_sy);
+    frame["north"] = north;
+    frame["player_arrow_rotation_rad"] = state.player_arrow_rotation_rad;
+    Dictionary compass;
+    compass["disc_diameter_px"] = static_cast<int64_t>(state.compass.disc_diameter_px);
+    compass["arrow_length_px"] = static_cast<int64_t>(state.compass.arrow_length_px);
+    compass["disc_center_x"] = static_cast<int64_t>(state.compass.disc_center_x);
+    compass["disc_center_y"] = static_cast<int64_t>(state.compass.disc_center_y);
+    compass["north_sx"] = state.compass.north_sx;
+    compass["north_sy"] = state.compass.north_sy;
+    frame["compass"] = compass;
+    frame["icon_count"] = static_cast<int64_t>(state.icons.size());
+    frame["skipped"] = static_cast<int64_t>(state.skipped);
+    frame["policy_skipped"] = static_cast<int64_t>(state.policy_skipped);
+    frame["disabled"] = static_cast<int64_t>(state.disabled);
+    frame["unresolved"] = static_cast<int64_t>(state.unresolved);
+    Array icons;
+    for (const just_godot::JcMinimapPlacedIcon &icon : state.icons) {
+        Dictionary row;
+        row["category"] = to_godot_string(
+            std::string_view(just_godot::jc_minimap_marker_category_name(icon.category)));
+        row["category_id"] = static_cast<int64_t>(icon.category);
+        row["icon_index"] = static_cast<int64_t>(icon.icon_index);
+        row["icon_name"] = to_godot_string(icon.icon_name);
+        row["texture"] = to_godot_string(icon.texture);
+        row["placeholder"] = icon.placeholder;
+        Array rel;
+        rel.push_back(icon.rel_x);
+        rel.push_back(icon.rel_y);
+        row["rel"] = rel;
+        Array world;
+        world.push_back(icon.world_x);
+        world.push_back(icon.world_z);
+        row["world"] = world;
+        Dictionary rect;
+        rect["x"] = static_cast<int64_t>(icon.x);
+        rect["y"] = static_cast<int64_t>(icon.y);
+        rect["w"] = static_cast<int64_t>(icon.w);
+        rect["h"] = static_cast<int64_t>(icon.h);
+        row["rect"] = rect;
+        row["draw_order"] = static_cast<double>(icon.draw_order);
+        row["draw_rank"] = static_cast<int64_t>(icon.draw_rank);
+        row["input_order"] = static_cast<int64_t>(icon.input_order);
+        row["clamped"] = icon.clamped;
+        icons.push_back(row);
+    }
+    frame["icons"] = icons;
+    frame["hash"] = static_cast<int64_t>(state.hash);
+    return frame;
+}
+
+} // namespace
+
+Dictionary jc_minimap_report(just_godot::JCGameContent *content, const Dictionary &snapshot) {
+    const HudAssetIndex index = build_asset_index(content);
+    const LoadedHudData data = load_hud_data(index);
+    just_godot::JcGuiHudCatalog catalog;
+    catalog.minimap = data.plan.minimap;
+    catalog.icon_types = data.plan.icon_types;
+    const just_godot::JcMinimapPlan plan =
+        just_godot::jc_build_minimap_plan(data.gui_present ? &catalog : nullptr);
+
+    Dictionary report;
+    report["hash"] = static_cast<int64_t>(plan.hash);
+    report["content"] = content != nullptr;
+    report["icon_type_count"] = static_cast<int64_t>(plan.icons.size());
+    Array icons;
+    for (const just_godot::JcMinimapIcon &icon : plan.icons) {
+        icons.push_back(minimap_icon_dictionary(icon));
+    }
+    report["icons"] = icons;
+    Array categories;
+    for (const just_godot::JcMinimapCategoryRule &rule : plan.categories) {
+        categories.push_back(minimap_category_dictionary(rule));
+    }
+    report["categories"] = categories;
+    Dictionary raster;
+    Array layers;
+    for (const just_godot::JcMinimapRasterLayer &layer : plan.raster.layers) {
+        Dictionary row;
+        row["name"] = to_godot_string(layer.name);
+        row["kind"] = just_godot::jc_minimap_raster_kind_name(layer.kind);
+        row["provenance"] = just_godot::jc_hud_provenance_name(layer.provenance);
+        row["evidence"] = to_godot_string(layer.evidence);
+        layers.push_back(row);
+    }
+    raster["layers"] = layers;
+    raster["origin_x"] = plan.raster.bounds.origin_x;
+    raster["origin_z"] = plan.raster.bounds.origin_z;
+    raster["span"] = plan.raster.bounds.span;
+    raster["texels"] = static_cast<int64_t>(plan.raster.bounds.texels);
+    raster["cell_m"] = plan.raster.bounds.cell_m;
+    raster["bounds_decoded"] = plan.raster.bounds.decoded;
+    Array ocean_color;
+    ocean_color.push_back(static_cast<int64_t>(plan.raster.ocean_r));
+    ocean_color.push_back(static_cast<int64_t>(plan.raster.ocean_g));
+    ocean_color.push_back(static_cast<int64_t>(plan.raster.ocean_b));
+    raster["ocean_color"] = ocean_color;
+    report["raster"] = raster;
+
+    // Art presence census: every authored icon texture plus the fixed raster
+    // art the stack names.
+    Dictionary art;
+    std::size_t icon_art_present = 0;
+    for (const just_godot::JcMinimapIcon &icon : plan.icons) {
+        if (icon.texture.empty()) {
+            continue;
+        }
+        const bool present = has_entry(index, icon.texture);
+        art[to_godot_string(icon.texture)] = present;
+        if (present) {
+            ++icon_art_present;
+        }
+    }
+    for (const char *name :
+         {"hud_minimap_mask.dds", "map_ocean.dds", "hud_minimap_raster.dds",
+          "hud_minimap_frame.dds", "hud_compass_n.dds", "hud_compass_arrow.dds"}) {
+        art[String(name)] = has_entry(index, name);
+    }
+    report["art"] = art;
+    report["icon_art_present"] = static_cast<int64_t>(icon_art_present);
+
+    // Plan provenance census (category rows + raster layers).
+    Dictionary provenance;
+    for (const char *label : {"decoded", "native", "unknown", "missing"}) {
+        provenance[String(label)] = static_cast<int64_t>(0);
+    }
+    const auto count_provenance = [&provenance](just_godot::JcHudProvenance value) {
+        const String key(just_godot::jc_hud_provenance_name(value));
+        provenance[key] = static_cast<int64_t>(provenance[key]) + 1;
+    };
+    for (const just_godot::JcMinimapCategoryRule &rule : plan.categories) {
+        count_provenance(rule.provenance);
+    }
+    for (const just_godot::JcMinimapRasterLayer &layer : plan.raster.layers) {
+        count_provenance(layer.provenance);
+    }
+    report["provenance"] = provenance;
+
+    // Per-frame state from the caller snapshot (all keys optional: the empty
+    // Dictionary composes the default frame at the player origin).
+    just_godot::JcMinimapInput input;
+    input.viewport = viewport_from_snapshot(snapshot);
+    Dictionary player;
+    const Variant player_value = snapshot.get(StringName("player"), Variant());
+    if (player_value.get_type() == Variant::DICTIONARY) {
+        player = player_value;
+    }
+    double x = 0.0;
+    double z = 0.0;
+    if (variant_xz(player.get(StringName("position"), Variant()), x, z)) {
+        input.player_x = x;
+        input.player_z = z;
+    } else if (variant_xz(snapshot.get(StringName("player_position"), Variant()), x, z)) {
+        input.player_x = x;
+        input.player_z = z;
+    }
+    input.heading = dict_number(snapshot, "heading", dict_number(player, "heading", 0.0));
+    double hspeed = dict_number(snapshot, "hspeed", -1.0);
+    if (hspeed < 0.0) {
+        double vx = 0.0;
+        double vy = 0.0;
+        double vz = 0.0;
+        const Variant velocity = player.get(StringName("velocity"), Variant());
+        if (velocity.get_type() == Variant::ARRAY) {
+            const Array array = velocity;
+            if (array.size() >= 3 && variant_number(array[0], vx) && variant_number(array[1], vy) &&
+                variant_number(array[2], vz)) {
+                hspeed = std::sqrt(vx * vx + vz * vz);
+            }
+        }
+        if (hspeed < 0.0) {
+            hspeed = 0.0;
+        }
+    }
+    input.hspeed = hspeed;
+    input.dt = dict_number(snapshot, "dt", 0.0);
+    input.zoom_z = dict_number(snapshot, "zoom_z", 0.5);
+    input.orientation = dict_string(snapshot, "orientation") == "north_up"
+                            ? just_godot::JcMapOrientation::north_up
+                            : just_godot::JcMapOrientation::heading_up;
+    input.native_actor_markers = dict_bool(snapshot, "native_actor_markers", false);
+    input.native_vehicle_markers = dict_bool(snapshot, "native_vehicle_markers", false);
+
+    std::vector<just_godot::JcMinimapIconInput> marker_inputs;
+    const Variant markers_value = snapshot.get(StringName("markers"), Variant());
+    if (markers_value.get_type() == Variant::ARRAY) {
+        const Array markers = markers_value;
+        for (int64_t i = 0; i < markers.size(); ++i) {
+            const Variant entry_value = markers[i];
+            if (entry_value.get_type() != Variant::DICTIONARY) {
+                continue;
+            }
+            const Dictionary entry = entry_value;
+            double mx = 0.0;
+            double mz = 0.0;
+            if (!variant_xz(entry.get(StringName("position"), Variant()), mx, mz)) {
+                continue;
+            }
+            just_godot::JcMinimapIconInput icon;
+            icon.category = category_from_variant(entry.get(StringName("category"), Variant()));
+            icon.x = mx;
+            icon.z = mz;
+            icon.icon_index = static_cast<int>(dict_number(entry, "icon_index", -1.0));
+            icon.icon_name = dict_string(entry, "icon");
+            icon.enabled = dict_bool(entry, "enabled", true);
+            marker_inputs.push_back(std::move(icon));
+        }
+    }
+    input.icons = std::span<const just_godot::JcMinimapIconInput>(marker_inputs);
+
+    Dictionary error;
+    report["frame"] = Dictionary();
+    const just_godot::JCResult<just_godot::JcMinimapState> state =
+        just_godot::jc_compose_minimap_state(plan, input);
+    if (state.has_value()) {
+        report["frame"] = minimap_frame_dictionary(state.value());
+    } else {
+        error["code"] = static_cast<int64_t>(state.error().code);
+        error["source"] = to_godot_string(state.error().source);
+        error["reason"] = to_godot_string(state.error().reason);
+    }
+    report["error"] = error;
+    return report;
 }
 
 } // namespace godot

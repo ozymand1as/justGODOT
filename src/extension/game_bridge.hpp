@@ -1056,6 +1056,15 @@ public:
     // THREAD ONLY, headless-safe.
     Dictionary hud_art();
 
+    // The W9.4 minimap report (src/runtime/minimap_plan.hpp; the W9.1 decoded
+    // gui_pc.bl records): the draw-ordered icon type table, the marker category
+    // policy (objective/interest decoded, actor/vehicle native opt-ins), the
+    // raster source stack with the decoded world bounds, the art presence
+    // census and one composed frame from `snapshot` (all keys optional). The
+    // frame carries the placed icons (world-projected, draw ordered), zoom,
+    // rotation, north vector, compass and counters. Works without content.
+    Dictionary minimap_state(const Dictionary &snapshot);
+
     // The W2.4 water render report as a Dictionary for tests/UI
     // (JCMaterialBuilder::water_render_report; docs/decoding-reference.md
     // section 5.5 evidence): "geometry" (the §5.5 captured grid + clipmap

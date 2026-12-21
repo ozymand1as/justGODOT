@@ -128,6 +128,10 @@ const PANELS_1280X720: Dictionary = {
 const MINIMAP_NORM := Rect2(0.874, 0.00995, 0.112, 0.16)
 const ALTITUDE_NORM := Rect2(0.83297, 0.015, 0.014218, 0.116666)
 const COMPASS_DISC_W_FACTOR := 0.222
+## `decoded` player chevron width factor (hud_layout.hpp kPlayerChevronWFactor).
+const PLAYER_CHEVRON_W_FACTOR := 0.20
+## `decoded` compass arrow width factor (hud_layout.hpp kCompassArrowWFactor).
+const COMPASS_ARROW_W_FACTOR := 0.14
 ## `decoded` altitude full scale (hud_layout.hpp kAltitudeFullScale).
 const ALTITUDE_FULL_SCALE := 1000.0
 ## The fixed tick contract (game_root.gd FIXED_TICKS_PER_SECOND; W0.5).
@@ -180,6 +184,13 @@ var _health_fill: ColorRect = null
 var _altitude_fill: ColorRect = null
 var _fade_rect: ColorRect = null
 var _placeholder: Texture2D = null
+## W9.4 minimap render tree: the clipped map root under the minimap element,
+## its rotating raster, the icon layer and the compass needle.
+var _minimap_clip: Control = null
+var _minimap_raster: TextureRect = null
+var _minimap_icon_layer: Control = null
+var _minimap_icons: Array[TextureRect] = []
+var _compass_needle: TextureRect = null
 
 
 func _ready() -> void:
@@ -207,6 +218,7 @@ func _build_element_content(element_name: String, element: Control) -> void:
 	match element_name:
 		"minimap":
 			_add_texture(element, "hud_minimap_frame.dds")
+			_build_minimap_content(element)
 			_add_label(element, "map_label", "MapLabel")
 		"minimap_background":
 			_add_texture(element, "hud_minimap_frame.dds")
@@ -216,6 +228,7 @@ func _build_element_content(element_name: String, element: Control) -> void:
 			_add_texture(element, "pda_icon_player.dds")
 		"compass":
 			_add_texture(element, "hud_compass_n.dds")
+			_compass_needle = _add_texture(element, "hud_compass_arrow.dds", "Needle")
 		"altimeter":
 			_add_texture(element, "hud_altitude_bg.dds")
 			_altitude_fill = _add_fill(element, "AltitudeFill", Color(1, 1, 1, 0.85))
@@ -266,9 +279,37 @@ func _build_element_content(element_name: String, element: Control) -> void:
 			element.add_child(_fade_rect)
 
 
-func _add_texture(element: Control, art_name: String) -> TextureRect:
+## W9.4 minimap subtree under the decoded minimap element: the clipped map
+## root (ocean base, rotating raster strip, icon layer). The player arrow is
+## the existing `map_icon` element, driven by apply_minimap.
+func _build_minimap_content(element: Control) -> void:
+	_minimap_clip = Control.new()
+	_minimap_clip.name = "MapClip"
+	_minimap_clip.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_minimap_clip.clip_contents = true
+	_minimap_clip.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	element.add_child(_minimap_clip)
+
+	# `decoded` ocean fallback colour (107,130,99, decoding-reference 6.2).
+	var ocean := ColorRect.new()
+	ocean.name = "Ocean"
+	ocean.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	ocean.color = Color(107.0 / 255.0, 130.0 / 255.0, 99.0 / 255.0, 1.0)
+	ocean.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_minimap_clip.add_child(ocean)
+
+	_minimap_raster = _add_texture(_minimap_clip, "hud_minimap_raster.dds", "Raster")
+
+	_minimap_icon_layer = Control.new()
+	_minimap_icon_layer.name = "IconLayer"
+	_minimap_icon_layer.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_minimap_icon_layer.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_minimap_clip.add_child(_minimap_icon_layer)
+
+
+func _add_texture(element: Control, art_name: String, node_name: String = "Art") -> TextureRect:
 	var rect := TextureRect.new()
-	rect.name = "Art"
+	rect.name = node_name
 	rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 	rect.stretch_mode = TextureRect.STRETCH_SCALE
@@ -553,6 +594,102 @@ func set_fade(alpha: float, active: bool) -> void:
 
 func fade_rect() -> ColorRect:
 	return _fade_rect
+
+
+# --- W9.4 minimap -----------------------------------------------------------------
+
+
+## Applies one minimap frame Dictionary (the `frame` block of
+## game_bridge.minimap_state()): the map raster rotation, the draw-ordered icon
+## sprites at their projected pixel rects, the centred player arrow and the
+## compass north needle. Every icon is a plain TextureRect under the clipped
+## IconLayer; missing art becomes a labelled placeholder (never null).
+## Deterministic: the frame is the only input; no wall clock, no input.
+func apply_minimap(frame: Dictionary) -> void:
+	ensure_built()
+	if frame.is_empty():
+		return
+	var rect: Dictionary = frame.get("minimap", {})
+	var map_position := Vector2(float(rect.get("x", 0.0)), float(rect.get("y", 0.0)))
+	var map_size := Vector2(float(rect.get("w", 0.0)), float(rect.get("h", 0.0)))
+	if _minimap_raster != null:
+		_minimap_raster.rotation = float(frame.get("rotation_rad", 0.0))
+		_minimap_raster.pivot_offset = _minimap_raster.size * 0.5
+	_sync_minimap_icons(frame.get("icons", []), map_position)
+	_apply_player_arrow(frame, map_position, map_size)
+	_apply_compass_needle(frame, map_size)
+
+
+## Creates/reuses one TextureRect per placed icon, in draw order (the bridge
+## already sorted by draw rank; child order is the draw order).
+func _sync_minimap_icons(rows: Array, map_position: Vector2) -> void:
+	if _minimap_icon_layer == null:
+		return
+	while _minimap_icons.size() < rows.size():
+		var icon := TextureRect.new()
+		icon.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		icon.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+		icon.stretch_mode = TextureRect.STRETCH_SCALE
+		_minimap_icon_layer.add_child(icon)
+		_minimap_icons.append(icon)
+	for i: int in rows.size():
+		var row: Dictionary = rows[i]
+		var icon: TextureRect = _minimap_icons[i]
+		var texture_name := _art_basename(String(row.get("texture", "")))
+		var texture: Texture2D = art_textures.get(texture_name, null) as Texture2D
+		icon.name = "Icon%d" % i
+		icon.texture = texture if texture != null else _placeholder_texture()
+		icon.set_meta("provenance", "decoded" if texture != null else "fallback")
+		icon.set_meta("art", texture_name)
+		icon.set_meta("category", String(row.get("category", "")))
+		var icon_rect: Dictionary = row.get("rect", {})
+		icon.position = Vector2(
+			float(icon_rect.get("x", 0.0)), float(icon_rect.get("y", 0.0))) - map_position
+		icon.size = Vector2(
+			float(icon_rect.get("w", 0.0)), float(icon_rect.get("h", 0.0)))
+		_minimap_icon_layer.move_child(icon, i)
+	for i: int in range(rows.size(), _minimap_icons.size()):
+		var extra := _minimap_icons[i]
+		if is_instance_valid(extra):
+			extra.free()
+	_minimap_icons.resize(rows.size())
+
+
+## The player arrow is the decoded `map_icon` element: centred on the minimap,
+## `decoded` 0.20*rect_w chevron size, rotated by the native arrow convention.
+func _apply_player_arrow(frame: Dictionary, map_position: Vector2, map_size: Vector2) -> void:
+	var arrow := elements.get("map_icon") as Control
+	if arrow == null:
+		return
+	var size_px := maxi(roundi(PLAYER_CHEVRON_W_FACTOR * map_size.x), 4)
+	arrow.size = Vector2(size_px, size_px)
+	arrow.position = map_position + map_size * 0.5 - arrow.size * 0.5
+	arrow.pivot_offset = arrow.size * 0.5
+	arrow.rotation = float(frame.get("player_arrow_rotation_rad", 0.0))
+	arrow.visible = hud_visible
+
+
+## The decoded north vector rides the compass element as a 0.14*rect_w needle.
+func _apply_compass_needle(frame: Dictionary, map_size: Vector2) -> void:
+	if _compass_needle == null:
+		return
+	var north: Array = frame.get("north", [])
+	var sx := float(north[0]) if north.size() > 0 else 0.0
+	var sy := float(north[1]) if north.size() > 1 else 1.0
+	var size_px := maxi(roundi(COMPASS_ARROW_W_FACTOR * map_size.x), 3)
+	var compass := elements.get("compass") as Control
+	_compass_needle.size = Vector2(size_px, size_px)
+	_compass_needle.position = (compass.size - _compass_needle.size) * 0.5 if compass != null \
+		else Vector2.ZERO
+	_compass_needle.pivot_offset = _compass_needle.size * 0.5
+	# `native` angle convention: the needle points at the north screen
+	# direction; north is y-up (hud_layout), so the screen y is negated.
+	_compass_needle.rotation = atan2(sx, sy)
+
+
+## Authored path text -> lowercase basename (the art_textures key shape).
+func _art_basename(path: String) -> String:
+	return path.replace("\\", "/").get_file().to_lower()
 
 
 ## W9.3 show_hud/hide_hud: gates every HUD element (hud_visible is the

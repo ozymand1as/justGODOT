@@ -3392,3 +3392,40 @@ Legend for provenance of decisions:
   17/17; exported symbols unchanged.
 - NEXT: W9.4 minimap, W11.2 front-end, W11.5 mission complete/fail
   screens; gate PASS is user-run with a reference render.
+
+### P6 Step 43 — W9.4 minimap
+- src/runtime/minimap_plan.{hpp,cpp} (335+715): DECODED (cited): minimap
+  rect 0.874, 0.00995, 0.112, 0.16; 25 CGuiMapIconType records (index,
+  name, texture, half extents, category, offset, draw order, start-
+  enabled); zoom curve z in [0.3,1.3], target clamp(1.3-(hspeed-3)/20),
+  rates 1.2/0.1, radius (rect_w/2)*4096/z (reuses JcMinimapZoom); heading-
+  up projection + marker policy reused verbatim from hud_layout (objective
+  clamps, others skip outside radius); compass factors; north vector
+  (-sin h, cos h); ocean colour 107,130,99; world grid origin -16384,
+  span 32768 m, 512 texels, 64 m/cell + inverse.
+- NATIVE (labelled per field): icon-role name rule; draw-order application
+  (stable ascending, shipped-order ties); icon pixel size = half extent
+  x rect width; pixel placement (heading-up y-up, north-up unrotated
+  y-down); raster rotation pi+heading / 0; arrow angle 0 / pi-heading;
+  height-ramp equivalent of the undecodable tile bake (10 stops from
+  6.4); road raster use; additive strip blend; actor/vehicle categories
+  opt-in OFF (no decoded icon type; the original plots neither).
+- JCGameBridge.minimap_state(snapshot): plan hash, draw-ordered icons,
+  category policy, raster stack + bounds, art census, provenance counts,
+  one frame (icons with world/rel/rect, zoom, rotation, north, compass,
+  counters, hash). HudLayer.apply_minimap(frame).
+- Corpus: 25 records, indices 160..179, start-enabled 25, textures 25;
+  roles objective 1, briefing 1, interest 4, unknown 19; categories
+  0:12 1:3 2:10; draw orders -1:5 0:20; frame 4230 z radius 764.585 m,
+  25/25 icons placed.
+- Deviations: report helper in hud_art_bridge (shares the HUD asset
+  index; bound method on JCGameBridge as required); actor/vehicle markers
+  modelled but default-off; Godot raster uses the decoded
+  hud_minimap_raster.dds strip over the ocean colour (the height-ramp/
+  road bake is exposed in C++ but not baked in Godot yet).
+- Tests: +15 C++ (1240 -> 1255), +7 GDScript (253 -> 260).
+- Verification: ctest 1255/1255; corpus green; hygiene 0/0 (394 files);
+  clang-format clean; Godot headless import + run_tests 260/260 + smoke +
+  shaders 17/17; exported symbols unchanged.
+- NEXT: W11.2 front-end (match original menus), W11.5 mission complete/
+  fail screens; then P7 (W12 all missions, W13 hardening).

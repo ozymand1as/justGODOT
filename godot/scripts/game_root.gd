@@ -388,6 +388,12 @@ var hud_art: Dictionary = {}
 ## and tests that never touch the HUD create nothing). The legacy label
 ## members below point into this tree once it exists.
 var hud_control: JCHudLayer = null
+## W9.4 minimap driver state: the decoded zoom z carried between frames (the
+## bridge advances it with the decoded curve from hspeed/dt) and the last
+## heading (derived natively from the player velocity while moving, kept
+## otherwise so a standing player keeps the last facing).
+var minimap_zoom_z: float = 0.5
+var _minimap_heading: float = 0.0
 ## W6 combat presentation: the simple muzzle-flash node (an unshaded quad at
 ## the weapon socket or camera), its remaining fixed-tick lifetime, the
 ## labelled audio skips and the edge-detection read-outs of the last
@@ -766,6 +772,8 @@ func step_once(dt: float) -> void:
 		_drive_flight_visuals()
 		# W5.5: minimal objective HUD from the phase-12 mission read-out.
 		_drive_mission_hud()
+		# W9.4: minimap frame from the snapshot (rotating raster, icons, arrow).
+		_drive_minimap()
 		# W5.6: command-state HUD placeholders (HUD flags, FMV label, status).
 		_drive_command_state()
 		# W6.2/W6.3: combat HUD, muzzle flash, weapon audio and destroyed swap.
@@ -2179,6 +2187,76 @@ func _drive_mission_hud() -> void:
 	var mission: Variant = last_snapshot.get("mission", null)
 	if mission is Dictionary:
 		update_mission_hud(mission)
+
+
+## W9.4 driver: composes one minimap frame from the phase-12 snapshot and
+## applies it to the HudLayer. Guarded: without a HudLayer, the extension or a
+## `minimap_state` method this is a no-op. Presentation only; never mutates the
+## simulation.
+func _drive_minimap() -> void:
+	if hud_layer == null or game_bridge == null:
+		return
+	if not game_bridge.has_method("minimap_state"):
+		return
+	var hud := _ensure_hud()
+	if hud == null:
+		return
+	var report: Dictionary = game_bridge.minimap_state(_minimap_snapshot())
+	var frame: Dictionary = report.get("frame", {})
+	if frame.is_empty():
+		return
+	minimap_zoom_z = float(frame.get("zoom_z", minimap_zoom_z))
+	hud.apply_minimap(frame)
+
+
+## The minimap input block for game_bridge.minimap_state(): the player
+## position/velocity, the native heading (velocity direction while moving; the
+## last heading otherwise), horizontal speed, fixed dt, carried zoom and the
+## active mission markers (objective category). Actor/vehicle markers stay
+## off: the snapshot carries no world positions for them and the original
+## plots neither.
+func _minimap_snapshot() -> Dictionary:
+	var player: Dictionary = last_snapshot.get("player", {})
+	var position: Array = player.get("position", [])
+	var velocity: Array = player.get("velocity", [])
+	var vx := float(velocity[0]) if velocity.size() == 3 else 0.0
+	var vz := float(velocity[2]) if velocity.size() == 3 else 0.0
+	var hspeed := sqrt(vx * vx + vz * vz)
+	if hspeed > 0.1:
+		# `native`: yaw convention 0 faces +z (player_controller.hpp), so the
+		# heading is atan2(x, z) of the velocity.
+		_minimap_heading = atan2(vx, vz)
+	var markers: Array = []
+	var mission: Dictionary = last_snapshot.get("mission", {})
+	for row: Variant in mission.get("markers", []):
+		if not (row is Dictionary):
+			continue
+		if not bool(row.get("active", true)):
+			continue
+		markers.append({
+			"category": "objective",
+			"position": row.get("position", Vector3.ZERO),
+			"icon": str(row.get("icon", "")),
+		})
+	var viewport := _hud_viewport_size()
+	return {
+		"viewport": [viewport.x, viewport.y],
+		"player": {"position": position, "velocity": velocity},
+		"heading": _minimap_heading,
+		"hspeed": hspeed,
+		"dt": last_step_dt,
+		"zoom_z": minimap_zoom_z,
+		"markers": markers,
+	}
+
+
+## Public seam (tests drive it with a synthetic frame Dictionary): applies one
+## minimap frame to the HudLayer. Guarded: without a HudLayer this is a no-op.
+func update_minimap(frame: Dictionary) -> void:
+	var hud := _ensure_hud()
+	if hud == null:
+		return
+	hud.apply_minimap(frame)
 
 
 ## Frees the mission HUD label reference (the label itself is owned by the
