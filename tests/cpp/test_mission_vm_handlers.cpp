@@ -302,6 +302,11 @@ TEST_CASE("W5.3 checkpoint: request tokens emit every time", "[mission][vm][w53]
     REQUIRE(delayed.size() == 1);
     REQUIRE(delayed[0].kind == WorldCommandKind::capture_checkpoint);
     REQUIRE(delayed[0].subject == "delayedmemorysave");
+    // The corpus spelling MemorySave is its own exact row (no case folding).
+    const std::vector<WorldCommand> corpus = runtime.process(make_token("MemorySave"));
+    REQUIRE(corpus.size() == 1);
+    REQUIRE(corpus[0].kind == WorldCommandKind::capture_checkpoint);
+    REQUIRE(corpus[0].subject == "MemorySave");
     REQUIRE(runtime.unhandled_report().tokens.empty());
 }
 

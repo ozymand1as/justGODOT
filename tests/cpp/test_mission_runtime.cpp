@@ -465,7 +465,9 @@ TEST_CASE("objectives add, complete, force and next", "[mission][runtime]") {
 }
 
 TEST_CASE("triggers enable, disable and fire by volume", "[mission][runtime]") {
-    // T1: volume half-extent 5 at origin, fires dialog start + counter add.
+    // T1: volume half-extent 5 at origin, entering fires the action list
+    // (act_t1); the 0xcd4ec2fa event list (evt_t1) is its disable list
+    // (jcause N2.4: the event list is never fired on entry).
     // T2: starts enabled, no volume => never fires.
     // T3: degenerate (zero) rows => never inside. T4: no transform => never fires.
     const MissionTransform box = make_box_volume({0.0f, 0.0f, 0.0f});
@@ -475,7 +477,7 @@ TEST_CASE("triggers enable, disable and fire by volume", "[mission][runtime]") {
         make_trigger(1, {}, true, {}, {}, std::nullopt),
         make_trigger(2, {"en_t3"}, true, {}, {}, degenerate),
         make_trigger(3, {"en_t4"}, true, {}, {}, std::nullopt),
-        make_dialog(4, "sob_t", {"evt_t1"}),
+        make_dialog(4, "sob_t", {"act_t1"}),
         make_counter(5, std::nullopt, {"act_t1"}, {}, {}, {}, {"en_c"}),
     });
     MissionRuntime runtime(definition);
@@ -513,6 +515,18 @@ TEST_CASE("triggers enable, disable and fire by volume", "[mission][runtime]") {
     runtime.sample_triggers({4.0f, 0.0f, 0.0f}); // inside again => refire
     REQUIRE(runtime.triggers()[0].inside == true);
     REQUIRE(runtime.counters()[0].count == 2);
+
+    // The event list disables the trigger (the decoded consumer): leaving and
+    // re-entering a disabled trigger never fires it again.
+    runtime.sample_triggers({50.0f, 0.0f, 0.0f});
+    runtime.process(make_token("evt_t1"));
+    REQUIRE(runtime.triggers()[0].enabled == false);
+    runtime.sample_triggers({0.0f, 0.0f, 0.0f});
+    REQUIRE(runtime.triggers()[0].inside == false);
+    REQUIRE(runtime.counters()[0].count == 2);
+    // The same token enables and disables: enable applies first (gate order).
+    REQUIRE(runtime.process(make_token("en_t1")).empty());
+    REQUIRE(runtime.triggers()[0].enabled == true);
 
     // Degenerate and transform-less triggers never fire, even when enabled.
     runtime.process(make_token("en_t3"));
@@ -705,12 +719,10 @@ TEST_CASE("chained zero-delay timers fire within the same advance", "[mission][r
     REQUIRE(runtime.unhandled_report().tokens.empty());
 }
 
-TEST_CASE("relay in fires out once and toggles extra triggers", "[mission][runtime]") {
+TEST_CASE("relay in fires out once and extra lists are consumed", "[mission][runtime]") {
     const MissionDefinition definition = make_definition({
         make_relay(0, {"relay_in"}, {"relay_out"}, {"en_extra"}, {"dis_extra"}),
-        make_trigger(1, {"en_extra"}, std::nullopt),
-        make_trigger(2, {"dis_extra"}, true),
-        make_objective(3, "OBJ_R", {"o_add"}, {"relay_out"}),
+        make_objective(1, "OBJ_R", {"o_add"}, {"relay_out"}),
     });
     MissionRuntime runtime(definition);
 
@@ -722,10 +734,12 @@ TEST_CASE("relay in fires out once and toggles extra triggers", "[mission][runti
     REQUIRE(runtime.objectives()[0].status == MissionObjectiveStatus::completed);
     REQUIRE(runtime.objectives()[0].completed_tick == 0);
 
-    // Extra lists toggle triggers whose enable_tokens name the event
-    // (native interpretation; a token matching no trigger is a no-op).
-    REQUIRE(runtime.triggers()[0].enabled == true);
-    REQUIRE(runtime.triggers()[1].enabled == false);
+    // Extra enable/disable tokens are recognized inputs (W12.3): handled,
+    // with the reference relay-state effect deferred to W13 (checkpoint
+    // format), never reported as missing vocabulary and never invented.
+    REQUIRE(runtime.process(make_token("en_extra")).empty());
+    REQUIRE(runtime.process(make_token("dis_extra")).empty());
+    REQUIRE(runtime.unhandled_report().tokens.empty());
 
     // Re-firing the same in token: handled, never re-applied (8.3).
     runtime.advance(10);
@@ -1358,12 +1372,11 @@ TEST_CASE("corpus: A1M1 VM token surface when JC_GAME_ROOT is set", "[mission][r
     // identical canonical VM hash.
     REQUIRE(first == second);
 
-    // The A1M1 ceiling after W12.2: only the unknown retention path remains
-    // (77 for this authored-surface walk; 154 after W5.3, halved by the
-    // W12.2 engine-event rows - wanted/worldsim/HUD/... tokens now route with
-    // a documented no-effect disposition, and mission-local names remain).
-    // Monotone: never raise.
-    constexpr std::size_t kA1M1UnhandledCeiling = 77;
+    // The A1M1 ceiling after W12.3: only the unknown retention path remains
+    // (49 for this authored-surface walk; 77 after W12.2, 154 after W5.3).
+    // W12.3 lowered the trigger disable list (0xcd4ec2fa) and the relay extra
+    // lists to consumed inputs. Monotone: never raise.
+    constexpr std::size_t kA1M1UnhandledCeiling = 49;
     INFO("A1M1 unhandled: " << first.unhandled);
     REQUIRE(first.unhandled <= kA1M1UnhandledCeiling);
     REQUIRE(first.unhandled_systems.size() == 1);

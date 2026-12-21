@@ -432,6 +432,9 @@ MissionAcceptanceCensus jc_mission_acceptance_census(std::span<const MissionAcce
         for (const auto &[token_class, count] : run.unhandled_by_class) {
             census.unhandled_by_class[token_class] += count;
         }
+        for (const auto &[text, count] : run.unhandled_token_counts) {
+            census.unhandled_token_counts[text] += count;
+        }
         for (const auto &[system, count] : run.routed_engine_events) {
             census.routed_engine_events[system] += count;
         }
@@ -449,6 +452,133 @@ MissionAcceptanceCensus jc_mission_acceptance_census(std::span<const MissionAcce
     }
     census.aggregate_hash = hash;
     return census;
+}
+
+// --- W12.4 playability sweep -------------------------------------------------
+
+MissionSweepRecord jc_mission_sweep_record(const MissionAcceptanceRun &run,
+                                           const MissionSweepWorld &world) {
+    MissionSweepRecord record;
+    record.id = run.id;
+    record.status = run.status;
+    record.stop = run.completion;
+    record.vm_complete = run.status == MissionAcceptanceStatus::complete;
+    record.world = world;
+    record.playable = record.vm_complete && world.assembled;
+    record.missing_tokens = run.unhandled_tokens;
+    record.missing_by_class = run.unhandled_by_class;
+    if (!record.vm_complete) {
+        switch (run.status) {
+        case MissionAcceptanceStatus::failed:
+            record.reasons.emplace_back("vm_failed");
+            break;
+        case MissionAcceptanceStatus::outro:
+            record.reasons.emplace_back("vm_outro");
+            break;
+        case MissionAcceptanceStatus::playing:
+            record.reasons.emplace_back(run.objectives.empty() ? "vm_no_objectives"
+                                                               : "vm_objectives_active");
+            break;
+        case MissionAcceptanceStatus::complete:
+            break;
+        }
+        if (!run.unhandled_tokens.empty()) {
+            record.reasons.emplace_back("vm_missing_tokens");
+        }
+    }
+    if (!world.mapped) {
+        record.reasons.emplace_back("world_unmapped");
+    } else if (!world.assembled) {
+        record.reasons.emplace_back("world_not_assembled");
+    }
+    return record;
+}
+
+MissionSweepCensus jc_mission_sweep_census(std::span<const MissionSweepRecord> records) {
+    MissionSweepCensus census;
+    std::uint64_t hash = kFnvOffsetBasis;
+    for (const MissionSweepRecord &record : records) {
+        ++census.missions;
+        if (record.playable) {
+            ++census.playable;
+        } else {
+            ++census.blocked;
+            for (const auto &[token_class, count] : record.missing_by_class) {
+                census.blocked_by_class[token_class] += count;
+            }
+            for (const std::string &reason : record.reasons) {
+                ++census.blocked_by_reason[reason];
+            }
+            for (const std::string &token : record.missing_tokens) {
+                ++census.missing_token_counts[token];
+            }
+        }
+        if (record.vm_complete) {
+            ++census.vm_complete;
+        }
+        if (record.world.mapped) {
+            ++census.world_mapped;
+        }
+        if (record.world.resolved) {
+            ++census.world_resolved;
+        }
+        if (record.world.fallback) {
+            ++census.fallback_worlds;
+        }
+        if (record.world.assembled) {
+            ++census.renderable;
+        }
+        mix_string(hash, record.id);
+        mix_u64(hash, static_cast<std::uint64_t>(record.status));
+        mix_string(hash, record.stop);
+        mix_u64(hash, record.playable ? 1 : 0);
+        mix_u64(hash, record.world.mapped ? 1 : 0);
+        mix_u64(hash, record.world.resolved ? 1 : 0);
+        mix_u64(hash, record.world.fallback ? 1 : 0);
+        mix_u64(hash, record.world.assembled ? 1 : 0);
+        mix_string(hash, record.world.scene);
+        mix_string(hash, record.world.detail);
+        mix_u64(hash, record.world.top_level_records);
+        for (const std::string &token : record.missing_tokens) {
+            mix_string(hash, token);
+        }
+        for (const auto &[token_class, count] : record.missing_by_class) {
+            mix_string(hash, token_class);
+            mix_u64(hash, count);
+        }
+    }
+    census.report_hash = hash;
+    return census;
+}
+
+std::string jc_mission_sweep_line(const MissionSweepRecord &record) {
+    std::string line = record.id;
+    line += record.playable ? " playable" : " blocked";
+    line += " vm=";
+    line += jc_mission_acceptance_status_name(record.status);
+    line += " world=";
+    if (!record.world.mapped) {
+        line += "unmapped";
+    } else if (record.world.fallback) {
+        line += "fallback";
+    } else {
+        line += "resolved";
+    }
+    if (!record.world.scene.empty()) {
+        line += "(" + record.world.scene + ")";
+    }
+    line += record.world.assembled ? " assembled=1" : " assembled=0";
+    line += " missing=" + std::to_string(record.missing_tokens.size());
+    for (const auto &[token_class, count] : record.missing_by_class) {
+        line += " " + token_class + "=" + std::to_string(count);
+    }
+    if (!record.reasons.empty()) {
+        line += " reasons=";
+        for (std::size_t index = 0; index < record.reasons.size(); ++index) {
+            line += (index == 0 ? "" : ",") + record.reasons[index];
+        }
+    }
+    return line;
 }
 
 } // namespace just_godot::test

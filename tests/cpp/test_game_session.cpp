@@ -269,12 +269,12 @@ MissionTransform make_box_volume(MissionVec3 centre) {
 }
 
 MissionObject make_trigger(std::size_t index, bool starts_enabled,
-                           std::vector<std::string> event_tokens,
+                           std::vector<std::string> action_tokens,
                            std::optional<MissionTransform> transform) {
     MissionObject object = make_object(index, "CTrigger");
     MissionTriggerFields fields;
     fields.starts_enabled = starts_enabled;
-    fields.event_tokens = std::move(event_tokens);
+    fields.action_tokens = std::move(action_tokens);
     object.trigger = std::move(fields);
     object.transform = transform;
     return object;
@@ -408,7 +408,7 @@ MissionDefinition make_timer_definition() {
 }
 
 // Objective "obj_a" (add "obj_add", complete "fin") + relay touch -> fin +
-// an always-enabled trigger volume centred on the origin (event "touch").
+// an always-enabled trigger volume centred on the origin (action "touch").
 MissionDefinition make_trigger_definition() {
     return make_definition({
         make_objective(0, "obj_a", {"obj_add"}, {"fin"}),

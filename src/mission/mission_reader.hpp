@@ -365,7 +365,8 @@ struct MissionMusicFields {
 // events (0x285a76d3) and `out_tokens` the fired events (0x5a648587); the
 // runtime executes only the unambiguous in -> out rule. `extra_enable_tokens`
 // (0x39e82511) and `extra_disable_tokens` (0x884ed8bb) are the two further
-// authored event lists, decoded and kept for the report.
+// authored event lists, decoded and consumed as inputs (the reference reads
+// them as relay enable/disable, jcause N2.6).
 struct MissionRelayFields {
     std::vector<std::string> in_tokens;            // 0x285A 76D3
     std::vector<std::string> out_tokens;           // 0x5A64 8587

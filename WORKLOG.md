@@ -3533,3 +3533,47 @@ Legend for provenance of decisions:
   shaders 17/17.
 - NEXT: W12.3 mission-specific classes, W12.4 playability sweep, W13
   hardening.
+
+### P7 Step 47 — W12.3 mission-specific classes + W12.4 sweep
+- W12.3 consumer lowering from the reference mission.cpp lists (not
+  prefix heuristics): CTrigger.event_tokens (0xcd4ec2fa) indexed and
+  applied as the trigger DISABLE list; trigger entry now fires
+  action_tokens only (jcause N2.4, gate_trigger_token). CRelay
+  extra_enable/extra_disable (0x39e82511/0x884ed8bb) indexed as consumed
+  inputs with a documented INERT disposition (enacting needs a relay
+  enabled flag, which changes the pinned checkpoint format in
+  mission_flow.cpp — outside scope, W13 item). MemorySave exact spelling
+  -> capture_checkpoint (corpus spelling; exact matching kept, no case
+  folding).
+- Aggregate unhandled 1504 -> 832 (-672); mission_local 571 -> 227,
+  unknown 933 -> 605; commands 5494 -> 5278. A1M1 still 5/5 complete
+  (acceptance unhandled 200 -> 68; narrow-walk ceiling deliberately
+  77 -> 49).
+- W12.4 sweep (harness): playable = VM completes under the scripted
+  route AND world assembles headlessly (world half = W1.2 mapping report
+  + mapped scene payload present + jc_parse_blo with >= 1 top-level
+  record; rendering stays frontend, documented; labelled fallback
+  reported but not blocking). 201 missions: playable 123, blocked 78,
+  vm_complete 123, world mapped 201, resolved 43, fallback worlds 158,
+  renderable 201. Report hash 0x945c1c18ce9244ba. Blocked reasons:
+  vm_no_objectives 64, vm_failed 11, vm_objectives_active 3,
+  vm_missing_tokens 30; missing tokens by class: unknown 232,
+  mission_local 11. Every blocked mission prints its exact
+  class:token list; no silent skips.
+- Remaining 832 missing tokens are mostly producer-only events
+  (CTrigger.action 819, CRelay.out 326, CTimerObject.fire 274 origins)
+  with NO decoded consumer in the reference either — honest blocked
+  vocabulary, not a bug. High-volume undecoded classes for W13:
+  CGroupSpawner 2723 roots, CInfoMessage 476, CBookMark 425, CItemPickup
+  164, CCreationMsg 141, CCheckPoint 118, CUserInputObject 121,
+  CGuiTimerWindow 36, CTrain/CTrainWagon 23, CSplineAnimation 5.
+- Notes: the reference matches mission events case-insensitively
+  (contains_token); this port matches exactly (a full case rule is a
+  deliberate W13 decision). 158 of 201 missions take the labelled W1.2
+  fallback scene (revisit the cover rule in W13).
+- Tests: +3 C++ (1292 -> 1295).
+- Verification: ctest 1295/1295; corpus sweep green (1045 assertions);
+  hygiene 0/0 (405 files); clang-format clean; Godot headless run_tests
+  281/281 + smoke + shaders 17/17.
+- NEXT: W13 hardening/release (performance, determinism audit, docs,
+  release checklist).

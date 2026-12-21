@@ -58,14 +58,16 @@ namespace just_godot {
 //  - objectives: add/complete/force/next; only an ACTIVE objective can be
 //    force-completed; `next` advances the current objective without
 //    completing it (native interpretation, documented on process()).
-//  - triggers: enable (enable_tokens), disable (relay extra_disable or the
-//    relay-fires rule below), fire via volume/inside test (sample_triggers).
+//  - triggers: enable (enable_tokens 0xc9094354), disable (event_tokens
+//    0xcd4ec2fa, the N2.4 disable list), fire via the volume/inside test
+//    (sample_triggers); entering a volume fires the action list only.
 //  - timers: delay/fire on listen_tokens; repeat is decoded but treated
 //    ONE-SHOT (8.2/8.3); start_by_name_tokens start the timer like a listen
 //    token (the command field the runtime listens to, jcause N3.4).
-//  - relays: one-shot in -> out rule; extra_enable/extra_disable toggle
-//    triggers whose enable_tokens name the listed event (native
-//    interpretation, documented on process()).
+//  - relays: the one-shot in -> out rule; the extra lists are recognized as
+//    inputs with a documented inert disposition (the reference reads them as
+//    relay enable/disable, jcause N2.6; that state is not in the pinned
+//    checkpoint format yet, W13).
 //  - counters: count (add/remove), complete (target reached or complete
 //    events), reset, enable (arming; native: counters start disarmed).
 //  - dialogs: start/finish; stop/abort end an active dialog (native: same
@@ -94,7 +96,8 @@ namespace just_godot {
 //    (action icon show/hide -> show_hud; actor visibility -> enable_actor).
 //  - global state tokens (8.3): show_hud/hide_hud, invulnerable_rico/
 //    vulnerable_rico, ai_blind_all/ai_unblind_all, memorysave/
-//    delayedmemorysave (capture_checkpoint; the delay is not modelled).
+//    delayedmemorysave/MemorySave (capture_checkpoint; the delay is not
+//    modelled).
 //  - global engine events (W12.2): authored tokens that address game systems
 //    outside the mission VM (wanted, world streaming, population, province,
 //    HUD messages, faction forcing, side-mission lifecycle, traffic, support
@@ -400,15 +403,20 @@ public:
     //    add order, or none when there is no later active objective; X stays
     //    active. Absent or non-active X is handled-rejected.
     //  - trigger enable: enabled triggers stay enabled (idempotent).
+    //  - trigger disable (W12.3): the decoded 0xcd4ec2fa event list is the
+    //    trigger's disable list (jcause N2.4); a matching token disables the
+    //    trigger (already disabled is idempotent). Enable is applied before
+    //    disable for a token in both lists (reference gate order).
     //  - timer listen: a not-yet-started timer starts with
     //    deadline = tick + llround(delay_seconds * kMissionTicksPerSecond)
     //    (delay absent => deadline = current tick); listening again while
     //    started or fired is idempotent (one-shot, repeat ignored).
-    //  - relay in (one-shot): a not-yet-fired relay fires — it enables or
-    //    disables the triggers whose enable_tokens name each
-    //    extra_enable_tokens/extra_disable_tokens entry (native
-    //    interpretation; a token matching no trigger is a documented no-op),
-    //    then queues its out_tokens; a fired relay never re-fires (8.3).
+    //  - relay extra lists (W12.3): the extra enable/disable tokens are
+    //    recognized as inputs with a documented inert disposition (the
+    //    reference reads them as relay enable/disable, jcause N2.6; that
+    //    state is not in the pinned checkpoint format yet, W13).
+    //  - relay in (one-shot): a not-yet-fired relay fires and queues its
+    //    out_tokens; a fired relay never re-fires (8.3).
     //  - counter enable: arms the counter (idempotent). add/remove count up/
     //    down only while armed (a disarmed counter ignores them — documented,
     //    handled, not unhandled); remove floors at zero. Reaching `target`
@@ -469,9 +477,10 @@ public:
     // without the decoded volume falls back to the same OBB test on its common
     // transform. A degenerate row or a missing transform never contains.
     // Each outside->inside transition of an enabled trigger fires it: its
-    // event_tokens, then its action_tokens, queue in that order (native
-    // interpretation). Exiting sets inside=false without firing; re-entering
-    // fires again. Disabled or transform-less triggers never fire.
+    // action_tokens queue (the 0xcd4ec2fa event list is the disable list and
+    // is never fired on entry, jcause N2.4). Exiting sets inside=false
+    // without firing; re-entering fires again. Disabled or transform-less
+    // triggers never fire.
     //
     // CDistanceTrigger (W5.2): the range is the decoded Float32 0x87F9D3FF
     // (metres, A1M1 75); the target is the linked object 0xC3A589BC resolved
@@ -636,7 +645,7 @@ private:
 
     // Per-system handlers; each returns true when it recognized the token.
     bool apply_objective(const MissionToken &token, std::size_t object_index);
-    bool apply_trigger_enable(const MissionToken &token, std::size_t object_index);
+    bool apply_trigger(const MissionToken &token, std::size_t object_index);
     bool apply_timer_listen(const MissionToken &token, std::size_t object_index);
     bool apply_relay_in(const MissionToken &token, std::size_t object_index);
     bool apply_counter(const MissionToken &token, std::size_t object_index);

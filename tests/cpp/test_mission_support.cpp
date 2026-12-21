@@ -140,11 +140,11 @@ MissionObject make_counter(std::size_t index, std::optional<std::int32_t> target
 // Axis-aligned box volume: rows of length 10 => half-extent 5 on every axis,
 // centred on `centre` (same idiom as the runtime tests).
 MissionObject make_trigger(std::size_t index, std::vector<std::string> enable_tokens,
-                           std::vector<std::string> event_tokens) {
+                           std::vector<std::string> action_tokens) {
     MissionObject object = make_object(index, "CTrigger", "Trigger" + std::to_string(index));
     MissionTriggerFields fields;
     fields.enable_tokens = std::move(enable_tokens);
-    fields.event_tokens = std::move(event_tokens);
+    fields.action_tokens = std::move(action_tokens);
     object.trigger = std::move(fields);
     MissionTransform transform;
     transform.values[0] = 10.0f;

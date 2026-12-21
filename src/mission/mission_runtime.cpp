@@ -57,6 +57,10 @@ constexpr GlobalTokenRule kGlobalTokenRules[] = {
     // immediate: the decoded delay is not modelled in this seam.
     {"memorysave", WorldCommandKind::capture_checkpoint, true},
     {"delayedmemorysave", WorldCommandKind::capture_checkpoint, true},
+    // The shipped corpus also spells the checkpoint request `MemorySave`
+    // (A1M25, A3M15, SETTINGS). Matching is exact, so the spelling is its own
+    // row, not a case-folding rule (docs 8.3 family).
+    {"MemorySave", WorldCommandKind::capture_checkpoint, true},
 };
 
 // W12.2 global engine-event rows: authored mission tokens that address game
@@ -466,6 +470,11 @@ void MissionRuntime::index_trigger_lists(const MissionObject &object) {
     for (const std::string &token : object.trigger->enable_tokens) {
         handled_[token].push_back(TokenMatch{System::trigger, object.root_index});
     }
+    // W12.3: 0xcd4ec2fa is the disable list (jcause N2.4), consumed like the
+    // enable list.
+    for (const std::string &token : object.trigger->event_tokens) {
+        handled_[token].push_back(TokenMatch{System::trigger, object.root_index});
+    }
 }
 
 void MissionRuntime::index_timer_lists(const MissionObject &object) {
@@ -480,9 +489,15 @@ void MissionRuntime::index_timer_lists(const MissionObject &object) {
 }
 
 void MissionRuntime::index_relay_lists(const MissionObject &object) {
-    // Only in_tokens are matched; out/extra lists are produced or applied by
-    // the relay itself when it fires.
+    // In and the two extra lists are all inputs the relay reacts to; out is
+    // produced by the relay itself when it fires.
     for (const std::string &token : object.relay->in_tokens) {
+        handled_[token].push_back(TokenMatch{System::relay, object.root_index});
+    }
+    for (const std::string &token : object.relay->extra_enable_tokens) {
+        handled_[token].push_back(TokenMatch{System::relay, object.root_index});
+    }
+    for (const std::string &token : object.relay->extra_disable_tokens) {
         handled_[token].push_back(TokenMatch{System::relay, object.root_index});
     }
 }
@@ -871,7 +886,7 @@ bool MissionRuntime::apply_token(const MissionToken &token) {
             apply_objective(token, match.object_index);
             break;
         case System::trigger:
-            apply_trigger_enable(token, match.object_index);
+            apply_trigger(token, match.object_index);
             break;
         case System::timer:
             apply_timer_listen(token, match.object_index);
@@ -990,12 +1005,22 @@ bool MissionRuntime::apply_objective(const MissionToken &token, std::size_t obje
     return matched;
 }
 
-bool MissionRuntime::apply_trigger_enable(const MissionToken &token, std::size_t object_index) {
-    if (!list_contains(definition_.objects[object_index].trigger->enable_tokens, token.text)) {
-        return false;
+bool MissionRuntime::apply_trigger(const MissionToken &token, std::size_t object_index) {
+    const MissionTriggerFields &fields = *definition_.objects[object_index].trigger;
+    MissionTriggerState &state = triggers_[trigger_rows_.at(object_index)];
+    bool matched = false;
+    if (list_contains(fields.enable_tokens, token.text)) {
+        matched = true;
+        state.enabled = true; // enabling an enabled trigger is idempotent
     }
-    triggers_[trigger_rows_.at(object_index)].enabled = true;
-    return true; // enabling an enabled trigger is idempotent
+    // W12.3: the common event list 0xcd4ec2fa is the trigger's disable list
+    // (jcause N2.4). Enable is applied first, so a token in both lists ends
+    // disabled - the reference gate order.
+    if (list_contains(fields.event_tokens, token.text)) {
+        matched = true;
+        state.enabled = false;
+    }
+    return matched;
 }
 
 bool MissionRuntime::apply_timer_listen(const MissionToken &token, std::size_t object_index) {
@@ -1018,37 +1043,32 @@ bool MissionRuntime::apply_timer_listen(const MissionToken &token, std::size_t o
 
 bool MissionRuntime::apply_relay_in(const MissionToken &token, std::size_t object_index) {
     const MissionRelayFields &fields = *definition_.objects[object_index].relay;
-    if (!list_contains(fields.in_tokens, token.text)) {
-        return false;
-    }
     MissionRelayState &state = relays_[relay_rows_.at(object_index)];
-    if (state.fired) {
-        return true; // already-satisfied relay: handled, never re-applied (8.3)
+    bool matched = false;
+
+    // The two extra lists are inputs (W12.3). The reference uses them to
+    // enable/disable the relay itself (jcause N2.6); this seam does not model
+    // that state yet - the pinned checkpoint format carries only `fired`, and
+    // changing it is W13 save-migration work. The tokens are recognized and
+    // recorded as handled (documented inert disposition, never an invented
+    // effect), so they are not reported as missing vocabulary.
+    if (list_contains(fields.extra_enable_tokens, token.text) ||
+        list_contains(fields.extra_disable_tokens, token.text)) {
+        matched = true;
     }
-    state.fired = true;
-
-    const std::string origin = definition_.objects[object_index].display.value_or(std::string());
-
-    // Native interpretation of the extra lists (8.2.1): each listed event
-    // enables or disables the triggers whose enable_tokens name it. A token
-    // matching no trigger is a documented no-op, not an error.
-    auto toggle_triggers = [&](const std::vector<std::string> &events, bool enabled) {
-        for (const std::string &event : events) {
-            for (const MissionTriggerState &trigger : triggers_) {
-                if (list_contains(definition_.objects[trigger.object_index].trigger->enable_tokens,
-                                  event)) {
-                    triggers_[trigger_rows_.at(trigger.object_index)].enabled = enabled;
-                }
+    if (list_contains(fields.in_tokens, token.text)) {
+        matched = true;
+        if (!state.fired) {
+            state.fired = true;
+            const std::string origin =
+                definition_.objects[object_index].display.value_or(std::string());
+            for (const std::string &event : fields.out_tokens) {
+                queue_token(event, origin);
             }
         }
-    };
-    toggle_triggers(fields.extra_enable_tokens, true);
-    toggle_triggers(fields.extra_disable_tokens, false);
-
-    for (const std::string &event : fields.out_tokens) {
-        queue_token(event, origin);
+        // Already fired: handled, never re-applied (8.3).
     }
-    return true;
+    return matched;
 }
 
 bool MissionRuntime::apply_counter(const MissionToken &token, std::size_t object_index) {
@@ -1409,11 +1429,9 @@ void MissionRuntime::fire_timer(std::size_t timer_index) {
 void MissionRuntime::fire_trigger(std::size_t trigger_index) {
     const MissionTriggerFields &fields = *definition_.objects[trigger_index].trigger;
     const std::string origin = definition_.objects[trigger_index].display.value_or(std::string());
-    // Fire produces the event list first, then the action list (native
-    // interpretation; both are authored command strings, 8.2.1).
-    for (const std::string &event : fields.event_tokens) {
-        queue_token(event, origin);
-    }
+    // Entering the volume fires the action list only. The 0xcd4ec2fa event
+    // list is the trigger's disable list (jcause N2.4: firing it on entry
+    // would re-fire a completion token), consumed by apply_trigger instead.
     for (const std::string &event : fields.action_tokens) {
         queue_token(event, origin);
     }

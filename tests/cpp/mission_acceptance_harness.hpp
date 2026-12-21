@@ -150,6 +150,10 @@ struct MissionAcceptanceCensus {
     std::size_t unhandled = 0;
     std::map<std::string, std::size_t> unhandled_by_class;
     std::map<std::string, std::size_t> routed_engine_events;
+    // Every retained token with its total count, token text ascending. Report
+    // data only: it is not mixed into aggregate_hash (the hash identity stays
+    // the W12.2 formula).
+    std::map<std::string, std::size_t> unhandled_token_counts;
     // "ID: completion stop" for every mission that did not complete, in input
     // order (never a silent skip).
     std::vector<std::string> stops;
@@ -159,5 +163,89 @@ struct MissionAcceptanceCensus {
 };
 
 MissionAcceptanceCensus jc_mission_acceptance_census(std::span<const MissionAcceptanceRun> runs);
+
+// --- W12.4 playability sweep -------------------------------------------------
+//
+// Honest definition, documented and not guessed: a mission is PLAYABLE when
+// its VM reaches the completion definition under the scripted acceptance route
+// (MissionAcceptanceStatus::complete) AND its world assembles headlessly. The
+// world half is what a pure C++ check can decide: the W1.2 mapping produced a
+// scene report, the mapped scene payload is present in the archive inventory
+// and parses with at least one top-level record. RENDERING stays frontend: the
+// Godot scene loads the assembled world; this report never claims a picture.
+//
+// The labelled W1.2 fallback is reported (`fallback`) but does not by itself
+// make a mission unplayable: the fallback scene is a real, loadable world and
+// the plan names it the normal outcome for an unresolved mapping. It is
+// counted separately so a fallback is never hidden. A mission that does not
+// complete, or whose world does not assemble, is BLOCKED and every reason is
+// listed with the exact missing token/class - never silently skipped.
+
+// The world half of one sweep record, filled by the caller (corpus test) from
+// the W1.2 mapping report and a headless payload check.
+struct MissionSweepWorld {
+    bool mapped = false;    // the W1.2 mapping produced a report
+    bool resolved = false;  // cover rule resolved a scene
+    bool fallback = false;  // labelled deterministic fallback taken
+    bool attached = false;  // W1.4b mission-scoped attach plan present
+    std::string scene;      // resolved `.blo` base or the fallback scene
+    bool assembled = false; // scene payload found and headless-parseable
+    std::size_t top_level_records = 0;
+    std::string detail; // exact reason when not assembled ("" when assembled)
+
+    friend bool operator==(const MissionSweepWorld &lhs, const MissionSweepWorld &rhs) = default;
+};
+
+// One mission's sweep evidence: the acceptance run joined with its world.
+struct MissionSweepRecord {
+    std::string id;
+    MissionAcceptanceStatus status = MissionAcceptanceStatus::playing;
+    std::string stop; // the acceptance completion string
+    bool vm_complete = false;
+    MissionSweepWorld world;
+    bool playable = false;
+    // Every blocked reason, in fixed order (empty for a playable mission):
+    // vm_failed / vm_outro / vm_no_objectives / vm_objectives_active /
+    // vm_missing_tokens / world_unmapped / world_not_assembled.
+    std::vector<std::string> reasons;
+    // Exact retained tokens (retention order, never collapsed) and their
+    // report classes (jc_mission_token_class).
+    std::vector<std::string> missing_tokens;
+    std::map<std::string, std::size_t> missing_by_class;
+
+    friend bool operator==(const MissionSweepRecord &lhs, const MissionSweepRecord &rhs) = default;
+};
+
+// Joins one acceptance run with its world. Pure.
+MissionSweepRecord jc_mission_sweep_record(const MissionAcceptanceRun &run,
+                                           const MissionSweepWorld &world);
+
+// Aggregate over records in the caller's order (catalog order for the shipped
+// sweep: order is part of the report hash identity).
+struct MissionSweepCensus {
+    std::size_t missions = 0;
+    std::size_t playable = 0;
+    std::size_t blocked = 0;
+    std::size_t vm_complete = 0;
+    std::size_t world_mapped = 0;
+    std::size_t world_resolved = 0;
+    std::size_t fallback_worlds = 0;
+    std::size_t renderable = 0; // assembled worlds
+    // Missing token counts by report class over the blocked missions.
+    std::map<std::string, std::size_t> blocked_by_class;
+    // Blocked missions per reason (a mission counts once per reason it lists).
+    std::map<std::string, std::size_t> blocked_by_reason;
+    // Every missing token with its total count over the blocked missions.
+    std::map<std::string, std::size_t> missing_token_counts;
+    // FNV-1a over each record's id, status, world fields, verdict and exact
+    // missing tokens/classes, in input order: the deterministic report hash.
+    std::uint64_t report_hash = 0;
+};
+
+MissionSweepCensus jc_mission_sweep_census(std::span<const MissionSweepRecord> records);
+
+// Deterministic one-line summary of a record (the sweep report line): id,
+// playable flag, VM status, world scene/fallback/assembly and missing counts.
+std::string jc_mission_sweep_line(const MissionSweepRecord &record);
 
 } // namespace just_godot::test

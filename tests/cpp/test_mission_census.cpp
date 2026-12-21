@@ -10,13 +10,16 @@
 #include "mission_acceptance_harness.hpp"
 
 #include "archive/archive_reader.hpp"
+#include "assets/blo_reader.hpp"
 #include "mission/mission_catalog.hpp"
 #include "mission/mission_reader.hpp"
 #include "mission/mission_runtime.hpp"
+#include "mission/mission_world_map.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -126,6 +129,71 @@ MissionToken make_token(std::string_view text) {
     token.text = std::string(text);
     token.origin = "test";
     return token;
+}
+
+// --- archive inventory helpers (corpus sweep; same walk as the W1.2 corpus) --
+
+std::string lowercase(std::string_view text) {
+    std::string result;
+    result.reserve(text.size());
+    for (const char character : text) {
+        result.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(character))));
+    }
+    return result;
+}
+
+bool ends_with_ci(std::string_view text, std::string_view suffix) {
+    if (text.size() < suffix.size()) {
+        return false;
+    }
+    for (std::size_t index = 0; index < suffix.size(); ++index) {
+        const char lhs = text[text.size() - suffix.size() + index];
+        const char rhs = suffix[index];
+        const auto lower = [](char character) {
+            return static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+        };
+        if (lower(lhs) != lower(rhs)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string path_base(std::string_view path) {
+    const std::size_t cut = path.find_last_of("\\/");
+    return std::string(cut == std::string_view::npos ? path : path.substr(cut + 1));
+}
+
+// Every .blo payload in archive inventory order (record order, entry order):
+// the set the W1.2 scene index walks (reference build_scene_index parity).
+std::vector<std::pair<std::string, std::vector<std::uint8_t>>>
+collect_blo_payloads(const ArchiveReader &reader) {
+    std::vector<std::pair<std::string, std::vector<std::uint8_t>>> blobs;
+    for (const PcTabRecord &record : reader.table().records()) {
+        const JCResult<std::vector<SarcEntry>> entries = reader.list_sarc(record);
+        if (!entries.has_value()) {
+            continue; // not a SARC record
+        }
+        const JCResult<std::vector<std::uint8_t>> payload = reader.read_payload(record);
+        if (!payload.has_value()) {
+            continue;
+        }
+        for (const SarcEntry &entry : entries.value()) {
+            if (!ends_with_ci(entry.name, ".blo") || entry.size == 0) {
+                continue;
+            }
+            const std::uint64_t end = static_cast<std::uint64_t>(entry.offset) + entry.size;
+            if (end > payload.value().size()) {
+                continue;
+            }
+            blobs.emplace_back(
+                path_base(entry.name),
+                std::vector<std::uint8_t>(
+                    payload.value().begin() + static_cast<std::ptrdiff_t>(entry.offset),
+                    payload.value().begin() + static_cast<std::ptrdiff_t>(end)));
+        }
+    }
+    return blobs;
 }
 
 // A lowered global engine event is handled, changes no mission state and
@@ -298,6 +366,100 @@ TEST_CASE("acceptance census: aggregates are deterministic and counted",
     CHECK(jc_mission_acceptance_census(swapped).aggregate_hash != census.aggregate_hash);
 }
 
+// --- playability sweep (W12.4) ----------------------------------------------
+
+TEST_CASE("sweep: playable requires VM completion and an assembled world",
+          "[mission][acceptance][W12]") {
+    MissionAcceptanceRun run;
+    run.id = "SYNTH";
+    run.status = MissionAcceptanceStatus::complete;
+    run.completion = "complete: MissionFlow";
+    MissionSweepWorld world;
+    world.mapped = true;
+    world.resolved = true;
+    world.scene = "st_test.blo";
+    world.assembled = true;
+    world.top_level_records = 7;
+    const MissionSweepRecord record = jc_mission_sweep_record(run, world);
+    CHECK(record.playable);
+    CHECK(record.vm_complete);
+    CHECK(record.reasons.empty());
+    CHECK(jc_mission_sweep_line(record).find(" playable ") != std::string::npos);
+
+    world.assembled = false;
+    world.detail = "payload missing";
+    const MissionSweepRecord blocked = jc_mission_sweep_record(run, world);
+    CHECK_FALSE(blocked.playable);
+    REQUIRE(blocked.reasons.size() == 1);
+    CHECK(blocked.reasons.front() == "world_not_assembled");
+}
+
+TEST_CASE("sweep: a blocked mission names its exact missing token and class",
+          "[mission][acceptance][W12]") {
+    MissionAcceptanceRun run;
+    run.id = "A1M1";
+    run.status = MissionAcceptanceStatus::playing;
+    run.completion = "stop: playing - no objectives added";
+    run.unhandled_tokens = {"a1m1_start", "mystery_event"};
+    run.unhandled_by_class = {{"mission_local", 1}, {"unknown", 1}};
+    MissionSweepWorld world;
+    world.mapped = true;
+    world.assembled = true;
+    const MissionSweepRecord record = jc_mission_sweep_record(run, world);
+    CHECK_FALSE(record.playable);
+    CHECK(record.missing_tokens == std::vector<std::string>{"a1m1_start", "mystery_event"});
+    CHECK(record.missing_by_class.at("mission_local") == 1);
+    CHECK(record.missing_by_class.at("unknown") == 1);
+    const std::string line = jc_mission_sweep_line(record);
+    CHECK(line.find("mission_local=1") != std::string::npos);
+    CHECK(line.find("unknown=1") != std::string::npos);
+    CHECK(line.find("vm_no_objectives") != std::string::npos);
+}
+
+TEST_CASE("sweep: the census aggregates and the report hash is deterministic",
+          "[mission][acceptance][W12]") {
+    const auto make = [](std::string id, MissionAcceptanceStatus status,
+                         std::vector<std::string> missing, bool assembled) {
+        MissionAcceptanceRun run;
+        run.id = std::move(id);
+        run.status = status;
+        for (const std::string &token : missing) {
+            run.unhandled_tokens.push_back(token);
+            ++run.unhandled_by_class[jc_mission_token_class(run.id, token)];
+        }
+        MissionSweepWorld world;
+        world.mapped = true;
+        world.resolved = true;
+        world.scene = "st_test.blo";
+        world.assembled = assembled;
+        return jc_mission_sweep_record(run, world);
+    };
+    const std::vector<MissionSweepRecord> records = {
+        make("A", MissionAcceptanceStatus::complete, {}, true),
+        make("B", MissionAcceptanceStatus::playing, {"b_start"}, true),
+        make("C", MissionAcceptanceStatus::complete, {}, false),
+    };
+    const MissionSweepCensus census = jc_mission_sweep_census(records);
+    CHECK(census.missions == 3);
+    CHECK(census.playable == 1);
+    CHECK(census.blocked == 2);
+    CHECK(census.vm_complete == 2);
+    CHECK(census.world_mapped == 3);
+    CHECK(census.world_resolved == 3);
+    CHECK(census.fallback_worlds == 0);
+    CHECK(census.renderable == 2);
+    CHECK(census.blocked_by_class.at("mission_local") == 1);
+    CHECK(census.blocked_by_reason.at("vm_no_objectives") == 1);
+    CHECK(census.blocked_by_reason.at("vm_missing_tokens") == 1);
+    CHECK(census.blocked_by_reason.at("world_not_assembled") == 1);
+    CHECK(census.missing_token_counts.at("b_start") == 1);
+    const MissionSweepCensus again = jc_mission_sweep_census(records);
+    CHECK(again.report_hash == census.report_hash);
+    // Input order is part of the report identity.
+    const std::vector<MissionSweepRecord> swapped = {records[1], records[0], records[2]};
+    CHECK(jc_mission_sweep_census(swapped).report_hash != census.report_hash);
+}
+
 // --- global engine-event lowering (W12.2) ------------------------------------
 
 TEST_CASE("global events: the table is deterministic and well-formed",
@@ -433,12 +595,13 @@ TEST_CASE("corpus: every shipped mission runs the acceptance route when JC_GAME_
 
     std::vector<MissionAcceptanceRun> runs;
     runs.reserve(jc_shipped_missions().size());
+    std::vector<MissionDefinition> definitions;
+    definitions.reserve(jc_shipped_missions().size());
     for (const ShippedMissionRecord &record : jc_shipped_missions()) {
         const JCResult<std::vector<std::uint8_t>> bytes =
             catalog.resolve_mission(record.id, reader.value());
         REQUIRE(bytes.has_value());
-        const JCResult<MissionDefinition> parsed =
-            jc_parse_mission(bytes.value(), record.archive_name);
+        JCResult<MissionDefinition> parsed = jc_parse_mission(bytes.value(), record.archive_name);
         if (!parsed.has_value()) {
             INFO("parse failed for " << record.id << ": " << parsed.error().format());
         }
@@ -450,6 +613,7 @@ TEST_CASE("corpus: every shipped mission runs the acceptance route when JC_GAME_
         INFO(record.id);
         REQUIRE(evidence.deterministic);
         runs.push_back(evidence.run);
+        definitions.push_back(std::move(parsed.value()));
     }
 
     // Deterministic report: one line per mission in catalog order, then the
@@ -497,10 +661,89 @@ TEST_CASE("corpus: every shipped mission runs the acceptance route when JC_GAME_
         std::printf("stop %s\n", stop.c_str());
     }
 
+    // W12.4: the world half of the sweep. One .blo inventory for every
+    // mission; each mission maps through the W1.2 cover rule and the mapped
+    // scene payload is checked headless (present, parses, has top-level
+    // records). Rendering stays frontend: assembly is the honest C++ bound.
+    const std::vector<std::pair<std::string, std::vector<std::uint8_t>>> blobs =
+        collect_blo_payloads(reader.value());
+    REQUIRE_FALSE(blobs.empty());
+    std::vector<MissionBloPayload> views;
+    views.reserve(blobs.size());
+    for (const auto &[name, payload] : blobs) {
+        views.push_back(MissionBloPayload{name, payload});
+    }
+    std::vector<MissionSweepRecord> sweep;
+    sweep.reserve(runs.size());
+    for (std::size_t index = 0; index < runs.size(); ++index) {
+        MissionSweepWorld world;
+        const JCResult<MissionWorldMapReport> mapped =
+            jc_map_mission_world(runs[index].id, definitions[index], views);
+        if (mapped.has_value()) {
+            const MissionWorldMapReport &report = mapped.value();
+            world.mapped = true;
+            world.resolved = report.match.resolved;
+            world.fallback = report.fallback;
+            world.scene = report.scene;
+            world.attached = report.attach_scoped;
+            const std::vector<std::uint8_t> *scene_bytes = nullptr;
+            for (const auto &[name, payload] : blobs) {
+                if (lowercase(name) == lowercase(report.scene)) {
+                    scene_bytes = &payload;
+                    break;
+                }
+            }
+            if (scene_bytes == nullptr) {
+                world.detail = "payload missing";
+            } else {
+                const JCResult<BloFile> blo = jc_parse_blo(*scene_bytes, report.scene);
+                if (!blo.has_value()) {
+                    world.detail = "parse failed: " + blo.error().format();
+                } else if (blo.value().top_level_count == 0) {
+                    world.detail = "no top-level records";
+                } else {
+                    world.assembled = true;
+                    world.top_level_records = blo.value().top_level_count;
+                }
+            }
+        } else {
+            world.detail = mapped.error().format(); // empty mission id is the only error
+        }
+        sweep.push_back(jc_mission_sweep_record(runs[index], world));
+    }
+    for (const MissionSweepRecord &record : sweep) {
+        std::printf("sweep %s\n", jc_mission_sweep_line(record).c_str());
+        for (const std::string &token : record.missing_tokens) {
+            std::printf("  missing %s %s %s\n", record.id.c_str(),
+                        jc_mission_token_class(record.id, token).c_str(), token.c_str());
+        }
+    }
+    const MissionSweepCensus sweep_census = jc_mission_sweep_census(sweep);
+    std::printf("sweep: missions=%zu playable=%zu blocked=%zu vm_complete=%zu "
+                "world_mapped=%zu world_resolved=%zu fallback_worlds=%zu renderable=%zu "
+                "report=%016llx\n",
+                sweep_census.missions, sweep_census.playable, sweep_census.blocked,
+                sweep_census.vm_complete, sweep_census.world_mapped, sweep_census.world_resolved,
+                sweep_census.fallback_worlds, sweep_census.renderable,
+                static_cast<unsigned long long>(sweep_census.report_hash));
+    for (const auto &[reason, count] : sweep_census.blocked_by_reason) {
+        std::printf("sweep blocked reason %-20s %zu\n", reason.c_str(), count);
+    }
+    for (const auto &[token_class, count] : sweep_census.blocked_by_class) {
+        std::printf("sweep blocked class  %-20s %zu\n", token_class.c_str(), count);
+    }
+    for (const auto &[token, count] : census.unhandled_token_counts) {
+        std::printf("missing token %-40s %zu\n", token.c_str(), count);
+    }
+
     // Pinned census (W12.2; deliberate update only). The route is the
     // harness's documented deterministic walk, so these values are exact on
     // the reference install; `unhandled` is a monotone ceiling (lowering rows
-    // only decreases it).
+    // only decreases it). W12.3 lowered trigger-disable and relay-extra
+    // inputs plus the corpus MemorySave spelling: unhandled 1504 -> 832,
+    // commands 5494 -> 5278 (the trigger event list is no longer fired on
+    // entry); every other census value is unchanged and A1M1 still completes
+    // 5/5.
     CHECK(census.missions == 201);
     CHECK(census.complete == 123);
     CHECK(census.outro == 0);
@@ -510,8 +753,8 @@ TEST_CASE("corpus: every shipped mission runs the acceptance route when JC_GAME_
     CHECK(census.objectives_added == 349);
     CHECK(census.objectives_satisfied == 338);
     CHECK(census.walk_tokens == 13444);
-    CHECK(census.commands == 5494);
-    CHECK(census.unhandled <= 1504);
+    CHECK(census.commands == 5278);
+    CHECK(census.unhandled <= 832);
     // Aggregation invariants (never a silent skip): every mission has one
     // status, and every retained token has one class.
     CHECK(census.complete + census.outro + census.playing + census.failed == census.missions);
@@ -549,4 +792,55 @@ TEST_CASE("corpus: every shipped mission runs the acceptance route when JC_GAME_
     CHECK(a2m10->status == MissionAcceptanceStatus::complete);
     CHECK(a2m10->objectives.size() == 7);
     CHECK(a2m10->objectives_satisfied == 7);
+
+    // W12.4 sweep pins (deliberate update only). "Playable" is the documented
+    // definition: VM complete under the scripted route AND the world
+    // assembles headlessly. The labelled W1.2 fallback does not block (it is
+    // a loadable world and the plan names it the normal unresolved outcome);
+    // it is counted separately so it is never hidden. Rendering is frontend.
+    std::printf("class census:\n");
+    std::map<std::string, std::size_t> class_census;
+    for (const MissionDefinition &definition : definitions) {
+        for (const MissionClassCount &row : definition.class_census) {
+            class_census[row.class_name] += row.count;
+        }
+    }
+    for (const auto &[class_name, count] : class_census) {
+        std::printf("class %-32s %zu\n", class_name.c_str(), count);
+    }
+
+    CHECK(sweep_census.missions == 201);
+    CHECK(sweep_census.playable == 123);
+    CHECK(sweep_census.blocked == 78);
+    CHECK(sweep_census.vm_complete == 123);
+    CHECK(sweep_census.world_mapped == 201);
+    CHECK(sweep_census.world_resolved == 43);
+    CHECK(sweep_census.fallback_worlds == 158);
+    CHECK(sweep_census.renderable == 201);
+    CHECK(sweep_census.report_hash == 0x945c1c18ce9244baull);
+    // The sweep census is deterministic over the same records.
+    CHECK(jc_mission_sweep_census(sweep).report_hash == sweep_census.report_hash);
+    // Every non-playable mission is blocked with at least one reason and
+    // every playable one has none: never a silent skip.
+    for (const MissionSweepRecord &record : sweep) {
+        INFO(record.id);
+        CHECK(record.playable == (record.vm_complete && record.world.assembled));
+        if (!record.playable) {
+            CHECK_FALSE(record.reasons.empty());
+        } else {
+            CHECK(record.reasons.empty());
+        }
+    }
+    // A blocked mission names its exact missing class: the first mission that
+    // retains a mission-local token reports that class.
+    for (const MissionSweepRecord &record : sweep) {
+        if (record.missing_tokens.empty()) {
+            continue;
+        }
+        const std::string token_class =
+            jc_mission_token_class(record.id, record.missing_tokens.front());
+        INFO(record.id << " " << record.missing_tokens.front());
+        CHECK(record.missing_by_class.count(token_class) == 1);
+        break;
+    }
 }
