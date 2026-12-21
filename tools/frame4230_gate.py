@@ -61,15 +61,34 @@ Run procedure (how the user obtains the two images):
        --reference <dev-tree>/out/render-origin/oracle-sw-4230.ppm
      or export JC_FRAME4230_REFERENCE=<that path> (the tool's only default
      lookup). The original installation is READ-ONLY: this tool only reads it.
+     Regenerate the oracle with the jcause software-renderer pipeline
+     (jcause docs/jc2026-remaster.md; read-only over the installation):
+       JCAUSE_AUDIO=0 native_image_n3 --image game/JustCause.exe \
+         --renderer software --clock fixed --fixed-step 1/30 \
+         --replay-input <route.jcin> --render-from <N-10> \
+         --present-path-at <N>:<out.ppm> --camera-at <N-1>:<cam.txt> \
+         --stop-after-present <N>
   2. RENDERED (Godot frontend capture of frame 4230): run the game frontend
      (NOT --headless; the gate metrics need a real GPU-presented frame), seek
      to the frame-4230 camera state — eye (14803.628,123.680,-13790.794),
      target (14607.6937,-103.3252,-13799.6454), FOV 65 (decoding-reference
      sections 5.2/7) — and capture a 640x480 PNG screenshot to match the
-     oracle (other sizes work; ROIs scale, but the baselines were measured
-     at 640x480, so the tool flags non-640x480 comparisons as indicative).
-     The exact in-frontend capture keybind/sequence is a frontend concern
-     (deferred; not implemented by this tool).
+     oracle. The in-repo capture path is the W2.9 game_root mode:
+       godot --path godot -- --frame4230=build/frame4230_capture.png \
+           [--frame4230-mission=A1M1] [--frame4230-keep-hud] \
+           [--frame4230-keep-player]
+     or the standalone driver
+       godot --path godot --script ../tools/capture_frame4230.gd -- \
+           --frame4230=build/frame4230_capture.png
+     It places the live Camera3D at the decoded transform (the same
+     JCWorldAssembler.frame_camera_params composition as the
+     "Frame4230Camera" scene node), waits a fixed warm-up and saves one PNG.
+     Without a display server it prints a labelled SKIP and writes nothing.
+     The rendered and reference images must have the SAME dimensions (the
+     metric compares pixel for pixel): capture at 640x480 like the oracle.
+     Other sizes work only when both images share them; the baselines were
+     measured at 640x480, so the tool flags non-640x480 comparisons as
+     indicative.
   3. Run:
        python3 tools/frame4230_gate.py --rendered frame4230.png \
            --reference oracle-sw-4230.ppm
@@ -78,7 +97,9 @@ Run procedure (how the user obtains the two images):
      repeated --exclude x,y,w,h (extra world exclusions), --mask x,y,w,h
      (restrict analysis), --no-world-excludes, --baseline
      {composition-sun,stand-in,off}, --json PATH (strict JSON; psnr written
-     as the string "inf" when infinite), --list-roi, --self-test.
+     as the string "inf" when infinite), --list-roi, --roi-stats PATH
+     (measure the default ROIs on one image: confirm/refine the APPROX rects),
+     --self-test.
 
 Exit status: 0 gate PASS (or --baseline off), 1 gate FAIL, 2 usage/IO error.
 
@@ -139,28 +160,41 @@ ORACLE_SIZE = (640, 480)
 # --- default named ROIs ------------------------------------------------------
 # rect_norm = (x, y, w, h) as fractions of the image (640x480 oracle space,
 # scaled to any size). kind "decoded" = cited evidence; kind "approx" =
-# native/approximate rect, FRONTEND CONFIRMATION REQUIRED (decoding-reference
-# and the m11 doc contain no screen-space metric rects for terrain/water/
-# shadow). Beach/interior bands are the m11 doc's region table rows
-# ("beach y20..139", "interior y160..479" at 640x480, rows inclusive).
+# native/approximate rect, CONFIRMED OR REFINED against the frame-4230 oracle
+# (oracle-sw-4230.ppm) where noted. The oracle itself is external and never
+# committed; --roi-stats reprints these measurements for any image, so the
+# refinement is repeatable on the frontend.
+#
+# No sky ROI: the decoded pitch is -49.17 deg and the 65 deg FOV is vertical
+# (half-FOV 32.5 deg), so the horizon stays off-screen above the frame; the
+# oracle's top rows are shore terrain. A sky rectangle would select no pixels.
+#
+# Reference composition (oracle-sw-4230.ppm, 640x480, measured with
+# --roi-stats): rows 0..159 mean Rec.709 luma 121.8 (shore/beach terrain),
+# rows 160..479 mean 53.8 (water surface). The decoded m11 region rows split
+# at exactly y160 (the interior band starts there), which the scan confirms.
 DEFAULT_ROIS = (
     {
         "name": "terrain",
-        "rect_norm": (0.0, 0.0, 1.0, 1.0),
+        # REFINED against the oracle: terrain occupies the top band, not the
+        # full frame. y0..159 is every row above the decoded interior band.
+        "rect_norm": (0.0, 0.0, 1.0, 160.0 / 480.0),
         "kind": "approx",
-        "provenance": ("APPROX (native): full frame — terrain dominates the "
-                       "frame-4230 view; frontend confirmation required"),
+        "provenance": ("APPROX (native, refined against oracle-sw-4230.ppm): "
+                       "shore/terrain rows y0..159 (row-mean luma 121.8 vs "
+                       "53.8 below); the decoded m11 beach band y20..139 is "
+                       "the terrain-isolating subset"),
     },
     {
         "name": "water",
-        # Rows 140..159 (the unnamed band between the decoded beach and
-        # interior bands) are the closest decoded hint; the water extent is
-        # NOT decoded in screen space.
-        "rect_norm": (0.0, 140.0 / 480.0, 1.0, 20.0 / 480.0),
+        # REFINED: the old y140..159 band was the shore/water transition; the
+        # oracle's water surface is every row from the decoded interior band
+        # start (y160) down (mean luma 53.8).
+        "rect_norm": (0.0, 160.0 / 480.0, 1.0, 320.0 / 480.0),
         "kind": "approx",
-        "provenance": ("APPROX (native): band y140..159 between the decoded "
-                       "beach/interior bands is the only decoded hint; exact "
-                       "water extent needs frontend confirmation"),
+        "provenance": ("APPROX (native, refined against oracle-sw-4230.ppm): "
+                       "water surface rows y160..479 (mean luma 53.8); the "
+                       "decoded m11 interior band starts at y160"),
     },
     {
         "name": "shadow",
@@ -169,10 +203,11 @@ DEFAULT_ROIS = (
         "rect_norm": (15.0 / 1024.0, 104.0 / 1024.0,
                       822.0 / 1024.0, 797.0 / 1024.0),
         "kind": "approx",
-        "provenance": ("APPROX (native): derived from the decoded 1024^2 "
-                       "shadow-mask bbox x15..836,y104..900 (mask texture "
-                       "space, decoding-reference 5.6); screen projection "
-                       "needs frontend confirmation"),
+        "provenance": ("APPROX (native): placeholder only — the decoded "
+                       "1024^2 shadow-mask bbox x15..836,y104..900 is in mask "
+                       "TEXTURE space with no decoded screen projection; the "
+                       "composition baseline was measured with shadows off, "
+                       "so this ROI is diagnostic, not a gate input"),
     },
     {
         "name": "hud",
@@ -199,6 +234,17 @@ DEFAULT_ROIS = (
         "kind": "decoded",
         "provenance": ("DECODED: m11 doc region table row 'interior "
                        "y160..479' (rows 160..479 inclusive @640x480)"),
+    },
+    {
+        "name": "player",
+        # The decoded player rectangle from the world mask (m11 doc). The
+        # oracle's parachute-lines + body silhouette sits inside it.
+        "rect_norm": (240.0 / 640.0, 170.0 / 480.0,
+                      165.0 / 640.0, 310.0 / 480.0),
+        "kind": "decoded",
+        "provenance": ("DECODED: player rectangle 240,170,165,310 @640x480 "
+                       "from the world mask (m11 doc); the oracle's "
+                       "parachute/player silhouette is inside it"),
     },
 )
 
@@ -471,6 +517,48 @@ def norm_rect_to_pixels(rect_norm: tuple, width: int, height: int) -> tuple:
     x, y, w, h = rect_norm
     return (int(round(x * width)), int(round(y * height)),
             int(round(w * width)), int(round(h * height)))
+
+
+def roi_stats(image: tuple) -> list:
+    """Per default ROI measurements for one image.
+
+    Returns one dict per DEFAULT_ROIS entry: name, kind, rect (pixels),
+    pixels (selected count), mean_rgb (0..255 floats) and mean_luma
+    (Rec.709). Deterministic and stdlib-only; used by --roi-stats to
+    confirm/refine the APPROX rects against the oracle or a capture.
+    """
+    width, height, data = image
+    rows = []
+    for roi in DEFAULT_ROIS:
+        rect = norm_rect_to_pixels(roi["rect_norm"], width, height)
+        mask = build_mask(width, height, masks=[rect])
+        selected = 0
+        sum_r = sum_g = sum_b = sum_luma = 0.0
+        for pixel in range(width * height):
+            if not mask[pixel]:
+                continue
+            base = pixel * 3
+            red, green, blue = data[base], data[base + 1], data[base + 2]
+            sum_r += red
+            sum_g += green
+            sum_b += blue
+            sum_luma += LUMA_R * red + LUMA_G * green + LUMA_B * blue
+            selected += 1
+        if selected:
+            mean_rgb = (sum_r / selected, sum_g / selected, sum_b / selected)
+            mean_luma = sum_luma / selected
+        else:
+            mean_rgb = (0.0, 0.0, 0.0)
+            mean_luma = 0.0
+        rows.append({
+            "name": roi["name"],
+            "kind": roi["kind"],
+            "rect": rect,
+            "pixels": selected,
+            "mean_rgb": mean_rgb,
+            "mean_luma": mean_luma,
+        })
+    return rows
 
 
 # ---------------------------------------------------------------------------
@@ -776,6 +864,11 @@ def main(argv=None) -> int:
     parser.add_argument("--list-roi", action="store_true",
                         help="print the default ROI table with provenance "
                              "and exit")
+    parser.add_argument("--roi-stats", metavar="PATH",
+                        help="measure the default ROIs on one image (pixel "
+                             "counts, mean RGB/luma) and exit; use it to "
+                             "confirm/refine the APPROX rects against the "
+                             "oracle or a Godot capture")
     parser.add_argument("--self-test", action="store_true",
                         help="run the built-in synthetic self-test and exit")
     args = parser.parse_args(argv)
@@ -788,6 +881,22 @@ def main(argv=None) -> int:
             rect = norm_rect_to_pixels(roi["rect_norm"], *ORACLE_SIZE)
             print(f"{roi['name']:<10} {roi['kind']:<8} {rect}  "
                   f"{roi['provenance']}")
+        return 0
+
+    if args.roi_stats:
+        try:
+            image = read_image(args.roi_stats)
+        except (ImageError, OSError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        print(f"ROI stats: {args.roi_stats} ({image[0]}x{image[1]})")
+        print(f"{'region':<10} {'kind':<8} {'rect':>20} {'pixels':>8} "
+              f"{'mean_rgb':>22} {'mean_luma':>9}")
+        for row in roi_stats(image):
+            rgb = "(%6.1f,%6.1f,%6.1f)" % row["mean_rgb"]
+            print(f"{row['name']:<10} {row['kind']:<8} "
+                  f"{str(row['rect']):>20} {row['pixels']:>8} {rgb:>22} "
+                  f"{row['mean_luma']:>9.2f}")
         return 0
 
     if not args.rendered:

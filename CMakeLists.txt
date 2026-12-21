@@ -772,4 +772,15 @@ set_target_properties(just_godot PROPERTIES
 include(CTest)
 if(BUILD_TESTING)
     add_subdirectory(tests/cpp)
+    # W2.9: the frame-4230 gate tool's synthetic self-checks (stdlib-only
+    # unittest; no GPU, no original assets). The real capture comparison
+    # stays frontend/user-run. Optional: no failure when Python is absent.
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(
+            NAME frame4230_gate_python
+            COMMAND ${Python3_EXECUTABLE} -m unittest discover -s tests/python -v
+            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+        )
+    endif()
 endif()

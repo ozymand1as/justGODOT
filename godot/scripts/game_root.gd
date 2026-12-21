@@ -106,9 +106,37 @@ signal quit_requested
 ## queue once per rendered frame (bounded batch); no-mission runs never attach
 ## it. MissionRuntime/PhysicsWorld/EntityRegistry wiring remains a later step.
 
+## W2.9 frame-4230 capture mode (frontend gate loop): `godot --path godot --
+## --frame4230[=PATH]` (or the tools/capture_frame4230.gd driver) places the
+## live Camera3D at the decoded section 5.11 frame-4230 transform (single
+## source: JCWorldAssembler.frame_camera_params(), the same composition as the
+## "Frame4230Camera" scene node), waits a fixed number of rendered frames and
+## saves one PNG (default build/frame4230_capture.png through
+## res://../build/). Optional flags: --frame4230-mission=A1M1 loads a mission
+## first, --frame4230-warmup=N sets the frame count (default 8, deterministic
+## - no wall clock), --frame4230-size=WxH sets the window (default 640x480,
+## the oracle size; the decoded FOV 65 is the VERTICAL FOV and reproduces the
+## oracle projection matrix 1.17726/1.56969 exactly at 4:3), and
+## --frame4230-keep-hud / --frame4230-keep-player keep what the composition
+## baseline rendered off (the m11 re-measure used --hud off --no-player). The
+## mode is headless-safe: without a display server it prints a labelled SKIP
+## with the frontend instructions and writes nothing. The printed gate command
+## is tools/frame4230_gate.py with the reference from
+## $JC_FRAME4230_REFERENCE (the oracle PPM is external, never committed).
+
 ## Fixed simulation rate from implementation plan 6.1.
 const FIXED_TICKS_PER_SECOND: int = 120
 const FIXED_DT: float = 1.0 / float(FIXED_TICKS_PER_SECOND)
+
+## --- W2.9 frame-4230 capture mode -----------------------------------------
+## The user-arg flag (everything after `--` on the Godot command line), the
+## deterministic warm-up frame count (rendered frames after the camera is
+## placed, before the PNG is saved), the oracle capture size and the default
+## output (build/ is ignored; the capture is never committed).
+const FRAME4230_FLAG: String = "--frame4230"
+const FRAME4230_DEFAULT_OUTPUT: String = "res://../build/frame4230_capture.png"
+const FRAME4230_DEFAULT_WARMUP: int = 8
+const FRAME4230_DEFAULT_SIZE: Vector2i = Vector2i(640, 480)
 
 ## W4.4 parachute: the canopy RBMDL record id (DECODED: the A1M1 canopy mesh,
 ## 646 verts / 1368 indices, one DiffuseAlpha material; docs decoding census).
@@ -479,12 +507,25 @@ var tick: int = 0
 var last_step_dt: float = 0.0
 var initialized: bool = false
 
+## W2.9 capture mode: forced by the tools/capture_frame4230.gd driver before
+## the node enters the tree (the normal `--frame4230` path parses user args),
+## active while the warm-up countdown runs, and the parsed options.
+var frame4230_capture_forced: bool = false
+var frame4230_capture_active: bool = false
+var frame4230_capture_options: Dictionary = {}
+var _frame4230_warmup_left: int = 0
+
 
 func _ready() -> void:
 	initialize()
+	_maybe_start_frame4230_capture()
 
 
 func _physics_process(delta: float) -> void:
+	# Capture mode freezes the simulation: the camera and the world are a
+	# still frame, so the PNG is deterministic (no wall clock, no ticks).
+	if frame4230_capture_active:
+		return
 	step_once(delta)
 
 
@@ -496,6 +537,12 @@ func _physics_process(delta: float) -> void:
 ## JCInputFrame or the canonical hash. The aim FOV variant mirrors the jc_aim
 ## input action (frontend wiring; headless reads it as not held).
 func _process(delta: float) -> void:
+	if frame4230_capture_active:
+		# Capture owns the camera: no rig, no sequencer override. Streaming
+		# still drains so the mission chunks materialize behind the camera.
+		_streaming_frame()
+		_frame4230_capture_tick()
+		return
 	if camera_rig != null:
 		camera_rig.aiming = Input.is_action_pressed("jc_aim")
 		var flow: String = game_bridge.flow_state() if game_bridge != null else ""
@@ -3661,3 +3708,254 @@ func _on_save_load_closed() -> void:
 ## already engaged).
 func _on_pause_save_load_requested() -> void:
 	open_save_load_menu()
+
+
+## --- W2.9 frame-4230 capture mode -----------------------------------------
+
+
+## Parses the frame-4230 flags out of a user-arg list (the args after `--`).
+## Unknown args are ignored (the normal game flags share the same list).
+## Sub-options use the `=` form; `--frame4230 PATH` also takes a bare path.
+## Pure: no engine state, identical input -> identical Dictionary.
+static func parse_frame4230_capture_args(args: PackedStringArray) -> Dictionary:
+	var options: Dictionary = {
+		"enabled": false,
+		"output": FRAME4230_DEFAULT_OUTPUT,
+		"mission": "",
+		"warmup": FRAME4230_DEFAULT_WARMUP,
+		"size": FRAME4230_DEFAULT_SIZE,
+		"hide_hud": true,
+		"hide_player": true,
+	}
+	var index: int = 0
+	while index < args.size():
+		var arg: String = args[index]
+		if arg == FRAME4230_FLAG:
+			options["enabled"] = true
+			if index + 1 < args.size() and not args[index + 1].begins_with("--"):
+				options["output"] = args[index + 1]
+				index += 1
+		elif arg.begins_with(FRAME4230_FLAG + "="):
+			options["enabled"] = true
+			var value: String = arg.substr(FRAME4230_FLAG.length() + 1)
+			if not value.is_empty():
+				options["output"] = value
+		elif arg.begins_with("--frame4230-mission="):
+			options["mission"] = arg.substr("--frame4230-mission=".length())
+		elif arg.begins_with("--frame4230-warmup="):
+			options["warmup"] = maxi(0, arg.substr("--frame4230-warmup=".length()).to_int())
+		elif arg.begins_with("--frame4230-size="):
+			var size := _parse_frame4230_size(arg.substr("--frame4230-size=".length()))
+			if size.x > 0 and size.y > 0:
+				options["size"] = size
+		elif arg == "--frame4230-keep-hud":
+			options["hide_hud"] = false
+		elif arg == "--frame4230-keep-player":
+			options["hide_player"] = false
+		index += 1
+	return options
+
+
+## "WxH" -> Vector2i; malformed input -> (0, 0) (the caller keeps the default).
+static func _parse_frame4230_size(text: String) -> Vector2i:
+	var parts := text.split("x")
+	if parts.size() != 2:
+		return Vector2i.ZERO
+	return Vector2i(parts[0].to_int(), parts[1].to_int())
+
+
+## Starts capture from _ready when the flags are present (or when the
+## standalone tools/capture_frame4230.gd driver forced it before the node
+## entered the tree).
+func _maybe_start_frame4230_capture() -> void:
+	var options := parse_frame4230_capture_args(OS.get_cmdline_user_args())
+	if frame4230_capture_forced:
+		options["enabled"] = true
+	if not bool(options.get("enabled", false)):
+		return
+	start_frame4230_capture(options, true)
+
+
+## Sets up capture and returns the preparation report. quit_when_done is
+## false in tests: the headless skip must not quit the test tree.
+func start_frame4230_capture(options: Dictionary, quit_when_done: bool = true) -> Dictionary:
+	var prepared := prepare_frame4230_capture(options)
+	if prepared.get("disposition", "") != "ready":
+		print(str(prepared.get("label", "frame4230 capture: SKIP")))
+		var instructions: String = str(prepared.get("instructions", ""))
+		if not instructions.is_empty():
+			print(instructions)
+		if quit_when_done and is_inside_tree():
+			get_tree().quit(0)
+		return prepared
+	frame4230_capture_active = true
+	frame4230_capture_options = options.duplicate()
+	frame4230_capture_options["quit"] = quit_when_done
+	_frame4230_warmup_left = int(options.get("warmup", FRAME4230_DEFAULT_WARMUP))
+	print("frame4230 capture: warming up %d frame(s) at %s" % [
+		_frame4230_warmup_left,
+		str(options.get("output", FRAME4230_DEFAULT_OUTPUT))])
+	return prepared
+
+
+## Places the camera and configures the window/HUD/player for the capture.
+## Headless-safe: without a display server it returns a labelled skip (and
+## writes nothing). Never renders by itself.
+func prepare_frame4230_capture(options: Dictionary) -> Dictionary:
+	var report: Dictionary = {
+		"disposition": "skipped",
+		"reason": "",
+		"label": "",
+		"instructions": "",
+		"camera": Dictionary(),
+		"mission": Dictionary(),
+	}
+	if DisplayServer.get_name() == "headless":
+		report["reason"] = "headless"
+		report["label"] = "frame4230 capture: SKIP (headless display server cannot present a frame)"
+		report["instructions"] = _frame4230_instructions()
+		return report
+	if camera == null:
+		report["reason"] = "no Camera3D node"
+		report["label"] = "frame4230 capture: SKIP (no Camera3D node)"
+		report["instructions"] = _frame4230_instructions()
+		return report
+	# Window: the oracle size by default. CONTENT_SCALE_MODE_DISABLED keeps the
+	# 3D viewport at exactly WxH (the project stretch mode is canvas_items).
+	if is_inside_tree() and get_window() != null:
+		var size: Vector2i = options.get("size", FRAME4230_DEFAULT_SIZE)
+		get_window().content_scale_mode = Window.CONTENT_SCALE_MODE_DISABLED
+		get_window().size = size
+	var mission: String = str(options.get("mission", ""))
+	if not mission.is_empty():
+		report["mission"] = begin_mission(mission)
+	if bool(options.get("hide_hud", true)) and hud_layer != null:
+		hud_layer.visible = false
+	if bool(options.get("hide_player", true)):
+		if player_character != null:
+			player_character.visible = false
+		if canopy_instance != null:
+			canopy_instance.visible = false
+	var applied := apply_frame4230_camera()
+	report["camera"] = applied
+	if applied.get("disposition", "") != "ok":
+		report["reason"] = str(applied.get("error", "camera unavailable"))
+		report["label"] = "frame4230 capture: SKIP (%s)" % report["reason"]
+		report["instructions"] = _frame4230_instructions()
+		return report
+	report["disposition"] = "ready"
+	report["label"] = "frame4230 capture: ready"
+	return report
+
+
+## Sets the live Camera3D to the decoded frame-4230 view. The parameters come
+## from the native seam (JCWorldAssembler.frame_camera_params), so the capture
+## and the assembled "Frame4230Camera" node share one composition. Returns
+## {disposition, error, params, transform}; never throws.
+func apply_frame4230_camera() -> Dictionary:
+	var report: Dictionary = {
+		"disposition": "skipped",
+		"error": "",
+		"params": Dictionary(),
+		"transform": Transform3D(),
+	}
+	if camera == null:
+		report["error"] = "no Camera3D node"
+		return report
+	if not ClassDB.class_exists("JCWorldAssembler"):
+		report["error"] = "JCWorldAssembler not registered"
+		return report
+	var assembler: Object = ClassDB.instantiate("JCWorldAssembler")
+	if assembler == null:
+		report["error"] = "JCWorldAssembler instantiation failed"
+		return report
+	var params: Dictionary = assembler.frame_camera_params()
+	var transform: Transform3D = params.get("transform", Transform3D())
+	if not transform.origin.is_finite():
+		report["error"] = "frame camera transform is not finite"
+		return report
+	camera.global_transform = transform
+	camera.fov = float(params.get("fov_degrees", 65.0))
+	camera.current = true
+	report["disposition"] = "ok"
+	report["params"] = params
+	report["transform"] = camera.global_transform
+	return report
+
+
+## One rendered frame of capture: counts the deterministic warm-up down, then
+## saves the PNG and quits (0 on success, 1 on a capture error).
+func _frame4230_capture_tick() -> void:
+	if _frame4230_warmup_left > 0:
+		_frame4230_warmup_left -= 1
+		return
+	var result := finish_frame4230_capture()
+	frame4230_capture_active = false
+	if bool(frame4230_capture_options.get("quit", true)) and is_inside_tree():
+		get_tree().quit(0 if result.get("disposition", "") == "ok" else 1)
+
+
+## Saves the current viewport as a PNG and prints the gate command. Called by
+## the capture tick after the warm-up; also callable directly once a frame has
+## been presented. Headless returns an error (no presented frame).
+func finish_frame4230_capture() -> Dictionary:
+	var report: Dictionary = {
+		"disposition": "error",
+		"error": "",
+		"path": "",
+		"gate_command": "",
+	}
+	if DisplayServer.get_name() == "headless":
+		report["error"] = "headless display server has no presented frame"
+		return report
+	if not is_inside_tree() or get_viewport() == null:
+		report["error"] = "not inside the scene tree"
+		return report
+	var texture := get_viewport().get_texture()
+	if texture == null:
+		report["error"] = "no viewport texture"
+		return report
+	var image: Image = texture.get_image()
+	if image == null or image.get_width() == 0 or image.get_height() == 0:
+		report["error"] = "viewport image is empty"
+		return report
+	var configured: String = str(frame4230_capture_options.get("output", FRAME4230_DEFAULT_OUTPUT))
+	var path: String = configured
+	if configured.begins_with("res://") or configured.begins_with("user://"):
+		path = ProjectSettings.globalize_path(configured).simplify_path()
+	var directory := path.get_base_dir()
+	if not directory.is_empty():
+		DirAccess.make_dir_recursive_absolute(directory)
+	var error: Error = image.save_png(path)
+	if error != OK:
+		report["error"] = error_string(error)
+		return report
+	report["disposition"] = "ok"
+	report["path"] = path
+	report["gate_command"] = _frame4230_gate_command(path)
+	print("frame4230 capture: %s (%dx%d)" % [path, image.get_width(), image.get_height()])
+	if camera != null:
+		print("frame4230 camera: eye %s forward %s fov %s" % [
+			str(camera.global_position), str(-camera.global_basis.z), str(camera.fov)])
+	print("frame4230 gate: %s" % report["gate_command"])
+	return report
+
+
+## The headless half of the loop. The reference is external (never committed):
+## $JC_FRAME4230_REFERENCE, else the documented dev-tree oracle path.
+func _frame4230_gate_command(path: String) -> String:
+	var reference: String = OS.get_environment("JC_FRAME4230_REFERENCE")
+	if reference.is_empty():
+		reference = "<dev-tree>/out/render-origin/oracle-sw-4230.ppm"
+	return "python3 tools/frame4230_gate.py --rendered %s --reference %s" % [path, reference]
+
+
+## Frontend instructions printed by the headless skip (the gate needs a real
+## GPU-presented frame, so CI cannot close it).
+func _frame4230_instructions() -> String:
+	return ("frame 4230 needs a GPU-presented frame; run without --headless on a desktop:\n"
+		+ "  godot --path godot -- --frame4230=build/frame4230_capture.png"
+		+ " --frame4230-mission=A1M1\n"
+		+ "(drop --frame4230-mission=A1M1 to capture whatever scene is loaded)\n"
+		+ "then run the gate:\n"
+		+ "  " + _frame4230_gate_command("build/frame4230_capture.png"))

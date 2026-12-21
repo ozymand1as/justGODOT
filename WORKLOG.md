@@ -3354,3 +3354,41 @@ Legend for provenance of decisions:
   17/17; exported symbols unchanged; no .gdshader edited.
 - NEXT: W2.9 frame-4230 gate loop, W9.4 minimap, W11.2 front-end, W11.5
   mission complete/fail screens.
+
+### P6 Step 42 — W2.9 frame-4230 gate loop
+- Capture mode: game_root --frame4230[=PATH], --frame4230-mission,
+  --frame4230-warmup, --frame4230-size, --frame4230-keep-hud,
+  --frame4230-keep-player. Camera from JCWorldAssembler.frame_camera_
+  params()["transform"] + FOV 65 (same C++ composition as the
+  Frame4230Camera node; no duplicated GDScript constants). Default
+  640x480, build/frame4230_capture.png, warmup 8 frames, sim frozen.
+  Headless = labelled SKIP (prints frontend + gate commands, writes
+  nothing, exit 0). Driver tools/capture_frame4230.gd forces the mode.
+- Gate reference external (assets untracked): $JC_FRAME4230_REFERENCE or
+  <dev-tree>/out/render-origin/oracle-sw-4230.ppm; regeneration pipeline
+  documented in the gate docstring.
+- APPROX ROI refinement (640x480) from oracle row scans: terrain
+  (0,0,640,480) -> (0,0,640,160) (oracle rows y0..159 mean luma 121.8);
+  water (0,140,640,20) -> (0,160,640,320) (y160..479 mean luma 53.8; old
+  band was the transition); player NEW (240,170,165,310) (decoded m11
+  world-mask rect); shadow unchanged (9,49,514,374) now labelled
+  diagnostic placeholder (no decoded screen projection; shadows off in
+  baseline); hud/beach/interior unchanged; sky none confirmed (pitch
+  -49.17 deg, horizon off-screen).
+- ctest-able piece: Python gate suite in ctest (frame4230_gate_python):
+  identical images pass, shifted/wrong-colour fail, ROI table refined,
+  band means + CLI.
+- Real run on this desktop (Metal, A1M1, external corpus): capture
+  saved; gate vs oracle FAIL, world PSNR 9.95 / SSIM 0.472 / mean_abs
+  73.1 — expected (visual parity not done). The loop runs end to end and
+  reports honestly.
+- Known blocker for PASS (frontend): the water surface is a fixed plane
+  at the world origin (_create_water), ~20 km from the frame-4230 eye;
+  the water ROI cannot match until coverage is camera/player-relative.
+- Tests: +1 ctest python suite, +4 Python (28 -> 32), +3 GDScript
+  (250 -> 253).
+- Verification: ctest 1240/1240; hygiene 0/0 (390 files); clang-format
+  clean; Godot headless import + run_tests 253/253 + smoke + shaders
+  17/17; exported symbols unchanged.
+- NEXT: W9.4 minimap, W11.2 front-end, W11.5 mission complete/fail
+  screens; gate PASS is user-run with a reference render.

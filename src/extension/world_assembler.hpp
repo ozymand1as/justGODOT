@@ -299,6 +299,14 @@ protected:
     static void _bind_methods();
 
 public:
+    // The frame-4230 camera as pure data (W2.9 capture mode): the documented
+    // section 5.11 parameters (frame, eye, target, forward, fov_degrees,
+    // pitch_degrees, roll_degrees, clip_depth, y_flip, provenance "decoded")
+    // plus "transform": the Godot Transform3D composed exactly as the
+    // "Frame4230Camera" scene node (local -Z view, world +Y up hint, roll
+    // about forward). Creates no node and touches no engine state.
+    static Dictionary frame_camera_params();
+
     // Builds the beach-frame world scene (plan section 5.2, docs sections
     // 2.5/5.11) from decoded byte spans. No original assets are required:
     // lod_assets/rbm_assets map asset BASENAMES (jc_lod_basename of the

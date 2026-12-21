@@ -176,6 +176,21 @@ class MetricMathTest(unittest.TestCase):
             (mx * mx + my * my + c1) * (vx + vy + c2))
         self.assertAlmostEqual(m["ssim"], expected, places=12)
 
+    def test_shifted_and_wrong_colour_images_fail(self):
+        # A one-pixel horizontal shift and a red/blue channel swap must both
+        # stop being a pass: finite PSNR, non-zero error and SSIM < 1.
+        width, height = 32, 24
+        base = gradient(width, height)
+        shifted = make_image(width, height, lambda x, y: (
+            ((x - 1) * 7) % 256, (y * 11) % 256, ((x + y) * 5) % 256))
+        swapped = make_image(width, height, lambda x, y: (
+            ((x + y) * 5) % 256, (y * 11) % 256, (x * 7) % 256))
+        for label, other in (("shifted", shifted), ("wrong colour", swapped)):
+            m = gate.compute_metrics(base, other)
+            self.assertTrue(math.isfinite(m["psnr_db"]), label)
+            self.assertGreater(m["mean_abs_delta"], 0.0, label)
+            self.assertLess(m["ssim"], 0.999, label)
+
 
 class RoiAndMaskTest(unittest.TestCase):
     def test_roi_subregions_independent(self):
@@ -232,6 +247,58 @@ class RoiAndMaskTest(unittest.TestCase):
         self.assertEqual(gate.scale_rect((540, 0, 100, 112), (640, 480),
                                          (640, 480)),
                          (540, 0, 100, 112))
+
+    def test_default_roi_table_refined_against_oracle(self):
+        # W2.9 refinement (oracle-sw-4230.ppm row scan): the terrain band is
+        # everything above the decoded interior band, the water band starts
+        # at y160 (the old y140..159 band was the shore/water transition).
+        rois = {roi["name"]: gate.norm_rect_to_pixels(roi["rect_norm"],
+                                                     640, 480)
+                for roi in gate.DEFAULT_ROIS}
+        self.assertEqual(rois["terrain"], (0, 0, 640, 160))
+        self.assertEqual(rois["water"], (0, 160, 640, 320))
+        # The bands tile the frame without overlap or hole.
+        self.assertEqual(rois["terrain"][1] + rois["terrain"][3],
+                         rois["water"][1])
+        self.assertEqual(rois["water"][1] + rois["water"][3], 480)
+        # The water band is the decoded m11 interior band.
+        self.assertEqual(rois["water"], rois["interior"])
+        # The player ROI is the decoded world-mask rectangle.
+        self.assertEqual(rois["player"], (240, 170, 165, 310))
+        self.assertEqual(rois["player"],
+                         gate.world_exclude_rects(640, 480)[1])
+        # The minimap ROI is the decoded world-mask minimap rectangle.
+        self.assertEqual(rois["hud"], gate.world_exclude_rects(640, 480)[0])
+        # The decoded beach band sits inside the terrain band.
+        self.assertGreaterEqual(rois["beach"][1], rois["terrain"][1])
+        self.assertLessEqual(rois["beach"][1] + rois["beach"][3],
+                             rois["terrain"][1] + rois["terrain"][3])
+        # No sky ROI: the horizon is off-screen at the decoded pitch.
+        self.assertNotIn("sky", rois)
+        for name, (x, y, width, height) in rois.items():
+            self.assertGreaterEqual(x, 0, name)
+            self.assertGreaterEqual(y, 0, name)
+            self.assertGreater(width, 0, name)
+            self.assertGreater(height, 0, name)
+            self.assertLessEqual(x + width, 640, name)
+            self.assertLessEqual(y + height, 480, name)
+        self.assertEqual(rois["terrain"][:2], (0, 0))
+        self.assertEqual(rois["beach"][0], 0)
+
+    def test_roi_stats_band_means(self):
+        # 64x48: the terrain band is the top 16 rows, the water band the
+        # bottom 32 (160/480 and 320/480 fractions).
+        white_top = make_image(64, 48, lambda x, y: (
+            (255, 255, 255) if y < 16 else (0, 0, 0)))
+        rows = {row["name"]: row for row in gate.roi_stats(white_top)}
+        self.assertEqual(rows["terrain"]["pixels"], 64 * 16)
+        self.assertEqual(rows["water"]["pixels"], 64 * 32)
+        self.assertAlmostEqual(rows["terrain"]["mean_luma"], 255.0, places=6)
+        self.assertAlmostEqual(rows["water"]["mean_luma"], 0.0, places=6)
+        self.assertEqual(rows["terrain"]["rect"], (0, 0, 64, 16))
+        # Every default ROI is present, in declaration order.
+        self.assertEqual([row["name"] for row in gate.roi_stats(white_top)],
+                         [roi["name"] for roi in gate.DEFAULT_ROIS])
 
 
 class ImageReaderTest(unittest.TestCase):
@@ -436,6 +503,22 @@ class CliTest(unittest.TestCase):
             self.assertIn(name, proc.stdout)
         self.assertIn("APPROX", proc.stdout)
         self.assertIn("DECODED", proc.stdout)
+
+    def test_roi_stats_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "stats.ppm")
+            write_ppm(path, make_image(64, 48, lambda x, y: (
+                (255, 255, 255) if y < 16 else (0, 0, 0))))
+            proc = self._run(["--roi-stats", path])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("ROI stats:", proc.stdout)
+            self.assertIn("mean_luma", proc.stdout)
+            for name in ("terrain", "water", "hud", "beach", "interior",
+                         "player"):
+                self.assertIn(name, proc.stdout)
+            # A missing file is a usage/IO error, not a crash.
+            proc = self._run(["--roi-stats", os.path.join(tmp, "missing.ppm")])
+            self.assertEqual(proc.returncode, 2)
 
     def test_missing_reference_errors(self):
         env = dict(os.environ)

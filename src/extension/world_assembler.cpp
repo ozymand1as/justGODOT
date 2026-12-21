@@ -1024,18 +1024,14 @@ MeshInstance3D *make_instance_node(const JcWorldPlacement &placement, const Dict
     return instance;
 }
 
-// Builds the frame-4230 camera node (docs/decoding-reference.md section
-// 5.11). The camera looks along local -Z, so the basis Z column is
+// Composes the Godot camera transform of frame 4230 (docs/decoding-reference.md
+// section 5.11). The camera looks along local -Z, so the basis Z column is
 // -forward; the up hint is world +Y; the documented roll is applied as a
 // right-handed rotation about the normalized forward direction, which
-// preserves the view direction and rotates X/Y about it. The node carries
-// the exact documented parameters as metadata; the float32 node properties
-// cannot represent them exactly. The node is unparented: the caller adds it
-// to the scene (tree ownership).
-Camera3D *make_frame_camera_node() {
-    const just_godot::JcFrameCameraParams params = jc_frame_camera_params();
-    Camera3D *camera = memnew(Camera3D);
-    camera->set_name(String("Frame4230Camera"));
+// preserves the view direction and rotates X/Y about it. Shared by the scene
+// node and JCWorldAssembler::frame_camera_params so the capture path cannot
+// drift from the assembled scene.
+Transform3D compose_frame_camera_transform(const just_godot::JcFrameCameraParams &params) {
     const Vector3 eye(params.eye[0], params.eye[1], params.eye[2]);
     const Vector3 forward(params.forward[0], params.forward[1], params.forward[2]);
     const Vector3 direction = forward.normalized();
@@ -1051,20 +1047,13 @@ Camera3D *make_frame_camera_node() {
     const Vector3 y_axis = z_axis.cross(x_axis);
     const Basis look_at(x_axis, y_axis, z_axis);
     const Basis roll(direction, Math::deg_to_rad(params.roll_degrees));
-    camera->set_transform(Transform3D(roll * look_at, eye));
-    camera->set_fov(static_cast<float>(params.fov_degrees));
-    camera->set_meta(StringName("frame"), static_cast<int64_t>(params.frame));
-    camera->set_meta(StringName("fov_degrees"), params.fov_degrees);
-    camera->set_meta(StringName("pitch_degrees"), params.pitch_degrees);
-    camera->set_meta(StringName("roll_degrees"), params.roll_degrees);
-    camera->set_meta(StringName("clip_depth"), string_from_view(params.clip_depth));
-    camera->set_meta(StringName("y_flip"), params.y_flip);
-    camera->set_meta(StringName("provenance"), String("decoded"));
-    return camera;
+    return Transform3D(roll * look_at, eye);
 }
 
-Dictionary make_camera_report(Camera3D *camera) {
-    const just_godot::JcFrameCameraParams params = jc_frame_camera_params();
+// The frame-4230 camera data as a Dictionary (no node): the documented
+// parameters plus provenance. make_camera_report adds the node,
+// JCWorldAssembler::frame_camera_params adds the composed transform.
+Dictionary frame_camera_data(const just_godot::JcFrameCameraParams &params) {
     Dictionary report;
     report["frame"] = static_cast<int64_t>(params.frame);
     Array eye;
@@ -1088,6 +1077,32 @@ Dictionary make_camera_report(Camera3D *camera) {
     report["clip_depth"] = string_from_view(params.clip_depth);
     report["y_flip"] = params.y_flip;
     report["provenance"] = String("decoded");
+    return report;
+}
+
+// Builds the frame-4230 camera node (docs/decoding-reference.md section
+// 5.11). The node carries the exact documented parameters as metadata; the
+// float32 node properties cannot represent them exactly. The node is
+// unparented: the caller adds it to the scene (tree ownership).
+Camera3D *make_frame_camera_node() {
+    const just_godot::JcFrameCameraParams params = jc_frame_camera_params();
+    Camera3D *camera = memnew(Camera3D);
+    camera->set_name(String("Frame4230Camera"));
+    camera->set_transform(compose_frame_camera_transform(params));
+    camera->set_fov(static_cast<float>(params.fov_degrees));
+    camera->set_meta(StringName("frame"), static_cast<int64_t>(params.frame));
+    camera->set_meta(StringName("fov_degrees"), params.fov_degrees);
+    camera->set_meta(StringName("pitch_degrees"), params.pitch_degrees);
+    camera->set_meta(StringName("roll_degrees"), params.roll_degrees);
+    camera->set_meta(StringName("clip_depth"), string_from_view(params.clip_depth));
+    camera->set_meta(StringName("y_flip"), params.y_flip);
+    camera->set_meta(StringName("provenance"), String("decoded"));
+    return camera;
+}
+
+Dictionary make_camera_report(Camera3D *camera) {
+    const just_godot::JcFrameCameraParams params = jc_frame_camera_params();
+    Dictionary report = frame_camera_data(params);
     report["node"] = camera;
     return report;
 }
@@ -1256,6 +1271,8 @@ bool read_container_entry(const Variant &value, String &name, PackedByteArray &b
 } // namespace
 
 void JCWorldAssembler::_bind_methods() {
+    ClassDB::bind_static_method("JCWorldAssembler", D_METHOD("frame_camera_params"),
+                                &JCWorldAssembler::frame_camera_params);
     ClassDB::bind_static_method("JCWorldAssembler",
                                 D_METHOD("build_beach_frame_scene", "blo_bytes", "lod_assets",
                                          "rbm_assets", "terrain_request", "texture_assets"),
@@ -1265,6 +1282,15 @@ void JCWorldAssembler::_bind_methods() {
                                          "cgd_assets", "lod_assets", "rbm_assets",
                                          "texture_assets"),
                                 &JCWorldAssembler::build_mission_world_scene);
+}
+
+Dictionary JCWorldAssembler::frame_camera_params() {
+    const just_godot::JcFrameCameraParams params = just_godot::jc_frame_camera_params();
+    Dictionary report = frame_camera_data(params);
+    // The W2.9 capture mode sets the live Camera3D from this exact transform:
+    // the same composition the "Frame4230Camera" scene node gets.
+    report["transform"] = compose_frame_camera_transform(params);
+    return report;
 }
 
 Dictionary JCWorldAssembler::build_beach_frame_scene(const PackedByteArray &blo_bytes,
