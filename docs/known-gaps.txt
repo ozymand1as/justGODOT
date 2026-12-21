@@ -10,6 +10,11 @@
 #
 # Format: gate|owner|reason   (one entry per line, sorted by gate; the reason
 # may contain '|', the gate may not).
+#
+# Closing an entry (docs/playability-plan.md §7.9): the same commit removes the
+# line here and adds a gate|closed-in|evidence line to docs/known-gaps-closed.txt.
+# The two lists are disjoint and their union is the full gap registry, so a gap
+# cannot silently vanish from both.
 
 ai.npc_heading_residual|decision §7.3|NPC heading keeps a residual of about 9 degrees against the recovered oracle states; the conversion is decoded but the last orientation term is not.
 ai.spg_kdtree|decision §7.3|The .spg kdtree bytes are opaque and unused; only the node/edge graph is interpreted, so spatial queries are linear over the decoded graph.

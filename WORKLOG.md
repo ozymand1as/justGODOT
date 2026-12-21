@@ -3747,3 +3747,27 @@ Legend for provenance of decisions:
   user-run; 78 missions blocked on VM vocabulary; 158 fallback world
   mappings; FMV webm codec; water coverage; minimap tile bake; settings
   values; cross-platform CI unverified on this host).
+
+### Gap plan + Wave A1 — closure protocol and closed registry (docs/known-gaps-plan.md, step A1)
+- **Plan** (`docs/known-gaps-plan.md`, commit `14c579b`): classified all 28
+  entries of `docs/known-gaps.txt` (16 code-closable headless, 6
+  harness-built with a user-run or remote final pass, 6 decision
+  re-scopes), gave each a closure card with files, tests and numeric
+  acceptance, and fixed the wave order A (plumbing/decisions) -> B
+  (determinism/fidelity) -> C (presentation parity) -> D (content
+  coverage) -> E (media/platform/settings). The protocol is recorded in
+  `docs/playability-plan.md` §7.9.
+- **A1 — gate plumbing:** added `docs/known-gaps-closed.txt`
+  (`gate|closed-in|evidence`) and extended
+  `tests/cpp/test_release_gate.cpp`: strict parse of the closed list,
+  full 28-id gap registry, disjointness of open/closed, union equals the
+  registry, closed gate still red fails, silent deletion fails, and each
+  closed entry must name an existing repository path or a test tag that
+  appears under `tests/`. Opening the closed list changes no gap state:
+  open list stays 28 entries.
+- Tests: +2 C++ (1313 -> 1315: closed-registry invariants and the
+  evidence/green-gate negative cases), 0 GDScript, 0 Python.
+- Verification: ctest 1315/1315; hygiene 0/0; clang-format clean on
+  `tests/cpp/test_release_gate.cpp`; no simulation change, no hash pins
+  moved.
+- NEXT: Wave A2–A6 (decision closures A2–A5, native island counter A6).

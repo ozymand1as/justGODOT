@@ -882,6 +882,21 @@ multi-level navigation ceiling (next-steps step 13); `.spg` kdtree bytes
 placement re-grounding (moot under rule §7.2); ROI screen rects (APPROX,
 frontend-confirmable).
 
+### 7.9 Known-gap closure protocol
+
+`docs/known-gaps.txt` holds the open reds (`gate|owner|reason`).
+`docs/known-gaps-closed.txt` holds every gate that left it
+(`gate|closed-in|evidence`). `tests/cpp/test_release_gate.cpp` asserts that the
+two lists are disjoint, that their union equals the full 28-entry gap registry,
+that no closed gate is still red, and that each closed entry names evidence
+that exists in this repository (an existing path or a test tag present under
+`tests/`). A gap closes only when the underlying gate stops being red; one
+commit then removes the open line and adds the closed line, with a
+`WORKLOG.md` entry carrying the before/after numbers and any deliberate
+hash-pin updates. Partial closures are split into a new named entry first,
+never recorded as a closed one. The full wave plan is
+`docs/known-gaps-plan.md`.
+
 ---
 
 ## 8. Cross-cutting constraints (carried forward)

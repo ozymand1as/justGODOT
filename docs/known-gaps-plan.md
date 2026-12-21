@@ -468,7 +468,7 @@ Every step is one bounded subagent plus an orchestrator verify/commit:
 1. subagent implements, runs build + its tests, reports numbers;
 2. orchestrator: `cmake --build --preset debug`, `ctest --preset debug`,
    corpus run when the step touches mission content
-   (`JC_GAME_ROOT=/Users/ozymand1as/Documents/Personal_projects/jcause/game`,
+   (`JC_GAME_ROOT=<install>/game`,
    full corpus ≈ 1450 s), `python3 tools/check_hygiene.py`,
    clang-format dry-run on changed C++ (direct binary:
    `/tmp/jg_cf/lib/python3.15/site-packages/clang_format/data/bin/clang-format`),

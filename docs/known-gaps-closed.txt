@@ -1,0 +1,17 @@
+# justGODOT closed-gap registry (docs/playability-plan.md §7.9).
+#
+# Every entry that left docs/known-gaps.txt is recorded here. A gap is closed
+# only when the underlying gate stopped being red AND the line moved here in
+# the same commit, with evidence that a reader can re-run. Deleting a line from
+# the open list without an entry here fails the release gate: the union of both
+# files must equal the full gap registry in tests/cpp/test_release_gate.cpp.
+#
+# Format: gate|closed-in|evidence   (one entry per line, sorted by gate).
+#   closed-in  the work step that closed it (for example W14.1) or a commit id
+#   evidence   a path that exists in this repository, or a test tag such as
+#              [release][known-gaps] that appears in tests/. "It works" is not
+#              evidence and the parser rejects it.
+#
+# A closed gate that turns red again fails the gate until its entry is removed
+# and the gate is re-opened in docs/known-gaps.txt. Never close a gap with a
+# partial fix: split the entry first, then close the half that is proven.

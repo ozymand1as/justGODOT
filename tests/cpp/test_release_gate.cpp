@@ -10,6 +10,11 @@
 //     stale entry fails), every entry names one exact gate with an owner and a
 //     concrete reason, and the reds observed by the A1M1 corpus run must be
 //     listed.
+//  3. The closed registry (docs/known-gaps-closed.txt) records every gate that
+//     left the allowlist: it is disjoint from the open list, its union with
+//     the open list equals the full gap registry below, no closed gate is still
+//     red, and each closed entry names evidence that exists in this repository
+//     (a path, or a test tag found in tests/).
 //
 // The allowlist test needs no installation; the two-run test is opt-in via
 // JC_GAME_ROOT and skips itself otherwise (the corpus convention).
@@ -31,6 +36,7 @@
 #include <fstream>
 #include <map>
 #include <set>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -46,6 +52,15 @@ struct KnownGap {
     std::string gate;
     std::string owner;
     std::string reason;
+};
+
+// One closed-registry entry: the exact gate id, the work step that closed it
+// and the evidence a reader can re-run. A closed entry is a claim with a test
+// behind it, never a deletion.
+struct ClosedGap {
+    std::string gate;
+    std::string closed_in;
+    std::string evidence;
 };
 
 // One check outcome: reds with no allowlist entry, and allowlist entries that
@@ -170,6 +185,226 @@ KnownGapCheck check_known_gaps(const std::vector<KnownGap> &gaps,
     return check;
 }
 
+// The full gap registry: every gate id this project has opened. A gate leaves
+// docs/known-gaps.txt only by entering docs/known-gaps-closed.txt, so the union
+// is constant and a gate cannot silently vanish from both lists. New entries
+// append here in the same commit that opens them.
+const std::vector<std::string> &full_gap_registry() {
+    static const std::vector<std::string> registry = {
+        "ai.npc_heading_residual",
+        "ai.spg_kdtree",
+        "audio.frontend_unverified",
+        "ci.cross_platform_unverified",
+        "content.case_sensitive_matching",
+        "fmv.playback_frontend_unverified",
+        "fmv.webm_codec",
+        "frontend.frame4230_psnr",
+        "frontend.menu_oracle_shots",
+        "frontend.missions_page",
+        "frontend.roi_rects",
+        "frontend.settings_values",
+        "frontend.shader_pixels",
+        "minimap.tile_bake",
+        "minimap.vehicle_icons",
+        "mission.level_hint_semantics",
+        "mission.relay_extra_lists",
+        "mission_vm.blocked_missions",
+        "mission_vm.unhandled_tokens",
+        "movie.queue_drops_no_producer",
+        "native_policy.values",
+        "navigation.interior_ceiling",
+        "physics.islands_caller_fed",
+        "save.native_layout_undecoded",
+        "shadows.projected_mask",
+        "terrain.regrounding_unproven",
+        "water.coverage_4230",
+        "world_mapping.fallback_scene",
+    };
+    return registry;
+}
+
+// All test sources concatenated once: a closed entry may cite a test tag (for
+// example [release][known-gaps]) and the tag must actually exist in tests/.
+const std::string &test_source_text() {
+    static const std::string text = [] {
+        std::string all;
+        const std::filesystem::path root = std::filesystem::path(JC_SOURCE_ROOT) / "tests";
+        std::error_code error;
+        for (const std::filesystem::directory_entry &entry :
+             std::filesystem::recursive_directory_iterator(root, error)) {
+            if (!entry.is_regular_file() || entry.path().extension() != ".cpp") {
+                continue;
+            }
+            std::ifstream file(entry.path());
+            if (!file) {
+                continue;
+            }
+            std::ostringstream buffer;
+            buffer << file.rdbuf();
+            all += buffer.str();
+            all.push_back('\n');
+        }
+        return all;
+    }();
+    return text;
+}
+
+// Evidence must name something a reader can re-run: a repository-relative path
+// that exists, or a [tag] that appears in a test source. Prose alone is not
+// evidence.
+bool evidence_names_artifact(std::string_view evidence) {
+    std::istringstream stream{std::string(evidence)};
+    std::string token;
+    while (stream >> token) {
+        while (!token.empty() &&
+               (token.back() == ',' || token.back() == ';' || token.back() == '.' ||
+                token.back() == ')' || token.back() == ':')) {
+            token.pop_back();
+        }
+        while (!token.empty() && token.front() == '(') {
+            token.erase(token.begin());
+        }
+        if (token.size() >= 3 && token.front() == '[' && token.back() == ']') {
+            if (test_source_text().find(token) != std::string::npos) {
+                return true;
+            }
+            continue;
+        }
+        if (token.find('/') != std::string::npos) {
+            std::error_code error;
+            if (std::filesystem::exists(std::filesystem::path(JC_SOURCE_ROOT) / token, error)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Validates one closed entry. Returns human-readable errors (empty = valid).
+std::vector<std::string> validate_closed_entry(const ClosedGap &gap) {
+    std::vector<std::string> errors;
+    if (!valid_gate_id(gap.gate)) {
+        errors.push_back("invalid gate id '" + gap.gate + "'");
+    }
+    if (gap.closed_in.empty() || gap.closed_in.size() > 40) {
+        errors.push_back("closed-in must be a non-empty step or commit id");
+    } else {
+        for (const char character : gap.closed_in) {
+            const unsigned char byte = static_cast<unsigned char>(character);
+            if (std::isalnum(byte) == 0 && character != '.' && character != '_' &&
+                character != '-') {
+                errors.push_back("closed-in '" + gap.closed_in +
+                                 "' may only contain letters, digits, '.', '_' and '-'");
+                break;
+            }
+        }
+    }
+    if (gap.evidence.size() < 20) {
+        errors.push_back("evidence must name the proof, not a slogan");
+    } else if (!evidence_names_artifact(gap.evidence)) {
+        errors.push_back("evidence must name an existing path or a test tag from tests/: '" +
+                         gap.evidence + "'");
+    }
+    return errors;
+}
+
+// Parses docs/known-gaps-closed.txt (gate|closed-in|evidence). Malformed lines
+// are collected in `errors` and never silently skipped.
+std::vector<ClosedGap> load_closed_gaps(std::vector<std::string> *errors = nullptr) {
+    std::vector<ClosedGap> closed;
+    const std::filesystem::path path =
+        std::filesystem::path(JC_SOURCE_ROOT) / "docs" / "known-gaps-closed.txt";
+    std::ifstream file(path);
+    if (!file) {
+        if (errors != nullptr) {
+            errors->push_back("cannot open " + path.string());
+        }
+        return closed;
+    }
+    std::string line;
+    std::size_t number = 0;
+    while (std::getline(file, line)) {
+        ++number;
+        const std::string text = trim(line);
+        if (text.empty() || text[0] == '#') {
+            continue;
+        }
+        const std::size_t first = text.find('|');
+        const std::size_t second =
+            first == std::string::npos ? std::string::npos : text.find('|', first + 1);
+        if (first == std::string::npos || second == std::string::npos) {
+            if (errors != nullptr) {
+                errors->push_back("line " + std::to_string(number) +
+                                  ": expected gate|closed-in|evidence");
+            }
+            continue;
+        }
+        ClosedGap gap;
+        gap.gate = trim(std::string_view(text).substr(0, first));
+        gap.closed_in = trim(std::string_view(text).substr(first + 1, second - first - 1));
+        gap.evidence = trim(std::string_view(text).substr(second + 1));
+        const std::vector<std::string> entry_errors = validate_closed_entry(gap);
+        if (!entry_errors.empty()) {
+            if (errors != nullptr) {
+                for (const std::string &error : entry_errors) {
+                    errors->push_back("line " + std::to_string(number) + ": " + error);
+                }
+            }
+            continue;
+        }
+        closed.push_back(std::move(gap));
+    }
+    return closed;
+}
+
+// Registry invariants: the two lists are disjoint, their union is the full
+// registry, no closed gate is still red, and the red set is a subset of the
+// registry. Every violation is a gate failure.
+std::vector<std::string> check_gap_registry(const std::vector<KnownGap> &open,
+                                            const std::vector<ClosedGap> &closed,
+                                            const std::vector<std::string> &reds) {
+    std::vector<std::string> errors;
+    const std::set<std::string> registered(full_gap_registry().begin(), full_gap_registry().end());
+    std::set<std::string> open_ids;
+    for (const KnownGap &gap : open) {
+        if (!open_ids.insert(gap.gate).second) {
+            errors.push_back("duplicate open entry: " + gap.gate);
+        }
+    }
+    std::set<std::string> closed_ids;
+    for (const ClosedGap &gap : closed) {
+        if (!closed_ids.insert(gap.gate).second) {
+            errors.push_back("duplicate closed entry: " + gap.gate);
+        }
+        if (open_ids.find(gap.gate) != open_ids.end()) {
+            errors.push_back("gate is both open and closed: " + gap.gate);
+        }
+        for (const std::string &red : reds) {
+            if (red == gap.gate) {
+                errors.push_back("closed gate is still red: " + gap.gate);
+            }
+        }
+    }
+    std::set<std::string> accounted = open_ids;
+    accounted.insert(closed_ids.begin(), closed_ids.end());
+    for (const std::string &gate : registered) {
+        if (accounted.find(gate) == accounted.end()) {
+            errors.push_back("registry gate is in neither list: " + gate);
+        }
+    }
+    for (const std::string &gate : accounted) {
+        if (registered.find(gate) == registered.end()) {
+            errors.push_back("gate is not in the full registry: " + gate);
+        }
+    }
+    for (const std::string &red : reds) {
+        if (registered.find(red) == registered.end()) {
+            errors.push_back("red is not in the full registry: " + red);
+        }
+    }
+    return errors;
+}
+
 // The release gate's current red set. Every id is an OPEN, labelled item of the
 // plan's final state (docs/playability-plan.md §7/§8, docs/user-guide.md
 // "Known labelled gaps"); the allowlist file carries the reason and the owner
@@ -244,6 +479,91 @@ TEST_CASE("release gate: the known-gaps allowlist is strict, unique and sorted",
         INFO("stale allowlist entry: " << gate);
     }
     REQUIRE(check.ok());
+}
+
+TEST_CASE("release gate: the closed registry keeps every gap accounted for",
+          "[release][known-gaps]") {
+    std::vector<std::string> open_errors;
+    const std::vector<KnownGap> open = load_known_gaps(&open_errors);
+    std::vector<std::string> closed_errors;
+    const std::vector<ClosedGap> closed = load_closed_gaps(&closed_errors);
+    for (const std::string &error : open_errors) {
+        INFO("open: " << error);
+    }
+    for (const std::string &error : closed_errors) {
+        INFO("closed: " << error);
+    }
+    REQUIRE(open_errors.empty());
+    REQUIRE(closed_errors.empty());
+
+    // Strictly ascending closed gate ids, same reason as the open list: a
+    // duplicate or reordering must never hide a changed entry.
+    for (std::size_t index = 1; index < closed.size(); ++index) {
+        INFO(closed[index].gate);
+        REQUIRE(closed[index - 1].gate < closed[index].gate);
+    }
+    for (const ClosedGap &gap : closed) {
+        INFO(gap.gate);
+        CHECK(validate_closed_entry(gap).empty());
+    }
+
+    const std::vector<std::string> registry_errors =
+        check_gap_registry(open, closed, current_red_gates());
+    for (const std::string &error : registry_errors) {
+        INFO(error);
+    }
+    REQUIRE(registry_errors.empty());
+    REQUIRE(open.size() + closed.size() == full_gap_registry().size());
+}
+
+TEST_CASE("release gate: closing a gap needs evidence and a green gate", "[release][known-gaps]") {
+    std::vector<std::string> errors;
+    const std::vector<KnownGap> open = load_known_gaps(&errors);
+    REQUIRE(errors.empty());
+
+    // A closed entry whose evidence is a slogan, a missing path or a short
+    // token is rejected: the registry is not a place to hide reds.
+    CHECK_FALSE(
+        validate_closed_entry(ClosedGap{"fake.closed", "W99.1", "fixed it, trust me"}).empty());
+    CHECK_FALSE(validate_closed_entry(
+                    ClosedGap{"fake.closed", "W99.1", "no such file docs/definitely-missing.md"})
+                    .empty());
+    const std::string fake_tag = "[" + std::string("not-a-real-") + "test-tag]";
+    CHECK_FALSE(
+        validate_closed_entry(ClosedGap{"fake.closed", "W99.1", "proved by " + fake_tag}).empty());
+    CHECK(
+        validate_closed_entry(ClosedGap{"fake.closed", "W99.1",
+                                        "proved by docs/known-gaps-plan.md [release][known-gaps]"})
+            .empty());
+
+    // A closed gate that is still in the red set fails until re-opened.
+    const std::vector<ClosedGap> closed_still_red = {
+        ClosedGap{"mission_vm.unhandled_tokens", "W99.1",
+                  "proved by docs/known-gaps-plan.md [release][known-gaps]"}};
+    const std::vector<std::string> still_red =
+        check_gap_registry(open, closed_still_red, current_red_gates());
+    REQUIRE_FALSE(still_red.empty());
+    REQUIRE(std::find(still_red.begin(), still_red.end(),
+                      "closed gate is still red: mission_vm.unhandled_tokens") != still_red.end());
+
+    // The same gate in both lists fails, and the union check stays satisfied
+    // only because the duplicate is caught by the disjointness rule.
+    const std::vector<ClosedGap> closed_open = {ClosedGap{
+        "ai.spg_kdtree", "W99.1", "proved by docs/known-gaps-plan.md [release][known-gaps]"}};
+    const std::vector<std::string> both =
+        check_gap_registry(open, closed_open, current_red_gates());
+    REQUIRE(std::find(both.begin(), both.end(), "gate is both open and closed: ai.spg_kdtree") !=
+            both.end());
+
+    // A gate missing from both lists fails (silent deletion).
+    std::vector<KnownGap> short_open = open;
+    short_open.erase(std::find_if(short_open.begin(), short_open.end(),
+                                  [](const KnownGap &gap) { return gap.gate == "ai.spg_kdtree"; }));
+    std::vector<std::string> reds = current_red_gates();
+    reds.erase(std::find(reds.begin(), reds.end(), "ai.spg_kdtree"));
+    const std::vector<std::string> missing = check_gap_registry(short_open, {}, reds);
+    REQUIRE(std::find(missing.begin(), missing.end(),
+                      "registry gate is in neither list: ai.spg_kdtree") != missing.end());
 }
 
 TEST_CASE("release gate: a new red fails until documented and a stale entry fails",
