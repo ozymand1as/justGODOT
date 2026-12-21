@@ -7,11 +7,13 @@
 #include "extension/vegetation_plan.hpp"
 #include "extension/water_render_plan.hpp"
 
+#include <godot_cpp/classes/base_material3d.hpp>
 #include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/classes/image_texture.hpp>
 #include <godot_cpp/classes/resource_loader.hpp>
 #include <godot_cpp/classes/shader.hpp>
 #include <godot_cpp/classes/shader_material.hpp>
+#include <godot_cpp/classes/standard_material3d.hpp>
 #include <godot_cpp/variant/array.hpp>
 #include <godot_cpp/variant/color.hpp>
 #include <godot_cpp/variant/string_name.hpp>
@@ -23,6 +25,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 // ---------------------------------------------------------------------------
 // Godot-facing builder implementation. See material_builder.hpp for the
@@ -33,10 +36,16 @@ namespace godot {
 
 using just_godot::jc_directional_light_setup;
 using just_godot::jc_material_blend_policy_name;
+using just_godot::jc_material_cull_mode_name;
+using just_godot::jc_material_pass_policy_for_name;
 using just_godot::jc_material_plan_for_name;
 using just_godot::jc_material_plan_table;
 using just_godot::jc_material_plan_table_hash;
+using just_godot::jc_material_sort_layer_name;
+using just_godot::jc_material_winding_name;
+using just_godot::jc_parse_shader_render_mode;
 using just_godot::jc_provenance_name;
+using just_godot::jc_shadow_mask_pass_policy;
 using just_godot::jc_shadow_mask_plan;
 using just_godot::jc_shadow_mask_plan_hash;
 using just_godot::jc_sky_atmosphere_constants;
@@ -55,7 +64,9 @@ using just_godot::jc_water_scene_coverage;
 using just_godot::jc_water_shader_constants;
 using just_godot::jc_water_texture_plan;
 using just_godot::JcDirectionalLightSetup;
+using just_godot::JcMaterialPassPolicy;
 using just_godot::JcMaterialShaderPlan;
+using just_godot::JcShaderRenderModePlan;
 using just_godot::JcShadowMaskPlan;
 using just_godot::JcSkyAtmosphereConstants;
 using just_godot::JcSkyFogMapping;
@@ -92,6 +103,152 @@ bool shader_has_uniform(const Ref<Shader> &shader, std::string_view name) {
         }
     }
     return false;
+}
+
+// Reads a loaded shader's declarative render state back from its source
+// (render_mode tokens; comments stripped by the pure parser). Never edits.
+JcShaderRenderModePlan shader_render_mode(const Ref<Shader> &shader) {
+    if (!shader.is_valid()) {
+        return {};
+    }
+    const String code = shader->get_code();
+    const CharString utf8 = code.utf8();
+    return jc_parse_shader_render_mode(
+        std::string_view(utf8.get_data(), static_cast<std::size_t>(utf8.length())));
+}
+
+// The Godot-side readback of one shader's render_mode as a Dictionary.
+Dictionary render_mode_dictionary(const JcShaderRenderModePlan &mode) {
+    Dictionary result;
+    result["has_render_mode"] = mode.has_render_mode;
+    Array tokens;
+    for (const std::string &token : mode.modes) {
+        tokens.push_back(String(token.c_str()));
+    }
+    result["modes"] = tokens;
+    // Declared token or Godot's effective default (labelled).
+    result["cull"] = mode.cull.empty() ? String("back (default)") : String(mode.cull.c_str());
+    result["blend"] = mode.blend.empty() ? String("mix (default)") : String(mode.blend.c_str());
+    result["depth_draw"] =
+        mode.depth_draw.empty() ? String("opaque (default)") : String(mode.depth_draw.c_str());
+    result["depth_test"] =
+        mode.depth_test.empty() ? String("enabled (default)") : String(mode.depth_test.c_str());
+    result["unshaded"] = mode.unshaded;
+    result["fog_disabled"] = mode.fog_disabled;
+    result["shadows_disabled"] = mode.shadows_disabled;
+    result["writes_alpha"] = mode.writes_alpha;
+    result["writes_alpha_scissor"] = mode.writes_alpha_scissor;
+    return result;
+}
+
+// The W2.8 pure pass policy as a Dictionary (every field + provenance).
+Dictionary pass_policy_dictionary(const JcMaterialPassPolicy &policy) {
+    Dictionary result;
+    result["blend"] = string_from_view(jc_material_blend_policy_name(policy.blend));
+    result["blend_provenance"] = string_from_view(jc_provenance_name(policy.blend_provenance));
+    result["depth_write"] = policy.depth_write;
+    result["depth_write_provenance"] =
+        string_from_view(jc_provenance_name(policy.depth_write_provenance));
+    result["depth_test"] = policy.depth_test;
+    result["depth_test_provenance"] =
+        string_from_view(jc_provenance_name(policy.depth_test_provenance));
+    result["cull_mode"] = string_from_view(jc_material_cull_mode_name(policy.cull_mode));
+    result["cull_provenance"] = string_from_view(jc_provenance_name(policy.cull_provenance));
+    result["sort_layer"] = string_from_view(jc_material_sort_layer_name(policy.sort_layer));
+    result["sort_provenance"] = string_from_view(jc_provenance_name(policy.sort_provenance));
+    result["render_priority"] = static_cast<int64_t>(policy.render_priority);
+    result["winding"] = string_from_view(jc_material_winding_name(policy.winding));
+    result["winding_provenance"] = string_from_view(jc_provenance_name(policy.winding_provenance));
+    result["note"] = string_from_view(policy.note);
+    return result;
+}
+
+// Classifies one family's policy against what Godot's runtime API allows:
+//   applied     runtime-API effects (render_priority; cutoff when uniform),
+//   declared    the shader's render_mode tokens (fixed at compile time),
+//   deferred    shader-level policy this step cannot apply without editing a
+//               .gdshader (blend/depth/cull/discard),
+//   mismatches  declared state that contradicts the policy.
+void classify_pass_application(const JcMaterialPassPolicy &policy,
+                               const JcShaderRenderModePlan &mode, bool cutoff_uniform,
+                               Array &applied, Array &declared, Array &deferred,
+                               Array &mismatches) {
+    applied.push_back(String("render_priority=") +
+                      String::num_int64(static_cast<int64_t>(policy.render_priority)));
+    for (const std::string &token : mode.modes) {
+        declared.push_back(String(token.c_str()));
+    }
+
+    const bool blend_policy = policy.blend == just_godot::JcMaterialBlendPolicy::AlphaBlend;
+    const bool additive = policy.blend == just_godot::JcMaterialBlendPolicy::Additive;
+    const bool cutout = policy.blend == just_godot::JcMaterialBlendPolicy::AlphaTest;
+    const bool writes_alpha = mode.writes_alpha;
+
+    if (blend_policy) {
+        if (!mode.blend.empty() && mode.blend != "mix") {
+            mismatches.push_back(String("shader declares blend_") + String(mode.blend.c_str()) +
+                                 String(" but the policy is alpha blend (SRC_ALPHA/INVSRC_ALPHA)"));
+        } else {
+            applied.push_back(String("Godot blend_mix default = SRC_ALPHA/INVSRC_ALPHA (§5.7)"));
+        }
+        if (writes_alpha) {
+            applied.push_back(String("ALPHA write -> Godot transparent pipeline (depth test, "
+                                     "no depth write; §5.7)"));
+        } else {
+            deferred.push_back(
+                String("depth write off (§5.7): no ALPHA write; shader declares "
+                       "depth_draw_") +
+                String(mode.depth_draw.empty() ? "opaque" : mode.depth_draw.c_str()));
+        }
+        deferred.push_back(String("discard below 0.004 (§5.7): not exposed by the shader API"));
+    } else if (additive) {
+        if (mode.blend != "add") {
+            deferred.push_back(String("additive SRC_ALPHA/ONE (§5.7): shader declares blend_") +
+                               String(mode.blend.empty() ? "mix" : mode.blend.c_str()) +
+                               String("; render_mode is shader-level, .gdshader not edited"));
+        } else {
+            applied.push_back(String("blend_add declared by the shader (matches additive)"));
+        }
+        if (writes_alpha) {
+            applied.push_back(String("ALPHA write -> transparent pipeline (no depth write)"));
+        } else {
+            deferred.push_back(String("depth write off (native additive): shader-level"));
+        }
+        deferred.push_back(String("discard below 0.004 (§5.7): not exposed by the shader API"));
+    } else if (cutout) {
+        if (cutoff_uniform) {
+            applied.push_back(String("alpha cutoff uniform = 0.5 (native cutoff, §5.7)"));
+        } else {
+            deferred.push_back(String("alpha cutoff 0.5 (§5.7): shader exposes no cutoff "
+                                      "uniform; deferred"));
+        }
+        if (writes_alpha) {
+            mismatches.push_back(String("shader writes ALPHA -> Godot transparent pipeline "
+                                        "(no depth write); alpha-test policy needs the "
+                                        "depth-writing scissor pipeline"));
+        } else if (mode.writes_alpha_scissor) {
+            applied.push_back(String("ALPHA_SCISSOR_THRESHOLD write -> opaque/scissor pipeline"));
+        } else {
+            applied.push_back(String("no ALPHA write -> opaque depth-writing pipeline"));
+        }
+    } else if (writes_alpha) {
+        mismatches.push_back(String("shader writes ALPHA -> Godot transparent pipeline, "
+                                    "but the policy is opaque/depth-writing"));
+    }
+
+    if (policy.depth_write && mode.depth_draw == "never") {
+        mismatches.push_back(String("shader declares depth_draw_never but the policy writes "
+                                    "depth"));
+    }
+
+    if (policy.cull_mode == just_godot::JcMaterialCullMode::Back) {
+        if (!mode.cull.empty() && mode.cull != "back") {
+            mismatches.push_back(String("shader declares cull_") + String(mode.cull.c_str()) +
+                                 String(" but the policy is cull back"));
+        } else if (mode.cull.empty()) {
+            declared.push_back(String("cull_back (Godot default)"));
+        }
+    }
 }
 
 // The diffuse sampler uniform name the shader exposes: texture_diffuse for
@@ -357,6 +514,12 @@ void JCMaterialBuilder::_bind_methods() {
                                          "diffuse_texture", "diffuse_missing", "normal_texture",
                                          "env_cube"),
                                 &JCMaterialBuilder::build_shader_material);
+    ClassDB::bind_static_method(
+        "JCMaterialBuilder",
+        D_METHOD("build_standard_material", "material_name", "diffuse_texture", "diffuse_missing"),
+        &JCMaterialBuilder::build_standard_material);
+    ClassDB::bind_static_method("JCMaterialBuilder", D_METHOD("pass_policy_report"),
+                                &JCMaterialBuilder::pass_policy_report);
     ClassDB::bind_static_method("JCMaterialBuilder",
                                 D_METHOD("build_terrain_ps11_material", "base_texture",
                                          "weight_texture", "detail_texture", "base_missing",
@@ -410,6 +573,7 @@ Dictionary JCMaterialBuilder::material_plan() {
         entry["normal_slot"] = static_cast<int64_t>(row.normal_slot);
         entry["provenance"] = string_from_view(jc_provenance_name(row.mapping_provenance));
         entry["note"] = string_from_view(row.note);
+        entry["pass"] = pass_policy_dictionary(jc_material_pass_policy_for_name(row.family));
         families[string_from_view(row.family)] = entry;
         if (row.shader.empty()) {
             fallback_families.push_back(string_from_view(row.family));
@@ -540,44 +704,53 @@ Dictionary JCMaterialBuilder::build_shader_material(const String &material_name,
         }
     }
 
-    // Blend policy (docs section 5.7): opaque and alpha-test write depth;
-    // blend keeps depth test without write; additive uses SRC_ALPHA/ONE.
-    // Godot 4.4's ShaderMaterial exposes no material-level blend/depth state
-    // (its render state comes solely from the shader's render_mode flags, and
-    // the translated shaders declare only cull_back/unshaded/fog_disabled —
-    // they are decoded evidence and are never edited here), so non-opaque
-    // policies are recorded on the material meta and in the report and land
-    // as render_mode flags with W2.8 (pass/alpha policy). The in-shader
-    // jc_diffuse cutoff is the one policy the shaders already encode. Never
-    // faked at build time.
-    switch (plan.blend) {
-    case just_godot::JcMaterialBlendPolicy::Opaque:
-        break;
-    case just_godot::JcMaterialBlendPolicy::AlphaTest:
-        if (shader_has_uniform(shader, "use_alpha_cutoff")) {
-            material->set_shader_parameter(String("use_alpha_cutoff"), 1.0f);
-            material->set_shader_parameter(String("alpha_cutoff"), plan.cutoff);
-        } else {
-            notes.push_back(String("alpha-test cutoff not applied (shader has no "
-                                   "cutoff uniform); native cutoff 0.5 (§5.7), "
-                                   "W2.8"));
-        }
-        break;
-    case just_godot::JcMaterialBlendPolicy::AlphaBlend:
-        notes.push_back(String("blend policy SRC_ALPHA/INVSRC_ALPHA, depth test "
-                               "without write (§5.7): recorded; render_mode "
-                               "flags land with W2.8; discard<0.004 deferred"));
-        break;
-    case just_godot::JcMaterialBlendPolicy::Additive:
-        notes.push_back(String("blend policy SRC_ALPHA/ONE (§5.7): recorded; "
-                               "render_mode flags land with W2.8; "
-                               "discard<0.004 deferred"));
-        break;
+    // W2.8 pass/alpha policy (docs section 5.7): opaque and alpha-test write
+    // depth; blend keeps depth test without write; additive uses
+    // SRC_ALPHA/ONE. Godot 4.4's ShaderMaterial exposes no runtime
+    // render_mode (its blend/depth/cull state is compiled from the shader
+    // source, and the 17 translated shaders declare only
+    // cull_back/unshaded/fog_disabled — decoded evidence, never edited here).
+    // The runtime API does expose Material.render_priority and shader
+    // parameters, so those are applied; the rest is reported as deferred
+    // shader-level policy, never faked.
+    const std::string_view name_view =
+        name_data != nullptr ? std::string_view(name_data) : std::string_view();
+    const JcMaterialPassPolicy pass = jc_material_pass_policy_for_name(name_view);
+    material->set_render_priority(pass.render_priority);
+
+    const JcShaderRenderModePlan render_mode = shader_render_mode(shader);
+    bool cutoff_uniform = false;
+    if (plan.blend == just_godot::JcMaterialBlendPolicy::AlphaTest &&
+        shader_has_uniform(shader, "use_alpha_cutoff")) {
+        material->set_shader_parameter(String("use_alpha_cutoff"), 1.0f);
+        material->set_shader_parameter(String("alpha_cutoff"), plan.cutoff);
+        cutoff_uniform = true;
+    }
+
+    Array applied;
+    Array declared;
+    Array deferred;
+    Array mismatches;
+    classify_pass_application(pass, render_mode, cutoff_uniform, applied, declared, deferred,
+                              mismatches);
+
+    Dictionary pass_report = pass_policy_dictionary(pass);
+    pass_report["applied"] = applied;
+    pass_report["declared"] = declared;
+    pass_report["deferred"] = deferred;
+    pass_report["mismatches"] = mismatches;
+    pass_report["render_mode"] = render_mode_dictionary(render_mode);
+    result["pass_policy"] = pass_report;
+    for (int64_t i = 0; i < deferred.size(); ++i) {
+        notes.push_back(deferred[i]);
+    }
+    for (int64_t i = 0; i < mismatches.size(); ++i) {
+        notes.push_back(String("pass mismatch: ") + String(mismatches[i]));
     }
 
     // Provenance meta (docs/implementation-plan.md 1.3): the family -> shader
-    // mapping label, the shader path and the blend policy travel with the
-    // material.
+    // mapping label, the shader path, the blend policy and the W2.8 pass state
+    // travel with the material.
     material->set_meta(StringName("material_provenance"),
                        string_from_view(jc_provenance_name(plan.mapping_provenance)));
     material->set_meta(StringName("shader"), string_from_view(plan.shader));
@@ -585,11 +758,269 @@ Dictionary JCMaterialBuilder::build_shader_material(const String &material_name,
                        string_from_view(jc_material_blend_policy_name(plan.blend)));
     material->set_meta(StringName("blend_provenance"),
                        string_from_view(jc_provenance_name(plan.blend_provenance)));
+    material->set_meta(StringName("render_priority"), pass.render_priority);
+    material->set_meta(StringName("sort_layer"),
+                       string_from_view(jc_material_sort_layer_name(pass.sort_layer)));
+    material->set_meta(StringName("pass_depth_write"), pass.depth_write);
+    material->set_meta(StringName("pass_depth_test"), pass.depth_test);
+    material->set_meta(StringName("pass_cull_mode"),
+                       string_from_view(jc_material_cull_mode_name(pass.cull_mode)));
+    material->set_meta(StringName("pass_winding"),
+                       string_from_view(jc_material_winding_name(pass.winding)));
 
     result["material"] = material;
     result["built"] = true;
     result["kind"] = String("shader");
     result["notes"] = notes;
+    return result;
+}
+
+Dictionary JCMaterialBuilder::build_standard_material(const String &material_name,
+                                                      const Ref<Texture2D> &diffuse_texture,
+                                                      bool diffuse_missing) {
+    // W2.8: the documented StandardMaterial3D fallback carries every pass
+    // aspect BaseMaterial3D exposes at runtime (the ShaderMaterial path can
+    // only carry render_priority + shader parameters).
+    Dictionary result;
+    result["material"] = Variant();
+    result["built"] = false;
+    result["kind"] = String("standard");
+    result["family"] = String();
+    result["shader"] = String();
+    result["blend_policy"] = String();
+    result["blend_provenance"] = String();
+    result["provenance"] = String();
+    result["reason"] = String();
+    result["notes"] = Array();
+
+    const CharString name_utf8 = material_name.utf8();
+    const char *name_data = name_utf8.get_data();
+    const std::string_view name_view =
+        name_data != nullptr ? std::string_view(name_data) : std::string_view();
+    const JcMaterialShaderPlan &plan = jc_material_plan_for_name(name_view);
+    const JcMaterialPassPolicy pass = jc_material_pass_policy_for_name(name_view);
+    result["family"] = string_from_view(plan.family);
+    result["shader"] = string_from_view(plan.shader);
+    result["blend_policy"] = string_from_view(jc_material_blend_policy_name(plan.blend));
+    result["blend_provenance"] = string_from_view(jc_provenance_name(plan.blend_provenance));
+    result["provenance"] = String("native");
+
+    Ref<StandardMaterial3D> material;
+    material.instantiate();
+    Array notes;
+
+    // Albedo: the resolved slot texture, or the diagnostic checker.
+    if (diffuse_missing) {
+        Ref<Texture2D> checker = JCTextureBridge::make_missing_texture();
+        if (checker.is_valid()) {
+            material->set_texture(BaseMaterial3D::TEXTURE_ALBEDO, checker);
+        } else {
+            notes.push_back(String("missing-texture checker unavailable (defensive)"));
+        }
+    } else if (diffuse_texture.is_valid()) {
+        material->set_texture(BaseMaterial3D::TEXTURE_ALBEDO, diffuse_texture);
+    } else {
+        notes.push_back(String("no diffuse texture resolved"));
+    }
+
+    // The translated families are self-lit (unshaded in every .gdshader), so
+    // the fallback keeps the same no-engine-lighting policy.
+    material->set_shading_mode(BaseMaterial3D::SHADING_MODE_UNSHADED);
+    material->set_flag(BaseMaterial3D::FLAG_ALBEDO_FROM_VERTEX_COLOR, plan.uses_color0);
+
+    // Culling (native default; section 5.7 silent, section 2.4 winding).
+    switch (pass.cull_mode) {
+    case just_godot::JcMaterialCullMode::Back:
+        material->set_cull_mode(BaseMaterial3D::CULL_BACK);
+        break;
+    case just_godot::JcMaterialCullMode::Front:
+        material->set_cull_mode(BaseMaterial3D::CULL_FRONT);
+        break;
+    case just_godot::JcMaterialCullMode::Disabled:
+        material->set_cull_mode(BaseMaterial3D::CULL_DISABLED);
+        break;
+    }
+
+    // Depth (section 5.7): opaque/alpha-test write, blend/additive test only.
+    material->set_depth_draw_mode(pass.depth_write ? BaseMaterial3D::DEPTH_DRAW_OPAQUE_ONLY
+                                                   : BaseMaterial3D::DEPTH_DRAW_DISABLED);
+    material->set_flag(BaseMaterial3D::FLAG_DISABLE_DEPTH_TEST, !pass.depth_test);
+
+    // Blend/transparency (section 5.7 factors).
+    switch (pass.blend) {
+    case just_godot::JcMaterialBlendPolicy::Opaque:
+        material->set_transparency(BaseMaterial3D::TRANSPARENCY_DISABLED);
+        material->set_blend_mode(BaseMaterial3D::BLEND_MODE_MIX);
+        break;
+    case just_godot::JcMaterialBlendPolicy::AlphaTest:
+        material->set_transparency(BaseMaterial3D::TRANSPARENCY_ALPHA_SCISSOR);
+        material->set_alpha_scissor_threshold(plan.cutoff);
+        material->set_blend_mode(BaseMaterial3D::BLEND_MODE_MIX);
+        break;
+    case just_godot::JcMaterialBlendPolicy::AlphaBlend:
+        material->set_transparency(BaseMaterial3D::TRANSPARENCY_ALPHA);
+        material->set_blend_mode(BaseMaterial3D::BLEND_MODE_MIX);
+        break;
+    case just_godot::JcMaterialBlendPolicy::Additive:
+        material->set_transparency(BaseMaterial3D::TRANSPARENCY_ALPHA);
+        material->set_blend_mode(BaseMaterial3D::BLEND_MODE_ADD);
+        break;
+    }
+    material->set_render_priority(pass.render_priority);
+
+    Dictionary pass_report = pass_policy_dictionary(pass);
+    Array applied;
+    applied.push_back(String("cull_mode"));
+    applied.push_back(String("depth_draw_mode"));
+    applied.push_back(String("depth_test flag"));
+    applied.push_back(String("transparency + blend_mode"));
+    applied.push_back(String("render_priority=") +
+                      String::num_int64(static_cast<int64_t>(pass.render_priority)));
+    if (pass.blend == just_godot::JcMaterialBlendPolicy::AlphaTest) {
+        applied.push_back(String("alpha_scissor_threshold=0.5 (§5.7 native cutoff)"));
+    }
+    Array deferred;
+    deferred.push_back(String("discard below 0.004 (§5.7): no per-fragment threshold in "
+                              "BaseMaterial3D"));
+    pass_report["applied"] = applied;
+    pass_report["declared"] = Array();
+    pass_report["deferred"] = deferred;
+    pass_report["mismatches"] = Array();
+    pass_report["render_mode"] = Dictionary();
+    result["pass_policy"] = pass_report;
+
+    material->set_meta(StringName("material_provenance"), String("native"));
+    material->set_meta(StringName("shader"), string_from_view(plan.shader));
+    material->set_meta(StringName("blend_policy"),
+                       string_from_view(jc_material_blend_policy_name(plan.blend)));
+    material->set_meta(StringName("render_priority"), pass.render_priority);
+    material->set_meta(StringName("sort_layer"),
+                       string_from_view(jc_material_sort_layer_name(pass.sort_layer)));
+    material->set_meta(StringName("pass_depth_write"), pass.depth_write);
+    material->set_meta(StringName("pass_depth_test"), pass.depth_test);
+    material->set_meta(StringName("pass_cull_mode"),
+                       string_from_view(jc_material_cull_mode_name(pass.cull_mode)));
+
+    result["material"] = material;
+    result["built"] = true;
+    result["notes"] = notes;
+    return result;
+}
+
+Dictionary JCMaterialBuilder::pass_policy_report() {
+    // W2.8: per-family pure policy + the shader render_mode readback + what
+    // the runtime API applies vs what stays shader-level. The .gdshader files
+    // are decoded evidence: this report asserts they still declare only the
+    // untouched baseline (cull_back, unshaded, fog_disabled).
+    Dictionary result;
+    result["evidence"] = String("§5.7 alpha/blend policy; §2.4 winding; §5.6 shadow mask");
+    result["api_limits"] =
+        String("ShaderMaterial exposes shader, shader parameters and "
+               "Material.render_priority only; render_mode (blend/depth/cull) is "
+               "fixed by the shader source and the 17 .gdshader files are not edited");
+
+    Dictionary families;
+    Dictionary shader_modes;
+    Dictionary deferred_set;
+    Array mismatches_all;
+    bool gdshader_edits = false;
+
+    for (const JcMaterialShaderPlan &row : jc_material_plan_table()) {
+        const JcMaterialPassPolicy pass = jc_material_pass_policy_for_name(row.family);
+        Dictionary entry = pass_policy_dictionary(pass);
+        Array applied;
+        Array declared;
+        Array deferred;
+        Array mismatches;
+        JcShaderRenderModePlan mode;
+        if (!row.shader.empty()) {
+            Ref<Shader> shader = load_plan_shader(row.shader);
+            mode = shader_render_mode(shader);
+            const bool cutoff_uniform = shader_has_uniform(shader, "use_alpha_cutoff");
+            classify_pass_application(pass, mode, cutoff_uniform, applied, declared, deferred,
+                                      mismatches);
+            // Sorting gaps the per-material API cannot express.
+            if (pass.blend == just_godot::JcMaterialBlendPolicy::Opaque ||
+                pass.blend == just_godot::JcMaterialBlendPolicy::AlphaTest) {
+                deferred.push_back(String("texture-sorted opaque order (§5.7): Godot sorts "
+                                          "opaque front-to-back; texture order is a batching "
+                                          "concern"));
+            }
+            if (pass.blend == just_godot::JcMaterialBlendPolicy::AlphaBlend && mode.writes_alpha) {
+                applied.push_back(String("transparent queue sorts back-to-front by depth "
+                                         "(§5.7)"));
+            }
+            if (pass.blend == just_godot::JcMaterialBlendPolicy::Additive) {
+                applied.push_back(String("render_priority=1 draws additive after the blends "
+                                         "(native ordering)"));
+            }
+            shader_modes[string_from_view(row.shader)] = render_mode_dictionary(mode);
+            // No-.gdshader-edits assertion: no blend/depth render_mode token
+            // and culling stays the baseline back (or undeclared).
+            if (!mode.blend.empty() || !mode.depth_draw.empty() || mode.depth_test == "disabled" ||
+                (!mode.cull.empty() && mode.cull != "back")) {
+                gdshader_edits = true;
+            }
+        } else {
+            applied.push_back(String("StandardMaterial3D path: cull/depth/"
+                                     "transparency/blend/render_priority"));
+            deferred.push_back(String("discard below 0.004 (§5.7): no per-fragment "
+                                      "threshold"));
+        }
+        entry["applied"] = applied;
+        entry["declared"] = declared;
+        entry["deferred"] = deferred;
+        entry["mismatches"] = mismatches;
+        entry["render_mode"] = render_mode_dictionary(mode);
+        families[string_from_view(row.family)] = entry;
+        for (int64_t i = 0; i < deferred.size(); ++i) {
+            deferred_set[deferred[i]] = true;
+        }
+        for (int64_t i = 0; i < mismatches.size(); ++i) {
+            mismatches_all.push_back(string_from_view(row.family) + String(": ") +
+                                     String(mismatches[i]));
+        }
+    }
+    result["families"] = families;
+    result["shader_render_modes"] = shader_modes;
+    result["gdshader_edits"] = gdshader_edits;
+    Array deferred_all;
+    const Array deferred_keys = deferred_set.keys();
+    for (int64_t i = 0; i < deferred_keys.size(); ++i) {
+        deferred_all.push_back(deferred_keys[i]);
+    }
+    result["deferred_shader_level"] = deferred_all;
+    result["mismatches"] = mismatches_all;
+
+    Array gaps;
+    gaps.push_back(String("cull face per family: §5.7 is silent -> native cull back; the "
+                          "per-surface winding is already normalized in JCMeshBridge "
+                          "(§2.4)"));
+    gaps.push_back(String("per-family blend modes §5.7 does not name stay native "
+                          "reconstructions (row blend_provenance)"));
+    gaps.push_back(String("opaque texture sorting and the 0.004 blend/additive discard are "
+                          "not expressible per material"));
+    result["gaps"] = gaps;
+
+    // W2.5 consistency: the shadow-mask caster pass stays opaque and
+    // depth-writing with cull back and priority 0.
+    Dictionary shadow = pass_policy_dictionary(jc_shadow_mask_pass_policy());
+    Ref<Shader> mask_shader = load_plan_shader(kShadowShader);
+    const JcShaderRenderModePlan mask_mode = shader_render_mode(mask_shader);
+    Array shadow_applied;
+    Array shadow_declared;
+    Array shadow_deferred;
+    Array shadow_mismatches;
+    classify_pass_application(jc_shadow_mask_pass_policy(), mask_mode, false, shadow_applied,
+                              shadow_declared, shadow_deferred, shadow_mismatches);
+    shadow["applied"] = shadow_applied;
+    shadow["declared"] = shadow_declared;
+    shadow["deferred"] = shadow_deferred;
+    shadow["mismatches"] = shadow_mismatches;
+    shadow["render_mode"] = render_mode_dictionary(mask_mode);
+    result["shadow_mask"] = shadow;
+
+    result["hash"] = static_cast<int64_t>(jc_material_plan_table_hash());
     return result;
 }
 
@@ -1284,6 +1715,21 @@ Dictionary JCMaterialBuilder::build_shadow_mask_material(bool white_writer) {
                            "sampler (§5.6 caster-side only) - the consumer tap is "
                            "deferred to the terrain-detail overlay wiring"));
 
+    // W2.8 consistency: the caster pass is opaque and depth-writing (§5.6);
+    // render_priority is the one runtime pass knob the API exposes.
+    const JcMaterialPassPolicy pass = jc_shadow_mask_pass_policy();
+    material->set_render_priority(pass.render_priority);
+    Dictionary pass_report = pass_policy_dictionary(pass);
+    Array applied;
+    applied.push_back(String("render_priority=") +
+                      String::num_int64(static_cast<int64_t>(pass.render_priority)));
+    pass_report["applied"] = applied;
+    pass_report["declared"] = Array();
+    pass_report["deferred"] = Array();
+    pass_report["mismatches"] = Array();
+    pass_report["render_mode"] = render_mode_dictionary(shader_render_mode(shader));
+    result["pass_policy"] = pass_report;
+
     material->set_meta(StringName("material_provenance"), String("decoded"));
     material->set_meta(StringName("shader"), string_from_view(kShadowShader));
     material->set_meta(StringName("blend_policy"), String("opaque"));
@@ -1291,6 +1737,11 @@ Dictionary JCMaterialBuilder::build_shadow_mask_material(bool white_writer) {
     material->set_meta(StringName("shadow_family"), String("ProjectedShadowMask"));
     material->set_meta(StringName("caster_side"), String("true"));
     material->set_meta(StringName("receiver_depth_compare"), String("false"));
+    material->set_meta(StringName("render_priority"), pass.render_priority);
+    material->set_meta(StringName("pass_depth_write"), pass.depth_write);
+    material->set_meta(StringName("pass_depth_test"), pass.depth_test);
+    material->set_meta(StringName("pass_cull_mode"),
+                       string_from_view(jc_material_cull_mode_name(pass.cull_mode)));
 
     result["material"] = material;
     result["built"] = true;

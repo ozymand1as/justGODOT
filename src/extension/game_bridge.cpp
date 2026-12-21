@@ -3358,6 +3358,12 @@ Dictionary JCGameBridge::material_plan() {
     return JCMaterialBuilder::material_plan();
 }
 
+Dictionary JCGameBridge::material_pass_policy_report() {
+    // The W2.8 pass/alpha policy exposure (single source:
+    // JCMaterialBuilder::pass_policy_report; deterministic).
+    return JCMaterialBuilder::pass_policy_report();
+}
+
 Dictionary JCGameBridge::terrain_render_report() {
     // The W2.2 terrain render report exposure (single source: the pure
     // terrain plan + sun/atmosphere seam via
@@ -5017,6 +5023,8 @@ void JCGameBridge::_bind_methods() {
                                 &JCGameBridge::decode_ai_graph);
     ClassDB::bind_static_method("JCGameBridge", D_METHOD("material_plan"),
                                 &JCGameBridge::material_plan);
+    ClassDB::bind_static_method("JCGameBridge", D_METHOD("material_pass_policy_report"),
+                                &JCGameBridge::material_pass_policy_report);
     ClassDB::bind_static_method("JCGameBridge", D_METHOD("terrain_render_report"),
                                 &JCGameBridge::terrain_render_report);
     ClassDB::bind_static_method("JCGameBridge", D_METHOD("sky_setup_report"),

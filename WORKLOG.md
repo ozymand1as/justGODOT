@@ -3319,3 +3319,38 @@ Legend for provenance of decisions:
   247/247 + smoke + shaders 17/17; exported symbols unchanged.
 - NEXT: W2.8 pass/alpha policy, W2.9 gate loop, W9.4 minimap, W11.2
   front-end, W11.5 screens.
+
+### P6 Step 41 — W2.8 pass/alpha policy
+- JcMaterialPassPolicy per family (jc_material_pass_policy_for_name,
+  derived from the family row so blend cannot diverge): blend, depth
+  write/test, cull, sort layer, render priority, winding, per-aspect
+  provenance. All families cull back + depth test on (native default; 5.7
+  silent); winding normalized_outward_ccw except *Skinned* = preserved
+  (2.4 decoded). Blend/depth/sort per 5.7 decoded: opaque W/T, alpha-test
+  W/T, alpha-blend no depth write, additive (AdditiveAlpha) no write,
+  priority 1, sort A.
+- Applied at runtime where Godot allows: render_priority (p0/p1), mix
+  blend default, ALPHA write -> transparent pipeline, cutoff uniform,
+  StandardMaterial3D full policy. Deferred (shader-level, reported):
+  texture-sorted opaque order, discard < 0.004, blend_add not declared,
+  cutoff without uniform, ALPHA-routing mismatches (VegetationBump,
+  VegetationTex1A, Window).
+- Shadow mask pass (W2.5 consistency): O, W/T, cull back, sort O/prio 0,
+  winding N; depth-write provenance decoded 5.6; report mismatches = [].
+- Hash pin changed DELIBERATELY: 0xafe7637c4d43a3b5 -> 0x48e62ac794deba4e,
+  version v1 -> v2 (now covers every pass-policy field + provenance).
+- Deviations: cull native back for every family (5.7 silent; 2.4 gives
+  winding only); additive depth/order native (5.7 states factors only);
+  terrain/overlay families stay in the W2.2 terrain plan; shadow mask has
+  its own W2.5-consistent policy.
+- Open for a deliberate .gdshader edit later (outside W2.8): vegetation
+  shaders write ALPHA so Godot routes them transparent (needs
+  ALPHA_SCISSOR_THRESHOLD or depth_prepass_alpha for the depth-writing
+  alpha-test path); jc_emissive declares no blend_add; jc_window writes
+  ALPHA despite an opaque policy.
+- Tests: +4 C++ (1235 -> 1239), +3 GDScript (247 -> 250).
+- Verification: ctest 1239/1239; hygiene 0/0 (388 files); clang-format
+  clean; Godot headless import + run_tests 250/250 + smoke + shaders
+  17/17; exported symbols unchanged; no .gdshader edited.
+- NEXT: W2.9 frame-4230 gate loop, W9.4 minimap, W11.2 front-end, W11.5
+  mission complete/fail screens.

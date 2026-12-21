@@ -57,6 +57,95 @@ void fnv_append(std::uint64_t &hash, std::string_view bytes) noexcept {
     }
 }
 
+// Appends one byte to the FNV-1a state (canonical field encoding).
+void fnv_append_u8(std::uint64_t &hash, std::uint8_t value) noexcept {
+    fnv_append(hash, std::string_view(reinterpret_cast<const char *>(&value), 1));
+}
+
+// Appends one signed 32-bit field little-endian (render_priority).
+void fnv_append_i32(std::uint64_t &hash, std::int32_t value) noexcept {
+    const std::uint32_t bits = static_cast<std::uint32_t>(value);
+    const std::uint8_t bytes[4] = {
+        static_cast<std::uint8_t>(bits),
+        static_cast<std::uint8_t>(bits >> 8),
+        static_cast<std::uint8_t>(bits >> 16),
+        static_cast<std::uint8_t>(bits >> 24),
+    };
+    fnv_append(hash, std::string_view(reinterpret_cast<const char *>(bytes), 4));
+}
+
+// Appends one W2.8 pass policy (every field, provenance included): the table
+// hash changes when any pass aspect changes.
+void fnv_append_pass_policy(std::uint64_t &hash, const JcMaterialPassPolicy &policy) noexcept {
+    fnv_append_u8(hash, static_cast<std::uint8_t>(policy.blend));
+    fnv_append_u8(hash, policy.depth_write ? 1 : 0);
+    fnv_append_u8(hash, policy.depth_test ? 1 : 0);
+    fnv_append_u8(hash, static_cast<std::uint8_t>(policy.cull_mode));
+    fnv_append_u8(hash, static_cast<std::uint8_t>(policy.sort_layer));
+    fnv_append_i32(hash, policy.render_priority);
+    fnv_append_u8(hash, static_cast<std::uint8_t>(policy.winding));
+    fnv_append_u8(hash, static_cast<std::uint8_t>(policy.blend_provenance));
+    fnv_append_u8(hash, static_cast<std::uint8_t>(policy.depth_write_provenance));
+    fnv_append_u8(hash, static_cast<std::uint8_t>(policy.depth_test_provenance));
+    fnv_append_u8(hash, static_cast<std::uint8_t>(policy.cull_provenance));
+    fnv_append_u8(hash, static_cast<std::uint8_t>(policy.sort_provenance));
+    fnv_append_u8(hash, static_cast<std::uint8_t>(policy.winding_provenance));
+    fnv_append(hash, policy.note);
+    fnv_append(hash, "\xff");
+}
+
+// Trims ASCII whitespace around a token.
+std::string_view trim_ascii(std::string_view text) noexcept {
+    while (!text.empty() && (text.front() == ' ' || text.front() == '\t' || text.front() == '\r' ||
+                             text.front() == '\n')) {
+        text.remove_prefix(1);
+    }
+    while (!text.empty() && (text.back() == ' ' || text.back() == '\t' || text.back() == '\r' ||
+                             text.back() == '\n')) {
+        text.remove_suffix(1);
+    }
+    return text;
+}
+
+// Removes // line and /* block */ comments so prose that mentions a
+// render_mode token is never mistaken for the statement itself.
+std::string strip_shader_comments(std::string_view code) {
+    std::string out;
+    out.reserve(code.size());
+    bool line_comment = false;
+    bool block_comment = false;
+    for (std::size_t i = 0; i < code.size(); ++i) {
+        const char character = code[i];
+        const char next = i + 1 < code.size() ? code[i + 1] : '\0';
+        if (line_comment) {
+            if (character == '\n') {
+                line_comment = false;
+                out.push_back(character);
+            }
+            continue;
+        }
+        if (block_comment) {
+            if (character == '*' && next == '/') {
+                block_comment = false;
+                ++i;
+            }
+            continue;
+        }
+        if (character == '/' && next == '/') {
+            line_comment = true;
+            ++i;
+            continue;
+        }
+        if (character == '/' && next == '*') {
+            block_comment = true;
+            ++i;
+            continue;
+        }
+        out.push_back(character);
+    }
+    return out;
+}
+
 } // namespace
 
 const char *jc_material_blend_policy_name(JcMaterialBlendPolicy policy) noexcept {
@@ -71,6 +160,140 @@ const char *jc_material_blend_policy_name(JcMaterialBlendPolicy policy) noexcept
         return "additive";
     }
     return "opaque";
+}
+
+const char *jc_material_cull_mode_name(JcMaterialCullMode mode) noexcept {
+    switch (mode) {
+    case JcMaterialCullMode::Back:
+        return "back";
+    case JcMaterialCullMode::Front:
+        return "front";
+    case JcMaterialCullMode::Disabled:
+        return "disabled";
+    }
+    return "back";
+}
+
+const char *jc_material_sort_layer_name(JcMaterialSortLayer layer) noexcept {
+    switch (layer) {
+    case JcMaterialSortLayer::Opaque:
+        return "opaque";
+    case JcMaterialSortLayer::AlphaBlend:
+        return "alpha_blend";
+    case JcMaterialSortLayer::Additive:
+        return "additive";
+    }
+    return "opaque";
+}
+
+const char *jc_material_winding_name(JcMaterialWinding winding) noexcept {
+    switch (winding) {
+    case JcMaterialWinding::NormalizedOutward:
+        return "normalized_outward_ccw";
+    case JcMaterialWinding::Preserved:
+        return "preserved";
+    }
+    return "normalized_outward_ccw";
+}
+
+JcShaderRenderModePlan jc_parse_shader_render_mode(std::string_view code) {
+    JcShaderRenderModePlan plan;
+    const std::string stripped = strip_shader_comments(code);
+    const std::string_view source(stripped);
+
+    auto is_identifier = [](char character) {
+        return character == '_' || (character >= 'a' && character <= 'z') ||
+               (character >= 'A' && character <= 'Z') || (character >= '0' && character <= '9');
+    };
+    auto is_space = [](char character) {
+        return character == ' ' || character == '\t' || character == '\r' || character == '\n';
+    };
+
+    // ALPHA / ALPHA_SCISSOR_THRESHOLD assignments decide which Godot pipeline
+    // a spatial shader lands in (transparent vs opaque/scissor). Read from the
+    // comment-stripped source; `==` comparisons never count.
+    for (std::size_t at = source.find("ALPHA"); at != std::string_view::npos;
+         at = source.find("ALPHA", at + 5)) {
+        if (at > 0 && is_identifier(source[at - 1])) {
+            continue;
+        }
+        std::size_t end = at + 5;
+        bool scissor = false;
+        if (source.compare(end, 18, "_SCISSOR_THRESHOLD") == 0) {
+            scissor = true;
+            end += 18;
+        }
+        if (end < source.size() && is_identifier(source[end])) {
+            continue;
+        }
+        std::size_t next = end;
+        while (next < source.size() && is_space(source[next])) {
+            ++next;
+        }
+        if (next < source.size() && source[next] == '=' &&
+            (next + 1 >= source.size() || source[next + 1] != '=')) {
+            if (scissor) {
+                plan.writes_alpha_scissor = true;
+            } else {
+                plan.writes_alpha = true;
+            }
+        }
+    }
+
+    // First render_mode statement (word-bounded), up to its semicolon.
+    std::size_t keyword = std::string::npos;
+    for (std::size_t at = stripped.find("render_mode"); at != std::string::npos;
+         at = stripped.find("render_mode", at + 1)) {
+        const bool left_ok = at == 0 || (stripped[at - 1] != '_' &&
+                                         !(stripped[at - 1] >= 'a' && stripped[at - 1] <= 'z') &&
+                                         !(stripped[at - 1] >= '0' && stripped[at - 1] <= '9'));
+        const std::size_t after = at + std::string_view("render_mode").size();
+        const bool right_ok =
+            after >= stripped.size() ||
+            (stripped[after] != '_' && !(stripped[after] >= 'a' && stripped[after] <= 'z') &&
+             !(stripped[after] >= '0' && stripped[after] <= '9'));
+        if (left_ok && right_ok) {
+            keyword = at;
+            break;
+        }
+    }
+    if (keyword == std::string::npos) {
+        return plan;
+    }
+    const std::size_t semicolon = stripped.find(';', keyword);
+    if (semicolon == std::string::npos) {
+        return plan;
+    }
+    plan.has_render_mode = true;
+    std::string_view list(stripped.data() + keyword + std::string_view("render_mode").size(),
+                          semicolon - keyword - std::string_view("render_mode").size());
+    while (true) {
+        const std::size_t comma = list.find(',');
+        const std::string_view token = trim_ascii(list.substr(0, comma));
+        if (!token.empty()) {
+            plan.modes.emplace_back(token);
+            if (token.substr(0, 5) == "cull_") {
+                plan.cull = std::string(token.substr(5));
+            } else if (token.substr(0, 6) == "blend_") {
+                plan.blend = std::string(token.substr(6));
+            } else if (token.substr(0, 11) == "depth_draw_") {
+                plan.depth_draw = std::string(token.substr(11));
+            } else if (token == "depth_test_disabled") {
+                plan.depth_test = "disabled";
+            } else if (token == "unshaded") {
+                plan.unshaded = true;
+            } else if (token == "fog_disabled") {
+                plan.fog_disabled = true;
+            } else if (token == "shadows_disabled") {
+                plan.shadows_disabled = true;
+            }
+        }
+        if (comma == std::string_view::npos) {
+            break;
+        }
+        list.remove_prefix(comma + 1);
+    }
+    return plan;
 }
 
 // The complete mapping table, in docs/decoding-reference.md section 5.7 table
@@ -616,6 +839,88 @@ const JcMaterialShaderPlan &jc_material_plan_for_name(std::string_view name) noe
     return kUnmappedPlan;
 }
 
+JcMaterialPassPolicy jc_material_pass_policy_for_name(std::string_view name) noexcept {
+    JcMaterialPassPolicy policy;
+    const JcMaterialShaderPlan &plan = jc_material_plan_for_name(name);
+    policy.blend = plan.blend;
+    policy.blend_provenance = plan.blend_provenance;
+
+    // Section 5.7 alpha/blend policy: "opaque and alpha-test write depth,
+    // texture-sorted; blend keeps depth test without write, back-to-front
+    // SRC_ALPHA/INVSRC_ALPHA; additive uses SRC_ALPHA/ONE."
+    switch (plan.blend) {
+    case JcMaterialBlendPolicy::Opaque:
+    case JcMaterialBlendPolicy::AlphaTest:
+        policy.depth_write = true;
+        policy.depth_test = true;
+        policy.depth_write_provenance = JCProvenance::decoded;
+        policy.depth_test_provenance = JCProvenance::decoded;
+        policy.sort_layer = JcMaterialSortLayer::Opaque;
+        policy.sort_provenance = JCProvenance::decoded;
+        policy.render_priority = 0;
+        policy.note = "§5.7: opaque and alpha-test write depth, texture-sorted";
+        break;
+    case JcMaterialBlendPolicy::AlphaBlend:
+        policy.depth_write = false;
+        policy.depth_test = true;
+        policy.depth_write_provenance = JCProvenance::decoded;
+        policy.depth_test_provenance = JCProvenance::decoded;
+        policy.sort_layer = JcMaterialSortLayer::AlphaBlend;
+        policy.sort_provenance = JCProvenance::decoded;
+        policy.render_priority = 0;
+        policy.note = "§5.7: blend keeps depth test without write, back-to-front "
+                      "SRC_ALPHA/INVSRC_ALPHA";
+        break;
+    case JcMaterialBlendPolicy::Additive:
+        // Section 5.7 states the blend factors only; depth and ordering are a
+        // labelled native reconstruction (no write, test on, after blends).
+        policy.depth_write = false;
+        policy.depth_test = true;
+        policy.depth_write_provenance = JCProvenance::native;
+        policy.depth_test_provenance = JCProvenance::native;
+        policy.sort_layer = JcMaterialSortLayer::Additive;
+        policy.sort_provenance = JCProvenance::native;
+        policy.render_priority = 1;
+        policy.note = "§5.7: additive uses SRC_ALPHA/ONE; depth/order not stated "
+                      "-> native (no write, test on, after blends)";
+        break;
+    }
+
+    // Section 5.7 is silent on culling: native cull_back is consistent with
+    // the section 2.4 winding normalization and the measured culling result.
+    policy.cull_mode = JcMaterialCullMode::Back;
+    policy.cull_provenance = JCProvenance::native;
+
+    // Section 2.4: world meshes are normalized to outward CCW; skinned
+    // character meshes keep the opposite convention.
+    policy.winding = plan.family == "*Skinned*" ? JcMaterialWinding::Preserved
+                                                : JcMaterialWinding::NormalizedOutward;
+    policy.winding_provenance = JCProvenance::decoded;
+    return policy;
+}
+
+JcMaterialPassPolicy jc_shadow_mask_pass_policy() noexcept {
+    // W2.5 consistency: section 5.6 mask use "covered fragments write depth 0,
+    // clear stays 1 ... no receiver compare"; jc_shadow_mask is unlit and
+    // opaque. Culling/ordering are native defaults.
+    JcMaterialPassPolicy policy;
+    policy.blend = JcMaterialBlendPolicy::Opaque;
+    policy.blend_provenance = JCProvenance::native;
+    policy.depth_write = true;
+    policy.depth_write_provenance = JCProvenance::decoded;
+    policy.depth_test = true;
+    policy.depth_test_provenance = JCProvenance::native;
+    policy.cull_mode = JcMaterialCullMode::Back;
+    policy.cull_provenance = JCProvenance::native;
+    policy.sort_layer = JcMaterialSortLayer::Opaque;
+    policy.sort_provenance = JCProvenance::native;
+    policy.render_priority = 0;
+    policy.winding = JcMaterialWinding::NormalizedOutward;
+    policy.winding_provenance = JCProvenance::decoded;
+    policy.note = "§5.6 caster coverage: opaque, depth-writing, no receiver compare";
+    return policy;
+}
+
 std::string_view jc_material_family_shader(RbmMaterialFamily family) noexcept {
     // Layout families with exactly one section 5.7 semantic member; ambiguous
     // (GenericInterleaved24, Soa12, Soa16*, BumpBasis32/36,
@@ -696,10 +1001,11 @@ std::array<JcMaterialTextureKey, 4> jc_material_texture_keys(const RbmMaterial &
 std::uint64_t jc_material_plan_table_hash() noexcept {
     // FNV-1a over the canonical encoding of every row field, in table order:
     // family, shader, policy byte, cutoff bits, flag byte, normal_slot+1,
-    // mapping/blend provenance bytes and the note, each field separated by a
-    // 0xFF byte so no two tables can collide by field-boundary shift.
+    // mapping/blend provenance bytes, the note and the W2.8 pass policy, each
+    // field separated by a 0xFF byte so no two tables can collide by
+    // field-boundary shift.
     std::uint64_t hash = 0xcbf29ce484222325ULL;
-    fnv_append(hash, "jc_material_plan_table/v1");
+    fnv_append(hash, "jc_material_plan_table/v2");
     const std::uint32_t count = static_cast<std::uint32_t>(kMaterialPlanTable.size());
     const std::uint8_t count_bytes[4] = {
         static_cast<std::uint8_t>(count),
@@ -738,6 +1044,7 @@ std::uint64_t jc_material_plan_table_hash() noexcept {
         fnv_append(hash, "\xff");
         fnv_append(hash, row.note);
         fnv_append(hash, "\xff");
+        fnv_append_pass_policy(hash, jc_material_pass_policy_for_name(row.family));
     }
     return hash;
 }

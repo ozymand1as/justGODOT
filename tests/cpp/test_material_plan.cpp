@@ -428,9 +428,11 @@ TEST_CASE("material plan: table hash is deterministic") {
     const std::uint64_t second = jc_material_plan_table_hash();
     CHECK(first == second);
     CHECK(first != 0);
-    // Pinned change detector: any intentional edit of the mapping table
-    // changes the hash; update this value in the same commit as the edit.
-    CHECK(first == 0xafe7637c4d43a3b5ULL);
+    // Pinned change detector (v2: the hash now also covers every W2.8 pass
+    // policy field and its provenance): any intentional edit of the mapping
+    // table or the pass policy changes the hash; update this value in the
+    // same commit as the edit.
+    CHECK(first == 0x48e62ac794deba4eULL);
     INFO("jc_material_plan_table_hash = 0x" << std::hex << first << std::dec);
 }
 
@@ -456,6 +458,174 @@ TEST_CASE("material plan: fallback labelling never crashes and never claims a sh
     CHECK(jc_material_plan_for_name("chrome").shader == "res://shaders/jc_chrome.gdshader");
     // Empty names answer the generic fallback.
     CHECK(jc_material_plan_for_name("").family == "*");
+}
+
+// --- W2.8 pass/alpha policy -------------------------------------------------------
+
+TEST_CASE("material plan: W2.8 pass policy covers every family") {
+    // Every section 5.7 row resolves to a complete pass policy: the blend
+    // mirrors the row, culling is the native back default, depth testing is
+    // always on (section 5.7: opaque/alpha-test write, blend keeps the test),
+    // and the note carries the evidence.
+    for (const JcMaterialShaderPlan &row : jc_material_plan_table()) {
+        const JcMaterialPassPolicy pass = jc_material_pass_policy_for_name(row.family);
+        CHECK(pass.blend == row.blend);
+        CHECK(pass.blend_provenance == row.blend_provenance);
+        CHECK(pass.depth_test);
+        CHECK(pass.cull_mode == JcMaterialCullMode::Back);
+        CHECK(pass.cull_provenance == JCProvenance::native);
+        CHECK(pass.render_priority >= 0);
+        CHECK_FALSE(pass.note.empty());
+        INFO(row.family << " -> blend " << jc_material_blend_policy_name(pass.blend)
+                        << " depth_write " << pass.depth_write << " sort "
+                        << jc_material_sort_layer_name(pass.sort_layer));
+    }
+    // Case-insensitive matching keeps the semantic family (section 2.1).
+    CHECK(jc_material_pass_policy_for_name("DIFFUSE").blend == JcMaterialBlendPolicy::Opaque);
+    CHECK(jc_material_pass_policy_for_name("ShirtSkinnedBump").winding ==
+          JcMaterialWinding::Preserved);
+    // Unrecognised names answer the generic fallback: opaque, depth-writing.
+    const JcMaterialPassPolicy unknown = jc_material_pass_policy_for_name("NotARealFamily");
+    CHECK(unknown.blend == JcMaterialBlendPolicy::Opaque);
+    CHECK(unknown.depth_write);
+    CHECK(unknown.winding == JcMaterialWinding::NormalizedOutward);
+}
+
+TEST_CASE("material plan: W2.8 pass pins cite sections 5.7/2.4") {
+    // Section 5.7: "opaque and alpha-test write depth, texture-sorted".
+    for (const std::string_view name : {"Diffuse", "Facade", "Window", "Chrome", "DiffuseAlpha",
+                                        "VegetationBump", "VegetationTex1A", "*Skinned*"}) {
+        const JcMaterialPassPolicy pass = jc_material_pass_policy_for_name(name);
+        CHECK(pass.depth_write);
+        CHECK(pass.depth_test);
+        CHECK(pass.sort_layer == JcMaterialSortLayer::Opaque);
+        CHECK(pass.depth_write_provenance == JCProvenance::decoded);
+        CHECK(pass.depth_test_provenance == JCProvenance::decoded);
+        CHECK(pass.sort_provenance == JCProvenance::decoded);
+        INFO(name << " writes depth and is texture-sorted");
+    }
+
+    // Section 5.7: "blend keeps depth test without write, back-to-front".
+    for (const std::string_view name :
+         {"DecalFaction", "FactionDecal", "DecalPoster", "WaterSurface", "EmissiveAlpha"}) {
+        const JcMaterialPassPolicy pass = jc_material_pass_policy_for_name(name);
+        CHECK_FALSE(pass.depth_write);
+        CHECK(pass.depth_test);
+        CHECK(pass.sort_layer == JcMaterialSortLayer::AlphaBlend);
+        CHECK(pass.depth_write_provenance == JCProvenance::decoded);
+        CHECK(pass.depth_test_provenance == JCProvenance::decoded);
+        CHECK(pass.sort_provenance == JCProvenance::decoded);
+        INFO(name << " keeps depth test without write, back-to-front");
+    }
+
+    // Section 5.7: "additive uses SRC_ALPHA/ONE" (depth/order unstated ->
+    // labelled native: no write, test on, after the blends).
+    const JcMaterialPassPolicy additive = jc_material_pass_policy_for_name("AdditiveAlpha");
+    CHECK(additive.blend == JcMaterialBlendPolicy::Additive);
+    CHECK_FALSE(additive.depth_write);
+    CHECK(additive.depth_test);
+    CHECK(additive.sort_layer == JcMaterialSortLayer::Additive);
+    CHECK(additive.render_priority == 1);
+    CHECK(additive.depth_write_provenance == JCProvenance::native);
+    CHECK(additive.depth_test_provenance == JCProvenance::native);
+    CHECK(additive.sort_provenance == JCProvenance::native);
+
+    // Section 2.4: world meshes normalized to outward CCW; skinned meshes keep
+    // the opposite convention.
+    CHECK(jc_material_pass_policy_for_name("Diffuse").winding ==
+          JcMaterialWinding::NormalizedOutward);
+    CHECK(jc_material_pass_policy_for_name("Diffuse").winding_provenance == JCProvenance::decoded);
+    CHECK(jc_material_pass_policy_for_name("ShirtSkinnedBump").winding ==
+          JcMaterialWinding::Preserved);
+
+    // Stable names (report/test contract).
+    CHECK(std::string_view(jc_material_cull_mode_name(JcMaterialCullMode::Back)) == "back");
+    CHECK(std::string_view(jc_material_cull_mode_name(JcMaterialCullMode::Front)) == "front");
+    CHECK(std::string_view(jc_material_cull_mode_name(JcMaterialCullMode::Disabled)) == "disabled");
+    CHECK(std::string_view(jc_material_sort_layer_name(JcMaterialSortLayer::Opaque)) == "opaque");
+    CHECK(std::string_view(jc_material_sort_layer_name(JcMaterialSortLayer::AlphaBlend)) ==
+          "alpha_blend");
+    CHECK(std::string_view(jc_material_sort_layer_name(JcMaterialSortLayer::Additive)) ==
+          "additive");
+    CHECK(std::string_view(jc_material_winding_name(JcMaterialWinding::NormalizedOutward)) ==
+          "normalized_outward_ccw");
+    CHECK(std::string_view(jc_material_winding_name(JcMaterialWinding::Preserved)) == "preserved");
+}
+
+TEST_CASE("material plan: W2.8 shader render_mode readback") {
+    // The baseline every translated shader declares today: cull back, unlit,
+    // no engine fog. No blend/depth token, so Godot's defaults apply.
+    const JcShaderRenderModePlan baseline = jc_parse_shader_render_mode(
+        "shader_type spatial;\nrender_mode cull_back, unshaded, fog_disabled;\n");
+    REQUIRE(baseline.has_render_mode);
+    REQUIRE(baseline.modes.size() == 3);
+    CHECK(baseline.cull == "back");
+    CHECK(baseline.blend.empty());
+    CHECK(baseline.depth_draw.empty());
+    CHECK(baseline.depth_test.empty());
+    CHECK(baseline.unshaded);
+    CHECK(baseline.fog_disabled);
+
+    const JcShaderRenderModePlan additive = jc_parse_shader_render_mode(
+        "render_mode blend_add, depth_draw_never, cull_disabled, unshaded;");
+    CHECK(additive.blend == "add");
+    CHECK(additive.depth_draw == "never");
+    CHECK(additive.cull == "disabled");
+
+    const JcShaderRenderModePlan depth =
+        jc_parse_shader_render_mode("render_mode depth_test_disabled, depth_draw_always;");
+    CHECK(depth.depth_test == "disabled");
+    CHECK(depth.depth_draw == "always");
+
+    // Comments are prose: the shaders discuss render_mode in comments and the
+    // parser must read the statement, not the discussion.
+    const JcShaderRenderModePlan commented = jc_parse_shader_render_mode(
+        "// render_mode blend_add, cull_disabled;\nrender_mode cull_back;\n");
+    REQUIRE(commented.has_render_mode);
+    REQUIRE(commented.modes.size() == 1);
+    CHECK(commented.cull == "back");
+    CHECK(commented.blend.empty());
+
+    const JcShaderRenderModePlan block =
+        jc_parse_shader_render_mode("/* render_mode blend_add; */ shader_type spatial;");
+    CHECK_FALSE(block.has_render_mode);
+
+    const JcShaderRenderModePlan none =
+        jc_parse_shader_render_mode("shader_type spatial;\nvoid fragment() {}\n");
+    CHECK_FALSE(none.has_render_mode);
+
+    // ALPHA assignments decide the Godot pipeline (transparent) and
+    // ALPHA_SCISSOR_THRESHOLD keeps a cutout opaque. Comments and `==`
+    // comparisons never count.
+    const JcShaderRenderModePlan alpha =
+        jc_parse_shader_render_mode("void fragment() { ALPHA = 0.5; }");
+    CHECK(alpha.writes_alpha);
+    CHECK_FALSE(alpha.writes_alpha_scissor);
+    const JcShaderRenderModePlan scissor =
+        jc_parse_shader_render_mode("void fragment() { ALPHA_SCISSOR_THRESHOLD = 0.5; }");
+    CHECK_FALSE(scissor.writes_alpha);
+    CHECK(scissor.writes_alpha_scissor);
+    const JcShaderRenderModePlan alpha_comment =
+        jc_parse_shader_render_mode("// ALPHA = 0.5;\n/* ALPHA = 0.25; */");
+    CHECK_FALSE(alpha_comment.writes_alpha);
+    const JcShaderRenderModePlan alpha_compare =
+        jc_parse_shader_render_mode("if (color.a == ALPHA) { }");
+    CHECK_FALSE(alpha_compare.writes_alpha);
+}
+
+TEST_CASE("material plan: W2.8 shadow mask pass stays opaque and depth-writing") {
+    // W2.5 consistency: section 5.6 mask use writes depth for covered
+    // fragments (clear stays 1) and has no receiver compare.
+    const JcMaterialPassPolicy pass = jc_shadow_mask_pass_policy();
+    CHECK(pass.blend == JcMaterialBlendPolicy::Opaque);
+    CHECK(pass.depth_write);
+    CHECK(pass.depth_test);
+    CHECK(pass.cull_mode == JcMaterialCullMode::Back);
+    CHECK(pass.sort_layer == JcMaterialSortLayer::Opaque);
+    CHECK(pass.render_priority == 0);
+    CHECK(pass.depth_write_provenance == JCProvenance::decoded);
+    CHECK(pass.winding_provenance == JCProvenance::decoded);
+    CHECK_FALSE(pass.note.empty());
 }
 
 // --- opt-in corpus ---------------------------------------------------------------

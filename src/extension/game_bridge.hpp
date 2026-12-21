@@ -997,8 +997,17 @@ public:
     // {color0, color1, color3, basis}, env_cube, normal_slot, provenance,
     // note}; "fallback_families" lists the shader-less rows (StandardMaterial3D
     // fallback); "family_count"/"mapped_count" size the table; "hash" is the
-    // canonical jc_material_plan_table_hash(). Pure and deterministic.
+    // canonical jc_material_plan_table_hash(). Each family also carries its
+    // W2.8 "pass" policy. Pure and deterministic.
     static Dictionary material_plan();
+
+    // The W2.8 pass/alpha policy report (JCMaterialBuilder::pass_policy_report,
+    // docs/decoding-reference.md sections 5.7/2.4/5.6 evidence): per-family
+    // blend/depth/cull/sort/priority/winding policy with provenance, the
+    // shader render_mode readback, runtime-applied vs deferred shader-level
+    // lists, the jc_shadow_mask caster policy and the no-.gdshader-edits
+    // assertion. Pure and deterministic.
+    static Dictionary material_pass_policy_report();
 
     // --- W2.2 terrain render report exposure (pure seam; deterministic) --------
 

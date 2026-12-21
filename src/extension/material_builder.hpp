@@ -38,7 +38,10 @@ public:
     //                            shader, blend_policy, blend_provenance,
     //                            cutoff, vertex_color_flags {color0, color1,
     //                            color3, basis}, env_cube, normal_slot,
-    //                            provenance, note } }
+    //                            provenance, note, pass {blend, depth_write,
+    //                            depth_test, cull_mode, sort_layer,
+    //                            render_priority, winding + per-aspect
+    //                            provenance and note} } }
     //   "fallback_families": names whose shader is "" (StandardMaterial3D)
     //   "family_count"/"mapped_count": table size and mapped-row count
     //   "hash":              jc_material_plan_table_hash()
@@ -71,6 +74,38 @@ public:
                                             bool diffuse_missing,
                                             const Ref<Texture2D> &normal_texture,
                                             const Ref<Texture> &env_cube);
+
+    // --- W2.8 pass/alpha policy ---------------------------------------------
+    //
+    // Godot 4.4's ShaderMaterial exposes no runtime render_mode: the blend,
+    // depth and cull state is fixed by the shader source, and the 17
+    // godot/shaders/*.gdshader files are decoded evidence that is never
+    // edited. The runtime API does expose Material.render_priority and shader
+    // parameters (the jc_diffuse cutoff), so build_shader_material applies
+    // those and reports the rest as deferred shader-level policy.
+
+    // Builds a StandardMaterial3D fallback carrying the full W2.8 policy the
+    // BaseMaterial3D API allows: cull_mode, depth draw mode, depth test flag,
+    // transparency mode (disabled / alpha scissor / alpha), blend mode
+    // (mix / add), alpha scissor threshold, render_priority and the
+    // vertex-colour flag. Used by callers that keep the documented
+    // StandardMaterial3D fallback; build_shader_material keeps its existing
+    // contract (material null when no shader maps).
+    // Returns a Dictionary: "material" (StandardMaterial3D), "built" true,
+    // "kind" "standard", the plan labels, "pass_policy" (the same shape as
+    // the shader builder's), "reason" and "notes".
+    static Dictionary build_standard_material(const String &material_name,
+                                              const Ref<Texture2D> &diffuse_texture,
+                                              bool diffuse_missing);
+
+    // The W2.8 pass policy report for tests/UI: one row per section 5.7 family
+    // with the pure policy (blend/depth/cull/sort/priority/winding and
+    // provenance), the shader render_mode readback (declared tokens parsed
+    // from the loaded shader source), the runtime-applied list, the deferred
+    // shader-level list and the mismatch list. Also carries the jc_shadow_mask
+    // caster policy (W2.5 consistency) and the no-.gdshader-edits assertion.
+    // Deterministic; loads each distinct mapped shader once.
+    static Dictionary pass_policy_report();
 
     // --- W2.2 terrain materials (jc_terrain_ps11 / jc_terrain_detail_overlay) ---
     //

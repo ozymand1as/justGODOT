@@ -60,6 +60,106 @@ enum class JcMaterialBlendPolicy : std::uint8_t {
 // ("opaque", "alpha_test", "alpha_blend", "additive").
 const char *jc_material_blend_policy_name(JcMaterialBlendPolicy policy) noexcept;
 
+// ---------------------------------------------------------------------------
+// W2.8 pass/alpha policy (docs/playability-plan.md W2.8): the per-family pass
+// state implied by the section 5.7 alpha/blend paragraph plus the section 2.4
+// winding evidence. The policy is pure data; material_builder.cpp applies the
+// part Godot's runtime API allows and reports the shader-level remainder.
+// ---------------------------------------------------------------------------
+
+// Face culling after mesh winding normalization. Section 2.4: shipped meshes
+// have mixed winding; the world loader normalizes closed meshes to outward CCW
+// by majority signed-volume sign and skips open sheets/terrain/degenerate
+// cards; skinned character RBMDLs need the opposite convention. Section 5.7 is
+// silent on culling, so Back is the native default (Godot cull_back),
+// consistent with the measured correct-culling result (section 2.4: correct
+// culling vs no-cull differs ~2.5%, reversed culling ~58.8%).
+enum class JcMaterialCullMode : std::uint8_t {
+    Back,
+    Front,
+    Disabled,
+};
+
+const char *jc_material_cull_mode_name(JcMaterialCullMode mode) noexcept;
+
+// Draw-order bucket. Section 5.7: opaque and alpha-test rows write depth and
+// are texture-sorted; blend rows are back-to-front; additive rows draw after
+// the blends (native ordering, section 5.7 states only the blend factors).
+enum class JcMaterialSortLayer : std::uint8_t {
+    Opaque,
+    AlphaBlend,
+    Additive,
+};
+
+const char *jc_material_sort_layer_name(JcMaterialSortLayer layer) noexcept;
+
+// Winding state a pass consumes. NormalizedOutward is the section 2.4
+// world-mesh rule; Preserved is the skinned-character rule (opposite
+// convention, no normalization).
+enum class JcMaterialWinding : std::uint8_t {
+    NormalizedOutward,
+    Preserved,
+};
+
+const char *jc_material_winding_name(JcMaterialWinding winding) noexcept;
+
+// One family's complete pass policy. Provenance is per aspect, never
+// promoted: section 5.7 states blend/depth/sort for the generic classes,
+// section 2.4 states winding, and every unstated field (culling, additive
+// depth/order, per-family blend modes not named by the paragraph) stays
+// native.
+struct JcMaterialPassPolicy {
+    JcMaterialBlendPolicy blend = JcMaterialBlendPolicy::Opaque;
+    bool depth_write = true;
+    bool depth_test = true;
+    JcMaterialCullMode cull_mode = JcMaterialCullMode::Back;
+    JcMaterialSortLayer sort_layer = JcMaterialSortLayer::Opaque;
+    std::int32_t render_priority = 0; // Godot Material render_priority
+    JcMaterialWinding winding = JcMaterialWinding::NormalizedOutward;
+    JCProvenance blend_provenance = JCProvenance::native;
+    JCProvenance depth_write_provenance = JCProvenance::native;
+    JCProvenance depth_test_provenance = JCProvenance::native;
+    JCProvenance cull_provenance = JCProvenance::native;
+    JCProvenance sort_provenance = JCProvenance::native;
+    JCProvenance winding_provenance = JCProvenance::native;
+    std::string_view note = {};
+};
+
+// Resolves one material name to its complete pass policy (same matching order
+// as jc_material_plan_for_name). Never throws; the generic fallback answers.
+JcMaterialPassPolicy jc_material_pass_policy_for_name(std::string_view name) noexcept;
+
+// W2.5/W2.8 consistency: the jc_shadow_mask caster pass policy. Section 5.6:
+// covered fragments write depth 0, clear stays 1, no receiver compare; the
+// shader is unlit and opaque. Culling and ordering are native defaults.
+JcMaterialPassPolicy jc_shadow_mask_pass_policy() noexcept;
+
+// Readback of one shader's declarative render state: the render_mode tokens
+// from the source (comments stripped), classified into the pass aspects Godot
+// fixes at shader-compile time. This is the readback the builder reports; it
+// never edits a .gdshader.
+struct JcShaderRenderModePlan {
+    bool has_render_mode = false;
+    std::vector<std::string> modes; // normalized tokens, source order
+    std::string cull;               // "back" | "front" | "disabled" | ""
+    std::string blend;              // "mix" | "add" | "sub" | "mul" | "premul_alpha" | ""
+    std::string depth_draw;         // "opaque" | "always" | "never" | ""
+    std::string depth_test;         // "enabled" | "disabled" | ""
+    bool unshaded = false;
+    bool fog_disabled = false;
+    bool shadows_disabled = false;
+    // Godot routes a spatial shader that writes ALPHA to the transparent
+    // pipeline (depth test, no depth write); ALPHA_SCISSOR_THRESHOLD keeps a
+    // cutout in the opaque/scissor path. Read back from the source so the
+    // report can say which pipeline a family actually lands in.
+    bool writes_alpha = false;
+    bool writes_alpha_scissor = false;
+};
+
+// Parses the first render_mode statement of a shader source. Comments are
+// stripped first (the shaders discuss render_mode in prose). Pure; no I/O.
+JcShaderRenderModePlan jc_parse_shader_render_mode(std::string_view code);
+
 // One row of the family -> shader mapping table (one row per section 5.7
 // semantic family name). shader is the res:// path of the translated shader
 // or "" when the family has no shader (labelled StandardMaterial3D fallback,
