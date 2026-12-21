@@ -12,6 +12,7 @@ const JCPauseMenu = preload("res://scripts/pause_menu.gd")
 const JCSaveLoadMenu = preload("res://scripts/save_load_menu.gd")
 const JCTransitionFade = preload("res://scripts/transition_fade.gd")
 const JCWaterFx = preload("res://scripts/water_fx.gd")
+const JCVegetationLayer = preload("res://scripts/vegetation_layer.gd")
 
 ## Emitted when the pause menu's Quit-to-desktop action runs (before the tree
 ## actually quits). Tests observe it without a tree; a real run then quits.
@@ -433,6 +434,18 @@ var water_mesh_instance: MeshInstance3D = null
 ## texture/uniforms/hash); empty until built.
 var water_report: Dictionary = {}
 
+## W2.6 vegetation: the MultiMesh instancing layer (one MultiMeshInstance3D
+## per type) attached under World3D. The plan comes from
+## JCGameBridge.vegetation_plan_report() around the player start; atlases
+## resolve from the content service through JCTextureBridge (a miss keeps the
+## diagnostic checker). Null without the extension / World3D - every consumer
+## null-checks.
+const VEGETATION_LAYER_NODE_NAME: String = "VegetationLayer"
+var vegetation_layer: Node3D = null
+## The last vegetation build report (types/instances/skips/fallbacks/hash);
+## empty until built.
+var vegetation_report: Dictionary = {}
+
 ## W2.5 projected shadow mask: the 1024^2 SubViewport (white clear, own
 ## World3D), its orthographic light camera oriented by the decoded §5.6 light
 ## basis, the caster root carrying the jc_shadow_mask coverage override
@@ -586,6 +599,7 @@ func initialize(root_path: String = "") -> void:
 	# fresh composition; the scene nodes below are re-resolved).
 	_free_sky()
 	_free_water()
+	_free_vegetation()
 	_free_shadow_mask()
 	debug_log = JCDebugLog.new()
 	asset_manifest = JCAssetManifest.new()
@@ -630,6 +644,8 @@ func initialize(root_path: String = "") -> void:
 	# presentation, never simulation).
 	_create_sky()
 	_create_water()
+	# W2.6: the vegetation instancing layer (guarded; presentation only).
+	_create_vegetation()
 	# W2.5: the projected shadow-mask pass + HUD composite (A/B opt-in).
 	_create_shadow_mask()
 	# W3.4: the player character on the rig (guarded; a skipped build keeps
@@ -820,6 +836,7 @@ func shutdown() -> void:
 	_free_sequence_visuals()
 	_free_sky()
 	_free_water()
+	_free_vegetation()
 	_free_shadow_mask()
 	_free_water_fx()
 	hud_art = {}
@@ -1135,6 +1152,97 @@ func _free_water() -> void:
 		water_mesh_instance.free()
 		water_mesh_instance = null
 	water_report = {}
+
+
+## --- W2.6: vegetation instancing (jc_vegetation_*) ------------------------
+
+## Builds the vegetation layer under World3D from the bridge plan: the decoded
+## tables/land-cover/heightfield drive the native scatter (6,000 trees at 7 m
+## within 1,000 m, 1,485 grass at 4 m within 120 m), expanded to crossed card
+## quads and instanced as one MultiMeshInstance3D per type. Distance
+## visibility follows the plan's native LOD rules. Guarded on every path: no
+## extension / no World3D / no content keeps the run going; a missing type or
+## texture is skipped and reported, never fabricated.
+func _create_vegetation() -> void:
+	_free_vegetation()
+	if game_bridge == null or world_3d == null:
+		if debug_log != null:
+			debug_log.info("vegetation skipped: no bridge or World3D")
+		return
+	if not game_bridge.has_method("vegetation_plan_report"):
+		if debug_log != null:
+			debug_log.info("vegetation skipped: bridge has no vegetation_plan_report")
+		return
+	var anchor := Vector3.ZERO
+	if player_rig != null:
+		anchor = player_rig.global_position
+	elif camera != null:
+		anchor = camera.global_position
+	var plan: Dictionary = game_bridge.vegetation_plan_report(anchor.x, anchor.z)
+	if String(plan.get("disposition", "")) != "ok":
+		if debug_log != null:
+			debug_log.warn("vegetation plan rejected: %s" % str(plan.get("error", {})))
+		return
+	var atlases: Dictionary = _resolve_vegetation_atlases(plan)
+	var provider := func(kind: String, _type_name: String) -> Texture2D:
+		var texture: Variant = atlases.get(kind)
+		return texture if texture is Texture2D else null
+	vegetation_layer = JCVegetationLayer.new()
+	vegetation_layer.name = VEGETATION_LAYER_NODE_NAME
+	world_3d.add_child(vegetation_layer)
+	vegetation_report = vegetation_layer.build_from_plan(plan, provider)
+	if debug_log != null:
+		debug_log.info("vegetation attached under World3D (types %s, instances %s, fallbacks %s, hash %s)" % [
+			str(vegetation_report.get("built_types", 0)),
+			str(vegetation_report.get("instances", 0)),
+			str(vegetation_report.get("material_fallbacks", 0)),
+			str(vegetation_report.get("hash", 0)),
+		])
+
+
+## Frees the vegetation layer (if any). Guarded: no layer is a no-op.
+func _free_vegetation() -> void:
+	if vegetation_layer != null:
+		vegetation_layer.clear()
+		vegetation_layer.free()
+		vegetation_layer = null
+	vegetation_report = {}
+
+
+## Resolves the TreePoint and grass atlas textures from the content service
+## through the shared texture bridge. A miss leaves the kind absent and the
+## layer's diagnostic checker stands in (labelled fallback).
+func _resolve_vegetation_atlases(plan: Dictionary) -> Dictionary:
+	var atlases: Dictionary = {}
+	var textures: Dictionary = plan.get("textures", {})
+	var tree_point: Dictionary = textures.get("tree_point", {})
+	if bool(tree_point.get("resolved", false)) and game_bridge.has_method("content_resolve_record"):
+		atlases["tree_point"] = _vegetation_texture_from_bytes(
+			game_bridge.content_resolve_record(int(tree_point.get("record_id", 0))), "TreePoint.dds")
+	var grass: Dictionary = textures.get("grass", {})
+	if bool(grass.get("resolved", false)) and game_bridge.has_method("content_resolve_sarc_entry"):
+		atlases["grass"] = _vegetation_texture_from_bytes(
+			game_bridge.content_resolve_sarc_entry(int(grass.get("record_id", 0)),
+				String(grass.get("entry", "grass.dds"))), "grass.dds")
+	return atlases
+
+
+## Decodes one DDS payload into an ImageTexture (level 0 only; the documented
+## approximation shared with texture_material.gd). Null on any failure.
+func _vegetation_texture_from_bytes(bytes: PackedByteArray, label: String) -> Texture2D:
+	if bytes.is_empty() or not ClassDB.class_exists("JCTextureBridge"):
+		return null
+	var bridge: Object = ClassDB.instantiate("JCTextureBridge")
+	if bridge == null:
+		return null
+	var decoded: Dictionary = bridge.decode_image_bytes(bytes, label)
+	if String(decoded.get("disposition", "")) != "ok":
+		return null
+	var levels: Array = decoded.get("levels", [])
+	if levels.is_empty():
+		return null
+	return bridge.texture_from_rgba8_level(levels[0], int(decoded.get("width", 0)),
+		int(decoded.get("height", 0)))
 
 
 ## --- W2.5: projected shadow mask (jc_shadow_mask) ---------------------------

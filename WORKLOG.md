@@ -3233,3 +3233,50 @@ Legend for provenance of decisions:
   17/17. Frontend frame diff user-run.
 - NEXT: W2.6 vegetation, W2.7 particles, W2.8 pass policy, W2.9 gate,
   W9.4 minimap, W11.2 front-end, W11.5 screens.
+
+### P6 Step 39 — W2.6 vegetation
+- src/assets/vegetation_reader.{hpp,cpp} (238+982): XML tables tree_N
+  (name, lodfile, radius, bushcount, has_collision, point-sprite UV),
+  set_N (weighted tree/bush rows, grass rows, maxslope, minheight,
+  far_tree_layer), grass_N (rect, width/height, scale range, spread,
+  sway); Land-cover 1024^2 (record 3239023034), TreePoint.dds
+  (1557427879), grass sheet.
+- src/extension/vegetation_plan.{hpp,cpp} (255+723): DECODED inputs with
+  NATIVE placement rules (labelled, never promoted): 7 m cells nearest-
+  first, 1,000 m radius, 6,000 tree cap; 4 m cells, 120 m, 1,485 grass
+  cap; set choice by height/land colour with tie-break; density 0.10
+  beach / 0.62+0.30*g land; slope from maxslope; scale/yaw from a hash
+  stream; weighted type draw, jitter, radius clamp, fallback stand-in
+  order; card expansion (two crossed quads from the TreePoint rect;
+  degenerate rect -> full atlas flagged); fallback list of five hard
+  negatives with stand-ins; LOD rules (tree/card 1,000 m, grass 120 m,
+  fade self); canonical FNV-1a plan hash. minheight/far_tree_layer not
+  applied (decoded fields, meaning not decoded).
+- godot/scripts/vegetation_layer.gd (273): MultiMeshInstance3D per type,
+  jc_vegetation_* ShaderMaterials (declared uniforms only), distance
+  visibility, headless-safe; game_bridge vegetation plan report.
+- Corpus census: 30 types / 7 sets / 10 grass, 534 properties, 44
+  unknown, 2 invalid (set_2 empty treetype_0/bushtype_0); reduced-space
+  plan at anchor (14656,-13696): 400 trees / 200 grass / 400 cards, 0
+  fallbacks, hash 2845175636865291711, identical twice; TreePoint 1024^2
+  DXT5, land cover 1024^2 DXT1.
+- Uniform gaps (reported, no shader edits): jc_vegetation_bump sets
+  texture_diffuse/normal, sun_ambient/diffuse/to_world, instance_color;
+  rev1w/rev2w/shadow_occlusion stay captured defaults (t2.w shadow tap
+  unknown). jc_vegetation_tex1a both uniforms set. VegetationTex1 PS95
+  deferred -> StandardMaterial3D. FoliageBillboard has no shader
+  (billboard VS unknown) -> cards use jc_vegetation_tex1a (native
+  choice). DetailVertexColors -> jc_diffuse (second UV deferred).
+- Deviations: vegetation attaches once under World3D at the start
+  position (refresh call exposed, not chunk-driven); frontend draws card
+  quads not tree .lod meshes (lod names carried); ground Y = terrain
+  height (mesh min-Y offset needs mesh bounds); grass.dds decodes
+  256^2 DXT3 in all four archive matches vs docs 5.8 DXT5 (reported, not
+  promoted); corpus plan test uses reduced radii (default caps covered
+  synthetically).
+- Tests: +12 C++ (1207 -> 1219), +6 GDScript (235 -> 241).
+- Verification: ctest 1219/1219; corpus green; hygiene 0/0 (380 files);
+  clang-format clean; Godot headless import + run_tests 241/241 + smoke
+  + shaders 17/17; exported symbols unchanged.
+- NEXT: W2.7 particles/decals/effects, W2.8 pass policy, W2.9 gate loop,
+  W9.4 minimap, W11.2 front-end, W11.5 screens.

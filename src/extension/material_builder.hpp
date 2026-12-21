@@ -155,7 +155,33 @@ public:
     // loads only jc_shadow_mask.gdshader.
     static Dictionary shadow_render_report();
 
-    // W2.3: the sky/atmosphere setup report for tests/UI: the native §5.10
+    // --- W2.6 vegetation materials (jc_vegetation_bump / jc_vegetation_tex1a) -
+    //
+    // Same contract as the terrain builders: structured results, missing
+    // textures stand the diagnostic 8x8 checker in (provenance "fallback"),
+    // only uniforms the shader declares are ever set. MAIN THREAD ONLY.
+    //
+    // Builds one vegetation ShaderMaterial for a section 5.7 family name
+    // ("VegetationBump" -> jc_vegetation_bump.gdshader, "VegetationTex1A" ->
+    // jc_vegetation_tex1a.gdshader; "VegetationTex1"/"VegetationFoliageBillboard"
+    // answer the labelled StandardMaterial3D fallback). The decoded sun
+    // constants are set on the bump family; instance_color/light_color stay at
+    // their native white defaults. Returns the same Dictionary shape as
+    // build_shader_material.
+    static Dictionary build_vegetation_material(const String &family,
+                                                const Ref<Texture2D> &diffuse_texture,
+                                                const Ref<Texture2D> &normal_texture,
+                                                bool diffuse_missing, bool normal_missing);
+
+    // The W2.6 vegetation material report for tests/UI: per family the shader
+    // path, the shader's DECLARED uniform list, the uniforms the plan sets, the
+    // gaps (declared but not set, and wanted but not declared), the native
+    // blend/cutout carry-overs and the LOD/fallback lists from
+    // extension/vegetation_plan.hpp. Deterministic; loads only the two
+    // jc_vegetation_* shaders.
+    static Dictionary vegetation_material_report();
+
+    // The W2.3 sky/atmosphere setup report for tests/UI: the native §5.10
     // constants (jc_sky_atmosphere_constants), the fog mapping (the §5.10
     // law evaluated at the pinned native inputs, landing on Godot 4.4
     // FOG_MODE_DEPTH begin/end), the ProceduralSkyMaterial colour mapping

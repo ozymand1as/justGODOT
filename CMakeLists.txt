@@ -78,6 +78,9 @@ add_library(jc_assets STATIC
     src/assets/rds_reader.cpp
     src/assets/prototype_reader.cpp
     src/assets/weapon_reader.cpp
+    # W2.6: the vegetation XML tables (VegetationTypes/VegetationSet/GrassTypes)
+    # and their pc.tab record selectors (docs section 5.8).
+    src/assets/vegetation_reader.cpp
     # W6.4: the AI content decoders (authored .fsm, cooked .bfsm, .spg nav graph).
     src/assets/fsm_reader.cpp
     src/assets/ai_graph_reader.cpp
@@ -685,6 +688,10 @@ add_library(just_godot SHARED
     # policy/follow rule pins; the Godot-side builder lives in
     # material_builder.cpp).
     src/extension/shadow_mask_plan.cpp
+    # W2.6: the pure vegetation placement plan (decoded tables/land-cover/
+    # heightfield inputs, native scatter + card expansion; the Godot-side
+    # layer lives in godot/scripts/vegetation_layer.gd).
+    src/extension/vegetation_plan.cpp
     src/extension/world_assembler.cpp
     src/extension/register_types.cpp
 )

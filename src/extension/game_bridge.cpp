@@ -12,6 +12,7 @@
 #include "extension/shadow_mask_plan.hpp"
 #include "extension/spawn_bridge.hpp"
 #include "extension/terrain_bridge.hpp"
+#include "extension/vegetation_plan.hpp"
 #include "extension/water_render_plan.hpp"
 #include "extension/world_assembler.hpp"
 #include "mission/mission_world_map.hpp"
@@ -3398,6 +3399,360 @@ Vector3 JCGameBridge::shadow_receiver_uv(const Vector3 &world) {
     return Vector3(uv[0], uv[1], uv[2]);
 }
 
+Dictionary JCGameBridge::vegetation_plan_report(float anchor_x, float anchor_z) {
+    // The W2.6 content-side plan: decoded tables/map/heightfield in, the native
+    // scatter out. Fixed key order on every path; a failure is the structured
+    // bridge error and the remaining fields stay at their zero shapes.
+    Dictionary result;
+    result["disposition"] = String("skipped");
+    result["error"] = Dictionary();
+    Array anchor;
+    anchor.push_back(anchor_x);
+    anchor.push_back(anchor_z);
+    result["anchor"] = anchor;
+    result["types"] = Array();
+    result["sets"] = Array();
+    result["grass_types"] = Array();
+    result["tree_transforms"] = PackedFloat32Array();
+    result["grass_transforms"] = PackedFloat32Array();
+    result["cards"] = Array();
+    result["census"] = Array();
+    result["fallbacks"] = Array();
+    result["textures"] = Dictionary();
+    result["lod_rules"] = Array();
+    result["fallback_aliases"] = Array();
+    result["stats"] = Dictionary();
+    result["hash"] = static_cast<int64_t>(0);
+    result["material_report"] = JCMaterialBuilder::vegetation_material_report();
+
+    auto fail = [&result](const just_godot::JCError &error) -> Dictionary {
+        return with_error(result, error);
+    };
+    if (session_ == nullptr) {
+        return fail(just_godot::JCError{just_godot::JCErrorCode::invalid_argument, "game_bridge", 0,
+                                        "vegetation_plan_report: boot() has not run"});
+    }
+    if (content_ == nullptr) {
+        return fail(just_godot::JCError{just_godot::JCErrorCode::invalid_argument, "game_bridge", 0,
+                                        "vegetation_plan_report: the content service is not "
+                                        "open (boot with an install root or call content_open)"});
+    }
+    const std::shared_ptr<just_godot::ArchiveReader> &reader = content_->archive_reader();
+
+    // 1. The three decoded XML tables.
+    auto table = just_godot::jc_load_vegetation_table(*reader, "pc.tab");
+    if (!table.has_value()) {
+        return fail(table.error());
+    }
+
+    // 2. The decoded heightfield and land-cover map.
+    auto heights = content_->resolve_record(just_godot::kTerrainGlobalHeightsRecordId);
+    if (!heights.has_value()) {
+        return fail(heights.error());
+    }
+    if (!heights.value().has_value()) {
+        return fail(just_godot::JCError{
+            just_godot::JCErrorCode::out_of_range, "pc.tab", 0,
+            "terrain height record " + std::to_string(just_godot::kTerrainGlobalHeightsRecordId) +
+                " not found"});
+    }
+    const std::vector<std::uint8_t> &height_bytes = heights.value().value();
+    auto field = just_godot::jc_parse_global_heights(
+        std::span<const std::uint8_t>(height_bytes.data(), height_bytes.size()),
+        "GlobalHeights.raw");
+    if (!field.has_value()) {
+        return fail(field.error());
+    }
+    auto cover_bytes = content_->resolve_record(just_godot::kVegetationLandCoverRecordId);
+    if (!cover_bytes.has_value()) {
+        return fail(cover_bytes.error());
+    }
+    if (!cover_bytes.value().has_value()) {
+        return fail(just_godot::JCError{
+            just_godot::JCErrorCode::out_of_range, "pc.tab", 0,
+            "vegetation land-cover record " +
+                std::to_string(just_godot::kVegetationLandCoverRecordId) + " not found"});
+    }
+    const std::vector<std::uint8_t> &cover_payload = cover_bytes.value().value();
+    auto cover_image = just_godot::jc_decode_image(
+        std::span<const std::uint8_t>(cover_payload.data(), cover_payload.size()),
+        "vegetation_land_cover");
+    if (!cover_image.has_value()) {
+        return fail(cover_image.error());
+    }
+    const just_godot::TextureLevel &cover_level = cover_image.value().level(0, 0);
+    just_godot::JcVegetationLandCover land_cover;
+    land_cover.rgba = cover_level.rgba;
+    land_cover.width = cover_level.width;
+    land_cover.height = cover_level.height;
+    land_cover.origin_x = field.value().origin_x;
+    land_cover.origin_z = field.value().origin_z;
+    land_cover.span_x = static_cast<float>(just_godot::kTerrainGridWidth) * field.value().cell_size;
+    land_cover.span_z =
+        static_cast<float>(just_godot::kTerrainGridHeight) * field.value().cell_size;
+
+    // 3. The native scatter (documented constants; anchor from the caller).
+    just_godot::JcVegetationOptions options;
+    options.anchor_x = anchor_x;
+    options.anchor_z = anchor_z;
+    auto planned =
+        just_godot::jc_plan_vegetation(table.value(), land_cover, field.value(), options);
+    if (!planned.has_value()) {
+        return fail(planned.error());
+    }
+    const just_godot::JcVegetationPlan &plan = planned.value();
+
+    // 4. The report fields.
+    Array types;
+    for (std::size_t i = 0; i < table.value().types.size(); ++i) {
+        const just_godot::JcVegetationTypeRecord &record = table.value().types[i];
+        Dictionary entry;
+        entry["index"] = static_cast<int64_t>(i);
+        entry["name"] = String(record.name.c_str());
+        entry["lod"] = String(record.lod.c_str());
+        entry["radius"] = record.radius;
+        entry["bushcount"] = static_cast<int64_t>(record.bushcount);
+        entry["has_collision"] = record.has_collision;
+        Array sprite;
+        for (const float value : record.point_sprite) {
+            sprite.push_back(value);
+        }
+        entry["point_sprite"] = sprite;
+        types.push_back(entry);
+    }
+    result["types"] = types;
+    Array sets;
+    for (const just_godot::JcVegetationSetRecord &record : table.value().sets) {
+        Dictionary entry;
+        entry["name"] = String(record.name.c_str());
+        entry["trees"] = static_cast<int64_t>(record.trees.size());
+        entry["bushes"] = static_cast<int64_t>(record.bushes.size());
+        entry["grasses"] = static_cast<int64_t>(record.grasses.size());
+        entry["max_slope"] = record.max_slope;
+        entry["min_height"] = record.min_height;
+        entry["far_tree_layer"] = static_cast<int64_t>(record.far_tree_layer);
+        sets.push_back(entry);
+    }
+    result["sets"] = sets;
+    Array grass_types;
+    for (std::size_t i = 0; i < table.value().grass_types.size(); ++i) {
+        const just_godot::JcGrassTypeRecord &record = table.value().grass_types[i];
+        Dictionary entry;
+        entry["index"] = static_cast<int64_t>(i);
+        entry["name"] = String(record.object_name.c_str());
+        Array rect;
+        for (const float value : record.rect) {
+            rect.push_back(value);
+        }
+        entry["rect"] = rect;
+        entry["width"] = record.width;
+        entry["height"] = record.height;
+        grass_types.push_back(entry);
+    }
+    result["grass_types"] = grass_types;
+
+    PackedFloat32Array tree_transforms;
+    tree_transforms.resize(static_cast<int32_t>(plan.trees.size() * 6));
+    for (std::size_t i = 0; i < plan.trees.size(); ++i) {
+        const just_godot::JcVegetationInstance &instance = plan.trees[i];
+        const std::size_t base = i * 6;
+        tree_transforms[base + 0] = static_cast<float>(instance.type_index);
+        tree_transforms[base + 1] = instance.x;
+        tree_transforms[base + 2] = instance.y;
+        tree_transforms[base + 3] = instance.z;
+        tree_transforms[base + 4] = instance.yaw;
+        tree_transforms[base + 5] = instance.scale;
+    }
+    result["tree_transforms"] = tree_transforms;
+    PackedFloat32Array grass_transforms;
+    grass_transforms.resize(static_cast<int32_t>(plan.grass.size() * 6));
+    for (std::size_t i = 0; i < plan.grass.size(); ++i) {
+        const just_godot::JcVegetationInstance &instance = plan.grass[i];
+        const std::size_t base = i * 6;
+        grass_transforms[base + 0] = static_cast<float>(instance.type_index);
+        grass_transforms[base + 1] = instance.x;
+        grass_transforms[base + 2] = instance.y;
+        grass_transforms[base + 3] = instance.z;
+        grass_transforms[base + 4] = instance.yaw;
+        grass_transforms[base + 5] = instance.scale;
+    }
+    result["grass_transforms"] = grass_transforms;
+
+    Array cards;
+    for (std::size_t i = 0; i < table.value().types.size(); ++i) {
+        const just_godot::JcVegetationTypeRecord &record = table.value().types[i];
+        std::uint32_t count = 0;
+        for (const just_godot::JcVegetationCard &card : plan.cards) {
+            if (card.type_index == i) {
+                ++count;
+            }
+        }
+        if (count == 0) {
+            continue;
+        }
+        Dictionary entry;
+        entry["type_index"] = static_cast<int64_t>(i);
+        entry["name"] = String(record.name.c_str());
+        Array rect;
+        for (const float value : record.point_sprite) {
+            rect.push_back(value);
+        }
+        entry["uv_rect"] = rect;
+        entry["radius"] = record.radius;
+        entry["rect_fallback"] = !(record.point_sprite[2] > record.point_sprite[0] &&
+                                   record.point_sprite[3] > record.point_sprite[1]);
+        entry["count"] = static_cast<int64_t>(count);
+        cards.push_back(entry);
+    }
+    result["cards"] = cards;
+
+    Array census;
+    for (const just_godot::JcVegetationTypeCensus &row : plan.census) {
+        Dictionary entry;
+        entry["name"] = String(row.name.c_str());
+        entry["is_grass"] = row.is_grass;
+        entry["has_lod"] = row.has_lod_name;
+        entry["picked"] = static_cast<int64_t>(row.picked);
+        entry["placed"] = static_cast<int64_t>(row.placed);
+        entry["fallback_from"] = static_cast<int64_t>(row.fallback_from);
+        entry["fallback_to"] = static_cast<int64_t>(row.fallback_to);
+        census.push_back(entry);
+    }
+    result["census"] = census;
+    Array fallbacks;
+    for (const just_godot::JcVegetationFallback &row : plan.fallbacks) {
+        Dictionary entry;
+        entry["missing"] = String(row.missing.c_str());
+        entry["stand_in"] = String(row.stand_in.c_str());
+        entry["reason"] = String(row.reason.c_str());
+        entry["count"] = static_cast<int64_t>(row.count);
+        fallbacks.push_back(entry);
+    }
+    result["fallbacks"] = fallbacks;
+
+    // Texture census: metadata only (the layer resolves the actual Godot
+    // textures through content_resolve_record/content_resolve_sarc_entry).
+    Dictionary textures;
+    auto texture_entry = [](const char *label, std::uint32_t record_id,
+                            const std::optional<std::vector<std::uint8_t>> &bytes) {
+        Dictionary entry;
+        entry["record_id"] = static_cast<int64_t>(record_id);
+        entry["label"] = String(label);
+        bool resolved = bytes.has_value() && !bytes->empty();
+        entry["resolved"] = resolved;
+        entry["width"] = 0;
+        entry["height"] = 0;
+        entry["format"] = String();
+        entry["hash"] = static_cast<int64_t>(0);
+        if (resolved) {
+            auto decoded = just_godot::jc_decode_image(
+                std::span<const std::uint8_t>(bytes->data(), bytes->size()), label);
+            if (decoded.has_value()) {
+                const just_godot::TextureLevel &level = decoded.value().level(0, 0);
+                entry["width"] = static_cast<int64_t>(level.width);
+                entry["height"] = static_cast<int64_t>(level.height);
+                entry["format"] =
+                    String(just_godot::jc_texture_format_name(decoded.value().format));
+                std::uint64_t hash = 0xcbf29ce484222325ULL;
+                for (const std::uint8_t byte : level.rgba) {
+                    hash ^= byte;
+                    hash *= 0x100000001b3ULL;
+                }
+                entry["hash"] = static_cast<int64_t>(hash);
+            }
+        }
+        return entry;
+    };
+    auto tree_point = content_->resolve_record(just_godot::kVegetationTreePointRecordId);
+    textures["tree_point"] = texture_entry(
+        "TreePoint.dds", just_godot::kVegetationTreePointRecordId,
+        tree_point.has_value() ? tree_point.value() : std::optional<std::vector<std::uint8_t>>());
+    Dictionary grass_entry;
+    grass_entry["record_id"] = static_cast<int64_t>(0);
+    grass_entry["entry"] = String(std::string(just_godot::kGrassAtlasEntryName).c_str());
+    grass_entry["engine_name"] = String(std::string(just_godot::kGrassAtlasEngineName).c_str());
+    grass_entry["resolved"] = false;
+    grass_entry["width"] = 0;
+    grass_entry["height"] = 0;
+    grass_entry["format"] = String();
+    const auto grass_matches = reader->find_entries(just_godot::kGrassAtlasEntryName);
+    if (!grass_matches.empty()) {
+        grass_entry["record_id"] = static_cast<int64_t>(grass_matches.front().record.id);
+        auto grass_bytes =
+            reader->read_entry(grass_matches.front().record, grass_matches.front().name);
+        if (grass_bytes.has_value() && !grass_bytes.value().empty()) {
+            auto decoded = just_godot::jc_decode_image(
+                std::span<const std::uint8_t>(grass_bytes.value().data(),
+                                              grass_bytes.value().size()),
+                "grass.dds");
+            if (decoded.has_value()) {
+                const just_godot::TextureLevel &level = decoded.value().level(0, 0);
+                grass_entry["resolved"] = true;
+                grass_entry["width"] = static_cast<int64_t>(level.width);
+                grass_entry["height"] = static_cast<int64_t>(level.height);
+                grass_entry["format"] =
+                    String(just_godot::jc_texture_format_name(decoded.value().format));
+            }
+        }
+    }
+    textures["grass"] = grass_entry;
+    Dictionary cover_entry;
+    cover_entry["record_id"] = static_cast<int64_t>(just_godot::kVegetationLandCoverRecordId);
+    cover_entry["resolved"] = true;
+    cover_entry["width"] = static_cast<int64_t>(cover_level.width);
+    cover_entry["height"] = static_cast<int64_t>(cover_level.height);
+    cover_entry["format"] = String(just_godot::jc_texture_format_name(cover_image.value().format));
+    textures["land_cover"] = cover_entry;
+    result["textures"] = textures;
+
+    Array lod_rules;
+    for (const just_godot::JcVegetationLodRule &rule : just_godot::jc_vegetation_lod_rules()) {
+        Dictionary entry;
+        entry["kind"] = String(std::string(rule.kind).c_str());
+        entry["begin_m"] = rule.begin_m;
+        entry["end_m"] = rule.end_m;
+        entry["fade"] = rule.fade;
+        entry["provenance"] =
+            String(std::string(just_godot::jc_provenance_name(rule.provenance)).c_str());
+        entry["note"] = String(std::string(rule.note).c_str());
+        lod_rules.push_back(entry);
+    }
+    result["lod_rules"] = lod_rules;
+    Array aliases;
+    for (const just_godot::JcVegetationFallbackAlias &alias :
+         just_godot::jc_vegetation_fallback_aliases()) {
+        Dictionary entry;
+        entry["missing"] = String(std::string(alias.missing).c_str());
+        entry["preferred"] = String(std::string(alias.preferred).c_str());
+        entry["secondary"] = String(std::string(alias.secondary).c_str());
+        entry["reason"] = String(std::string(alias.reason).c_str());
+        aliases.push_back(entry);
+    }
+    result["fallback_aliases"] = aliases;
+
+    Dictionary stats;
+    stats["tree_instances"] = static_cast<int64_t>(plan.stats.tree_instances);
+    stats["grass_instances"] = static_cast<int64_t>(plan.stats.grass_instances);
+    stats["grass_types_used"] = static_cast<int64_t>(plan.stats.grass_types_used);
+    stats["beach_palms"] = static_cast<int64_t>(plan.stats.beach_palms);
+    stats["fallback_instances"] = static_cast<int64_t>(plan.stats.fallback_instances);
+    stats["card_instances"] = static_cast<int64_t>(plan.stats.card_instances);
+    stats["card_rect_fallbacks"] = static_cast<int64_t>(plan.stats.card_rect_fallbacks);
+    stats["candidate_cells"] = static_cast<int64_t>(plan.stats.candidate_cells);
+    stats["skipped_water"] = static_cast<int64_t>(plan.stats.skipped_water);
+    stats["skipped_slope"] = static_cast<int64_t>(plan.stats.skipped_slope);
+    stats["skipped_density"] = static_cast<int64_t>(plan.stats.skipped_density);
+    stats["tree_limit"] = static_cast<int64_t>(plan.stats.tree_limit);
+    stats["grass_limit"] = static_cast<int64_t>(plan.stats.grass_limit);
+    stats["table_hash"] = static_cast<int64_t>(plan.stats.table_hash);
+    stats["land_cover_hash"] = static_cast<int64_t>(plan.stats.land_cover_hash);
+    stats["heightfield_hash"] = static_cast<int64_t>(plan.stats.heightfield_hash);
+    result["stats"] = stats;
+    result["hash"] = static_cast<int64_t>(plan.hash);
+    result["disposition"] = String("ok");
+    return result;
+}
+
 Dictionary JCGameBridge::hud_plan() {
     // W9.1: the HUD data/art plan over the opened content service (pure table
     // plus decoded gui_pc.bl records, .abc metrics and art dispositions).
@@ -4401,6 +4756,8 @@ void JCGameBridge::_bind_methods() {
                                 &JCGameBridge::water_render_report);
     ClassDB::bind_static_method("JCGameBridge", D_METHOD("shadow_render_report"),
                                 &JCGameBridge::shadow_render_report);
+    ClassDB::bind_method(D_METHOD("vegetation_plan_report", "anchor_x", "anchor_z"),
+                         &JCGameBridge::vegetation_plan_report, DEFVAL(0.0f), DEFVAL(0.0f));
     ClassDB::bind_static_method("JCGameBridge", D_METHOD("shadow_follow_centre", "eye"),
                                 &JCGameBridge::shadow_follow_centre);
     ClassDB::bind_static_method("JCGameBridge", D_METHOD("shadow_receiver_uv", "world"),

@@ -4,6 +4,7 @@
 #include "extension/shadow_mask_plan.hpp"
 #include "extension/terrain_material_plan.hpp"
 #include "extension/texture_bridge.hpp"
+#include "extension/vegetation_plan.hpp"
 #include "extension/water_render_plan.hpp"
 
 #include <godot_cpp/classes/image.hpp>
@@ -46,6 +47,8 @@ using just_godot::jc_terrain_plan_for_name;
 using just_godot::jc_terrain_plan_table;
 using just_godot::jc_terrain_plan_table_hash;
 using just_godot::jc_terrain_sun_constants;
+using just_godot::jc_vegetation_fallback_aliases;
+using just_godot::jc_vegetation_lod_rules;
 using just_godot::jc_water_geometry_plan;
 using just_godot::jc_water_render_plan_hash;
 using just_godot::jc_water_scene_coverage;
@@ -377,6 +380,12 @@ void JCMaterialBuilder::_bind_methods() {
                                 &JCMaterialBuilder::build_shadow_mask_material);
     ClassDB::bind_static_method("JCMaterialBuilder", D_METHOD("shadow_render_report"),
                                 &JCMaterialBuilder::shadow_render_report);
+    ClassDB::bind_static_method("JCMaterialBuilder",
+                                D_METHOD("build_vegetation_material", "family", "diffuse_texture",
+                                         "normal_texture", "diffuse_missing", "normal_missing"),
+                                &JCMaterialBuilder::build_vegetation_material);
+    ClassDB::bind_static_method("JCMaterialBuilder", D_METHOD("vegetation_material_report"),
+                                &JCMaterialBuilder::vegetation_material_report);
 }
 
 Dictionary JCMaterialBuilder::material_plan() {
@@ -1450,6 +1459,194 @@ Dictionary JCMaterialBuilder::shadow_render_report() {
     result["overlay"] = overlay;
 
     result["hash"] = static_cast<int64_t>(jc_shadow_mask_plan_hash());
+    return result;
+}
+
+Dictionary JCMaterialBuilder::build_vegetation_material(const String &family,
+                                                        const Ref<Texture2D> &diffuse_texture,
+                                                        const Ref<Texture2D> &normal_texture,
+                                                        bool diffuse_missing, bool normal_missing) {
+    // The W2.6 vegetation material: the section 5.7 family mapped into the two
+    // translated jc_vegetation_* shaders. Only uniforms the shader declares are
+    // ever set; the gdshader files are never edited. Structured result on every
+    // path (the W2.1 contract).
+    Dictionary result;
+    result["material"] = Variant();
+    result["built"] = false;
+    result["kind"] = String("standard");
+    const CharString family_utf8 = family.utf8();
+    const std::string_view family_view(family_utf8.get_data(),
+                                       static_cast<std::size_t>(family_utf8.length()));
+    const JcMaterialShaderPlan &plan = jc_material_plan_for_name(family_view);
+    result["family"] = string_from_view(plan.family);
+    result["shader"] = string_from_view(plan.shader);
+    result["blend_policy"] = string_from_view(jc_material_blend_policy_name(plan.blend));
+    result["blend_provenance"] = string_from_view(jc_provenance_name(plan.blend_provenance));
+    result["provenance"] = string_from_view(jc_provenance_name(plan.mapping_provenance));
+    result["reason"] = String();
+    result["notes"] = Array();
+    if (plan.shader.empty()) {
+        result["reason"] = String("no translated shader for family ") + family +
+                           String(" (labelled StandardMaterial3D fallback)");
+        return result;
+    }
+    Ref<Shader> shader = load_plan_shader(plan.shader);
+    if (!shader.is_valid()) {
+        result["reason"] =
+            String("shader resource failed to load: ") + string_from_view(plan.shader);
+        return result;
+    }
+    Ref<ShaderMaterial> material;
+    material.instantiate();
+    material->set_shader(shader);
+
+    Array notes;
+    set_terrain_sampler(material, shader, "texture_diffuse", diffuse_texture, diffuse_missing,
+                        notes);
+    if (shader_has_uniform(shader, "texture_normal")) {
+        set_terrain_sampler(material, shader, "texture_normal", normal_texture, normal_missing,
+                            notes);
+    }
+    // Native per-instance/per-draw constants (the guest c4/c16 values are
+    // per-draw; white is the documented native default).
+    if (shader_has_uniform(shader, "instance_color")) {
+        material->set_shader_parameter(String("instance_color"), Color(1.0f, 1.0f, 1.0f, 1.0f));
+    }
+    if (shader_has_uniform(shader, "light_color")) {
+        material->set_shader_parameter(String("light_color"), Color(1.0f, 1.0f, 1.0f, 1.0f));
+    }
+    const JcTerrainSunConstants &sun = jc_terrain_sun_constants();
+    set_terrain_vec3(material, shader, "sun_ambient", sun.ambient, notes);
+    set_terrain_vec3(material, shader, "sun_diffuse", sun.diffuse, notes);
+    set_terrain_vec3(material, shader, "sun_to_world", sun.to_sun, notes);
+
+    material->set_meta(StringName("material_provenance"),
+                       string_from_view(jc_provenance_name(plan.mapping_provenance)));
+    material->set_meta(StringName("shader"), string_from_view(plan.shader));
+    material->set_meta(StringName("vegetation_family"), string_from_view(plan.family));
+    material->set_meta(StringName("blend_policy"),
+                       string_from_view(jc_material_blend_policy_name(plan.blend)));
+    material->set_meta(StringName("blend_provenance"),
+                       string_from_view(jc_provenance_name(plan.blend_provenance)));
+
+    result["material"] = material;
+    result["built"] = true;
+    result["kind"] = String("shader");
+    result["notes"] = notes;
+    return result;
+}
+
+Dictionary JCMaterialBuilder::vegetation_material_report() {
+    // The W2.6 material half: per family the shader, its DECLARED uniform list
+    // (read from the shader, never invented), the uniforms the plan sets, the
+    // gaps, and the native LOD/fallback lists from the pure plan. Deterministic;
+    // loads only the jc_vegetation_* shaders.
+    Dictionary result;
+    result["provenance"] = String("native");
+    result["evidence"] = String("§5.7 vegetation families; §5.8 records/placement");
+    result["gaps"] = Array();
+
+    struct FamilyRow {
+        const char *family;
+        const char *shader;
+        std::array<const char *, 6> set;
+        std::size_t set_count;
+    };
+    const FamilyRow rows[] = {
+        {"VegetationBump",
+         "res://shaders/jc_vegetation_bump.gdshader",
+         {"texture_diffuse", "texture_normal", "sun_ambient", "sun_diffuse", "sun_to_world",
+          "instance_color"},
+         6},
+        {"VegetationTex1A",
+         "res://shaders/jc_vegetation_tex1a.gdshader",
+         {"texture_diffuse", "light_color"},
+         2},
+        {"VegetationDetailVertexColors",
+         "res://shaders/jc_diffuse.gdshader",
+         {"texture_diffuse"},
+         1},
+    };
+
+    Array families;
+    std::uint64_t hash = 0xcbf29ce484222325ULL;
+    auto mix = [&hash](std::string_view text) {
+        for (const char character : text) {
+            hash ^= static_cast<std::uint64_t>(static_cast<std::uint8_t>(character));
+            hash *= 0x100000001b3ULL;
+        }
+    };
+    for (const FamilyRow &row : rows) {
+        Dictionary entry;
+        entry["family"] = String(row.family);
+        entry["shader"] = String(row.shader);
+        Ref<Shader> shader = load_plan_shader(row.shader);
+        const Array declared = declared_uniforms(shader);
+        entry["declared_uniforms"] = declared;
+        Array set_list;
+        Array gaps;
+        for (std::size_t i = 0; i < row.set_count; ++i) {
+            const String name(row.set[i]);
+            if (shader_has_uniform(shader, row.set[i])) {
+                set_list.push_back(name);
+            } else {
+                gaps.push_back(name);
+            }
+        }
+        entry["set_uniforms"] = set_list;
+        entry["gaps"] = gaps;
+        Array declared_not_set;
+        for (int64_t i = 0; i < declared.size(); ++i) {
+            const String name = declared[i];
+            if (!set_list.has(name)) {
+                declared_not_set.push_back(name);
+            }
+        }
+        entry["declared_not_set"] = declared_not_set;
+        entry["uniform_count"] = declared.size();
+        families.push_back(entry);
+        mix(row.family);
+        for (int64_t i = 0; i < declared.size(); ++i) {
+            const String name = declared[i];
+            const CharString utf8 = name.utf8();
+            mix(std::string_view(utf8.get_data(), static_cast<std::size_t>(utf8.length())));
+        }
+    }
+    // The shader-less families stay labelled fallbacks (never fabricated).
+    Array fallbacks;
+    fallbacks.push_back(String("VegetationTex1: PS95 deferred pending COLOR0 capture (§5.7)"));
+    fallbacks.push_back(String("VegetationFoliageBillboard: billboard VS unknown; CPU card "
+                               "expansion lives in the vegetation plan (§5.7)"));
+    result["families"] = families;
+    result["fallbacks"] = fallbacks;
+
+    Array lods;
+    for (const just_godot::JcVegetationLodRule &rule : jc_vegetation_lod_rules()) {
+        Dictionary entry;
+        entry["kind"] = string_from_view(rule.kind);
+        entry["begin_m"] = rule.begin_m;
+        entry["end_m"] = rule.end_m;
+        entry["fade"] = rule.fade;
+        entry["provenance"] = string_from_view(jc_provenance_name(rule.provenance));
+        entry["note"] = string_from_view(rule.note);
+        lods.push_back(entry);
+        mix(rule.kind);
+    }
+    result["lod_rules"] = lods;
+
+    Array aliases;
+    for (const just_godot::JcVegetationFallbackAlias &alias : jc_vegetation_fallback_aliases()) {
+        Dictionary entry;
+        entry["missing"] = string_from_view(alias.missing);
+        entry["preferred"] = string_from_view(alias.preferred);
+        entry["secondary"] = string_from_view(alias.secondary);
+        entry["reason"] = string_from_view(alias.reason);
+        aliases.push_back(entry);
+        mix(alias.missing);
+        mix(alias.preferred);
+    }
+    result["fallback_aliases"] = aliases;
+    result["hash"] = static_cast<int64_t>(hash);
     return result;
 }
 

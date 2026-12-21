@@ -1074,6 +1074,29 @@ public:
     // jc_shadow_mask.gdshader. Pure and deterministic.
     static Dictionary shadow_render_report();
 
+    // --- W2.6 vegetation plan (docs/playability-plan.md W2.6) ----------------
+    //
+    // Builds the vegetation placement plan from the opened installation: the
+    // three XML tables (jc_load_vegetation_table), the 1024^2 land-cover map
+    // (record 3239023034) and the GlobalHeights heightfield, scattered around
+    // `anchor_x`/`anchor_z` with the documented native rules (6,000 trees at
+    // 7 m within 1,000 m, 1,485 grass at 4 m within 120 m). Returns a
+    // fixed-field Dictionary:
+    //   disposition "ok"|"error"|"skipped", error (bridge shape),
+    //   anchor [x,z], types/sets/grass_types census Arrays,
+    //   tree_transforms/grass_transforms PackedFloat32Array stride 6
+    //     (type_index, x, y, z, yaw, scale) in placement order,
+    //   cards Array (per type: type_index, uv_rect, rect_fallback, count),
+    //   census Array (per type: name, is_grass, has_lod, picked, placed,
+    //     fallback_from, fallback_to),
+    //   fallbacks Array (missing, stand_in, reason, count),
+    //   textures Dictionary (tree_point/grass/land_cover: record, resolved,
+    //     width, height, format, hash - metadata only, no Godot textures),
+    //   lod_rules/fallback_aliases Arrays, stats Dictionary, hash (int64),
+    //   material_report (JCMaterialBuilder::vegetation_material_report()).
+    // Main-thread only (reads the archive through the content service).
+    Dictionary vegetation_plan_report(float anchor_x = 0.0f, float anchor_z = 0.0f);
+
     // The followed shadow box centre for an eye position, no ground sample:
     // X/Z by whole 64 m cells from the captured frame-4230 eye, Y by the
     // camera-height delta (jc_shadow_mask_follow_centre, §5.6 rule). The

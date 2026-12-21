@@ -1015,6 +1015,25 @@ target_link_libraries(jc_material_plan_tests PRIVATE
 
 catch_discover_tests(jc_material_plan_tests)
 
+# W2.6 vegetation: the XML table reader (VegetationTypes/VegetationSet/
+# GrassTypes) and the pure placement plan (native scatter over the decoded
+# land-cover map + heightfield, card expansion, fallback list, canonical hash).
+# The Godot-side layer lives in godot/scripts/vegetation_layer.gd; the corpus
+# cases are opt-in TEST_CASEs that self-skip without JC_GAME_ROOT.
+add_executable(jc_vegetation_tests
+    test_vegetation_reader.cpp
+    test_vegetation_plan.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/vegetation_plan.cpp
+)
+jc_enable_warnings(jc_vegetation_tests)
+target_link_libraries(jc_vegetation_tests PRIVATE
+    jc_assets
+    jc_archive
+    Catch2::Catch2WithMain
+)
+
+catch_discover_tests(jc_vegetation_tests)
+
 # World assembler planning-seam tests. world_assembler.cpp also contains the
 # Godot-facing JCWorldAssembler class, so this target compiles it (plus the
 # mesh/terrain/texture bridge translation units its Godot half references) and
