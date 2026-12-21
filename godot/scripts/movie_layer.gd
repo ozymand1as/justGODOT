@@ -98,6 +98,12 @@ var video_state: String = "idle"
 var audio_state: Array = []
 var last_finish: Dictionary = {}
 
+## Queue drops: queued movies that ended before decoding their first frame
+## (replaced by a new subject, skipped by input, or requested but missing).
+## Presentation-only instrumentation: a caller forwards it to the diagnostics
+## counter; it is never part of the simulation canonical hash.
+var movie_drops: int = 0
+
 var _cursor_finished: bool = false
 ## The subject already reported to the mission owner while the snapshot still
 ## carries its play request (the report is synchronous; the snapshot updates
@@ -287,6 +293,8 @@ func start(subject_name: String, wall_start_seconds: float = 0.0) -> Dictionary:
 		content_state = "missing: no converted movie registered for '%s'" % subject_name
 		return {"disposition": "missing", "subject": subject_name, "frame_count": 0,
 				"mission_steps": 0}
+	if playing and frames_decoded == 0:
+		_note_queue_drop() # a direct start replaced the movie before its first frame
 	_stop_playback()
 	var entry: Dictionary = movies[subject_name]
 	subject = subject_name
@@ -376,10 +384,13 @@ func observe_command_state(command_state: Dictionary,
 	if playing:
 		if subject == name:
 			return outcome
+		if frames_decoded == 0:
+			_note_queue_drop() # replaced before its first frame
 		_end(false, false) # a new subject replaced the old one
 	if _reported_subject == name:
 		return outcome # the report is in flight until the snapshot updates
 	if not movies.has(name):
+		_note_queue_drop() # queued content that never presented a frame
 		content_state = "missing: no converted movie registered for '%s'" % name
 		_reported_subject = name
 		last_finish = {"subject": name, "skipped": true, "frames_decoded": 0,
@@ -408,7 +419,14 @@ func state_report() -> Dictionary:
 		"mission_steps": mission_steps(),
 		"video_state": video_state,
 		"audio": audio_state.duplicate(true),
+		"movie_drops": movie_drops,
 	}
+
+
+## Counts one queued movie that ended before presenting a frame. Passive
+## bookkeeping: never emits, never touches the mission or its clock.
+func _note_queue_drop() -> void:
+	movie_drops += 1
 
 
 ## Ends the current movie. `report` controls whether the owner is told (the
@@ -416,6 +434,8 @@ func state_report() -> Dictionary:
 func _end(report: bool, skipped: bool) -> bool:
 	if not playing:
 		return false
+	if skipped and frames_decoded == 0:
+		_note_queue_drop() # skipped before its first frame
 	var finished_subject: String = subject
 	last_finish = {"subject": finished_subject, "skipped": skipped,
 			"frames_decoded": frames_decoded, "elapsed": elapsed, "reported": report}

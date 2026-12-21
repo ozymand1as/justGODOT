@@ -264,6 +264,41 @@ func test_missing_content_reports_once() -> void:
 	layer.free()
 
 
+## W14.9: three queued movies, one replaced before it presents a frame.
+func test_queue_drop_counts_a_replaced_movie_before_its_first_frame() -> void:
+	var layer := _layer()
+	for movie_name: String in ["M01", "M02", "M03"]:
+		layer.register_movie_from_manifest(movie_name, _manifest_text())
+	layer.observe_command_state({"movie_playing": true, "movie_subject": "M01"}, 0.0)
+	expect_eq(layer.movie_drops, 0, "the first queued movie is not a drop")
+	# M01 is replaced by M02 before decoding anything: one drop.
+	layer.observe_command_state({"movie_playing": true, "movie_subject": "M02"}, 0.1)
+	expect_eq(layer.movie_drops, 1, "a movie replaced before its first frame is a drop")
+	for _tick: int in range(5):
+		layer.advance(1.0 / 120.0)
+	expect_eq(layer.frames_decoded, 1, "M02 presents its first frame")
+	# M02 already presented a frame, so M03 replacing it is not a drop.
+	layer.observe_command_state({"movie_playing": true, "movie_subject": "M03"}, 0.2)
+	expect_eq(layer.movie_drops, 1, "a replacement after the first frame is not a drop")
+	expect_eq(layer.state_report().get("movie_drops", -1), 1, "the report carries the count")
+	layer.free()
+
+
+## W14.9: a skip before the first frame is a drop; after it is not.
+func test_queue_drop_counts_a_skip_before_the_first_frame() -> void:
+	var layer := _layer()
+	layer.register_movie_from_manifest("M01", _manifest_text())
+	layer.start("M01", 0.0)
+	expect_true(layer.request_skip(), "skip before the first frame ends the movie")
+	expect_eq(layer.movie_drops, 1, "a skip before the first frame is a drop")
+	layer.start("M01", 0.0)
+	for _tick: int in range(5):
+		layer.advance(1.0 / 120.0)
+	expect_true(layer.request_skip(), "skip after the first frame ends the movie")
+	expect_eq(layer.movie_drops, 1, "a skip after the first frame is not a drop")
+	layer.free()
+
+
 func test_audio_tracks_load_as_audio_stream_wav() -> void:
 	var directory: String = create_temp_dir("movie_audio")
 	if directory.is_empty():

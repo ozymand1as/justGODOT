@@ -288,6 +288,9 @@ var menu_layer: Node = null
 ## this root when the scene has none). It observes the snapshot command-state
 ## and reports finishes; it never feeds the mission token itself.
 var movie_control: JCMovieLayer = null
+## Movie queue drops already forwarded to the diagnostics counter (delta
+## bookkeeping; presentation-only, never part of the simulation hash).
+var _movie_drops_reported: int = 0
 ## W11.3 loading overlay (loading_layer.gd) under HudLayer/MenuLayer/the root.
 ## Lazily created by begin_loading(); null until then and after a re-init.
 var loading_layer: JCLoadingLayer = null
@@ -3005,6 +3008,7 @@ func _free_movie_layer() -> void:
 	if movie_control != null and is_instance_valid(movie_control):
 		movie_control.free()
 	movie_control = null
+	_movie_drops_reported = 0
 
 
 ## Registers one converted movie (metadata.json path) on the FMV layer. The
@@ -3045,12 +3049,31 @@ func _drive_movie_layer() -> void:
 		movie_control.observe_command_state(command_state, float(tick) * FIXED_DT)
 	if movie_control.playing:
 		movie_control.advance(FIXED_DT)
+	_forward_movie_drops()
+
+
+## Forwards the FMV layer's queue-drop count to the diagnostics counter
+## (`movie_queue_drops`) through the bridge's narrow note accessor, which
+## reaches JCGameSession::note_instrumentation. Delta-based and
+## presentation-only: the counter never enters the simulation canonical hash.
+## Guarded no-op without a movie layer or a bridge that exposes the accessor.
+func _forward_movie_drops() -> void:
+	if movie_control == null:
+		return
+	var total: int = int(movie_control.movie_drops)
+	if total <= _movie_drops_reported:
+		return
+	var delta: int = total - _movie_drops_reported
+	_movie_drops_reported = total
+	if game_bridge != null and game_bridge.has_method("diagnostics_note"):
+		game_bridge.diagnostics_note("movie_queue_drops", delta)
 
 
 ## The FMV report forwarder: the movie layer only reported a presentation fact;
 ## the mission owner (the session behind the bridge) decides what it means and
 ## feeds the authored stop/skip token. Guarded: no bridge/mission is a no-op.
 func _on_movie_finished(subject: String, skipped: bool) -> void:
+	_forward_movie_drops()
 	if game_bridge == null or not game_bridge.has_method("movie_finish"):
 		return
 	var result: Dictionary = game_bridge.movie_finish(skipped)

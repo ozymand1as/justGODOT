@@ -207,8 +207,7 @@ entry is stale, so a new gap cannot appear silently.
 - **78 missions blocked** by mission-VM tokens (see above).
 - **Minimap** is a labelled equivalent (ramp + raster + roads); the guest 8x8
   tile bake is not implemented.
-- The **movie-queue-drop** counter has no producer yet (never fabricated).
-  Physics islands are counted natively from the dynamic bodies' world-space
+- Physics islands are counted natively from the dynamic bodies' world-space
   bounds plus ragdoll joint edges (`JCPhysicsWorldStats::islands`).
 - Several values are labelled **native** policy (bitrate, codec, warm-up
   frames, LOD distances, clutch floor, ragdoll defaults, sky/atmosphere)

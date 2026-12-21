@@ -427,7 +427,6 @@ std::vector<std::string> current_red_gates() {
         "mission.level_hint_semantics",
         "mission_vm.blocked_missions",
         "mission_vm.unhandled_tokens",
-        "movie.queue_drops_no_producer",
         "navigation.interior_ceiling",
         "shadows.projected_mask",
         "terrain.regrounding_unproven",

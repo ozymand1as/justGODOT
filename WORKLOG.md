@@ -3955,3 +3955,35 @@ Legend for provenance of decisions:
   `src/mission/mission_flow.cpp`, `tests/cpp/test_mission_runtime.cpp`,
   `tests/cpp/test_mission_flow.cpp`.
 - NEXT: continue Wave B (B3 `movie.queue_drops_no_producer`).
+
+### Wave B3 — movie queue-drop producer (W14.9)
+- `godot/scripts/movie_layer.gd` now counts `movie_drops`: a queued movie
+  that ends before decoding its first frame, i.e. replaced by a new subject,
+  skipped by input, or requested while missing. `state_report()` carries the
+  count. It is presentation-only instrumentation: the layer still calls only
+  the four pure FMV helpers and never a mutating bridge method.
+- `godot/scripts/game_root.gd` forwards the count delta to the bridge's narrow
+  `diagnostics_note("movie_queue_drops", delta)` accessor, which reaches
+  `JCGameSession::note_instrumentation`. Delta-based, once per drop and
+  outside the simulation canonical hash. The current-red set in
+  `tests/cpp/test_release_gate.cpp` drops the gate.
+- Tests: +2 GDScript cases (300 -> 302) in `godot/tests/test_movie_layer.gd`:
+  three queued movies with one replaced before its first frame -> one drop
+  (a replacement after a decoded frame is not a drop), and a skip before the
+  first frame counts while a skip after it does not. The existing
+  `godot/tests/test_game_root.gd` FMV case now also proves the root forwards
+  exactly one `movie_queue_drops` delta and never repeats it.
+- The diagnostics block hash still moves when the counter is fed (it hashes
+  every work counter by contract); the canonical simulation hash does not.
+  That A/B rule is already pinned by `tests/cpp/test_game_session.cpp` and
+  `godot/tests/test_diagnostics.gd` (movie_queue_drops included), so no new
+  C++ case was needed.
+- Verification: `cmake --build --preset debug`; `ctest --preset debug`
+  1328/1328 (no JC_GAME_ROOT, corpus tests skip); Godot headless
+  `run_tests.gd` 302/302; hygiene 0/0 (420 files); clang-format clean on
+  `tests/cpp/test_release_gate.cpp`; `git diff --check` clean.
+- Closed `movie.queue_drops_no_producer`: open list 21 -> 20, closed registry
+  7 -> 8. Evidence: `godot/scripts/movie_layer.gd`,
+  `godot/scripts/game_root.gd`, `godot/tests/test_movie_layer.gd`,
+  `godot/tests/test_game_root.gd`.
+- NEXT: Wave B4 (`ai.npc_heading_residual`).

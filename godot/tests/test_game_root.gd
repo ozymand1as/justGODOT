@@ -7,10 +7,15 @@ const JCGameRoot = preload("res://scripts/game_root.gd")
 ## FMV layer itself must never call it.
 class FinishSpy extends RefCounted:
 	var calls: Array = []
+	var diagnostics: Array = []
 
 	func movie_finish(skipped: bool) -> Dictionary:
 		calls.append(skipped)
 		return {"disposition": "ok"}
+
+	func diagnostics_note(counter: String, delta: int) -> bool:
+		diagnostics.append([counter, delta])
+		return true
 
 
 ## Synthetic converted-movie metadata.json (the fmv_manifest.hpp schema).
@@ -271,6 +276,28 @@ func test_movie_layer_observes_snapshot_and_forwards_the_report() -> void:
 	expect_eq(spy.calls.size(), 1, "the root forwarded exactly one finish report")
 	if spy.calls.size() == 1:
 		expect_true(spy.calls[0], "the forwarded report is a skip")
+	# W14.9: a queued movie replaced before its first frame is forwarded once
+	# as a diagnostics queue drop (presentation-only, never the simulation).
+	game_root.register_movie_from_manifest("M01Outro", _movie_manifest_text())
+	game_root.last_snapshot = {
+		"command_state": {"movie_playing": false, "movie_subject": "M01Intro"},
+	}
+	game_root._drive_movie_layer() # clears the in-flight finish report
+	game_root.last_snapshot = {
+		"command_state": {"movie_playing": true, "movie_subject": "M01Intro"},
+	}
+	game_root._drive_movie_layer() # starts M01Intro
+	game_root.last_snapshot = {
+		"command_state": {"movie_playing": true, "movie_subject": "M01Outro"},
+	}
+	game_root._drive_movie_layer() # replaces M01Intro before its first frame
+	expect_eq(game_root.movie_control.movie_drops, 1, "one replaced movie is a drop")
+	expect_eq(spy.diagnostics.size(), 1, "the root forwards the drop once")
+	if spy.diagnostics.size() == 1:
+		expect_eq(spy.diagnostics[0][0], "movie_queue_drops", "the diagnostics counter name")
+		expect_eq(spy.diagnostics[0][1], 1, "one drop")
+	game_root._drive_movie_layer()
+	expect_eq(spy.diagnostics.size(), 1, "the delta is forwarded once")
 	game_root.shutdown()
 	game_root.free()
 	set_game_root(previous)
