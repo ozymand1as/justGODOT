@@ -151,6 +151,7 @@ inline constexpr std::uint32_t kCounterAddEventsId = 0xAD012E9Fu;    // add even
 inline constexpr std::uint32_t kCounterRemoveEventsId = 0x5EA4AB77u; // remove events
 inline constexpr std::uint32_t kCounterCompleteId = 0x36DC4813u;     // complete events (a)
 inline constexpr std::uint32_t kCounterCompleteBId = 0xCD4EC2FAu; // complete events (b) == kEventId
+inline constexpr std::uint32_t kCounterCompleteCId = 0xC5E891E0u; // complete events (c)
 inline constexpr std::uint32_t kCounterResetId = 0x6F33B1D4u;     // reset events
 inline constexpr std::uint32_t kCounterEnableBId =
     0x5A71C04Du; // enable union (b); (a) is kTriggerEnableId
@@ -211,9 +212,12 @@ inline constexpr std::uint32_t kDistanceRangeId = 0x87F9D3FFu;   // Float32 rang
 inline constexpr std::uint32_t kDistanceWatchedId = 0xCF61424Bu; // watched source
 inline constexpr std::uint32_t kDistanceResetId = 0xC840638Cu;   // reset tokens
 // CDamageableObject / CSimpleRigidObject actor visibility lists (native
-// interpretation, W5.3): hide 0x0DE66400, visibility 0x96190716.
+// interpretation, W5.3): hide 0x0DE66400, visibility 0x96190716. The
+// CSimpleRigidObject show list is 0xB050349A (jcause mission.cpp kSimpleRigidShow,
+// start_simple_rigid_token).
 inline constexpr std::uint32_t kActorHideEventsId = 0x0DE66400u;
 inline constexpr std::uint32_t kActorVisibilityEventsId = 0x96190716u;
+inline constexpr std::uint32_t kActorShowEventsId = 0xB050349Au;
 // CDayCycle event 0x5FAC4D4E; CForcePulse event 0xA2B6588C.
 inline constexpr std::uint32_t kDayCycleEventId = 0x5FAC4D4Eu;
 inline constexpr std::uint32_t kForcePulseEventId = 0xA2B6588Cu;
@@ -222,9 +226,14 @@ inline constexpr std::uint32_t kForcePulseEventId = 0xA2B6588Cu;
 inline constexpr std::uint32_t kRelationStartId = 0x13754E38u;
 inline constexpr std::uint32_t kRelationAssureId = 0xD188B594u;
 inline constexpr std::uint32_t kFactionRelationStartId = 0x0DFA1F55u;
-// CGroupSpawner event 0x0A109E9A; CGrenadeManager enable 0x4BB13F7F /
-// disable 0xC4FD1D2E; CCreationMsg fire list 0xA1290A9B; CGuiMapIcon event
-// 0x884ED8BB; CItemDropHandler enable 0xC9094354 (the generic enable id).
+// CGroupSpawner event ids (jcause mission.cpp:277 kGroupEnable 0xA929A733 and
+// :276 kGroupDisable 0x0A109E9A; start_spawner_token consumes both). The air
+// enter/exit lists (0x2FD7D6FF / 0xF065238C, mission.cpp:278-279) are decoded
+// by the reference but not consumed by its runtime, so they stay raw here.
+// CGrenadeManager enable 0x4BB13F7F / disable 0xC4FD1D2E; CCreationMsg fire
+// list 0xA1290A9B; CGuiMapIcon event 0x884ED8BB; CItemDropHandler enable
+// 0xC9094354 (the generic enable id).
+inline constexpr std::uint32_t kGroupSpawnerEnableId = 0xA929A733u;
 inline constexpr std::uint32_t kGroupSpawnerEventId = 0x0A109E9Au;
 inline constexpr std::uint32_t kGrenadeEnableId = 0x4BB13F7Fu;
 inline constexpr std::uint32_t kGrenadeDisableId = 0xC4FD1D2Eu;
@@ -232,6 +241,56 @@ inline constexpr std::uint32_t kCreationMsgFireId = 0xA1290A9Bu;
 inline constexpr std::uint32_t kMapIconEventId = 0x884ED8BBu;
 // CParticleObject event 0x9F65015D.
 inline constexpr std::uint32_t kParticleEventId = 0x9F65015Du;
+
+// CTimerObject alternate start list 0x64CCAD30 (jcause mission.cpp:139
+// kTimerAltStart; merged into the start list only when it adds a new token).
+inline constexpr std::uint32_t kTimerAltStartId = 0x64CCAD30u;
+
+// CItemPickup field ids (jcause mission.cpp:179-187, guest CItemPickup
+// deserializer 0x778840): model `.lod`, weapon/display name, pickup event list
+// fired at pickup (guest 0x77a6ad), pickup-enabled flag and item type
+// (1 weapon / 4 special key item). The transform is the common 0x0ACAEFB1.
+inline constexpr std::uint32_t kItemPickupModelId = 0xC4C33843u;
+inline constexpr std::uint32_t kItemPickupWeaponNameId = 0xEC164522u;
+inline constexpr std::uint32_t kItemPickupSendOnPickupId = 0x1FBCF81Cu;
+inline constexpr std::uint32_t kItemPickupEnabledId = 0x9A9D9A7Fu;
+inline constexpr std::uint32_t kItemPickupTypeId = 0xAAE1437Bu;
+
+// CTrain / CTrainWagon fields (jcause mission.cpp:191-210; ids evidenced by the
+// shipped A2M12 "TrainManager" and A2M8 "CTrain1" records). Speed 0/1/2 and
+// forward/backward/stop/reset are consumed commands; stopped is fired when the
+// speed reaches zero. The wagon token names a wagon on its parent train.
+inline constexpr std::uint32_t kTrainSpeed0Id = 0xB288E796u;
+inline constexpr std::uint32_t kTrainSpeed1Id = 0xE223C34Cu;
+inline constexpr std::uint32_t kTrainSpeed2Id = 0x1C2B74ABu;
+inline constexpr std::uint32_t kTrainForwardId = 0x48F13AC0u;
+inline constexpr std::uint32_t kTrainBackwardId = 0xC62028DEu;
+inline constexpr std::uint32_t kTrainResetId = 0x86F942A1u;
+inline constexpr std::uint32_t kTrainStopId = 0xEDA21733u;
+inline constexpr std::uint32_t kTrainStoppedId = 0xE3E2D956u;
+inline constexpr std::uint32_t kTrainSplineFileId = 0xDC9DBC54u;
+inline constexpr std::uint32_t kTrainWagonTokenId = 0x8CD92036u;
+inline constexpr std::uint32_t kTrainWagonArcId = 0xB5849867u;
+
+// CSplineAnimation fields (jcause mission.cpp:211-226): start 0xDB8CB24A,
+// speed1 0xEEAB4E29, speed0 0xFCB2C792, speed2 0x6CADA75B, abort 0x3E7F2ABE,
+// end 0x84F825C5, spline file 0x892256FE. start/speed/abort are consumed
+// commands; end is fired when the animation completes.
+inline constexpr std::uint32_t kSplineAnimStartId = 0xDB8CB24Au;
+inline constexpr std::uint32_t kSplineAnimSpeed1Id = 0xEEAB4E29u;
+inline constexpr std::uint32_t kSplineAnimSpeed0Id = 0xFCB2C792u;
+inline constexpr std::uint32_t kSplineAnimSpeed2Id = 0x6CADA75Bu;
+inline constexpr std::uint32_t kSplineAnimAbortId = 0x3E7F2ABEu;
+inline constexpr std::uint32_t kSplineAnimEndId = 0x84F825C5u;
+inline constexpr std::uint32_t kSplineAnimFileId = 0x892256FEu;
+
+// CCameraSequence fields (jcause mission.cpp:97-103, 1697-1727): the start
+// token 0x1115F6A1 is consumed as a sequencer start, 0xE4059A5C / 0xEDF54CB3
+// are the start/end event lists and 0x83726842 the authored float duration.
+inline constexpr std::uint32_t kCameraSequenceStartId = 0x1115F6A1u;
+inline constexpr std::uint32_t kCameraSequenceDurationId = 0x83726842u;
+inline constexpr std::uint32_t kCameraSequenceStartEventsId = 0xE4059A5Cu;
+inline constexpr std::uint32_t kCameraSequenceEndEventsId = 0xEDF54CB3u;
 
 } // namespace mission_property
 
@@ -346,8 +405,13 @@ struct MissionTimerFields {
     std::vector<std::string> listen_tokens;        // 0xDB36 2651
     std::vector<std::string> fire_tokens;          // 0x2B42 CEE8
     std::vector<std::string> start_by_name_tokens; // 0xFF09 AF02
-    std::optional<float> delay_seconds;            // 0xEB84 C689 (f32)
-    std::optional<bool> repeat;                    // 0xEFCE CEE4 (i32 != 0)
+    // CGuiTimerWindow shares every timer id; 0xDB362651 is its stop list (not a
+    // listen list) and 0x64CCAD30 its alternate start list, which the reference
+    // skips for a GUI window (jcause mission.cpp:1218-1260).
+    std::vector<std::string> stop_tokens; // CGuiTimerWindow only: 0xDB36 2651
+    bool gui_window = false;              // typed from CGuiTimerWindow, not CTimerObject
+    std::optional<float> delay_seconds;   // 0xEB84 C689 (f32)
+    std::optional<bool> repeat;           // 0xEFCE CEE4 (i32 != 0)
 };
 
 // Typed CMusicObject fields (docs section 8.2). `asset` is the Sfx asset name
@@ -445,7 +509,8 @@ struct MissionCyclicalFields {
 struct MissionActionIconFields {
     std::vector<std::string> show_tokens;    // 0x39E8 2511 + 0x46C3 5D75
     std::vector<std::string> hide_tokens;    // 0x884E D8BB
-    std::optional<std::string> action_token; // 0xDDC4 26CA
+    std::optional<std::string> action_token; // 0xDDC4 26CA (verbatim command text)
+    std::vector<std::string> action_tokens;  // 0xDDC4 26CA split into tokens
 };
 
 // Typed CDistanceTrigger fields (docs section 8.3; W5.2 sampling). enable
@@ -472,6 +537,54 @@ struct MissionDistanceTriggerFields {
 struct MissionActorVisibilityFields {
     std::vector<std::string> hide_tokens;       // 0x0DE6 6400
     std::vector<std::string> visibility_tokens; // 0x9619 0716
+    std::vector<std::string> show_tokens;       // 0xB050 349A (CSimpleRigidObject only)
+};
+
+// Typed CItemPickup fields (jcause mission.cpp:179-187; guest CItemPickup
+// deserializer 0x778840). The pickup event list is fired by the world layer
+// when the item is collected; this VM indexes it as a recognized class token
+// (inert disposition: collection needs proximity, a world-layer concern).
+struct MissionItemPickupFields {
+    std::optional<std::string> model;        // 0xC4C3 3843 `.lod` reference
+    std::optional<std::string> weapon_name;  // 0xEC16 4522
+    std::vector<std::string> send_on_pickup; // 0x1FBC F81C events fired at pickup
+    std::optional<bool> enabled;             // 0x9A9D 9A7F pickup-enabled flag
+    std::optional<std::int32_t> type;        // 0xAAE1 437B (1 weapon / 4 key item)
+};
+
+// Typed CTrain fields (jcause mission.cpp:191-210 and start_train_token).
+// Speed 0/1/2, forward/backward, stop and reset are consumed commands; the
+// stopped token is fired when the speed reaches zero. Motion is world-layer.
+struct MissionTrainFields {
+    std::vector<std::string> speed0_tokens;   // 0xB288 E796
+    std::vector<std::string> speed1_tokens;   // 0xE223 C34C
+    std::vector<std::string> speed2_tokens;   // 0x1C2B 74AB
+    std::vector<std::string> forward_tokens;  // 0x48F1 3AC0
+    std::vector<std::string> backward_tokens; // 0xC620 28DE
+    std::vector<std::string> stop_tokens;     // 0xEDA2 1733
+    std::vector<std::string> stopped_tokens;  // 0xE3E2 D956 (fired)
+    std::vector<std::string> reset_tokens;    // 0x86F9 42A1
+    std::optional<std::string> spline_file;   // 0xDC9D BC54
+};
+
+// Typed CTrainWagon fields (jcause mission.cpp:191-210): the wagon token the
+// train's speed tokens key and the authored arc offset (Float32).
+struct MissionTrainWagonFields {
+    std::optional<std::string> token; // 0x8CD9 2036
+    std::optional<float> arc;         // 0xB584 9867 (f32)
+};
+
+// Typed CSplineAnimation fields (jcause mission.cpp:211-226 and
+// start_spline_anim_token). Start/speed0/1/2 and abort are consumed commands;
+// end is fired on completion. The spline file names the `.rds` path.
+struct MissionSplineAnimationFields {
+    std::optional<std::string> start_token;  // 0xDB8C B24A
+    std::vector<std::string> speed0_tokens;  // 0xFCB2 C792
+    std::optional<std::string> speed1_token; // 0xEEAB 4E29
+    std::vector<std::string> speed2_tokens;  // 0x6CAD A75B
+    std::vector<std::string> abort_tokens;   // 0x3E7F 2ABE
+    std::vector<std::string> end_tokens;     // 0x84F8 25C5 (fired)
+    std::optional<std::string> spline_file;  // 0x8922 56FE
 };
 
 // A decoded event list for classes whose VM meaning is a documented inert
@@ -560,6 +673,10 @@ struct MissionObject {
     std::optional<MissionEventListFields> particle;               // CParticleObject
     std::optional<MissionRelationFields> relation_control;        // CRelationControl
     std::optional<MissionRelationFields> faction_relation_setter; // CFactionRelationSetter
+    std::optional<MissionItemPickupFields> item_pickup;           // CItemPickup
+    std::optional<MissionTrainFields> train;                      // CTrain
+    std::optional<MissionTrainWagonFields> train_wagon;           // CTrainWagon
+    std::optional<MissionSplineAnimationFields> spline_animation; // CSplineAnimation
 };
 
 // One class census row: a class name and the number of roots typed with it.

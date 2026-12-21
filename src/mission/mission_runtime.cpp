@@ -14,9 +14,11 @@ constexpr std::string_view kClassAgentSpawnPoint = "CAgentSpawnPoint";
 constexpr std::string_view kClassVehicleSpawnPoint = "CVehicleSpawnPoint";
 constexpr std::string_view kClassDialog = "CDialog";
 constexpr std::string_view kClassTimerObject = "CTimerObject";
+constexpr std::string_view kClassGuiTimerWindow = "CGuiTimerWindow";
 constexpr std::string_view kClassMusicObject = "CMusicObject";
 constexpr std::string_view kClassRelay = "CRelay";
 constexpr std::string_view kClassGuiCounterObject = "CGuiCounterObject";
+constexpr std::string_view kClassCounter = "CCounter";
 constexpr std::string_view kClassObjectSpawnPoint = "CObjectSpawnPoint";
 constexpr std::string_view kClassTeleport = "CTeleport";
 constexpr std::string_view kClassMovie = "CGuiFMVObject";
@@ -36,6 +38,11 @@ constexpr std::string_view kClassCreationMsg = "CCreationMsg";
 constexpr std::string_view kClassMapIcon = "CGuiMapIcon";
 constexpr std::string_view kClassItemDropHandler = "CItemDropHandler";
 constexpr std::string_view kClassParticle = "CParticleObject";
+constexpr std::string_view kClassItemPickup = "CItemPickup";
+constexpr std::string_view kClassTrain = "CTrain";
+constexpr std::string_view kClassTrainWagon = "CTrainWagon";
+constexpr std::string_view kClassSplineAnimation = "CSplineAnimation";
+constexpr std::string_view kClassCameraSequence = "CCameraSequence";
 
 // Global state tokens (W5.3; docs section 8.3). Each entry maps one decoded
 // authored token to the command it asserts. Order is fixed; the table is the
@@ -360,15 +367,15 @@ MissionRuntime::MissionRuntime(const MissionDefinition &definition) : definition
             spawns_.push_back(
                 MissionSpawnState{index, kind, fields.deferred, false, false, false, false});
             index_spawn_lists(object);
-        } else if (class_name == kClassTimerObject) {
+        } else if (class_name == kClassTimerObject || class_name == kClassGuiTimerWindow) {
             timer_rows_[index] = timers_.size();
-            timers_.push_back(MissionTimerState{index, false, false, 0});
+            timers_.push_back(MissionTimerState{index, false, false, false, 0});
             index_timer_lists(object);
         } else if (class_name == kClassRelay) {
             relay_rows_[index] = relays_.size();
             relays_.push_back(MissionRelayState{index, true, false});
             index_relay_lists(object);
-        } else if (class_name == kClassGuiCounterObject) {
+        } else if (class_name == kClassGuiCounterObject || class_name == kClassCounter) {
             counter_rows_[index] = counters_.size();
             counters_.push_back(MissionCounterState{index, false, 0, false});
             index_counter_lists(object);
@@ -387,7 +394,7 @@ MissionRuntime::MissionRuntime(const MissionDefinition &definition) : definition
             movie_rows_[index] = movies_.size();
             movies_.push_back(MissionMovieState{index, false, 0});
             index_movie_lists(object);
-        } else if (class_name == kClassSequencer) {
+        } else if (class_name == kClassSequencer || class_name == kClassCameraSequence) {
             sequencer_rows_[index] = sequencers_.size();
             sequencers_.push_back(MissionSequencerState{index, false});
             index_sequencer_lists(object);
@@ -411,7 +418,7 @@ MissionRuntime::MissionRuntime(const MissionDefinition &definition) : definition
             distance_triggers_.push_back(
                 MissionDistanceTriggerState{index, fields.starts_enabled.value_or(false), false});
             class_token_rows_[index] = class_tokens_.size();
-            class_tokens_.push_back(MissionClassTokenState{index, 0, std::string()});
+            class_tokens_.push_back(MissionClassTokenState{index, 0, std::string(), false, false});
             index_class_lists(object);
         } else if (class_name == kClassActionIcon || class_name == kClassSimpleRigid ||
                    class_name == kClassDamageable || class_name == kClassDayCycle ||
@@ -419,9 +426,11 @@ MissionRuntime::MissionRuntime(const MissionDefinition &definition) : definition
                    class_name == kClassFactionRelationSetter || class_name == kClassGroupSpawner ||
                    class_name == kClassGrenadeManager || class_name == kClassCreationMsg ||
                    class_name == kClassMapIcon || class_name == kClassItemDropHandler ||
-                   class_name == kClassParticle) {
+                   class_name == kClassParticle || class_name == kClassItemPickup ||
+                   class_name == kClassTrain || class_name == kClassTrainWagon ||
+                   class_name == kClassSplineAnimation) {
             class_token_rows_[index] = class_tokens_.size();
-            class_tokens_.push_back(MissionClassTokenState{index, 0, std::string()});
+            class_tokens_.push_back(MissionClassTokenState{index, 0, std::string(), false, false});
             index_class_lists(object);
         }
         // Every other class carries no decoded VM fields in this seam: its
@@ -492,6 +501,12 @@ void MissionRuntime::index_timer_lists(const MissionObject &object) {
     // start-by-name is the command field the runtime listens to (jcause N3.4):
     // it starts the timer like a listen token.
     for (const std::string &token : object.timer->start_by_name_tokens) {
+        handled_[jc_token_fold_ascii_ci(token)].push_back(
+            TokenMatch{System::timer, object.root_index});
+    }
+    // CGuiTimerWindow only: 0xdb362651 is its stop list, consumed like a
+    // listen token with the cancel-and-latch semantics (jcause mission.cpp:5441).
+    for (const std::string &token : object.timer->stop_tokens) {
         handled_[jc_token_fold_ascii_ci(token)].push_back(
             TokenMatch{System::timer, object.root_index});
     }
@@ -652,6 +667,9 @@ void MissionRuntime::index_class_lists(const MissionObject &object) {
             handled_[jc_token_fold_ascii_ci(*object.action_icon->action_token)].push_back(
                 TokenMatch{System::class_token, index});
         }
+        // The action command string can carry several tokens; each is a
+        // recognized action token too (shipped A3M17 carries three).
+        add(object.action_icon->action_tokens);
     }
     if (object.distance_trigger.has_value()) {
         add(object.distance_trigger->enable_tokens);
@@ -662,6 +680,7 @@ void MissionRuntime::index_class_lists(const MissionObject &object) {
     if (object.actor_visibility.has_value()) {
         add(object.actor_visibility->hide_tokens);
         add(object.actor_visibility->visibility_tokens);
+        add(object.actor_visibility->show_tokens);
     }
     if (object.day_cycle.has_value()) {
         add(object.day_cycle->tokens);
@@ -694,6 +713,36 @@ void MissionRuntime::index_class_lists(const MissionObject &object) {
     }
     if (object.particle.has_value()) {
         add(object.particle->tokens);
+    }
+    if (object.item_pickup.has_value()) {
+        // Producer list: the world layer fires it at pickup. Indexing it as a
+        // class token is the documented inert disposition (recognized and
+        // recorded, never invented into an effect).
+        add(object.item_pickup->send_on_pickup);
+    }
+    if (object.train.has_value()) {
+        const MissionTrainFields &fields = *object.train;
+        add(fields.speed0_tokens);
+        add(fields.speed1_tokens);
+        add(fields.speed2_tokens);
+        add(fields.forward_tokens);
+        add(fields.backward_tokens);
+        add(fields.stop_tokens);
+        add(fields.reset_tokens);
+        // stopped_tokens are fired by the motion, not consumed.
+    }
+    if (object.spline_animation.has_value()) {
+        const MissionSplineAnimationFields &fields = *object.spline_animation;
+        add(fields.speed0_tokens);
+        add(fields.speed2_tokens);
+        add(fields.abort_tokens);
+        if (fields.speed1_token.has_value()) {
+            add(std::vector<std::string>{*fields.speed1_token});
+        }
+        if (fields.start_token.has_value()) {
+            add(std::vector<std::string>{*fields.start_token});
+        }
+        // end_tokens are fired on completion, not consumed.
     }
 }
 
@@ -1054,11 +1103,21 @@ bool MissionRuntime::apply_trigger(const MissionToken &token, std::size_t object
 
 bool MissionRuntime::apply_timer_listen(const MissionToken &token, std::size_t object_index) {
     const MissionTimerFields &fields = *definition_.objects[object_index].timer;
+    MissionTimerState &state = timers_[timer_rows_.at(object_index)];
+    // CGuiTimerWindow stop list: cancel a pending start and latch stopped
+    // (jcause mission.cpp:5441-5461). Checked before the start lists.
+    if (list_contains(fields.stop_tokens, token.text)) {
+        state.stopped = true;
+        state.started = false;
+        return true;
+    }
     if (!list_contains(fields.listen_tokens, token.text) &&
         !list_contains(fields.start_by_name_tokens, token.text)) {
         return false;
     }
-    MissionTimerState &state = timers_[timer_rows_.at(object_index)];
+    if (state.stopped) {
+        return true; // latched stopped: handled, never re-armed
+    }
     if (!state.started && !state.fired) {
         state.started = true;
         state.deadline_tick =
@@ -1390,14 +1449,24 @@ bool MissionRuntime::apply_class_token(const MissionToken &token, std::size_t ob
     }
     if (object.actor_visibility.has_value()) {
         // Native interpretation (documented): hide wins over visibility when
-        // one token sits in both decoded lists.
+        // one token sits in both decoded lists. The reference only transitions
+        // when the visibility state changes, so a repeated token is handled
+        // but emits no duplicate command.
         const MissionActorVisibilityFields &fields = *object.actor_visibility;
+        std::optional<bool> next;
         if (list_contains(fields.hide_tokens, token.text)) {
-            emit(WorldCommandKind::enable_actor, object.display.value_or(token.text), object_index,
-                 false);
+            next = false;
         } else if (list_contains(fields.visibility_tokens, token.text)) {
+            next = true;
+        } else if (list_contains(fields.show_tokens, token.text)) {
+            // CSimpleRigidObject show list (jcause start_simple_rigid_token).
+            next = true;
+        }
+        if (next.has_value() && (!state.actor_visible_known || state.actor_visible != *next)) {
+            state.actor_visible = *next;
+            state.actor_visible_known = true;
             emit(WorldCommandKind::enable_actor, object.display.value_or(token.text), object_index,
-                 true);
+                 *next);
         }
     }
     // Every other class list (day cycle, force pulse, relation control,
@@ -1722,6 +1791,7 @@ void MissionRuntime::hash_section_into(std::size_t section, std::uint64_t &hash)
         for (const MissionTimerState &state : timers_) {
             mix_bool(hash, state.started);
             mix_bool(hash, state.fired);
+            mix_bool(hash, state.stopped);
             mix_u64(hash, state.deadline_tick);
         }
         break;
@@ -1848,6 +1918,8 @@ void MissionRuntime::hash_section_into(std::size_t section, std::uint64_t &hash)
         for (const MissionClassTokenState &state : class_tokens_) {
             mix_u64(hash, state.accepted);
             mix_text(hash, state.last_text);
+            mix_bool(hash, state.actor_visible_known);
+            mix_bool(hash, state.actor_visible);
         }
         break;
     }

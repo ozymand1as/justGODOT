@@ -638,6 +638,105 @@ TEST_CASE("W5.3 distance trigger: token lists are handled by the VM", "[mission]
     REQUIRE(runtime.class_tokens()[0].accepted == 3);
 }
 
+// --- W14.19 class field set ---------------------------------------------------------
+
+TEST_CASE("W14.19 CCounter is typed and its reset list is consumed", "[mission][vm][w1419]") {
+    MissionObject object = make_object(0, "CCounter", "CTR");
+    MissionCounterFields fields;
+    fields.target = 2;
+    fields.enable_events = {"ctr_enable"};
+    fields.add_events = {"ctr_add"};
+    fields.reset_events = {"ctr_reset"};
+    fields.complete_events = {"ctr_done"};
+    object.counter = std::move(fields);
+    const MissionDefinition definition = make_definition({std::move(object)});
+    MissionRuntime runtime(definition);
+
+    REQUIRE(runtime.process(make_token("ctr_enable")).empty());
+    REQUIRE(runtime.process(make_token("ctr_add")).empty());
+    REQUIRE(runtime.counters()[0].count == 1);
+    REQUIRE(runtime.process(make_token("ctr_reset")).empty());
+    REQUIRE(runtime.counters()[0].count == 0);
+    REQUIRE_FALSE(runtime.counters()[0].completed);
+    REQUIRE(runtime.process(make_token("ctr_done")).empty());
+    REQUIRE(runtime.counters()[0].completed);
+    REQUIRE(runtime.unhandled_report().tokens.empty());
+}
+
+TEST_CASE("W14.19 GUI timer window: command starts, stop list latches", "[mission][vm][w1419]") {
+    MissionObject object = make_object(0, "CGuiTimerWindow", "GUI_TIMER");
+    MissionTimerFields fields;
+    fields.gui_window = true;
+    fields.start_by_name_tokens = {"gui_go"};
+    fields.stop_tokens = {"gui_halt"};
+    fields.fire_tokens = {"gui_fired"};
+    object.timer = std::move(fields);
+    const MissionDefinition definition = make_definition({std::move(object)});
+    MissionRuntime runtime(definition);
+
+    REQUIRE(runtime.process(make_token("gui_go")).empty());
+    REQUIRE(runtime.timers()[0].started);
+    REQUIRE(runtime.process(make_token("gui_halt")).empty());
+    REQUIRE(runtime.timers()[0].stopped);
+    REQUIRE_FALSE(runtime.timers()[0].started);
+    // Latched stopped: a later start token is handled but never re-arms.
+    REQUIRE(runtime.process(make_token("gui_go")).empty());
+    REQUIRE_FALSE(runtime.timers()[0].started);
+    REQUIRE(runtime.unhandled_report().tokens.empty());
+}
+
+TEST_CASE("W14.19 group spawner enable and disable are consumed", "[mission][vm][w1419]") {
+    MissionObject object = make_object(0, "CGroupSpawner", "GROUP");
+    MissionEventListFields fields;
+    fields.tokens = {"group_enable", "group_disable"};
+    object.group_spawner = std::move(fields);
+    const MissionDefinition definition = make_definition({std::move(object)});
+    MissionRuntime runtime(definition);
+
+    REQUIRE(runtime.process(make_token("group_enable")).empty());
+    REQUIRE(runtime.process(make_token("group_disable")).empty());
+    REQUIRE(runtime.class_tokens()[0].accepted == 2);
+    REQUIRE(runtime.unhandled_report().tokens.empty());
+}
+
+TEST_CASE("W14.19 train and spline animation commands are recognized", "[mission][vm][w1419]") {
+    MissionObject train = make_object(0, "CTrain", "TRAIN");
+    MissionTrainFields train_fields;
+    train_fields.speed2_tokens = {"train_speed2"};
+    train_fields.forward_tokens = {"train_forward"};
+    train_fields.stopped_tokens = {"train_stopped"};
+    train.train = std::move(train_fields);
+
+    MissionObject spline = make_object(1, "CSplineAnimation", "SPLINE");
+    MissionSplineAnimationFields spline_fields;
+    spline_fields.start_token = std::string("spline_start");
+    spline_fields.speed0_tokens = {"spline_slow"};
+    spline_fields.end_tokens = {"spline_end"};
+    spline.spline_animation = std::move(spline_fields);
+
+    const MissionDefinition definition = make_definition({std::move(train), std::move(spline)});
+    MissionRuntime runtime(definition);
+    for (const char *token : {"train_speed2", "train_forward", "spline_start", "spline_slow"}) {
+        INFO("token: " << token);
+        REQUIRE(runtime.process(make_token(token)).empty());
+    }
+    REQUIRE(runtime.unhandled_report().tokens.empty());
+    REQUIRE(runtime.class_tokens().size() == 2);
+}
+
+TEST_CASE("W14.19 item pickup event is a recognized class token", "[mission][vm][w1419]") {
+    MissionObject object = make_object(0, "CItemPickup", "PICKUP");
+    MissionItemPickupFields fields;
+    fields.send_on_pickup = {"pickup_event"};
+    object.item_pickup = std::move(fields);
+    const MissionDefinition definition = make_definition({std::move(object)});
+    MissionRuntime runtime(definition);
+
+    REQUIRE(runtime.process(make_token("pickup_event")).empty());
+    REQUIRE(runtime.class_tokens()[0].accepted == 1);
+    REQUIRE(runtime.unhandled_report().tokens.empty());
+}
+
 // --- determinism ------------------------------------------------------------------
 
 TEST_CASE("W5.3 determinism: identical sequences produce identical commands and hashes",

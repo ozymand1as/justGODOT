@@ -164,6 +164,7 @@ struct MissionTimerState {
     std::size_t object_index = 0;
     bool started = false;
     bool fired = false;              // one-shot even when repeat is authored
+    bool stopped = false;            // CGuiTimerWindow stop list latched
     std::uint64_t deadline_tick = 0; // meaningful while started && !fired
 };
 
@@ -273,6 +274,11 @@ struct MissionClassTokenState {
     std::size_t object_index = 0;
     std::uint64_t accepted = 0;
     std::string last_text;
+    // Actor visibility latch (reference start_simple_rigid_token transitions
+    // only when the state changes): a repeated show/hide is handled but emits
+    // no duplicate command.
+    bool actor_visible = false;
+    bool actor_visible_known = false;
 };
 
 // Global transient VM flags (W5.3; docs 8.3: not saved, restore starts

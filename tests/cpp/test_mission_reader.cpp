@@ -879,6 +879,155 @@ TEST_CASE("mission reader decodes CGuiCounterObject target, events and unions", 
     REQUIRE(mission.objects_of_class("CGuiCounterObject") == std::vector<std::size_t>{0, 1, 2});
 }
 
+TEST_CASE("mission reader decodes the W14.19 class field set", "[mission]") {
+    Bytes bytes;
+    // CGuiTimerWindow shares the timer ids: 0xdb362651 is the stop list and
+    // 0x64ccad30 the alternate start list the reference skips for a window.
+    append(bytes, mission_root({
+                      class_field("CGuiTimerWindow"),
+                      HashedField{mission_property::kTimerListenId, var_string("win_stop")},
+                      HashedField{mission_property::kTimerStartByNameId, var_string("win_start")},
+                      HashedField{mission_property::kTimerFireId, var_string("win_fire")},
+                      HashedField{mission_property::kTimerAltStartId, var_string("win_alt")},
+                  }));
+    // CCounter shares the counter ids; 0xc5e891e0 joins the complete union.
+    append(bytes, mission_root({
+                      class_field("CCounter"),
+                      HashedField{mission_property::kCounterAddEventsId, var_string("add_a")},
+                      HashedField{mission_property::kCounterCompleteId, var_string("done_a")},
+                      HashedField{mission_property::kCounterCompleteCId, var_string("done_c")},
+                  }));
+    // CGroupSpawner: enable 0xa929a733 then disable 0x0a109e9a, de-duplicated.
+    append(bytes, mission_root({
+                      class_field("CGroupSpawner"),
+                      HashedField{mission_property::kGroupSpawnerEventId, var_string("grp_dis")},
+                      HashedField{mission_property::kGroupSpawnerEnableId,
+                                  var_string("grp_en grp_shared")},
+                      HashedField{mission_property::kGroupSpawnerEventId, var_string("grp_shared")},
+                  }));
+    append(
+        bytes,
+        mission_root({
+            class_field("CItemPickup"),
+            HashedField{mission_property::kItemPickupModelId, var_string("general\\bag.lod")},
+            HashedField{mission_property::kItemPickupWeaponNameId, var_string("Rocket Launcher")},
+            HashedField{mission_property::kItemPickupSendOnPickupId,
+                        var_string("pickup_a pickup_b")},
+            HashedField{mission_property::kItemPickupEnabledId, var_i32(1)},
+            HashedField{mission_property::kItemPickupTypeId, var_i32(4)},
+        }));
+    append(bytes, mission_root({
+                      class_field("CTrain"),
+                      HashedField{mission_property::kTrainSpeed2Id, var_string("speed2")},
+                      HashedField{mission_property::kTrainForwardId, var_string("forward")},
+                      HashedField{mission_property::kTrainStoppedId, var_string("stopped")},
+                      HashedField{mission_property::kTrainSplineFileId,
+                                  var_string("A2M12_TrainSpline.rds")},
+                  }));
+    append(bytes, mission_root({
+                      class_field("CTrainWagon"),
+                      HashedField{mission_property::kTrainWagonTokenId, var_string("wagon_01")},
+                      HashedField{mission_property::kTrainWagonArcId, var_float(12.5f)},
+                  }));
+    append(bytes, mission_root({
+                      class_field("CSplineAnimation"),
+                      HashedField{mission_property::kSplineAnimStartId, var_string("sp_start")},
+                      HashedField{mission_property::kSplineAnimSpeed0Id, var_string("sp_slow")},
+                      HashedField{mission_property::kSplineAnimSpeed1Id, var_string("sp_mid")},
+                      HashedField{mission_property::kSplineAnimEndId, var_string("sp_end")},
+                  }));
+    // CSimpleRigidObject carries the show list; CDamageableObject does not.
+    append(bytes, mission_root({
+                      class_field("CSimpleRigidObject"),
+                      HashedField{mission_property::kActorShowEventsId, var_string("rigid_show")},
+                  }));
+    append(bytes, mission_root({
+                      class_field("CDamageableObject"),
+                      HashedField{mission_property::kActorShowEventsId, var_string("dmg_show")},
+                  }));
+    // CActionIcon action command string splits into tokens.
+    append(bytes, mission_root({
+                      class_field("CActionIcon"),
+                      HashedField{mission_property::kActionIconTokenId, var_string("act_a act_b")},
+                  }));
+    // CCameraSequence decodes as a sequencer (start command + event lists).
+    append(bytes,
+           mission_root({
+               class_field("CCameraSequence"),
+               HashedField{mission_property::kCameraSequenceStartId, var_string("cam_start")},
+               HashedField{mission_property::kCameraSequenceStartEventsId, var_string("cam_begin")},
+               HashedField{mission_property::kCameraSequenceEndEventsId, var_string("cam_end")},
+           }));
+
+    auto parsed = jc_parse_mission(span_of(bytes), "w1419.bl");
+    REQUIRE(parsed);
+    const MissionDefinition &mission = parsed.value();
+    REQUIRE(mission.class_census.size() == 11);
+
+    const MissionObject &window = mission.objects[0];
+    REQUIRE(window.timer.has_value());
+    REQUIRE(window.timer->gui_window);
+    REQUIRE(window.timer->listen_tokens.empty());
+    REQUIRE(window.timer->stop_tokens == std::vector<std::string>{"win_stop"});
+    REQUIRE(window.timer->start_by_name_tokens == std::vector<std::string>{"win_start"});
+    REQUIRE(window.timer->fire_tokens == std::vector<std::string>{"win_fire"});
+
+    const MissionObject &counter = mission.objects[1];
+    REQUIRE(counter.counter.has_value());
+    REQUIRE(counter.counter->add_events == std::vector<std::string>{"add_a"});
+    REQUIRE(counter.counter->complete_events == std::vector<std::string>{"done_a", "done_c"});
+
+    const MissionObject &group = mission.objects[2];
+    REQUIRE(group.group_spawner.has_value());
+    REQUIRE(group.group_spawner->tokens ==
+            std::vector<std::string>{"grp_en", "grp_shared", "grp_dis"});
+
+    const MissionObject &pickup = mission.objects[3];
+    REQUIRE(pickup.item_pickup.has_value());
+    REQUIRE(pickup.item_pickup->model == "general\\bag.lod");
+    REQUIRE(pickup.item_pickup->weapon_name == "Rocket Launcher");
+    REQUIRE(pickup.item_pickup->send_on_pickup == std::vector<std::string>{"pickup_a", "pickup_b"});
+    REQUIRE(pickup.item_pickup->enabled == true);
+    REQUIRE(pickup.item_pickup->type == 4);
+
+    const MissionObject &train = mission.objects[4];
+    REQUIRE(train.train.has_value());
+    REQUIRE(train.train->speed2_tokens == std::vector<std::string>{"speed2"});
+    REQUIRE(train.train->forward_tokens == std::vector<std::string>{"forward"});
+    REQUIRE(train.train->stopped_tokens == std::vector<std::string>{"stopped"});
+    REQUIRE(train.train->spline_file == "A2M12_TrainSpline.rds");
+
+    const MissionObject &wagon = mission.objects[5];
+    REQUIRE(wagon.train_wagon.has_value());
+    REQUIRE(wagon.train_wagon->token == "wagon_01");
+    REQUIRE(wagon.train_wagon->arc.has_value());
+    REQUIRE(*wagon.train_wagon->arc == 12.5f);
+
+    const MissionObject &spline = mission.objects[6];
+    REQUIRE(spline.spline_animation.has_value());
+    REQUIRE(spline.spline_animation->start_token == "sp_start");
+    REQUIRE(spline.spline_animation->speed0_tokens == std::vector<std::string>{"sp_slow"});
+    REQUIRE(spline.spline_animation->speed1_token == "sp_mid");
+    REQUIRE(spline.spline_animation->end_tokens == std::vector<std::string>{"sp_end"});
+
+    REQUIRE(mission.objects[7].actor_visibility.has_value());
+    REQUIRE(mission.objects[7].actor_visibility->show_tokens ==
+            std::vector<std::string>{"rigid_show"});
+    REQUIRE(mission.objects[8].actor_visibility.has_value());
+    REQUIRE(mission.objects[8].actor_visibility->show_tokens.empty());
+
+    const MissionObject &icon = mission.objects[9];
+    REQUIRE(icon.action_icon.has_value());
+    REQUIRE(icon.action_icon->action_token == "act_a act_b");
+    REQUIRE(icon.action_icon->action_tokens == std::vector<std::string>{"act_a", "act_b"});
+
+    const MissionObject &camera = mission.objects[10];
+    REQUIRE(camera.sequencer.has_value());
+    REQUIRE(camera.sequencer->start_tokens == std::vector<std::string>{"cam_start"});
+    REQUIRE(camera.sequencer->start_event_tokens == std::vector<std::string>{"cam_begin"});
+    REQUIRE(camera.sequencer->end_event_tokens == std::vector<std::string>{"cam_end"});
+}
+
 TEST_CASE("mission reader preserves unknown classes and fields raw", "[mission]") {
     Bytes bytes;
     {

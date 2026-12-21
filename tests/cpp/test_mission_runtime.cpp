@@ -1562,6 +1562,7 @@ TEST_CASE("corpus: A1M1 VM token surface when JC_GAME_ROOT is set", "[mission][r
                 feed_list(object.timer->listen_tokens);
                 feed_list(object.timer->fire_tokens);
                 feed_list(object.timer->start_by_name_tokens);
+                feed_list(object.timer->stop_tokens);
             }
             if (object.music.has_value()) {
                 feed_list(object.music->start_tokens);
@@ -1598,9 +1599,7 @@ TEST_CASE("corpus: A1M1 VM token surface when JC_GAME_ROOT is set", "[mission][r
             if (object.action_icon.has_value()) {
                 feed_list(object.action_icon->show_tokens);
                 feed_list(object.action_icon->hide_tokens);
-                if (object.action_icon->action_token.has_value()) {
-                    feed(*object.action_icon->action_token);
-                }
+                feed_list(object.action_icon->action_tokens);
             }
             if (object.distance_trigger.has_value()) {
                 feed_list(object.distance_trigger->enable_tokens);
@@ -1610,6 +1609,7 @@ TEST_CASE("corpus: A1M1 VM token surface when JC_GAME_ROOT is set", "[mission][r
             if (object.actor_visibility.has_value()) {
                 feed_list(object.actor_visibility->hide_tokens);
                 feed_list(object.actor_visibility->visibility_tokens);
+                feed_list(object.actor_visibility->show_tokens);
             }
             auto feed_events = [&feed_list](const std::optional<MissionEventListFields> &fields) {
                 if (fields.has_value()) {
@@ -1632,6 +1632,29 @@ TEST_CASE("corpus: A1M1 VM token surface when JC_GAME_ROOT is set", "[mission][r
             };
             feed_relation(object.relation_control);
             feed_relation(object.faction_relation_setter);
+            if (object.item_pickup.has_value()) {
+                feed_list(object.item_pickup->send_on_pickup);
+            }
+            if (object.train.has_value()) {
+                feed_list(object.train->speed0_tokens);
+                feed_list(object.train->speed1_tokens);
+                feed_list(object.train->speed2_tokens);
+                feed_list(object.train->forward_tokens);
+                feed_list(object.train->backward_tokens);
+                feed_list(object.train->stop_tokens);
+                feed_list(object.train->reset_tokens);
+            }
+            if (object.spline_animation.has_value()) {
+                if (object.spline_animation->start_token.has_value()) {
+                    feed(*object.spline_animation->start_token);
+                }
+                feed_list(object.spline_animation->speed0_tokens);
+                if (object.spline_animation->speed1_token.has_value()) {
+                    feed(*object.spline_animation->speed1_token);
+                }
+                feed_list(object.spline_animation->speed2_tokens);
+                feed_list(object.spline_animation->abort_tokens);
+            }
         }
         for (int tick = 0; tick < 600; ++tick) {
             append(runtime.advance(1));
@@ -1648,13 +1671,16 @@ TEST_CASE("corpus: A1M1 VM token surface when JC_GAME_ROOT is set", "[mission][r
     // identical canonical VM hash.
     REQUIRE(first == second);
 
-    // The A1M1 ceiling after W12.3: only the unknown retention path remains
-    // (49 for this authored-surface walk; 77 after W12.2, 154 after W5.3).
-    // W12.3 lowered the trigger disable list (0xcd4ec2fa) and the relay extra
-    // lists to consumed inputs. W14.B1 (ASCII case-insensitive matching) left
-    // this A1M1 surface unchanged: it carries no case-variant token. Monotone:
-    // never raise.
-    constexpr std::size_t kA1M1UnhandledCeiling = 49;
+    // The A1M1 ceiling after W14.19: only the unknown retention path remains
+    // (44 for this authored-surface walk; 49 after W12.3, 77 after W12.2, 154
+    // after W5.3). W12.3 lowered the trigger disable list (0xcd4ec2fa) and the
+    // relay extra lists to consumed inputs. W14.B1 (ASCII case-insensitive
+    // matching) left this A1M1 surface unchanged: it carries no case-variant
+    // token. W14.19 split the CActionIcon action command into tokens and typed
+    // CGuiTimerWindow/CCounter/CTrain/CSplineAnimation/CItemPickup; A1M1's
+    // remaining 44 are producer-only events with no decoded consumer.
+    // Monotone: never raise.
+    constexpr std::size_t kA1M1UnhandledCeiling = 44;
     INFO("A1M1 unhandled: " << first.unhandled);
     REQUIRE(first.unhandled <= kA1M1UnhandledCeiling);
     REQUIRE(first.unhandled_systems.size() == 1);

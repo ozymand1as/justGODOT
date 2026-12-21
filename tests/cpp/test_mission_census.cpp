@@ -751,6 +751,15 @@ TEST_CASE("corpus: every shipped mission runs the acceptance route when JC_GAME_
     // 5278 -> 5274: disabled relays no longer fire their out lists, so the
     // unhandled out-token occurrences disappear (A1M1 acceptance 68 -> 63).
     // Walk tokens, objectives and the mission status split are unchanged.
+    // W14.19 (D2 class set) lowered unhandled 811 -> 763 and moved the walk
+    // pins: walk_tokens 13444 -> 17250 and commands 5274 -> 2658 (the actor
+    // visibility latch stops duplicate enable_actor commands). The new
+    // decoded consumers (CGroupSpawner enable, CCounter, CGuiTimerWindow,
+    // CSplineAnimation, CTrain, CItemPickup, CSimpleRigidObject show,
+    // split CActionIcon action tokens) are fed by the walk, and the newly
+    // typed roots also feed their producer lists (CGuiTimerWindow fire,
+    // CTimerObject alt start, ...); every added token is either consumed or
+    // deliberately retained. A1M1 still completes 5/5 with 63 unhandled.
     CHECK(census.missions == 201);
     CHECK(census.complete == 123);
     CHECK(census.outro == 0);
@@ -759,9 +768,9 @@ TEST_CASE("corpus: every shipped mission runs the acceptance route when JC_GAME_
     CHECK(census.no_objectives == 66);
     CHECK(census.objectives_added == 349);
     CHECK(census.objectives_satisfied == 338);
-    CHECK(census.walk_tokens == 13444);
-    CHECK(census.commands == 5274);
-    CHECK(census.unhandled <= 811);
+    CHECK(census.walk_tokens == 17250);
+    CHECK(census.commands == 2658);
+    CHECK(census.unhandled <= 763);
     // Aggregation invariants (never a silent skip): every mission has one
     // status, and every retained token has one class.
     CHECK(census.complete + census.outro + census.playing + census.failed == census.missions);
@@ -834,8 +843,11 @@ TEST_CASE("corpus: every shipped mission runs the acceptance route when JC_GAME_
     // unhandled occurrences from the per-mission rows (A1M1 68 -> 63); every
     // sweep aggregate count (playable/blocked/world) is unchanged. W14.18
     // moved it again with the world split above (A1M25 fallback); the
-    // playable/blocked counts are unchanged.
-    CHECK(sweep_census.report_hash == 0x25d3fe5ee7e03592ull);
+    // playable/blocked counts are unchanged. W14.19 moved it again with the
+    // lowered per-mission missing-token rows (unhandled 811 -> 763, camera
+    // sequences typed as sequencers); every sweep aggregate count is
+    // unchanged.
+    CHECK(sweep_census.report_hash == 0xdbcc70347e6bc372ull);
     // The sweep census is deterministic over the same records.
     CHECK(jc_mission_sweep_census(sweep).report_hash == sweep_census.report_hash);
     // Every non-playable mission is blocked with at least one reason and

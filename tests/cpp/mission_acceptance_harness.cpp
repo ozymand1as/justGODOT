@@ -238,6 +238,7 @@ MissionAcceptanceRun run_mission_acceptance(std::string_view id,
             field("listen", object.timer->listen_tokens);
             field("fire", object.timer->fire_tokens);
             field("start_by_name", object.timer->start_by_name_tokens);
+            field("stop", object.timer->stop_tokens);
         }
         if (object.music.has_value()) {
             field("start", object.music->start_tokens);
@@ -274,9 +275,7 @@ MissionAcceptanceRun run_mission_acceptance(std::string_view id,
         if (object.action_icon.has_value()) {
             field("show", object.action_icon->show_tokens);
             field("hide", object.action_icon->hide_tokens);
-            if (object.action_icon->action_token.has_value()) {
-                feed(*object.action_icon->action_token, cls + ".action_token");
-            }
+            field("action", object.action_icon->action_tokens);
         }
         if (object.distance_trigger.has_value()) {
             field("enable", object.distance_trigger->enable_tokens);
@@ -287,6 +286,7 @@ MissionAcceptanceRun run_mission_acceptance(std::string_view id,
         if (object.actor_visibility.has_value()) {
             field("hide", object.actor_visibility->hide_tokens);
             field("visibility", object.actor_visibility->visibility_tokens);
+            field("show", object.actor_visibility->show_tokens);
         }
         auto event_fields = [&](const char *name,
                                 const std::optional<MissionEventListFields> &fields) {
@@ -311,6 +311,31 @@ MissionAcceptanceRun run_mission_acceptance(std::string_view id,
         };
         relation_fields("relation_control", object.relation_control);
         relation_fields("faction_relation_setter", object.faction_relation_setter);
+        if (object.item_pickup.has_value()) {
+            field("pickup", object.item_pickup->send_on_pickup);
+        }
+        if (object.train.has_value()) {
+            // Consumed commands only: stopped is fired by the motion.
+            field("speed0", object.train->speed0_tokens);
+            field("speed1", object.train->speed1_tokens);
+            field("speed2", object.train->speed2_tokens);
+            field("forward", object.train->forward_tokens);
+            field("backward", object.train->backward_tokens);
+            field("stop", object.train->stop_tokens);
+            field("reset", object.train->reset_tokens);
+        }
+        if (object.spline_animation.has_value()) {
+            // Consumed commands only: end is fired on completion.
+            if (object.spline_animation->start_token.has_value()) {
+                feed(*object.spline_animation->start_token, cls + ".start");
+            }
+            field("speed0", object.spline_animation->speed0_tokens);
+            if (object.spline_animation->speed1_token.has_value()) {
+                feed(*object.spline_animation->speed1_token, cls + ".speed1");
+            }
+            field("speed2", object.spline_animation->speed2_tokens);
+            field("abort", object.spline_animation->abort_tokens);
+        }
     }
     capture("walk");
 

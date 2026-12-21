@@ -211,25 +211,32 @@ TEST_CASE("coverage: every token class is handled or named-unhandled",
     }
 }
 
-TEST_CASE("coverage: the unhandled ceiling is the single unknown retention row",
+TEST_CASE("coverage: the unhandled ceiling is the named no-consumer rows",
           "[mission][support][coverage]") {
-    // W5.3 monotone ceiling: every decoded category is handled; only the
-    // token.unmatched.unknown catch-all stays named-unhandled (it is the
-    // retention path, counted, never dropped).
+    // W5.3 monotone ceiling: every decoded category is handled; the named
+    // unhandled rows are the retention catch-all plus the classes the
+    // reference mission runtime has no consumer for (W14.19). Each names its
+    // reason; the unnamed count stays zero.
     const JCResult<MissionTokenCoverageAudit> audited = jc_audit_token_coverage();
     REQUIRE(audited.has_value());
     const MissionTokenCoverageAudit &audit = audited.value();
-    REQUIRE(audit.unhandled_named_count == 1U);
+    REQUIRE(audit.unhandled_named_count == 6U);
     REQUIRE(audit.unhandled_unnamed_count == 0U);
-    REQUIRE(audit.handled_count == audit.rows.size() - 1);
+    REQUIRE(audit.handled_count == audit.rows.size() - 6);
+    const std::set<std::string> named_unhandled = {
+        "token.unmatched.unknown", "token.class.info_message", "token.class.bookmark",
+        "token.class.checkpoint",  "token.class.user_input",   "token.class.safehouse",
+    };
     std::size_t unhandled_rows = 0;
     for (const MissionTokenCoverageRow &row : audit.rows) {
         if (row.disposition == MissionTokenDisposition::unhandled_named) {
             ++unhandled_rows;
-            REQUIRE(row.token_class == "token.unmatched.unknown");
+            INFO("row: " << row.token_class);
+            REQUIRE(named_unhandled.count(row.token_class) == 1);
+            REQUIRE_FALSE(row.detail.empty());
         }
     }
-    REQUIRE(unhandled_rows == 1U);
+    REQUIRE(unhandled_rows == named_unhandled.size());
 }
 
 TEST_CASE("coverage: every WorldCommandKind has exactly one command row",

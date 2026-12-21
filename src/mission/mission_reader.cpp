@@ -23,6 +23,8 @@ constexpr std::string_view kClassTimerObject = "CTimerObject";
 constexpr std::string_view kClassMusicObject = "CMusicObject";
 constexpr std::string_view kClassRelay = "CRelay";
 constexpr std::string_view kClassGuiCounterObject = "CGuiCounterObject";
+constexpr std::string_view kClassCounter = "CCounter";
+constexpr std::string_view kClassGuiTimerWindow = "CGuiTimerWindow";
 constexpr std::string_view kClassNamedPoint = "CNamedPoint";
 constexpr std::string_view kClassObjectSpawnPoint = "CObjectSpawnPoint";
 constexpr std::string_view kClassTeleport = "CTeleport";
@@ -43,6 +45,11 @@ constexpr std::string_view kClassCreationMsg = "CCreationMsg";
 constexpr std::string_view kClassMapIcon = "CGuiMapIcon";
 constexpr std::string_view kClassItemDropHandler = "CItemDropHandler";
 constexpr std::string_view kClassParticle = "CParticleObject";
+constexpr std::string_view kClassItemPickup = "CItemPickup";
+constexpr std::string_view kClassTrain = "CTrain";
+constexpr std::string_view kClassTrainWagon = "CTrainWagon";
+constexpr std::string_view kClassSplineAnimation = "CSplineAnimation";
+constexpr std::string_view kClassCameraSequence = "CCameraSequence";
 
 // Recursive hashed-variant lookup with the Raw Property order: current node
 // first, then named children, then hashed children, each subtree depth-first.
@@ -240,9 +247,38 @@ MissionDialogFields decode_dialog(const RawPropertyNode &root) {
 // Float32 and repeat only from an Int32; either stays nullopt when absent or
 // wrongly typed. Repeat is decoded but the runtime treats the timer as
 // one-shot (docs section 8.3).
-MissionTimerFields decode_timer(const RawPropertyNode &root) {
+MissionTimerFields decode_timer(const RawPropertyNode &root, bool gui_window) {
     MissionTimerFields fields;
-    fields.listen_tokens = token_list(root, mission_property::kTimerListenId);
+    fields.gui_window = gui_window;
+    // A GUI timer window shares every timer id: 0xdb362651 is its stop list,
+    // not a listen list, and its command field 0xff09af02 starts it (jcause
+    // mission.cpp:1218-1260).
+    if (gui_window) {
+        fields.stop_tokens = token_list(root, mission_property::kTimerListenId);
+    } else {
+        fields.listen_tokens = token_list(root, mission_property::kTimerListenId);
+        // 0x64ccad30 is a second start list; merge only tokens the listen and
+        // command fields do not already carry (reference rule, mission.cpp:1249).
+        for (const std::string &token : token_list(root, mission_property::kTimerAltStartId)) {
+            bool seen = false;
+            for (const std::string &existing : fields.listen_tokens) {
+                if (existing == token) {
+                    seen = true;
+                    break;
+                }
+            }
+            for (const std::string &existing :
+                 token_list(root, mission_property::kTimerStartByNameId)) {
+                if (existing == token) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) {
+                fields.listen_tokens.push_back(token);
+            }
+        }
+    }
     fields.fire_tokens = token_list(root, mission_property::kTimerFireId);
     fields.start_by_name_tokens = token_list(root, mission_property::kTimerStartByNameId);
     fields.delay_seconds = optional_float32(root, mission_property::kTimerDelayId);
@@ -289,6 +325,7 @@ MissionCounterFields decode_counter(const RawPropertyNode &root) {
     fields.remove_events = token_list(root, mission_property::kCounterRemoveEventsId);
     fields.complete_events = token_list(root, mission_property::kCounterCompleteId);
     append_unique(fields.complete_events, token_list(root, mission_property::kCounterCompleteBId));
+    append_unique(fields.complete_events, token_list(root, mission_property::kCounterCompleteCId));
     fields.reset_events = token_list(root, mission_property::kCounterResetId);
     fields.enable_events = token_list(root, mission_property::kTriggerEnableId);
     append_unique(fields.enable_events, token_list(root, mission_property::kCounterEnableBId));
@@ -346,6 +383,17 @@ MissionSequencerFields decode_sequencer(const RawPropertyNode &root) {
     return fields;
 }
 
+// CCameraSequence is decoded as a sequencer by the reference (mission.cpp:1697):
+// 0x1115f6a1 is the start command, 0xe4059a5c / 0xedf54cb3 the start/end event
+// lists. The authored float duration stays raw in this seam.
+MissionSequencerFields decode_camera_sequence(const RawPropertyNode &root) {
+    MissionSequencerFields fields;
+    fields.start_tokens = token_list(root, mission_property::kCameraSequenceStartId);
+    fields.start_event_tokens = token_list(root, mission_property::kCameraSequenceStartEventsId);
+    fields.end_event_tokens = token_list(root, mission_property::kCameraSequenceEndEventsId);
+    return fields;
+}
+
 MissionCyclicalFields decode_cyclical(const RawPropertyNode &root) {
     MissionCyclicalFields fields;
     for (const std::uint32_t id : mission_property::kCyclicalEntryIds) {
@@ -368,6 +416,11 @@ MissionActionIconFields decode_action_icon(const RawPropertyNode &root) {
         root, {mission_property::kActionIconShowId, mission_property::kActionIconShowAltId});
     fields.hide_tokens = token_list(root, mission_property::kActionIconHideId);
     fields.action_token = optional_string(root, mission_property::kActionIconTokenId);
+    if (fields.action_token.has_value()) {
+        // The field is a command string: index and feed its tokens, not the
+        // whole text (shipped A3M17 carries three tokens in one value).
+        fields.action_tokens = raw_property_split_command(*fields.action_token);
+    }
     return fields;
 }
 
@@ -392,10 +445,61 @@ MissionDistanceTriggerFields decode_distance_trigger(const RawPropertyNode &root
     return fields;
 }
 
-MissionActorVisibilityFields decode_actor_visibility(const RawPropertyNode &root) {
+MissionActorVisibilityFields decode_actor_visibility(const RawPropertyNode &root,
+                                                     bool include_show) {
     MissionActorVisibilityFields fields;
     fields.hide_tokens = token_list(root, mission_property::kActorHideEventsId);
     fields.visibility_tokens = token_list(root, mission_property::kActorVisibilityEventsId);
+    if (include_show) {
+        // CSimpleRigidObject only (jcause kSimpleRigidShow, start_simple_rigid_token).
+        fields.show_tokens = token_list(root, mission_property::kActorShowEventsId);
+    }
+    return fields;
+}
+
+MissionItemPickupFields decode_item_pickup(const RawPropertyNode &root) {
+    MissionItemPickupFields fields;
+    fields.model = optional_string(root, mission_property::kItemPickupModelId);
+    fields.weapon_name = optional_string(root, mission_property::kItemPickupWeaponNameId);
+    fields.send_on_pickup = token_list(root, mission_property::kItemPickupSendOnPickupId);
+    if (const std::optional<std::int32_t> enabled =
+            optional_int32(root, mission_property::kItemPickupEnabledId)) {
+        fields.enabled = *enabled != 0;
+    }
+    fields.type = optional_int32(root, mission_property::kItemPickupTypeId);
+    return fields;
+}
+
+MissionTrainFields decode_train(const RawPropertyNode &root) {
+    MissionTrainFields fields;
+    fields.speed0_tokens = token_list(root, mission_property::kTrainSpeed0Id);
+    fields.speed1_tokens = token_list(root, mission_property::kTrainSpeed1Id);
+    fields.speed2_tokens = token_list(root, mission_property::kTrainSpeed2Id);
+    fields.forward_tokens = token_list(root, mission_property::kTrainForwardId);
+    fields.backward_tokens = token_list(root, mission_property::kTrainBackwardId);
+    fields.stop_tokens = token_list(root, mission_property::kTrainStopId);
+    fields.stopped_tokens = token_list(root, mission_property::kTrainStoppedId);
+    fields.reset_tokens = token_list(root, mission_property::kTrainResetId);
+    fields.spline_file = optional_string(root, mission_property::kTrainSplineFileId);
+    return fields;
+}
+
+MissionTrainWagonFields decode_train_wagon(const RawPropertyNode &root) {
+    MissionTrainWagonFields fields;
+    fields.token = optional_string(root, mission_property::kTrainWagonTokenId);
+    fields.arc = optional_float32(root, mission_property::kTrainWagonArcId);
+    return fields;
+}
+
+MissionSplineAnimationFields decode_spline_animation(const RawPropertyNode &root) {
+    MissionSplineAnimationFields fields;
+    fields.start_token = optional_string(root, mission_property::kSplineAnimStartId);
+    fields.speed0_tokens = token_list(root, mission_property::kSplineAnimSpeed0Id);
+    fields.speed1_token = optional_string(root, mission_property::kSplineAnimSpeed1Id);
+    fields.speed2_tokens = token_list(root, mission_property::kSplineAnimSpeed2Id);
+    fields.abort_tokens = token_list(root, mission_property::kSplineAnimAbortId);
+    fields.end_tokens = token_list(root, mission_property::kSplineAnimEndId);
+    fields.spline_file = optional_string(root, mission_property::kSplineAnimFileId);
     return fields;
 }
 
@@ -494,12 +598,14 @@ JCResult<MissionDefinition> jc_parse_mission(std::span<const std::uint8_t> bytes
             } else if (class_name == kClassDialog) {
                 object.dialog = decode_dialog(root);
             } else if (class_name == kClassTimerObject) {
-                object.timer = decode_timer(root);
+                object.timer = decode_timer(root, false);
+            } else if (class_name == kClassGuiTimerWindow) {
+                object.timer = decode_timer(root, true);
             } else if (class_name == kClassMusicObject) {
                 object.music = decode_music(root);
             } else if (class_name == kClassRelay) {
                 object.relay = decode_relay(root);
-            } else if (class_name == kClassGuiCounterObject) {
+            } else if (class_name == kClassGuiCounterObject || class_name == kClassCounter) {
                 object.counter = decode_counter(root);
             } else if (class_name == kClassNamedPoint) {
                 object.named_point = decode_named_point(root, class_name);
@@ -518,8 +624,10 @@ JCResult<MissionDefinition> jc_parse_mission(std::span<const std::uint8_t> bytes
                 object.action_icon = decode_action_icon(root);
             } else if (class_name == kClassDistanceTrigger) {
                 object.distance_trigger = decode_distance_trigger(root);
-            } else if (class_name == kClassSimpleRigid || class_name == kClassDamageable) {
-                object.actor_visibility = decode_actor_visibility(root);
+            } else if (class_name == kClassSimpleRigid) {
+                object.actor_visibility = decode_actor_visibility(root, true);
+            } else if (class_name == kClassDamageable) {
+                object.actor_visibility = decode_actor_visibility(root, false);
             } else if (class_name == kClassDayCycle) {
                 object.day_cycle = decode_event_union(root, {mission_property::kDayCycleEventId});
             } else if (class_name == kClassForcePulse) {
@@ -532,7 +640,8 @@ JCResult<MissionDefinition> jc_parse_mission(std::span<const std::uint8_t> bytes
                     decode_relation(root, mission_property::kFactionRelationStartId);
             } else if (class_name == kClassGroupSpawner) {
                 object.group_spawner =
-                    decode_event_union(root, {mission_property::kGroupSpawnerEventId});
+                    decode_event_union(root, {mission_property::kGroupSpawnerEnableId,
+                                              mission_property::kGroupSpawnerEventId});
             } else if (class_name == kClassGrenadeManager) {
                 object.grenade_manager =
                     decode_event_union(root, {mission_property::kGrenadeEnableId,
@@ -546,6 +655,16 @@ JCResult<MissionDefinition> jc_parse_mission(std::span<const std::uint8_t> bytes
                 object.item_drop = decode_event_union(root, {mission_property::kTriggerEnableId});
             } else if (class_name == kClassParticle) {
                 object.particle = decode_event_union(root, {mission_property::kParticleEventId});
+            } else if (class_name == kClassItemPickup) {
+                object.item_pickup = decode_item_pickup(root);
+            } else if (class_name == kClassTrain) {
+                object.train = decode_train(root);
+            } else if (class_name == kClassTrainWagon) {
+                object.train_wagon = decode_train_wagon(root);
+            } else if (class_name == kClassSplineAnimation) {
+                object.spline_animation = decode_spline_animation(root);
+            } else if (class_name == kClassCameraSequence) {
+                object.sequencer = decode_camera_sequence(root);
             }
             add_census_entry(definition.class_census, class_name);
         }

@@ -4187,6 +4187,29 @@ Legend for provenance of decisions:
   `frontend.menu_oracle_shots` stays in `docs/known-gaps.txt` until the pages
   pass the recorded thresholds.
 
+### Wave D2 partial — mission VM class decodes (W14.19, gate stays open)
+- Unhandled overall 811 -> 763; A1M1 acceptance stays 63; A1M1 token-surface
+  ceiling 49 -> 44. Target (<= 300 overall, <= 20 A1M1) is not met.
+- Decoded/consumed: CGroupSpawner enable/disable (air enter/exit stays a
+  documented no-consumer disposition), CItemPickup model/weapon/pickup list/
+  enabled/type, CGuiTimerWindow stop/start, CTrain/CTrainWagon speed/forward/
+  backward/stop/stopped/reset, CSplineAnimation start/speeds/abort. Also
+  CCounter complete id, CCameraSequence sequencing, CActionIcon command split
+  and CSimpleRigidObject show from the reference.
+- Named no-consumer classes kept counted: CInfoMessage, CBookMark,
+  CCheckPoint, CUserInputObject, plus producer-only origin events. The
+  reference does not consume them either; 521 of the 811 unhandled occurrences
+  appear only in producer output lists.
+- Pins moved deliberately: walk tokens 13444 -> 17250; commands 5274 -> 2658;
+  census unhandled 811 -> 763; sweep hash 0x25d3fe5ee7e03592 ->
+  0xdbcc70347e6bc372; A1M1 surface ceiling 49 -> 44. A1M1 acceptance command/
+  state/stage hashes moved (302 commands, 5/5 objectives complete).
+- Verification: `ctest --preset debug` 1354/1354; mission corpus 12/12 (1852
+  assertions, two runs identical); release gate 110 assertions; hygiene 0/0;
+  clang-format clean; `git diff --check` clean.
+- Gate NOT closed: `mission_vm.unhandled_tokens` stays in
+  `docs/known-gaps.txt`.
+
 ### Wave C3 — ROI rects frozen from oracle row scans (W14.14)
 - `tools/frame4230_gate.py` DEFAULT_ROIS: terrain and water lost the APPROX
   label and became `derived`, each provenance naming the scan: rows 0..159

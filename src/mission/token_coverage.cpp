@@ -131,7 +131,9 @@ const MissionTokenCoverageRow kBaseRows[] = {
                             "first, native order)"},
     MissionTokenCoverageRow{"token.timer.listen", kHandled, "timer",
                             "CTimerObject listen_tokens 0xDB362651: starts "
-                            "the one-shot deadline (delay 0xEB84C689)"},
+                            "the one-shot deadline (delay 0xEB84C689); on a "
+                            "CGuiTimerWindow the same id is its stop list "
+                            "(latch stopped, jcause mission.cpp:5441)"},
     MissionTokenCoverageRow{"token.timer.fire", kHandled, "timer",
                             "deadline reached: fire_tokens 0x2B42CEE8 queue "
                             "(one-shot even when repeat 0xEFCECEE4)"},
@@ -145,8 +147,8 @@ const MissionTokenCoverageRow kBaseRows[] = {
                             "relay extra_disable 0x884ED8BB clears the relay "
                             "enabled state (reference CRelay)"},
     MissionTokenCoverageRow{"token.counter.enable", kHandled, "counter",
-                            "CGuiCounterObject enable union 0xC9094354 / "
-                            "0x5A71C04D: arms the counter"},
+                            "CGuiCounterObject / CCounter enable union "
+                            "0xC9094354 / 0x5A71C04D: arms the counter"},
     MissionTokenCoverageRow{"token.counter.add", kHandled, "counter",
                             "add_events 0xAD012E9F: counts up while armed "
                             "(disarmed: documented handled no-op)"},
@@ -154,8 +156,9 @@ const MissionTokenCoverageRow kBaseRows[] = {
                             "remove_events 0x5EA4AB77: counts down while "
                             "armed, floors at zero"},
     MissionTokenCoverageRow{"token.counter.complete", kHandled, "counter",
-                            "complete_events 0x36DC4813 + 0xCD4EC2FA: "
-                            "completes an armed counter"},
+                            "complete_events 0x36DC4813 + 0xCD4EC2FA + "
+                            "0xC5E891E0 (the reference union): completes an "
+                            "armed counter"},
     MissionTokenCoverageRow{"token.counter.reset", kHandled, "counter",
                             "reset_events 0x6F33B1D4: clears count/completed "
                             "(armed or not)"},
@@ -208,6 +211,11 @@ const MissionTokenCoverageRow kBaseRows[] = {
     MissionTokenCoverageRow{"token.class.sequencer", kHandled, "unknown",
                             "CSequencerObject start 0xFF09AF02 records started; "
                             "the .seq timeline (actions/camera/fade) is W5.4"},
+    MissionTokenCoverageRow{"token.class.camera_sequence", kHandled, "unknown",
+                            "CCameraSequence is decoded as a sequencer "
+                            "(jcause mission.cpp:1697): start 0x1115F6A1 is "
+                            "consumed, start/end events 0xE4059A5C / 0xEDF54CB3 "
+                            "are recorded"},
     MissionTokenCoverageRow{"token.class.teleport", kHandled, "unknown",
                             "CTeleport 0x52A130EB -> command.teleport with the "
                             "decoded position (W5.3)"},
@@ -229,7 +237,7 @@ const MissionTokenCoverageRow kBaseRows[] = {
     MissionTokenCoverageRow{"token.class.action_icon", kHandled, "unknown",
                             "CActionIcon show 0x39E82511 / 0x46C35D75 and hide "
                             "0x884ED8BB -> command.show_hud (W5.3); action "
-                            "0xDDC426CA recorded"},
+                            "0xDDC426CA recorded whole and per split token"},
     MissionTokenCoverageRow{"token.class.item_drop", kHandled, "unknown",
                             "CItemDropHandler enable list recognized and "
                             "recorded; item pickup is W6 (inert disposition)"},
@@ -243,13 +251,18 @@ const MissionTokenCoverageRow kBaseRows[] = {
                             "CGuiMapIcon event list recognized and recorded; the "
                             "map icon presentation is a later step (inert)"},
     MissionTokenCoverageRow{"token.class.group_spawner", kHandled, "unknown",
-                            "CGroupSpawner event token recognized and recorded; "
-                            "the ambient spawn plan is W1.6 (inert)"},
+                            "CGroupSpawner enable 0xA929A733 / disable "
+                            "0x0A109E9A recognized and recorded (jcause "
+                            "start_spawner_token); the ambient spawn plan is "
+                            "W1.6 (inert). Air enter 0x2FD7D6FF / exit "
+                            "0xF065238C are decoded by the reference but not "
+                            "consumed by its runtime, so they stay counted"},
     MissionTokenCoverageRow{"token.class.grenade_manager", kHandled, "unknown",
                             "CGrenadeManager enable/disable tokens recognized and "
                             "recorded; grenade gameplay is W6 (inert)"},
     MissionTokenCoverageRow{"token.class.simple_rigid", kHandled, "unknown",
-                            "CSimpleRigidObject visibility tokens -> "
+                            "CSimpleRigidObject show 0xB050349A / hide "
+                            "0x0DE66400 / visibility 0x96190716 -> "
                             "command.enable_actor (W5.3 native interpretation); "
                             "rigid-body physics is W6"},
     MissionTokenCoverageRow{"token.class.damageable", kHandled, "unknown",
@@ -267,6 +280,42 @@ const MissionTokenCoverageRow kBaseRows[] = {
                             "CObjectSpawnPoint shares the spawn ids "
                             "0x8EB5AFF2/0x6D9A2C64 -> command.spawn_object "
                             "(W5.3)"},
+    MissionTokenCoverageRow{"token.class.item_pickup", kHandled, "unknown",
+                            "CItemPickup pickup list 0x1FBCF81C recognized and "
+                            "recorded; collection needs proximity and is a "
+                            "world-layer concern (inert disposition)"},
+    MissionTokenCoverageRow{"token.class.train", kHandled, "unknown",
+                            "CTrain speed0/1/2 0xB288E796/0xE223C34C/0x1C2B74AB, "
+                            "forward 0x48F13AC0, backward 0xC62028DE, stop "
+                            "0xEDA21733 and reset 0x86F942A1 recognized and "
+                            "recorded; spline motion is a world-layer concern"},
+    MissionTokenCoverageRow{"token.class.spline_animation", kHandled, "unknown",
+                            "CSplineAnimation start 0xDB8CB24A, speed0 "
+                            "0xFCB2C792, speed1 0xEEAB4E29, speed2 0x6CADA75B and "
+                            "abort 0x3E7F2ABE recognized and recorded; arc motion "
+                            "is a world-layer concern"},
+    MissionTokenCoverageRow{"token.class.info_message", kUnhandled, "unknown",
+                            "CInfoMessage has no consumer in the reference "
+                            "mission runtime (jcause remaster/gameplay/mission.cpp "
+                            "never decodes it); its 0xF9F9DE77 / 0x5B7468DF / "
+                            "0x5743574B lists stay raw, so their tokens stay "
+                            "counted with this reason"},
+    MissionTokenCoverageRow{"token.class.bookmark", kUnhandled, "unknown",
+                            "CBookMark has no consumer in the reference mission "
+                            "runtime; the shipped roots carry only display, class "
+                            "and link text, so no VM token is invented"},
+    MissionTokenCoverageRow{"token.class.checkpoint", kUnhandled, "unknown",
+                            "CCheckPoint has no consumer in the reference mission "
+                            "runtime; its 0xF647677E action tokens fire with no "
+                            "decoded listener and stay counted"},
+    MissionTokenCoverageRow{"token.class.user_input", kUnhandled, "unknown",
+                            "CUserInputObject is an input/frontend object with no "
+                            "mission-VM consumer in the reference; its event "
+                            "lists stay raw and any fired token stays counted"},
+    MissionTokenCoverageRow{"token.class.safehouse", kUnhandled, "unknown",
+                            "CSafeHouse enable 0xC9094354 / disable 0xCD4EC2FA "
+                            "have no consumer in the reference mission runtime; "
+                            "they stay counted with this reason"},
     // --- W12.2 global engine-event rows (routed, no mission-VM effect) ------
     MissionTokenCoverageRow{"token.global.wanted", kHandled, "global",
                             "engine wanted/heat requests (activate_wanted, "
