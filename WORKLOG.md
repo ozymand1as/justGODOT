@@ -3280,3 +3280,42 @@ Legend for provenance of decisions:
   + shaders 17/17; exported symbols unchanged.
 - NEXT: W2.7 particles/decals/effects, W2.8 pass policy, W2.9 gate loop,
   W9.4 minimap, W11.2 front-end, W11.5 screens.
+
+### P6 Step 40 — W2.7 particles/decals/effects
+- src/assets/particle_reader.{hpp,cpp} (231+779): particles.bl catalog
+  (269 resources, wrapper 0x59427258, variants 0x1f8fa9f6/0xef911d14/
+  0x6b7d9fdd/0x525a07d4, 807 nodes, 1,076 variants) + XML effect documents
+  by evidenced id (size, opacity, damping, force, colour deltas, animation
+  begin/end/loop/fps, windows, blend, lifetime, radius, texture path) +
+  13 atlas identities (record, size, grid).
+- src/extension/particle_plan.{hpp,cpp} (281+847): DECODED catalog/
+  documents/atlas joins; NATIVE (labelled) behaviour classification by
+  name tokens, material family, event->behaviour and event->atlas
+  defaults, seven procedural fallback definitions, decal quad template
+  (no shipped decal record exists). Canonical plan hash.
+- godot/scripts/particle_layer.gd (389): event-driven one-shots from
+  effect definitions (CPUParticles3D/billboard quads), jc_emissive/
+  jc_decal materials (declared uniforms only), AtlasTexture frames,
+  procedural fallback. Headless-safe. water_fx.gd overlays the decoded
+  plan curves additively (their Dictionary contract stays stable).
+  game_root scans the 24 MiB non-SARC band at start for the documents
+  (PARTICLE_SCAN_DOCUMENTS=false disables).
+- Corpus census: catalog 269, docs 301 (2,621 records scanned, 0
+  rejected), matched 254, sub-effects 26, fallback 15, atlas resolved
+  279 / missing 1, additive 96, animated 126; behaviours muzzle 16,
+  shell 2, impact 37, explosion 107, water_ring 6, bubble 2, generic
+  125; plan hash 16384287122740309565.
+- Uniform gaps (reported, no shader edits): jc_emissive (texture_diffuse,
+  tint) lacks blend/additive routing, 0.004 discard, per-frame UV
+  animation, curves, billboard transform; jc_decal (texture_diffuse,
+  light_color) lacks polygon offset (OPEN), blend routing, fade.
+- Deviations: sub-effect docs 26 vs reference 25 (lenient numeric-root
+  sniff); sub-effects kept as separate plan rows; particle_atlas_texture
+  delegates to the existing water_particle_texture path; game_root
+  scans the non-SARC band once at start.
+- Tests: +16 C++ (1219 -> 1235), +6 GDScript (241 -> 247).
+- Verification: ctest 1235/1235; corpus 16/16 -R particle; hygiene 0/0
+  (388 files); clang-format clean; Godot headless import + run_tests
+  247/247 + smoke + shaders 17/17; exported symbols unchanged.
+- NEXT: W2.8 pass/alpha policy, W2.9 gate loop, W9.4 minimap, W11.2
+  front-end, W11.5 screens.

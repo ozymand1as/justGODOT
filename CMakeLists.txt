@@ -81,6 +81,9 @@ add_library(jc_assets STATIC
     # W2.6: the vegetation XML tables (VegetationTypes/VegetationSet/GrassTypes)
     # and their pc.tab record selectors (docs section 5.8).
     src/assets/vegetation_reader.cpp
+    # W2.7: the particles.bl catalog, the XML-style effect documents and the
+    # decoded particle atlas identity table (docs section 5.9).
+    src/assets/particle_reader.cpp
     # W6.4: the AI content decoders (authored .fsm, cooked .bfsm, .spg nav graph).
     src/assets/fsm_reader.cpp
     src/assets/ai_graph_reader.cpp
@@ -692,6 +695,10 @@ add_library(just_godot SHARED
     # heightfield inputs, native scatter + card expansion; the Godot-side
     # layer lives in godot/scripts/vegetation_layer.gd).
     src/extension/vegetation_plan.cpp
+    # W2.7: the pure particle plan (catalog + document join, atlas joins,
+    # behaviour classification, procedural fallbacks, decal quads; the
+    # Godot-side layer lives in godot/scripts/particle_layer.gd).
+    src/extension/particle_plan.cpp
     src/extension/world_assembler.cpp
     src/extension/register_types.cpp
 )

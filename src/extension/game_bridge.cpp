@@ -9,6 +9,7 @@
 #include "extension/game_content.hpp"
 #include "extension/hud_art_bridge.hpp"
 #include "extension/material_builder.hpp"
+#include "extension/particle_plan.hpp"
 #include "extension/shadow_mask_plan.hpp"
 #include "extension/spawn_bridge.hpp"
 #include "extension/terrain_bridge.hpp"
@@ -3753,6 +3754,274 @@ Dictionary JCGameBridge::vegetation_plan_report(float anchor_x, float anchor_z) 
     return result;
 }
 
+// --- W2.7 particle plan --------------------------------------------------------
+
+Dictionary JCGameBridge::particle_plan_report(bool include_documents) {
+    // The W2.7 content-side plan: the particles.bl catalog (and optionally the
+    // scanned effect documents) in, the deterministic plan out. Fixed key order
+    // on every path; a failure is the structured bridge error and the remaining
+    // fields stay at their zero shapes.
+    Dictionary result;
+    result["disposition"] = String("skipped");
+    result["error"] = Dictionary();
+    result["include_documents"] = include_documents;
+    result["catalog"] = Dictionary();
+    result["effects"] = Array();
+    result["sub_effects"] = Array();
+    result["decals"] = Array();
+    result["fallbacks"] = Array();
+    result["atlases"] = Array();
+    result["events"] = Array();
+    result["census"] = Dictionary();
+    result["hash"] = static_cast<int64_t>(0);
+
+    auto fail = [&result](const just_godot::JCError &error) -> Dictionary {
+        return with_error(result, error);
+    };
+    if (session_ == nullptr) {
+        return fail(just_godot::JCError{just_godot::JCErrorCode::invalid_argument, "game_bridge", 0,
+                                        "particle_plan_report: boot() has not run"});
+    }
+    if (content_ == nullptr) {
+        return fail(just_godot::JCError{just_godot::JCErrorCode::invalid_argument, "game_bridge", 0,
+                                        "particle_plan_report: the content service is not open "
+                                        "(boot with an install root or call content_open)"});
+    }
+    const std::shared_ptr<just_godot::ArchiveReader> &reader = content_->archive_reader();
+
+    auto catalog = just_godot::jc_load_particle_catalog(*reader, "pc.tab");
+    if (!catalog.has_value()) {
+        return fail(catalog.error());
+    }
+    just_godot::JcParticleDocumentSet documents;
+    const just_godot::JcParticleDocumentSet *document_ptr = nullptr;
+    if (include_documents) {
+        auto scanned = just_godot::jc_load_particle_documents(*reader, {}, "pc.tab");
+        if (!scanned.has_value()) {
+            return fail(scanned.error());
+        }
+        documents = std::move(scanned.value());
+        document_ptr = &documents;
+    }
+    auto planned = just_godot::jc_plan_particles(catalog.value(), document_ptr);
+    if (!planned.has_value()) {
+        return fail(planned.error());
+    }
+    const just_godot::JcParticlePlan &plan = planned.value();
+
+    const auto provenance_label = [](just_godot::JCProvenance provenance) {
+        return String(std::string(just_godot::jc_provenance_name(provenance)).c_str());
+    };
+
+    Dictionary catalog_block;
+    Array resource_names;
+    for (const just_godot::JcParticleResource &resource : catalog.value().resources) {
+        resource_names.push_back(String(resource.name.c_str()));
+    }
+    catalog_block["resources"] = resource_names;
+    catalog_block["nodes"] = static_cast<int64_t>(catalog.value().node_count);
+    catalog_block["variants"] = static_cast<int64_t>(catalog.value().variant_count);
+    catalog_block["hash"] = static_cast<int64_t>(catalog.value().hash);
+    result["catalog"] = catalog_block;
+
+    auto effect_entry = [&provenance_label](const just_godot::JcParticleEffect &effect) {
+        Dictionary entry;
+        entry["name"] = String(effect.name.c_str());
+        entry["display_name"] = String(effect.display_name.c_str());
+        entry["record"] = static_cast<int64_t>(effect.document_record);
+        entry["catalog_matched"] = effect.catalog_matched;
+        entry["has_document"] = effect.has_document;
+        entry["behaviour"] = String(just_godot::jc_particle_behaviour_name(effect.behaviour));
+        entry["material"] = String(just_godot::jc_particle_material_family_name(effect.material));
+        Dictionary atlas;
+        atlas["texture"] = String(effect.texture.c_str());
+        atlas["record_id"] = static_cast<int64_t>(effect.atlas_record);
+        atlas["width"] = static_cast<int64_t>(effect.atlas_width);
+        atlas["height"] = static_cast<int64_t>(effect.atlas_height);
+        atlas["columns"] = static_cast<int64_t>(effect.atlas_columns);
+        atlas["rows"] = static_cast<int64_t>(effect.atlas_rows);
+        atlas["frame_count"] = static_cast<int64_t>(effect.frame_count);
+        atlas["additive"] = effect.additive;
+        atlas["provenance"] = provenance_label(effect.atlas_provenance);
+        atlas["blend_provenance"] = provenance_label(effect.blend_provenance);
+        entry["atlas"] = atlas;
+        entry["size"] = effect.size;
+        entry["lifetime"] = effect.lifetime;
+        entry["radius"] = effect.radius;
+        entry["opacity"] = effect.opacity;
+        entry["damping"] = effect.damping;
+        entry["force_lateral_a"] = effect.force_lateral_a;
+        entry["force_vertical"] = effect.force_vertical;
+        entry["force_lateral_b"] = effect.force_lateral_b;
+        Array color;
+        color.push_back(effect.color_red);
+        color.push_back(effect.color_green);
+        color.push_back(effect.color_blue);
+        entry["color"] = color;
+        Dictionary animation;
+        animation["begin"] = static_cast<int64_t>(effect.anim_begin_frame);
+        animation["end"] = static_cast<int64_t>(effect.anim_end_frame);
+        animation["loop"] = effect.loop;
+        animation["fps"] = effect.fps;
+        entry["animation"] = animation;
+        Dictionary blend;
+        blend["additive"] = effect.additive;
+        blend["document_additive"] = effect.additive_blend;
+        blend["provenance"] = provenance_label(effect.blend_provenance);
+        entry["blend"] = blend;
+        Dictionary has;
+        has["document"] = effect.has_document;
+        has["size"] = effect.has_size;
+        has["lifetime"] = effect.has_lifetime;
+        has["radius"] = effect.has_radius;
+        has["opacity"] = effect.has_opacity;
+        has["damping"] = effect.has_damping;
+        has["force"] = effect.has_force;
+        has["color"] = effect.has_color;
+        has["animation"] = effect.has_animation;
+        has["blend"] = effect.has_blend;
+        entry["has"] = has;
+        Dictionary provenance;
+        provenance["name"] = provenance_label(effect.name_provenance);
+        provenance["document"] = provenance_label(effect.document_provenance);
+        provenance["behaviour"] = provenance_label(effect.behaviour_provenance);
+        provenance["material"] = provenance_label(effect.material_provenance);
+        provenance["atlas"] = provenance_label(effect.atlas_provenance);
+        provenance["blend"] = provenance_label(effect.blend_provenance);
+        entry["provenance"] = provenance;
+        Array evidence;
+        for (const just_godot::JcParticleFieldEvidence &row : effect.evidence) {
+            Dictionary item;
+            item["field"] = String(std::string(row.field).c_str());
+            item["property_id"] = static_cast<int64_t>(row.property_id);
+            item["provenance"] = provenance_label(row.provenance);
+            evidence.push_back(item);
+        }
+        entry["evidence"] = evidence;
+        Array notes;
+        for (const std::string &note : effect.notes) {
+            notes.push_back(String(note.c_str()));
+        }
+        entry["notes"] = notes;
+        return entry;
+    };
+    Array effects;
+    for (const just_godot::JcParticleEffect &effect : plan.effects) {
+        effects.push_back(effect_entry(effect));
+    }
+    result["effects"] = effects;
+    Array sub_effects;
+    for (const just_godot::JcParticleEffect &effect : plan.sub_effects) {
+        sub_effects.push_back(effect_entry(effect));
+    }
+    result["sub_effects"] = sub_effects;
+
+    Array decals;
+    for (const just_godot::JcParticleDecal &decal : plan.decals) {
+        Dictionary entry;
+        entry["name"] = String(decal.name.c_str());
+        entry["record"] = static_cast<int64_t>(decal.document_record);
+        entry["size"] = decal.quad.size;
+        entry["lifetime"] = decal.quad.lifetime;
+        entry["fade"] = decal.quad.fade;
+        entry["alpha_blend"] = decal.quad.alpha_blend;
+        entry["provenance"] = provenance_label(decal.provenance);
+        decals.push_back(entry);
+    }
+    result["decals"] = decals;
+
+    Array fallbacks;
+    for (const just_godot::JcParticleFallback &fallback : plan.fallbacks) {
+        Dictionary entry;
+        entry["behaviour"] = String(just_godot::jc_particle_behaviour_name(fallback.behaviour));
+        entry["name"] = String(std::string(fallback.name).c_str());
+        entry["additive"] = fallback.additive;
+        entry["lifetime"] = fallback.lifetime;
+        entry["gravity"] = fallback.gravity;
+        entry["drag"] = fallback.drag;
+        entry["start_size"] = fallback.start_size;
+        entry["end_size"] = fallback.end_size;
+        entry["start_alpha"] = fallback.start_alpha;
+        Array layers;
+        for (const std::string_view layer : fallback.layers) {
+            layers.push_back(String(std::string(layer).c_str()));
+        }
+        entry["layers"] = layers;
+        entry["provenance"] = provenance_label(fallback.provenance);
+        entry["note"] = String(std::string(fallback.note).c_str());
+        fallbacks.push_back(entry);
+    }
+    result["fallbacks"] = fallbacks;
+
+    Array atlases;
+    for (const just_godot::JcParticleAtlas &atlas : just_godot::jc_particle_atlas_table()) {
+        Dictionary entry;
+        entry["name"] = String(std::string(atlas.name).c_str());
+        entry["record_id"] = static_cast<int64_t>(atlas.record_id);
+        entry["width"] = static_cast<int64_t>(atlas.width);
+        entry["height"] = static_cast<int64_t>(atlas.height);
+        entry["columns"] = static_cast<int64_t>(atlas.columns);
+        entry["rows"] = static_cast<int64_t>(atlas.rows);
+        entry["frame_count"] =
+            static_cast<int64_t>(just_godot::jc_particle_atlas_frame_count(atlas));
+        entry["additive"] = atlas.additive;
+        entry["identity_provenance"] = provenance_label(atlas.identity_provenance);
+        entry["blend_provenance"] = provenance_label(atlas.blend_provenance);
+        entry["blend_evidence"] = String(std::string(atlas.blend_evidence).c_str());
+        atlases.push_back(entry);
+    }
+    result["atlases"] = atlases;
+
+    Array events;
+    for (std::size_t i = 0; i < just_godot::kJcParticleEventCount; ++i) {
+        const auto event = static_cast<just_godot::JcParticleEvent>(i);
+        Dictionary entry;
+        entry["event"] = String(just_godot::jc_particle_event_name(event));
+        entry["behaviour"] = String(just_godot::jc_particle_behaviour_name(
+            just_godot::jc_particle_behaviour_for_event(event)));
+        entry["atlas_record"] = static_cast<int64_t>(just_godot::jc_particle_event_atlas(event));
+        events.push_back(entry);
+    }
+    result["events"] = events;
+
+    Dictionary census;
+    census["catalog_resources"] = static_cast<int64_t>(plan.census.catalog_resources);
+    census["documents"] = static_cast<int64_t>(plan.census.documents);
+    census["documents_named"] = static_cast<int64_t>(plan.census.documents_named);
+    census["documents_matched"] = static_cast<int64_t>(plan.census.documents_matched);
+    census["documents_unmatched"] = static_cast<int64_t>(plan.census.documents_unmatched);
+    census["duplicate_names"] = static_cast<int64_t>(plan.census.duplicate_names);
+    census["effects"] = static_cast<int64_t>(plan.census.effects);
+    census["sub_effects"] = static_cast<int64_t>(plan.census.sub_effects);
+    Dictionary behaviours;
+    for (std::size_t i = 0; i < just_godot::kJcParticleBehaviourCount; ++i) {
+        behaviours[String(just_godot::jc_particle_behaviour_name(
+            static_cast<just_godot::JcParticleBehaviour>(i)))] =
+            static_cast<int64_t>(plan.census.behaviour_counts[i]);
+    }
+    census["behaviours"] = behaviours;
+    census["atlas_resolved"] = static_cast<int64_t>(plan.census.atlas_resolved);
+    census["atlas_missing"] = static_cast<int64_t>(plan.census.atlas_missing);
+    census["decal_effects"] = static_cast<int64_t>(plan.census.decal_effects);
+    census["animated_effects"] = static_cast<int64_t>(plan.census.animated_effects);
+    census["additive_effects"] = static_cast<int64_t>(plan.census.additive_effects);
+    census["fallback_effects"] = static_cast<int64_t>(plan.census.fallback_effects);
+    census["fallback_kinds"] = static_cast<int64_t>(plan.census.fallback_kinds);
+    census["catalog_hash"] = static_cast<int64_t>(plan.catalog_hash);
+    census["documents_hash"] = static_cast<int64_t>(plan.documents_hash);
+    result["census"] = census;
+
+    result["hash"] = static_cast<int64_t>(plan.hash);
+    result["disposition"] = String("ok");
+    return result;
+}
+
+Dictionary JCGameBridge::particle_atlas_texture(int64_t record_id, const String &source_name) {
+    // The atlas identity table (section 5.9) is shared with the water contact
+    // particles: the same content-service DDS path resolves any of the 13.
+    return water_particle_texture(record_id, source_name);
+}
+
 Dictionary JCGameBridge::hud_plan() {
     // W9.1: the HUD data/art plan over the opened content service (pure table
     // plus decoded gui_pc.bl records, .abc metrics and art dispositions).
@@ -4758,6 +5027,10 @@ void JCGameBridge::_bind_methods() {
                                 &JCGameBridge::shadow_render_report);
     ClassDB::bind_method(D_METHOD("vegetation_plan_report", "anchor_x", "anchor_z"),
                          &JCGameBridge::vegetation_plan_report, DEFVAL(0.0f), DEFVAL(0.0f));
+    ClassDB::bind_method(D_METHOD("particle_plan_report", "include_documents"),
+                         &JCGameBridge::particle_plan_report, DEFVAL(false));
+    ClassDB::bind_method(D_METHOD("particle_atlas_texture", "record_id", "source_name"),
+                         &JCGameBridge::particle_atlas_texture);
     ClassDB::bind_static_method("JCGameBridge", D_METHOD("shadow_follow_centre", "eye"),
                                 &JCGameBridge::shadow_follow_centre);
     ClassDB::bind_static_method("JCGameBridge", D_METHOD("shadow_receiver_uv", "world"),

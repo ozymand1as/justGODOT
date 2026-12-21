@@ -13,6 +13,7 @@ const JCSaveLoadMenu = preload("res://scripts/save_load_menu.gd")
 const JCTransitionFade = preload("res://scripts/transition_fade.gd")
 const JCWaterFx = preload("res://scripts/water_fx.gd")
 const JCVegetationLayer = preload("res://scripts/vegetation_layer.gd")
+const JCParticleLayer = preload("res://scripts/particle_layer.gd")
 
 ## Emitted when the pause menu's Quit-to-desktop action runs (before the tree
 ## actually quits). Tests observe it without a tree; a real run then quits.
@@ -600,6 +601,7 @@ func initialize(root_path: String = "") -> void:
 	_free_sky()
 	_free_water()
 	_free_vegetation()
+	_free_particle_layer()
 	_free_shadow_mask()
 	debug_log = JCDebugLog.new()
 	asset_manifest = JCAssetManifest.new()
@@ -646,6 +648,8 @@ func initialize(root_path: String = "") -> void:
 	_create_water()
 	# W2.6: the vegetation instancing layer (guarded; presentation only).
 	_create_vegetation()
+	# W2.7: the particle/effect layer (guarded; presentation only).
+	_create_particle_layer()
 	# W2.5: the projected shadow-mask pass + HUD composite (A/B opt-in).
 	_create_shadow_mask()
 	# W3.4: the player character on the rig (guarded; a skipped build keeps
@@ -837,6 +841,7 @@ func shutdown() -> void:
 	_free_sky()
 	_free_water()
 	_free_vegetation()
+	_free_particle_layer()
 	_free_shadow_mask()
 	_free_water_fx()
 	hud_art = {}
@@ -1243,6 +1248,85 @@ func _vegetation_texture_from_bytes(bytes: PackedByteArray, label: String) -> Te
 		return null
 	return bridge.texture_from_rgba8_level(levels[0], int(decoded.get("width", 0)),
 		int(decoded.get("height", 0)))
+
+
+## --- W2.7: particles/decals (jc_emissive/jc_decal) -------------------------
+
+## The particle plan is scanned with its effect documents (the scan reads only
+## the ~24 MiB 512..65536-byte non-SARC band of pc*.arc, so start-up stays
+## cheap) so decoded document curves replace the native fallbacks.
+const PARTICLE_SCAN_DOCUMENTS: bool = true
+const PARTICLE_LAYER_NODE_NAME: String = "ParticleLayer"
+## The W2.7 layer (hidden templates + event one-shots). Null without the
+## extension / World3D - every consumer null-checks.
+var particle_layer: Node3D = null
+## The full particle_plan_report() Dictionary and the layer build report.
+var particle_plan: Dictionary = {}
+var particle_report: Dictionary = {}
+var _particle_texture_provider: Callable = Callable()
+
+
+## Builds the particle/effect layer under World3D from the bridge plan:
+## particles.bl catalog + effect documents -> decoded billboard parameters,
+## atlas joins and the seven native procedural fallbacks. Guarded on every
+## path: no extension / no World3D / no content keeps the run going; a missing
+## atlas texture keeps the layer's labelled fallback, never fabricated art.
+func _create_particle_layer() -> void:
+	_free_particle_layer()
+	if game_bridge == null or world_3d == null:
+		return
+	if not game_bridge.has_method("particle_plan_report"):
+		return
+	var plan: Dictionary = game_bridge.particle_plan_report(PARTICLE_SCAN_DOCUMENTS)
+	if String(plan.get("disposition", "")) != "ok":
+		if debug_log != null:
+			debug_log.warn("particle plan rejected: %s" % str(plan.get("error", {})))
+		return
+	particle_plan = plan
+	var atlas_records: Dictionary = {}
+	for row: Variant in plan.get("atlases", []):
+		var atlas: Dictionary = row
+		atlas_records[String(atlas.get("name", "")).to_lower()] = int(atlas.get("record_id", 0))
+	_particle_texture_provider = func(_kind: String, texture_name: String) -> Texture2D:
+		var key := texture_name.replace("\\", "/").get_file().to_lower()
+		var record := int(atlas_records.get(key, 0))
+		if record == 0 or not game_bridge.has_method("particle_atlas_texture"):
+			return null
+		var resolved: Dictionary = game_bridge.particle_atlas_texture(record, texture_name)
+		var texture: Variant = resolved.get("texture", null)
+		return texture if texture is Texture2D else null
+	particle_layer = JCParticleLayer.new()
+	particle_layer.name = PARTICLE_LAYER_NODE_NAME
+	world_3d.add_child(particle_layer)
+	particle_report = particle_layer.build_from_plan(plan, _particle_texture_provider)
+	if debug_log != null:
+		debug_log.info("particles attached under World3D (behaviours %s, decals %s, missing textures %s, hash %s)" % [
+			str(particle_report.get("behaviours", 0)),
+			str(particle_report.get("decals", 0)),
+			str(particle_report.get("missing_textures", 0)),
+			str(particle_report.get("hash", 0)),
+		])
+
+
+## Frees the particle layer (if any). Guarded: no layer is a no-op.
+func _free_particle_layer() -> void:
+	if particle_layer != null:
+		particle_layer.clear()
+		particle_layer.free()
+		particle_layer = null
+	particle_plan = {}
+	particle_report = {}
+	_particle_texture_provider = Callable()
+
+
+## Spawns one particle event at a world position. Returns the emitter or null
+## (headless / no layer / unknown event): a bounded, labelled skip.
+func spawn_particle_event(event_name: String, position: Vector3) -> Node3D:
+	if particle_layer == null or not is_instance_valid(particle_layer):
+		return null
+	if not particle_layer.has_method("spawn_event"):
+		return null
+	return particle_layer.spawn_event(event_name, position, _particle_texture_provider)
 
 
 ## --- W2.5: projected shadow mask (jc_shadow_mask) ---------------------------
@@ -2165,6 +2249,7 @@ func _drive_muzzle_flash(block: Dictionary) -> void:
 	var flash := _ensure_muzzle_flash()
 	if flash != null:
 		flash.visible = true
+		spawn_particle_event("muzzle_flash", flash.global_position)
 
 
 ## The muzzle quad, parented to the weapon socket (W3.4) when it exists, else
@@ -2605,6 +2690,19 @@ func apply_projectile_state(block: Dictionary) -> int:
 		muzzle_flash_ticks_left = maxi(muzzle_flash_ticks_left, PROJECTILE_FLASH_TICKS)
 		if muzzle_flash != null and is_instance_valid(muzzle_flash):
 			muzzle_flash.visible = true
+		var hit_position := Vector3.ZERO
+		var has_position := false
+		for row: Dictionary in projectile_rows:
+			var position: Variant = row.get("position", null)
+			if position is Array and (position as Array).size() == 3:
+				hit_position = Vector3(float(position[0]), float(position[1]), float(position[2]))
+				has_position = true
+				break
+		if has_position:
+			if explosions > _last_projectile_explosions:
+				spawn_particle_event("explosion", hit_position)
+			else:
+				spawn_particle_event("bullet_impact", hit_position)
 	_last_projectile_impacts = impacts
 	_last_projectile_explosions = explosions
 	return projectile_rows.size()
@@ -2656,7 +2754,9 @@ func _drive_water_fx() -> void:
 		var sound: Dictionary = JCWaterFx.play_audio(game_bridge, event)
 		if not bool(sound.get("played", false)):
 			water_audio_skips += 1
-		var emitter: CPUParticles3D = JCWaterFx.spawn(world_3d, event, game_bridge)
+		var effect: Dictionary = JCParticleLayer.effect_for(
+			particle_plan, JCWaterFx.plan_event_name(int(event.get("kind", -1))))
+		var emitter: CPUParticles3D = JCWaterFx.spawn(world_3d, event, game_bridge, effect)
 		if emitter == null:
 			water_fx_skips += 1
 			continue

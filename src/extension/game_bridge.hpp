@@ -1097,6 +1097,35 @@ public:
     // Main-thread only (reads the archive through the content service).
     Dictionary vegetation_plan_report(float anchor_x = 0.0f, float anchor_z = 0.0f);
 
+    // --- W2.7 particle plan (docs/playability-plan.md W2.7) -----------------
+    //
+    // Builds the particle plan from the opened installation: the particles.bl
+    // CParticleResource catalog (jc_load_particle_catalog) and, when
+    // `include_documents` is true, the XML-style effect documents scanned from
+    // pc.tab (jc_load_particle_documents; records 512..65536 bytes, non-SARC,
+    // ~24 MiB of reads), joined by display-name stem and planned with
+    // jc_plan_particles. Returns a fixed-field Dictionary:
+    //   disposition "ok"|"error"|"skipped", error (bridge shape),
+    //   catalog Dictionary (resources Array[String], nodes, variants, hash),
+    //   effects/sub_effects Arrays (name, display_name, record, behaviour,
+    //     material, atlas {texture, record_id, width, height, columns, rows,
+    //     frame_count, additive, provenance, blend_provenance}, scalars,
+    //     animation, blend, has, provenance, evidence, notes),
+    //   decals Array (name, record, size, lifetime, fade, alpha_blend,
+    //     provenance), fallbacks Array (behaviour, name, additive, lifetime,
+    //     gravity, drag, start_size, end_size, start_alpha, layers,
+    //     provenance, note), atlases Array (the 13 decoded identities),
+    //   events Array (event, behaviour, atlas_record), census Dictionary,
+    //   hash (int64).
+    // Every value is deterministic; no wall clock enters. Main-thread only.
+    Dictionary particle_plan_report(bool include_documents = false);
+
+    // Resolves + decodes one particle atlas by shipped record id (the same
+    // content-service DDS path as water_particle_texture; section 5.9 lists
+    // all 13 decoded atlas identities). Main-thread only. Same result shape
+    // as water_particle_texture.
+    Dictionary particle_atlas_texture(int64_t record_id, const String &source_name);
+
     // The followed shadow box centre for an eye position, no ground sample:
     // X/Z by whole 64 m cells from the captured frame-4230 eye, Y by the
     // camera-height delta (jc_shadow_mask_follow_centre, §5.6 rule). The

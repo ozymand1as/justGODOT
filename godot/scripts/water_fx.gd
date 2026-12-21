@@ -81,6 +81,19 @@ static func kind_name(kind: int) -> String:
 	return KIND_NAMES[kind]
 
 
+## W2.7: the particle-layer event name one water event kind prefers (native
+## mapping mirroring JcParticleEvent). "" for an unknown kind.
+static func plan_event_name(kind: int) -> String:
+	match kind:
+		KIND_PLAYER_ENTER, KIND_PLAYER_EXIT, KIND_PROJECTILE_SPLASH, KIND_BODY_SPLASH:
+			return "water_ring"
+		KIND_PLAYER_SWIM:
+			return "water_bubble"
+		KIND_HULL_SPRAY:
+			return "water_spray"
+	return ""
+
+
 ## Decoded atlas identity for one event kind: {atlas, record_id, file, columns,
 ## rows, provenance}. The identity is decoded; the kind -> atlas choice is
 ## native.
@@ -121,7 +134,15 @@ static func random_stream(seed: int, count: int) -> Array[float]:
 
 ## Deterministic particle parameters for one event kind, scaled by intensity
 ## (0..1) and jittered by the event seed. Empty for an unknown kind.
-static func particle_config(kind: int, intensity: float, seed: int) -> Dictionary:
+##
+## W2.7 (additive): `effect_plan` is one effect row from the particle plan
+## Dictionary (JCGameBridge.particle_plan_report()["effects"]). When it carries
+## decoded document values they replace the native curves below; an empty row
+## keeps the W8.3 behaviour exactly. The returned Dictionary keeps every W8.3
+## key and only adds `atlas_columns`, `atlas_rows`, `atlas_record`,
+## `animation` and `plan_provenance`.
+static func particle_config(kind: int, intensity: float, seed: int,
+		effect_plan: Dictionary = {}) -> Dictionary:
 	var scale: float = clampf(intensity, 0.0, 1.0)
 	var randoms: Array[float] = random_stream(seed, 6)
 	var plan: Dictionary = texture_plan(kind)
@@ -183,6 +204,39 @@ static func particle_config(kind: int, intensity: float, seed: int) -> Dictionar
 			config["additive"] = false
 		_:
 			return {}
+	return apply_effect_plan(config, effect_plan)
+
+
+## W2.7 overlay: replaces native curves with decoded document values when the
+## plan row has them. Never removes a W8.3 key; an empty/failed row returns the
+## config unchanged with plan_provenance "native".
+static func apply_effect_plan(config: Dictionary, effect_plan: Dictionary) -> Dictionary:
+	var identity: Dictionary = texture_plan(int(config.get("kind", -1)))
+	config["atlas_columns"] = int(identity.get("columns", 0))
+	config["atlas_rows"] = int(identity.get("rows", 0))
+	config["atlas_record"] = 0
+	config["plan_provenance"] = "native"
+	if effect_plan.is_empty():
+		return config
+	var has: Dictionary = effect_plan.get("has", {})
+	var applied := false
+	if bool(has.get("lifetime", false)) and float(effect_plan.get("lifetime", 0.0)) > 0.0:
+		config["lifetime"] = float(effect_plan["lifetime"])
+		applied = true
+	if bool(has.get("blend", false)):
+		config["additive"] = bool(effect_plan.get("blend", {}).get("additive", false))
+		applied = true
+	if bool(has.get("animation", false)):
+		config["animation"] = effect_plan.get("animation", {})
+		applied = true
+	var atlas: Dictionary = effect_plan.get("atlas", {})
+	if not atlas.is_empty():
+		config["atlas_columns"] = int(atlas.get("columns", 1))
+		config["atlas_rows"] = int(atlas.get("rows", 1))
+		config["atlas_record"] = int(atlas.get("record_id", 0))
+		applied = true
+	if applied:
+		config["plan_provenance"] = "decoded"
 	return config
 
 
@@ -260,14 +314,15 @@ static func play_audio(bridge: Variant, event: Dictionary) -> Dictionary:
 ## `root`. Returns null when there is nothing to attach to (no root, not in the
 ## tree, headless display server) or the kind is unknown. The caller owns the
 ## node and frees it on `finished` (bounded by MAX_LIVE_EMITTERS).
-static func spawn(root: Node3D, event: Dictionary, bridge: Variant) -> CPUParticles3D:
+static func spawn(root: Node3D, event: Dictionary, bridge: Variant,
+		effect_plan: Dictionary = {}) -> CPUParticles3D:
 	if root == null or not root.is_inside_tree():
 		return null
 	if DisplayServer.get_name() == "headless":
 		return null  # headless-safe: no particle processing without a display
 	var config: Dictionary = particle_config(
 		int(event.get("kind", -1)), float(event.get("intensity", 0.0)),
-		int(event.get("seed", 0)))
+		int(event.get("seed", 0)), effect_plan)
 	if config.is_empty():
 		return null
 	var particles := CPUParticles3D.new()
@@ -300,8 +355,12 @@ static func spawn(root: Node3D, event: Dictionary, bridge: Variant) -> CPUPartic
 	var texture: Dictionary = resolve_texture(bridge, int(config["kind"]))
 	if texture.get("texture") is Texture2D:
 		material.albedo_texture = texture["texture"]
-		var columns: int = maxi(1, int(texture.get("columns", 1)))
-		var rows: int = maxi(1, int(texture.get("rows", 1)))
+		var columns: int = int(config.get("atlas_columns", 0))
+		if columns <= 0:
+			columns = maxi(1, int(texture.get("columns", 1)))
+		var rows: int = int(config.get("atlas_rows", 0))
+		if rows <= 0:
+			rows = maxi(1, int(texture.get("rows", 1)))
 		var frame: int = int(config["frame"])
 		if columns * rows > 1:
 			material.uv1_scale = Vector3(1.0 / float(columns), 1.0 / float(rows), 1.0)

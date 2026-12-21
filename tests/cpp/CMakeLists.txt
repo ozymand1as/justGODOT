@@ -1034,6 +1034,25 @@ target_link_libraries(jc_vegetation_tests PRIVATE
 
 catch_discover_tests(jc_vegetation_tests)
 
+# W2.7 particles/decals/effects: the particles.bl catalog + XML-style effect
+# document reader and the pure particle plan (atlas joins, behaviour
+# classification, native procedural fallbacks, decal quads, canonical hash).
+# The Godot-side layer lives in godot/scripts/particle_layer.gd; the corpus
+# cases are opt-in TEST_CASEs that self-skip without JC_GAME_ROOT.
+add_executable(jc_particle_tests
+    test_particle_reader.cpp
+    test_particle_plan.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/particle_plan.cpp
+)
+jc_enable_warnings(jc_particle_tests)
+target_link_libraries(jc_particle_tests PRIVATE
+    jc_assets
+    jc_archive
+    Catch2::Catch2WithMain
+)
+
+catch_discover_tests(jc_particle_tests)
+
 # World assembler planning-seam tests. world_assembler.cpp also contains the
 # Godot-facing JCWorldAssembler class, so this target compiles it (plus the
 # mesh/terrain/texture bridge translation units its Godot half references) and
