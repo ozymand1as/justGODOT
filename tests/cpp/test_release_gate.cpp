@@ -427,7 +427,6 @@ std::vector<std::string> current_red_gates() {
         "navigation.interior_ceiling",
         "shadows.projected_mask",
         "terrain.regrounding_unproven",
-        "world_mapping.fallback_scene",
     };
 }
 

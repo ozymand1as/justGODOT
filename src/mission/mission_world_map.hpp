@@ -68,9 +68,11 @@ struct MissionBloPayload {
 // --- step 1: mission world positions ---------------------------------------
 
 // Collects the mission's world positions in the reference's fixed order:
-// objective markers (CObjective `marker`), trigger volume centres (CTrigger
-// transform translation — the reference's volume centre IS the Matrix4x3
-// values 9..11), vehicle spawns (CVehicleSpawnPoint transform), agent spawns
+// objective markers (CObjective `marker`, only when the root carries a
+// non-empty string key - the reference `continue`s on an unkeyed objective
+// before reading the marker), trigger volume centres (CTrigger transform
+// translation - the reference's volume centre IS the Matrix4x3 values 9..11),
+// vehicle spawns (CVehicleSpawnPoint transform), agent spawns
 // (CAgentSpawnPoint transform) and weapon objects (CSimpleRigidObject /
 // CDamageableObject whose 0xea402acf `.lod` reference contains "weapon" or
 // "weap_", transform translation). Only usable positions are kept: finite

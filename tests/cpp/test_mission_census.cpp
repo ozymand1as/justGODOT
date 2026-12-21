@@ -821,15 +821,21 @@ TEST_CASE("corpus: every shipped mission runs the acceptance route when JC_GAME_
     CHECK(sweep_census.blocked == 78);
     CHECK(sweep_census.vm_complete == 123);
     CHECK(sweep_census.world_mapped == 201);
-    CHECK(sweep_census.world_resolved == 43);
-    CHECK(sweep_census.fallback_worlds == 158);
+    // W14.18: the position collection now skips a CObjective root without a
+    // string key exactly like the reference (`continue` before the marker is
+    // read), so A1M25 takes the labelled fallback like the reference instead
+    // of resolving against the full inventory: 43/158 -> 42/159.
+    CHECK(sweep_census.world_resolved == 42);
+    CHECK(sweep_census.fallback_worlds == 159);
     CHECK(sweep_census.renderable == 201);
     // W14.B1 moved the sweep hash deliberately (per-mission missing-token
     // rows lost the four case-variant tokens above); every aggregate count is
     // unchanged. W14.B2 moved it again: the relay enable state removes 17
     // unhandled occurrences from the per-mission rows (A1M1 68 -> 63); every
-    // sweep aggregate count (playable/blocked/world) is unchanged.
-    CHECK(sweep_census.report_hash == 0x8ad02188cee817f1ull);
+    // sweep aggregate count (playable/blocked/world) is unchanged. W14.18
+    // moved it again with the world split above (A1M25 fallback); the
+    // playable/blocked counts are unchanged.
+    CHECK(sweep_census.report_hash == 0x25d3fe5ee7e03592ull);
     // The sweep census is deterministic over the same records.
     CHECK(jc_mission_sweep_census(sweep).report_hash == sweep_census.report_hash);
     // Every non-playable mission is blocked with at least one reason and

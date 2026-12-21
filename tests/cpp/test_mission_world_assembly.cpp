@@ -296,6 +296,9 @@ MissionObject make_object(std::optional<std::string> class_name, std::size_t ind
 MissionDefinition make_single_objective_mission() {
     MissionDefinition mission;
     MissionObject object = make_object("CObjective", mission.roots.size());
+    MissionObjectiveFields fields;
+    fields.objective_key = "fixture_objective";
+    object.objective = std::move(fields);
     object.marker = MissionVec3{100.0f, 0.0f, 100.0f};
     mission.objects.push_back(object);
     mission.roots.push_back(RawPropertyNode{});

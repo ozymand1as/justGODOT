@@ -4214,3 +4214,41 @@ Legend for provenance of decisions:
   `python3 tools/frame4230_gate.py --self-test` PASS; `cmake --build --preset
   debug`; `ctest --preset debug` 1340/1340; `python3 tools/check_hygiene.py`
   424 files 0/0; `git diff --check` clean.
+
+### Wave D1 — world mapping scene selection matches the reference (W14.18, gate closed)
+- Root cause: a `CObjective` root without a string key still contributed its
+  marker to the position list. The reference skips that root entirely
+  (`if (key == nullptr || key->text.empty()) continue;` before the marker is
+  read), so A1M25 had 3 query positions here vs the reference's 2. The extra
+  position made `si_cou_intestinofinal.blo` cover 2/2 at 2.269 m and resolve;
+  with the keyed-only rule it covers 1 and A1M25 takes the labelled
+  deterministic fallback, exactly like the reference.
+- A2M10: the card's "16/15" came from the stale N2.5 README text. The current
+  reference `--mission-list=verbose` prints positions=45, scene_positions=44,
+  distance 1.7268 m, scene `we_cou_broadcastcentre.blo`; this port already
+  matched that. The reference source's `collect_positions` also includes agent
+  spawns (five source classes, not the four the N2.5 prose lists); they stay
+  because the reference binary's behaviour is the acceptance target and all
+  201 scene selections match with them.
+- Per-mission comparison (reference verbose catalog vs a per-mission probe of
+  this port over the same archive): 201/201 entries, 129 with keyed
+  objectives, coverage objectives=361 triggers=720 vehicles=109 agents=455
+  weapons=1, and 0 field mismatches in scene, position count, covered count,
+  minimum distance, terrain rect or world rect. The plan card's 356 objectives
+  is stale: the current reference prints 361, and this port has 387 raw
+  `CObjective` roots of which 26 are unkeyed and skipped like the reference.
+- Resolved/fallback before -> after: 43/158 -> 42/159 (same split as the
+  reference).
+- Deliberate pin updates: `tests/cpp/test_mission_census.cpp` world_resolved
+  43 -> 42, fallback_worlds 158 -> 159, sweep report hash
+  `0x8ad02188cee817f1` -> `0x25d3fe5ee7e03592`; the A2M10 corpus pin now checks
+  45 query / 44 covered / 1.73 m and the A1M25 pin checks the reference
+  fallback, 2 positions and terrain `x454..488,z50..65`.
+- Docs: `world_mapping.fallback_scene` left `docs/known-gaps.txt` and entered
+  `docs/known-gaps-closed.txt`; the user guide's 158 count became 159 and the
+  world-mapping bullet left the labelled-gap list.
+- Verification: `cmake --build --preset debug`; `ctest --preset debug`
+  1348/1348; the three mission world-mapping corpus tests with `JC_GAME_ROOT`
+  3/3 (census sweep 1045 assertions); `python3 tools/check_hygiene.py` 431
+  files 0/0; clang-format 18.1.8 `-i` then `--dry-run --Werror` clean;
+  `git diff --check` clean.

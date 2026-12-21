@@ -191,9 +191,11 @@ std::vector<MissionVec3> jc_collect_mission_positions(const MissionDefinition &m
     // Fixed reference order: objective markers, trigger volume centres,
     // vehicle spawns, agent spawns, weapon objects. Each category keeps root
     // order; unusable positions are dropped at collection time (reference
-    // collect_positions). The reference decodes a trigger's volume centre from
-    // the Matrix4x3 (values 9..11), which is exactly this reader's decoded
-    // transform position, so CTrigger objects contribute their transform.
+    // collect_positions). An objective without a string key is skipped
+    // entirely (the reference continues before reading its marker). The
+    // reference decodes a trigger's volume centre from the Matrix4x3
+    // (values 9..11), which is exactly this reader's decoded transform
+    // position, so CTrigger objects contribute their transform.
     std::vector<MissionVec3> objectives;
     std::vector<MissionVec3> triggers;
     std::vector<MissionVec3> vehicles;
@@ -204,6 +206,13 @@ std::vector<MissionVec3> jc_collect_mission_positions(const MissionDefinition &m
         if (!class_name.has_value())
             continue; // untyped inst stubs carry no world position
         if (*class_name == kClassObjective) {
+            // The reference skips a CObjective root with no string key before
+            // it reads anything else (`if (key == nullptr || key->text.empty())
+            // continue;`, mission.cpp), so an unkeyed objective's marker never
+            // reaches the position list. Mirror that exactly.
+            if (!object.objective.has_value() || !object.objective->objective_key.has_value() ||
+                object.objective->objective_key->empty())
+                continue;
             if (object.marker.has_value() && usable_position(*object.marker))
                 objectives.push_back(*object.marker);
         } else if (*class_name == kClassTrigger) {

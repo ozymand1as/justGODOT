@@ -162,6 +162,15 @@ MissionObject make_object(std::optional<std::string> class_name, std::size_t roo
     return object;
 }
 
+// A CObjective fixture with the string key the reference requires before it
+// reads the marker: an unkeyed objective root is skipped entirely
+// (mission_catalog.cpp `if (key == nullptr || key->text.empty()) continue;`).
+void give_objective_key(MissionObject &object, std::string key = "fixture_objective") {
+    MissionObjectiveFields fields;
+    fields.objective_key = std::move(key);
+    object.objective = std::move(fields);
+}
+
 // --- local text helpers (mirror the module's private rules for fixtures) ----
 std::string lower_ascii(std::string_view text) {
     std::string out(text);
@@ -199,19 +208,30 @@ TEST_CASE("world map: collects positions in fixed order and drops unusable") {
     // marker-less objective.
     {
         MissionObject object = make_object("CObjective", mission.roots.size());
+        give_objective_key(object);
         object.marker = MissionVec3{100.0f, 0.0f, 200.0f};
         mission.objects.push_back(object);
         mission.roots.push_back(RawPropertyNode{});
     }
     {
         MissionObject object = make_object("CObjective", mission.roots.size());
+        give_objective_key(object);
         object.marker = MissionVec3{0.0f, 0.0f, 0.0f}; // placeholder: dropped
         mission.objects.push_back(object);
         mission.roots.push_back(RawPropertyNode{});
     }
     {
         MissionObject object = make_object("CObjective", mission.roots.size());
+        give_objective_key(object);
         mission.objects.push_back(object); // no marker: dropped
+        mission.roots.push_back(RawPropertyNode{});
+    }
+    {
+        // No string key: the reference skips the root before reading the
+        // marker, so this usable marker is dropped too.
+        MissionObject object = make_object("CObjective", mission.roots.size());
+        object.marker = MissionVec3{500.0f, 0.0f, 600.0f};
+        mission.objects.push_back(object);
         mission.roots.push_back(RawPropertyNode{});
     }
     // Trigger: volume centre = transform translation (values 9..11).
@@ -521,6 +541,7 @@ TEST_CASE("world map: sibling .cgd fallback only when no loaded container has .l
     MissionDefinition launch_mission;
     {
         MissionObject object = make_object("CObjective", launch_mission.roots.size());
+        give_objective_key(object);
         object.marker = MissionVec3{10.0f, 0.0f, 10.0f};
         launch_mission.objects.push_back(object);
         launch_mission.roots.push_back(RawPropertyNode{});
@@ -563,6 +584,7 @@ TEST_CASE("world map: sibling .cgd fallback only when no loaded container has .l
     {
         MissionDefinition mission;
         MissionObject object = make_object("CObjective", 0);
+        give_objective_key(object);
         object.marker = MissionVec3{10.0f, 0.0f, 10.0f};
         mission.objects.push_back(object);
         mission.roots.push_back(RawPropertyNode{});
@@ -583,6 +605,7 @@ TEST_CASE("world map: sibling .cgd fallback only when no loaded container has .l
     {
         MissionDefinition mission;
         MissionObject object = make_object("CObjective", 0);
+        give_objective_key(object);
         object.marker = MissionVec3{10.0f, 0.0f, 10.0f};
         mission.objects.push_back(object);
         mission.roots.push_back(RawPropertyNode{});
@@ -611,6 +634,7 @@ TEST_CASE("world map: determinism (same inputs, same hash; order independence)")
     MissionDefinition mission;
     for (std::size_t i = 0; i < 3; ++i) {
         MissionObject object = make_object("CObjective", mission.roots.size());
+        give_objective_key(object);
         object.marker = MissionVec3{100.0f + 100.0f * static_cast<float>(i), 0.0f, 100.0f};
         mission.objects.push_back(object);
         mission.roots.push_back(RawPropertyNode{});
@@ -643,6 +667,7 @@ TEST_CASE("world map: determinism (same inputs, same hash; order independence)")
     MissionDefinition shuffled;
     for (std::size_t i = 0; i < 3; ++i) {
         MissionObject object = make_object("CObjective", shuffled.roots.size());
+        give_objective_key(object);
         object.marker = MissionVec3{300.0f - 100.0f * static_cast<float>(i), 0.0f, 100.0f};
         shuffled.objects.push_back(object);
         shuffled.roots.push_back(RawPropertyNode{});
@@ -667,6 +692,7 @@ TEST_CASE("world map: determinism (same inputs, same hash; order independence)")
 TEST_CASE("world map: report strings and invalid mission id") {
     MissionDefinition mission;
     MissionObject object = make_object("CObjective", mission.roots.size());
+    give_objective_key(object);
     object.marker = MissionVec3{100.0f, 0.0f, 100.0f};
     mission.objects.push_back(object);
     mission.roots.push_back(RawPropertyNode{});
@@ -808,10 +834,11 @@ TEST_CASE("corpus: catalog missions map through W1.2 and the attach table when J
           "[mission][corpus][worldmap][catalog]") {
     // W12.1 world selection: every catalog mission resolves from the archive,
     // parses through the generic reader and maps through the W1.2 cover rule +
-    // the W1.4b attach table. Pins the reference's A2M10 evidence (README N2.5:
-    // scene we_cou_broadcastcentre.blo, 15 of 16 positions within 100 m,
-    // minimum 1.73 m, terrain x189..204 z232..239) and the reference's labelled
-    // A1M25 fallback. Opt-in: skips itself when JC_GAME_ROOT is unset.
+    // the W1.4b attach table. Pins the reference's A2M10 evidence (its
+    // --mission-list=verbose line: scene we_cou_broadcastcentre.blo, 44 of 45
+    // positions within 100 m, minimum 1.7268 m, terrain x189..204 z232..239)
+    // and the reference's labelled A1M25 fallback. Opt-in: skips itself when
+    // JC_GAME_ROOT is unset.
     const char *root = std::getenv("JC_GAME_ROOT");
     if (root == nullptr) {
         INFO("skipped: set JC_GAME_ROOT to an original installation to run this test");
@@ -834,7 +861,11 @@ TEST_CASE("corpus: catalog missions map through W1.2 and the attach table when J
 
     const MissionCatalog catalog = MissionCatalog::shipped();
 
-    // A2M10: the second story chapter's shipped mapping evidence.
+    // A2M10: the second story chapter's shipped mapping evidence. The
+    // reference `--mission-list=verbose` line is the pin (its N2.5 README text
+    // "15 of 16" predates agent spawns in collect_positions and is stale):
+    // scene we_cou_broadcastcentre.blo, 45 positions, 44 covered within 100 m,
+    // minimum 1.7268 m, terrain x189..204 z232..239.
     {
         auto bytes = catalog.resolve_mission("A2M10", reader.value());
         REQUIRE(bytes.has_value());
@@ -848,10 +879,8 @@ TEST_CASE("corpus: catalog missions map through W1.2 and the attach table when J
         CHECK(report.match.resolved);
         CHECK(report.scene == "we_cou_broadcastcentre.blo");
         CHECK_FALSE(report.fallback);
-        // The reference README's "15 of 16" comes from its fast catalog path
-        // (nested records excluded); this port parses the complete mission
-        // like the reference's full viewer, so the query is larger. The
-        // scene, the minimum distance and the terrain rect agree exactly.
+        CHECK(report.query_positions == 45);
+        CHECK(report.match.matched_positions == 44);
         CHECK(report.match.distance == Catch::Approx(1.73f).margin(0.01f));
         CHECK(report.terrain.valid);
         CHECK(report.terrain.first_sample_x == 189);
@@ -881,12 +910,13 @@ TEST_CASE("corpus: catalog missions map through W1.2 and the attach table when J
         CHECK(mapped.value().include_cgd_placements);
     }
 
-    // A1M25: whichever way the cover rule decides, the report contract holds:
-    // a resolved scene is named, and an unresolved one takes the labelled
-    // deterministic fallback (never presented as the mission area). The
-    // reference README observed the fallback here; this port currently
-    // resolves it against the full inventory, so the test pins the contract,
-    // not the reference's outcome.
+    // A1M25: the reference falls back here (its `--mission-list=verbose` line
+    // is scene=unresolved, positions=2, terrain x454..488 z50..65): the two
+    // keyed objective markers are ~2000 m apart and no single scene container
+    // covers both. One CObjective root carries a marker but no string key, and
+    // the reference skips that root entirely; the collection does the same, so
+    // the report takes the labelled deterministic fallback and never presents
+    // it as the mission area.
     {
         auto bytes = catalog.resolve_mission("A1M25", reader.value());
         REQUIRE(bytes.has_value());
@@ -897,14 +927,16 @@ TEST_CASE("corpus: catalog missions map through W1.2 and the attach table when J
         REQUIRE(mapped.has_value());
         INFO(jc_mission_world_map_report(mapped.value()));
         const MissionWorldMapReport &report = mapped.value();
-        CHECK_FALSE(report.scene.empty());
-        CHECK(report.fallback == !report.match.resolved);
-        if (report.fallback) {
-            CHECK(report.scene == std::string(kMissionFallbackScene));
-            CHECK(report.note == std::string(kMissionFallbackNote));
-        } else {
-            CHECK(report.note.empty());
-        }
+        CHECK(report.fallback);
+        CHECK_FALSE(report.match.resolved);
+        CHECK(report.scene == std::string(kMissionFallbackScene));
+        CHECK(report.note == std::string(kMissionFallbackNote));
+        CHECK(report.query_positions == 2);
+        CHECK(report.terrain.valid);
+        CHECK(report.terrain.first_sample_x == 454);
+        CHECK(report.terrain.last_sample_x == 488);
+        CHECK(report.terrain.first_sample_z == 50);
+        CHECK(report.terrain.last_sample_z == 65);
         const JCResult<MissionWorldMapReport> again =
             jc_map_mission_world("A1M25", parsed.value(), views);
         REQUIRE(again.has_value());

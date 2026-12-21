@@ -168,8 +168,9 @@ original installation is untouched.
   frontend, not in headless CI.
 - **W12 sweep over all shipped missions**: 201 missions, **123 playable**,
   **78 blocked**. Every mission's world maps and parses (`world mapped 201`,
-  `renderable 201`); of the 123 that run their VM to completion, 43 resolve
-  their world directly and 158 use the labelled W1.2 fallback mapping.
+  `renderable 201`); of the 123 that run their VM to completion, 42 resolve
+  their world directly and 159 use the labelled W1.2 fallback mapping (the
+  same split the reference reports).
   Blocked reasons: `vm_no_objectives` 64, `vm_failed` 11,
   `vm_objectives_active` 3, `vm_missing_tokens` 30. Every blocked mission
   prints its exact `class:token` list; nothing is silently skipped.
@@ -202,8 +203,6 @@ entry is stale, so a new gap cannot appear silently.
   the frame-4230 capture enables it. The rendered mask and the frame comparison
   still need a desktop GPU run, and the gate's shadow ROI is diagnostic-only
   until a screen projection is decoded.
-- **World mapping for 158 of 201 missions** uses the labelled W1.2 fallback
-  scene; revisit the cover rule.
 - **78 missions blocked** by mission-VM tokens (see above).
 - **Minimap** is a labelled equivalent (ramp + raster + roads); the guest 8x8
   tile bake is not implemented.
