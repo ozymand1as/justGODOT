@@ -147,6 +147,17 @@ const char *jc_checkpoint_reconcile_action_name(CheckpointReconcileAction action
     return "unknown";
 }
 
+// --- transform helpers ----------------------------------------------------------
+
+float jc_actor_transform_yaw(const ActorTransform &transform) noexcept {
+    const float x = transform.values[0];
+    const float z = transform.values[2];
+    if (std::abs(x) < 1e-20f && std::abs(z) < 1e-20f) {
+        return 0.0f;
+    }
+    return std::atan2(x, z);
+}
+
 // --- spawn-command mapping (plan 6.4/6.3) ---------------------------------------
 
 // Maps a spawn WorldCommandKind onto an ActorKind (spawn_agent -> agent,

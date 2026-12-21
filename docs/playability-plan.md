@@ -923,6 +923,17 @@ User answers + jcause investigation. Each resolution names its evidence.
     lookups stay exact: the archive is a flat case-sensitive inventory in the
     shipped data, with no case-folded fallback. Recorded as decision §7 item
     11; closed in `docs/known-gaps-closed.txt`.
+12. **NPC heading residual — RESOLVED (B4, W14.10).** The documented ~9 degree
+    residual came from evaluating the cached basis row with `atan2(z, x)` and
+    comparing it to a road-raster fit, not from a missing orientation term. The
+    decoded Matrix4x3 forward row (`docs/decoding-reference.md` §2.8) gives
+    `atan2(x, z)`, and the guest minimap heading uses the same argument order
+    (JustCause.exe `0x7521ac` calls `atan2l`). With that convention the
+    recovered A1M1 agent rows agree within 0.03 degrees (31 rows, max
+    0.0284), and the npc-3000 row differs from the swapped order by exactly
+    8.589 degrees. Which object the camera-chain `+0x20` vector belongs to is
+    a separate question, not part of this gate. Closed in
+    `docs/known-gaps-closed.txt`.
 
 **Remaining unknowns (non-blocking, tracked in code/docs):** interior /
 multi-level navigation ceiling (next-steps step 13); `.spg` kdtree bytes

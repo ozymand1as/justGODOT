@@ -2910,17 +2910,6 @@ std::string behaviour_stem(std::string_view reference) {
     return stem;
 }
 
-float basis_yaw(const ActorTransform &transform) noexcept {
-    // Mission spawn matrix: values 0..2 are the forward row (docs section
-    // 1.3/2.8). A zero row keeps yaw 0 (never guessed).
-    const float x = transform.values[0];
-    const float z = transform.values[2];
-    if (std::abs(x) < 1e-20f && std::abs(z) < 1e-20f) {
-        return 0.0f;
-    }
-    return std::atan2(x, z);
-}
-
 } // namespace
 
 void JCGameSession::attach_agent_behaviour(JcSessionAgent &agent, std::string_view reference) {
@@ -3030,7 +3019,7 @@ void JCGameSession::sync_agent_runtime() {
             record.has_value() && record->faction >= 0 ? record->faction : item.agent->faction;
         agent.hostile = jc_faction_hostility(agent.faction) != 0;
         agent.weapon_id = item.agent->weapon_id;
-        agent.yaw = record.has_value() ? basis_yaw(record->transform) : 0.0f;
+        agent.yaw = record.has_value() ? jc_actor_transform_yaw(record->transform) : 0.0f;
         agent.rng_state = jc_agent_rng_seed(agent_world_seed_, item.spawn_index);
         // Native policy mirrors the reference: squad alert radius is the
         // sight radius and authored cover is searched within 40 m.
@@ -3363,7 +3352,7 @@ void JCGameSession::spawn_ragdoll_for_actor(SpawnIndex spawn_index, std::uint64_
     JcRagdollDeathSpawn spawn;
     spawn.feet = {record->transform.values[9], record->transform.values[10],
                   record->transform.values[11]};
-    spawn.yaw = basis_yaw(record->transform);
+    spawn.yaw = jc_actor_transform_yaw(record->transform);
     // Deterministic spread: a pure function of the spawn slot and the death
     // tick (no wall clock, no randomness source outside the state).
     spawn.seed = static_cast<std::uint64_t>(spawn_index) * 0x9E3779B97F4A7C15ull ^ tick;

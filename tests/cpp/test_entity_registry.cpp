@@ -10,8 +10,10 @@
 #include "runtime/actor_factory.hpp"
 #include "runtime/entity_registry.hpp"
 
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -19,6 +21,7 @@
 #include <vector>
 
 using namespace just_godot;
+using Catch::Approx;
 
 namespace {
 
@@ -853,4 +856,30 @@ TEST_CASE("vehicle physics state writes only vehicle records and joins the hash"
     const JCResult<ActorRecord> unknown = registry.set_vehicle_physics_state(99, state);
     REQUIRE_FALSE(unknown.has_value());
     CHECK(unknown.error().code == JCErrorCode::out_of_range);
+}
+
+// The Matrix4x3 facing convention (docs/decoding-reference.md 2.8): forward is
+// values 0..2 and yaw is atan2(x, z). The guest minimap computes its heading
+// with the same atan2 argument order (JustCause.exe 0x7521ac calls atan2l), so
+// the opposite order is the documented residual, not another orientation.
+TEST_CASE("actor transform yaw uses the decoded forward row convention",
+          "[runtime][entity_registry]") {
+    // Recovered npc-3000 minimap player basis row 0 (the reference tree's
+    // M79 heap recovery, docs/m79-minimap-draw-path.md; the dump is not
+    // committed). The row is orthonormal, so it is a real recovered state.
+    ActorTransform npc;
+    npc.authored = true;
+    npc.values[0] = -0.652169f;
+    npc.values[2] = -0.758074f;
+    const float yaw = jc_actor_transform_yaw(npc);
+    CHECK(yaw == Approx(-2.4312f).margin(1e-3f));
+
+    // atan2(z, x) is exactly the ~9 degree residual recorded against the road
+    // search fit; pin the size so a convention regression is visible.
+    const float swapped = std::atan2(npc.values[2], npc.values[0]);
+    constexpr float kRadToDeg = 57.29577951308232f;
+    CHECK(std::abs(swapped - yaw) * kRadToDeg == Approx(8.589f).margin(0.05f));
+
+    // A zero forward row keeps yaw 0 (never guessed).
+    CHECK(jc_actor_transform_yaw(ActorTransform{}) == 0.0f);
 }

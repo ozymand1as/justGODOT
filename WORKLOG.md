@@ -3987,3 +3987,32 @@ Legend for provenance of decisions:
   `godot/scripts/game_root.gd`, `godot/tests/test_movie_layer.gd`,
   `godot/tests/test_game_root.gd`.
 - NEXT: Wave B4 (`ai.npc_heading_residual`).
+
+### Wave B4 — NPC heading residual measured against recovered oracle rows (W14.10)
+- The documented ~9 degree residual is a measurement-convention artifact, not
+  a missing orientation term. The recovered npc-3000 basis row evaluates to
+  220.705 degrees with the decoded `atan2(x, z)`; the road fit is 220 degrees
+  (0.705 residual). `atan2(z, x)` gives 229.295 degrees: exactly the recorded
+  8.589 degree delta.
+- The guest minimap reads heading from the camera-chain object's `+0x20`
+  vector through `atan2l` (JustCause.exe `0x7521ac`; arguments pushed z then
+  x), so the guest uses the same argument order as the decoded Matrix4x3
+  forward row (`docs/decoding-reference.md` §2.8).
+- A1M1 check: 31 recovered agent forward rows match our spawn yaw within
+  rounding (max 0.0284 degrees, mean 0.0141; histogram <0.01: 13,
+  0.01-0.02: 13, 0.02-0.03: 5, >0.03: 0). No per-prototype offset exists.
+- Code: `jc_actor_transform_yaw` in `src/runtime/entity_registry.cpp` replaces
+  the local `basis_yaw` in `src/runtime/game_session.cpp`; the forward-row
+  convention and the zero-row guard live in one place.
+- Tests: `tests/cpp/test_entity_registry.cpp` pins the npc-3000 row, the
+  8.589 degree swapped-order delta and the zero row;
+  `tests/cpp/test_mission_world_assembly.cpp` pins per-agent A1M1 headings
+  against the 31 reference rows and requires the max residual below 1 degree.
+- Verification: `cmake --build --preset debug`; `ctest --preset debug`
+  1329/1329; `JC_GAME_ROOT=... ctest -R "agent|minimap|actor transform yaw|A1M1 mission world"` 35/35;
+  hygiene 0/0; clang-format clean; `git diff --check` clean.
+- Closed `ai.npc_heading_residual`: open list 20 -> 19, closed registry
+  8 -> 9. Evidence: `src/runtime/entity_registry.cpp`,
+  `tests/cpp/test_entity_registry.cpp`,
+  `tests/cpp/test_mission_world_assembly.cpp`.
+- NEXT: Wave B5 (`ai.spg_kdtree`).

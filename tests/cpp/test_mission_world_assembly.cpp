@@ -19,6 +19,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -1085,6 +1086,46 @@ TEST_CASE("corpus: A1M1 mission world assembly when JC_GAME_ROOT is set",
                                 << " objects=" << objects << " deferred=" << deferred);
     REQUIRE(agents > 0);
     REQUIRE(vehicles > 0);
+
+    // Per-agent heading pin against the reference tree's recovered states
+    // (jcause-rework out/m11-terrain/off.log `mission.agent[i]` forward rows,
+    // in root order; the log is not committed). Each forward is the decoded
+    // Matrix4x3 row 0, so the residual must be rounding-only, not a
+    // prototype-dependent offset.
+    constexpr std::array<std::array<float, 2>, 31> kReferenceAgentForward = {{
+        {-0.112f, 0.994f}, {-0.638f, 0.770f}, {-0.638f, 0.770f}, {-0.638f, 0.770f},
+        {0.992f, -0.125f}, {0.992f, -0.125f}, {0.992f, -0.125f}, {0.665f, 0.747f},
+        {0.665f, 0.747f},  {0.665f, 0.747f},  {0.992f, 0.124f},  {0.992f, 0.124f},
+        {-1.000f, 0.015f}, {0.940f, -0.341f}, {0.940f, -0.341f}, {0.940f, -0.341f},
+        {0.904f, -0.428f}, {0.904f, -0.428f}, {0.904f, -0.428f}, {0.773f, -0.634f},
+        {0.773f, -0.634f}, {0.717f, -0.697f}, {0.591f, -0.807f}, {0.717f, -0.697f},
+        {0.591f, -0.807f}, {0.904f, -0.428f}, {0.904f, -0.428f}, {0.904f, -0.428f},
+        {0.940f, -0.341f}, {0.940f, -0.341f}, {0.940f, -0.341f},
+    }};
+    std::size_t agent_index = 0;
+    float max_residual_deg = 0.0f;
+    for (const JCSpawnPointRef &point : points) {
+        if (point.kind != ActorKind::agent) {
+            continue;
+        }
+        REQUIRE(point.has_transform);
+        REQUIRE(agent_index < kReferenceAgentForward.size());
+        const std::array<float, 2> &forward = kReferenceAgentForward[agent_index];
+        const float expected = std::atan2(forward[0], forward[1]);
+        float residual = point.transform.yaw - expected;
+        constexpr float kPi = 3.14159265358979323846f;
+        while (residual > kPi) {
+            residual -= 2.0f * kPi;
+        }
+        while (residual < -kPi) {
+            residual += 2.0f * kPi;
+        }
+        max_residual_deg = std::max(max_residual_deg, std::abs(residual) * 180.0f / kPi);
+        ++agent_index;
+    }
+    REQUIRE(agent_index == kReferenceAgentForward.size());
+    INFO("agent heading max residual deg: " << max_residual_deg);
+    REQUIRE(max_residual_deg < 1.0f);
 
     // The terrain rect chunks (W1.3: the A1M1 rect enumerates 24 chunks).
     JCTerrainPlanDesc desc;

@@ -104,6 +104,13 @@ struct ActorTransform {
     bool authored = false;
 };
 
+// Decoded Matrix4x3 facing yaw (docs/decoding-reference.md 2.8): the forward
+// row is values 0..2, so yaw = atan2(forward.x, forward.z). The guest minimap
+// reads its heading with the same atan2(x, z) argument order (JustCause.exe
+// 0x7521ac calls atan2l), while atan2(z, x) leaves the documented ~9 degree
+// residual at the recovered npc-3000 state. A zero forward row returns 0.
+float jc_actor_transform_yaw(const ActorTransform &transform) noexcept;
+
 // ActorHandle (plan 3.4): {kind, stable_spawn_index, generation}. A value
 // type — the only safe way to reference an actor across time. Resolving a
 // handle validates kind and generation (EntityRegistry::resolve); a stale

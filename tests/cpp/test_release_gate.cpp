@@ -412,7 +412,6 @@ std::vector<std::string> check_gap_registry(const std::vector<KnownGap> &open,
 // this list requires the gate to become green first.
 std::vector<std::string> current_red_gates() {
     return {
-        "ai.npc_heading_residual",
         "ai.spg_kdtree",
         "audio.frontend_unverified",
         "ci.cross_platform_unverified",
