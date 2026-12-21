@@ -197,6 +197,74 @@ struct JcStreamInstanceBatchPlan {
 JcStreamInstanceBatchPlan jc_plan_stream_instance_batch(const JcWorldScenePlan &scene,
                                                         JcChunkCell cell) noexcept;
 
+// --- static prop batching + LOD (W13.1) --------------------------------------
+
+// One static prop candidate for the batching plan. `family` is the caller's
+// shared-mesh key (the GDScript layer uses the node's batch_family metadata,
+// then the .rbm reference, then the mesh resource path); two items of one
+// family share the mesh and may join one MultiMesh. `lod_levels` is the
+// length of the decoded .lod chain the asset exposes (0 is treated as 1: no
+// chain -> the base level only). `distance_meters` is the player/camera
+// distance that selects the level.
+struct JcPropBatchItem {
+    std::string family;
+    std::uint32_t lod_levels = 1;
+    float distance_meters = 0.0f;
+};
+
+// The documented batching budget: a MultiMesh batch never exceeds
+// `max_instances_per_batch` instances (a full batch flushes and the next
+// starts in item order), and `max_batches` (0 = unbounded) caps the total.
+// Over-cap batches are dropped and COUNTED in the plan (never silently).
+struct JcPropBatchBudget {
+    std::uint32_t max_instances_per_batch = 1024;
+    std::uint32_t max_batches = 0;
+};
+
+// One planned batch: the items sharing one (family, LOD level) that fit the
+// budget. `batch` is the global batch index and therefore the deterministic
+// attach order (ascending). `item_indices` keeps the caller's item order.
+struct JcPropBatchGroup {
+    std::string family;
+    std::uint32_t lod_level = 0;
+    std::uint32_t batch = 0;
+    std::vector<std::uint32_t> item_indices;
+};
+
+// The static prop batching plan. `groups` is in attach order: first-seen
+// (family, LOD level) order over the items, split by the instance budget.
+// `batched_instances` counts instances in groups of two or more (the ones the
+// layer turns into MultiMeshInstance3D nodes); `single_instances` counts
+// groups of one (they stay individual MeshInstance3D nodes).
+// `flushed_batches` counts batches closed early because the instance budget
+// was full and the same key had more items; `dropped_*` count the max_batches
+// cap (deterministic tail drop). `plan_hash` is the FNV-1a digest of the
+// groups in attach order (family bytes, LOD level, item indices).
+struct JcPropBatchPlan {
+    std::vector<JcPropBatchGroup> groups;
+    std::uint32_t batch_count = 0;
+    std::uint32_t batched_instances = 0;
+    std::uint32_t single_instances = 0;
+    std::uint32_t flushed_batches = 0;
+    std::uint32_t dropped_batches = 0;
+    std::uint32_t dropped_instances = 0;
+    std::uint64_t plan_hash = 0;
+};
+
+// Selects the LOD level index for one prop: the same native distance bands as
+// the streaming LOD policy (kJCStreamLodBandNearMeters/FarMeters), clamped to
+// the decoded chain length. `lod_levels` 0 selects 0 (the caller labels the
+// record as having no decoded chain). Provenance: the band thresholds are
+// NATIVE (the repository holds no decoded runtime threshold policy; the
+// optional float in a .lod file has unknown semantics, docs section 2.3);
+// the chain length is decoded when it comes from a parsed .lod. Pure.
+std::uint32_t jc_prop_lod_level_index(std::uint32_t lod_levels, float distance_meters) noexcept;
+
+// Plans the static prop batches over `items` with `budget`. Pure;
+// deterministic; no Godot types.
+JcPropBatchPlan jc_plan_prop_batches(std::span<const JcPropBatchItem> items,
+                                     const JcPropBatchBudget &budget) noexcept;
+
 // --- the production streaming configuration ----------------------------------
 
 // The production JcChunkStreamerConfig (labelled native choices over the
@@ -427,6 +495,17 @@ public:
     //   (the shared t1 detail texture, record 3939513569, section 5.2);
     //   streamer_live / streamer_tick: the owned streamer's live count/tick
     //   (0 before configure); has_player_cell: set_player_cell ran;
+    //   terrain_chunk_nodes / terrain_shared_cells: the W13.1 chunk batching
+    //   (one terrain quad node per 512 m chunk, shared by every live cell
+    //   inside it, with the total live-cell references);
+    //   instance_multimesh_groups / instance_single_groups: the instances
+    //   path's MultiMesh vs individual node counts (0 in production until the
+    //   per-cell .blo source exists);
+    //   drain_batch_limit: the bounded events per drain_pending call;
+    //   last_drain_order: Array[String] of the last drain's events in the
+    //   exact order they were processed ("terrain:x:z:attach" style) — the
+    //   pinned attach order (queue FIFO = the streamer's canonical order,
+    //   never decode completion order);
     //   load_radius / live_margin / max_live_chunks / budget fields: the
     //   active config (the JcChunkStreamerConfig struct defaults before
     //   configure()).
@@ -496,6 +575,11 @@ private:
     std::uint64_t nodes_built_ = 0;
     std::uint64_t nodes_skipped_ = 0;
     std::uint64_t nodes_freed_ = 0;
+    // W13.1 batching counters: instances groups built as MultiMesh vs single
+    // nodes, and the last drain's event order (the pinned attach order).
+    std::uint64_t instance_multimesh_groups_ = 0;
+    std::uint64_t instance_single_groups_ = 0;
+    std::vector<std::string> last_drain_order_;
     // W2.2 material dispositions (nodes_built counts both).
     std::uint64_t terrain_shader_materials_ = 0;
     std::uint64_t terrain_fallback_materials_ = 0;

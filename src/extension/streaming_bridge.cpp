@@ -266,6 +266,112 @@ JcStreamInstanceBatchPlan jc_plan_stream_instance_batch(const JcWorldScenePlan &
     return plan;
 }
 
+std::uint32_t jc_prop_lod_level_index(std::uint32_t lod_levels, float distance_meters) noexcept {
+    // The native band policy shared with the streaming LOD (the .lod float is
+    // not a threshold; docs section 2.3): near -> 0, far -> 1, beyond -> the
+    // last decoded level. 0 levels is treated as the base-only chain.
+    const std::uint32_t levels = lod_levels == 0 ? 1 : lod_levels;
+    std::uint32_t band = 0;
+    if (distance_meters > kJCStreamLodBandNearMeters) {
+        band = 1;
+    }
+    if (distance_meters > kJCStreamLodBandFarMeters) {
+        band = 2;
+    }
+    return std::min(band, levels - 1);
+}
+
+namespace {
+
+// FNV-1a 64-bit over the plan's canonical fields (little-endian u32 words).
+constexpr std::uint64_t kFnvOffsetBasis = 1469598103934665603ull;
+constexpr std::uint64_t kFnvPrime = 1099511628211ull;
+
+void fnv_mix_u32(std::uint64_t &hash, std::uint32_t value) noexcept {
+    for (int shift = 0; shift < 32; shift += 8) {
+        hash ^= static_cast<std::uint64_t>((value >> shift) & 0xffu);
+        hash *= kFnvPrime;
+    }
+}
+
+void fnv_mix_string(std::uint64_t &hash, const std::string &text) noexcept {
+    for (const char character : text) {
+        hash ^= static_cast<std::uint64_t>(static_cast<unsigned char>(character));
+        hash *= kFnvPrime;
+    }
+}
+
+} // namespace
+
+JcPropBatchPlan jc_plan_prop_batches(std::span<const JcPropBatchItem> items,
+                                     const JcPropBatchBudget &budget) noexcept {
+    JcPropBatchPlan plan;
+    const std::uint32_t max_instances = std::max<std::uint32_t>(budget.max_instances_per_batch, 1);
+    // 1. First-seen (family, LOD level) grouping in item order. The map only
+    //    speeds the lookup; iteration is over the ordered vector, so no
+    //    map-iteration order leaks into the result.
+    std::vector<JcPropBatchGroup> keyed;
+    std::map<std::pair<std::string, std::uint32_t>, std::size_t> lookup;
+    for (std::size_t index = 0; index < items.size(); ++index) {
+        const JcPropBatchItem &item = items[index];
+        const std::uint32_t lod = jc_prop_lod_level_index(item.lod_levels, item.distance_meters);
+        const auto key = std::make_pair(item.family, lod);
+        auto found = lookup.find(key);
+        if (found == lookup.end()) {
+            JcPropBatchGroup group;
+            group.family = item.family;
+            group.lod_level = lod;
+            found = lookup.emplace(key, keyed.size()).first;
+            keyed.push_back(std::move(group));
+        }
+        keyed[found->second].item_indices.push_back(static_cast<std::uint32_t>(index));
+    }
+    // 2. The budget flush rule: split every key's item list into consecutive
+    //    batches of at most max_instances, in key order. A full batch with
+    //    more items behind it is a flush. The max_batches cap drops the tail
+    //    deterministically and counts it.
+    for (const JcPropBatchGroup &full : keyed) {
+        for (std::size_t begin = 0; begin < full.item_indices.size(); begin += max_instances) {
+            const std::size_t remaining = full.item_indices.size() - begin;
+            if (budget.max_batches != 0 && plan.batch_count >= budget.max_batches) {
+                plan.dropped_batches +=
+                    static_cast<std::uint32_t>((remaining + max_instances - 1) / max_instances);
+                plan.dropped_instances += static_cast<std::uint32_t>(remaining);
+                break;
+            }
+            JcPropBatchGroup group;
+            group.family = full.family;
+            group.lod_level = full.lod_level;
+            group.batch = plan.batch_count++;
+            const std::size_t end = std::min(begin + max_instances, full.item_indices.size());
+            group.item_indices.assign(full.item_indices.begin() +
+                                          static_cast<std::ptrdiff_t>(begin),
+                                      full.item_indices.begin() + static_cast<std::ptrdiff_t>(end));
+            if (group.item_indices.size() >= 2) {
+                plan.batched_instances += static_cast<std::uint32_t>(group.item_indices.size());
+            } else {
+                ++plan.single_instances;
+            }
+            plan.groups.push_back(std::move(group));
+            if (end < full.item_indices.size()) {
+                ++plan.flushed_batches;
+            }
+        }
+    }
+    // 3. The deterministic plan digest (attach order, family, LOD, items).
+    std::uint64_t hash = kFnvOffsetBasis;
+    for (const JcPropBatchGroup &group : plan.groups) {
+        fnv_mix_string(hash, group.family);
+        fnv_mix_u32(hash, group.lod_level);
+        fnv_mix_u32(hash, group.batch);
+        for (const std::uint32_t item_index : group.item_indices) {
+            fnv_mix_u32(hash, item_index);
+        }
+    }
+    plan.plan_hash = hash;
+    return plan;
+}
+
 JcChunkStreamerConfig jc_stream_production_config() noexcept {
     // The defaults are kept where they exist (budget, max_load_retries);
     // the radii/capacity/rearm are the documented native production choices
@@ -741,9 +847,17 @@ Dictionary JCStreamingBridge::drain_pending() {
     // per-tick attach/eviction budgets; this bound caps the per-frame
     // materialization work. The remainder waits for the next call.
     std::uint32_t drained = 0;
+    last_drain_order_.clear();
     while (!pending_.empty() && drained < kDrainBatchDefault) {
         const PendingEvent event = pending_.front();
         pending_.pop_front();
+        // The pinned attach order: the observable drain order is the queue's
+        // FIFO order (the streamer emits in canonical cell-major key order),
+        // never the order a decode happened to finish in.
+        last_drain_order_.push_back(
+            std::string(event.key.kind == JcChunkKind::Terrain ? "terrain:" : "instances:") +
+            std::to_string(event.key.x) + ":" + std::to_string(event.key.z) + ":" +
+            (event.attached ? "attach" : "detach"));
         if (event.attached) {
             drain_attach(event);
         } else {
@@ -806,6 +920,25 @@ Dictionary JCStreamingBridge::stats() const {
         static_cast<int64_t>(streamer_ != nullptr ? streamer_->live_count() : 0);
     result["streamer_tick"] = static_cast<int64_t>(streamer_ != nullptr ? streamer_->tick() : 0);
     result["has_player_cell"] = has_player_cell_;
+    // W13.1 chunk batching: the terrain quad nodes are shared per 512 m chunk
+    // (one node serves every live cell inside it) and the instances path
+    // groups records into MultiMesh batches; these counters expose both.
+    result["terrain_chunk_nodes"] = static_cast<int64_t>(terrain_chunk_nodes_.size());
+    result["terrain_shared_cells"] = [&]() {
+        std::int64_t total = 0;
+        for (const auto &entry : terrain_chunk_refs_) {
+            total += static_cast<std::int64_t>(entry.second);
+        }
+        return total;
+    }();
+    result["instance_multimesh_groups"] = static_cast<int64_t>(instance_multimesh_groups_);
+    result["instance_single_groups"] = static_cast<int64_t>(instance_single_groups_);
+    result["drain_batch_limit"] = static_cast<int64_t>(kDrainBatchDefault);
+    Array drain_order;
+    for (const std::string &entry : last_drain_order_) {
+        drain_order.push_back(String(entry.c_str()));
+    }
+    result["last_drain_order"] = drain_order;
     result["config"] = config;
     return result;
 }
@@ -1103,6 +1236,7 @@ void JCStreamingBridge::attach_instance_chunk(const JcChunkKey &key) {
             node->set_meta(StringName("stream_provenance"), String("native"));
             container->add_child(node);
             ++nodes_built_;
+            ++instance_multimesh_groups_;
         } else {
             const std::size_t placement_index = group.placement_indices.front();
             const JcWorldPlacement &placement = scene.placements[placement_index];
@@ -1117,6 +1251,7 @@ void JCStreamingBridge::attach_instance_chunk(const JcChunkKey &key) {
             node->set_meta(StringName("stream_provenance"), String("native"));
             container->add_child(node);
             ++nodes_built_;
+            ++instance_single_groups_;
         }
         ++ordinal;
     }

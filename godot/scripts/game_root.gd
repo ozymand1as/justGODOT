@@ -14,6 +14,7 @@ const JCSaveLoadMenu = preload("res://scripts/save_load_menu.gd")
 const JCTransitionFade = preload("res://scripts/transition_fade.gd")
 const JCWaterFx = preload("res://scripts/water_fx.gd")
 const JCVegetationLayer = preload("res://scripts/vegetation_layer.gd")
+const JCPropBatchLayer = preload("res://scripts/prop_batch_layer.gd")
 const JCParticleLayer = preload("res://scripts/particle_layer.gd")
 
 ## Emitted when the pause menu's Quit-to-desktop action runs (before the tree
@@ -492,6 +493,16 @@ var vegetation_layer: Node3D = null
 ## The last vegetation build report (types/instances/skips/fallbacks/hash);
 ## empty until built.
 var vegetation_report: Dictionary = {}
+
+## W13.1 static prop batching: the prop batch layer over the mission world's
+## static WorldInstance_* nodes (one MultiMeshInstance3D per shared family,
+## LOD-selected by distance). Actor gameplay nodes never enter it. Null
+## outside a mission world; freed with the mission world root.
+const PROP_BATCH_LAYER_NODE_NAME: String = "PropBatchLayer"
+var prop_batch_layer: Node3D = null
+## The last prop batching report (families/batches/budget/LOD/attach order/
+## plan hash); empty until built.
+var prop_batching_report: Dictionary = {}
 
 ## W2.5 projected shadow mask: the 1024^2 SubViewport (white clear, own
 ## World3D), its orthographic light camera oriented by the decoded §5.6 light
@@ -3417,6 +3428,9 @@ func build_mission_world(mission_id: String) -> Dictionary:
 	# no-mission runs. Guarded: without the extension/content the bridge
 	# returns a structured Dictionary and the run keeps going.
 	_start_streaming(root)
+	# W13.1: batch the world's static prop nodes once the world is attached.
+	# Presentation only: the session state (and its hash) is untouched.
+	_build_prop_batching(root)
 	return result
 
 
@@ -3722,6 +3736,10 @@ func begin_mission(mission_id: String) -> Dictionary:
 ## freed parent would leave dangling node pointers).
 func _free_mission_world() -> void:
 	_stop_streaming()
+	# The batch layer rides under the mission world root: drop the references
+	# before the root is freed (the root owns and frees the layer's nodes).
+	prop_batch_layer = null
+	prop_batching_report = {}
 	_actor_nodes_by_spawn.clear()
 	_destroyed_labels.clear()
 	_last_destroyed_index = -1
@@ -3783,6 +3801,57 @@ func streaming_stats() -> Dictionary:
 	if streaming_bridge == null:
 		return {}
 	return streaming_bridge.stats()
+
+
+## --- W13.1: static prop batching ----------------------------------------------
+## Batches the mission world's static prop nodes (the WorldInstance_* children
+## the world assembler created) through the prop batch layer: one
+## MultiMeshInstance3D per shared mesh family and LOD level, in the
+## deterministic plan order. Actor gameplay nodes (spawn bridge outcomes) are
+## never passed here: they keep their individual nodes for AI/physics.
+## Presentation only: nothing in this path touches the session, so the
+## simulation hash is unchanged by batching on/off. Guarded: without candidate
+## nodes the layer is not created and the report stays empty.
+func _build_prop_batching(root: Node3D) -> void:
+	if root == null:
+		return
+	var candidates: Array = []
+	for child: Node in root.get_children():
+		if child is MeshInstance3D and String(child.name).begins_with("WorldInstance_"):
+			candidates.append(child)
+	if candidates.is_empty():
+		return
+	var anchor := Vector3.ZERO
+	if player_rig != null:
+		anchor = player_rig.global_position
+	elif camera != null:
+		anchor = camera.global_position
+	var layer: Node3D = JCPropBatchLayer.new()
+	layer.name = PROP_BATCH_LAYER_NODE_NAME
+	root.add_child(layer)
+	prop_batch_layer = layer
+	prop_batching_report = layer.build_from_nodes(candidates, anchor, {
+		"game_bridge": game_bridge,
+		"parent": layer,
+		# The decode is tiny and the attach is main-thread either way; the
+		# async path is exercised by the tests (bit-identical by contract).
+		"async_decode": false,
+		"hide_sources": true,
+	})
+	if debug_log != null:
+		var census: Dictionary = prop_batching_report.get("node_census", {})
+		debug_log.info("prop batching (families %s, batches %s, instances %s, hash %s)" % [
+			str((prop_batching_report.get("families", []) as Array).size()),
+			str(prop_batching_report.get("batch_count", 0)),
+			str(census.get("multimesh_instances", 0)),
+			str(prop_batching_report.get("plan_hash", 0)),
+		])
+
+
+## W13.1 diagnostics: the last prop batching report (empty before a mission
+## world or without candidates).
+func prop_batching_stats() -> Dictionary:
+	return prop_batching_report
 
 
 ## --- W9.1: HUD art/font resources -----------------------------------------------

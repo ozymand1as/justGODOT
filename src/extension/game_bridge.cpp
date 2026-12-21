@@ -3385,6 +3385,128 @@ Dictionary JCGameBridge::material_plan() {
     return JCMaterialBuilder::material_plan();
 }
 
+Dictionary JCGameBridge::prop_batch_plan_report(const PackedStringArray &families,
+                                                const PackedInt32Array &lod_levels,
+                                                const PackedFloat32Array &distances,
+                                                int64_t max_instances_per_batch,
+                                                int64_t max_batches) {
+    // W13.1: the static prop batching plan exposure. Fixed field order on
+    // every path; the grouping/budget rule lives in the pure seam
+    // (just_godot::jc_plan_prop_batches), the LOD bands in
+    // jc_prop_lod_level_index.
+    Dictionary result;
+    result["disposition"] = String("ok");
+    result["error"] = Dictionary();
+    result["families"] = Array();
+    result["groups"] = Array();
+    result["batch_count"] = static_cast<int64_t>(0);
+    result["batched_instances"] = static_cast<int64_t>(0);
+    result["single_instances"] = static_cast<int64_t>(0);
+    result["flushed_batches"] = static_cast<int64_t>(0);
+    result["dropped_batches"] = static_cast<int64_t>(0);
+    result["dropped_instances"] = static_cast<int64_t>(0);
+    result["item_count"] = static_cast<int64_t>(0);
+    Array lod_bands;
+    lod_bands.push_back(static_cast<double>(just_godot::kJCStreamLodBandNearMeters));
+    lod_bands.push_back(static_cast<double>(just_godot::kJCStreamLodBandFarMeters));
+    result["lod_bands"] = lod_bands;
+    result["lod_threshold_provenance"] = String("native");
+    Dictionary budget;
+    budget["max_instances_per_batch"] = static_cast<int64_t>(1);
+    budget["max_batches"] = static_cast<int64_t>(0);
+    result["budget"] = budget;
+    result["plan_hash"] = static_cast<int64_t>(0);
+
+    if (families.size() != lod_levels.size() || families.size() != distances.size()) {
+        return with_error(
+            result, just_godot::JCError{just_godot::JCErrorCode::invalid_argument, "game_bridge", 0,
+                                        "prop_batch_plan_report: families, lod_levels "
+                                        "and distances must have equal length"});
+    }
+
+    std::vector<just_godot::JcPropBatchItem> items;
+    items.reserve(static_cast<std::size_t>(families.size()));
+    for (int64_t index = 0; index < families.size(); ++index) {
+        just_godot::JcPropBatchItem item;
+        item.family = std::string(families[index].utf8().get_data());
+        item.lod_levels =
+            lod_levels[index] < 0 ? 0u : static_cast<std::uint32_t>(lod_levels[index]);
+        item.distance_meters = distances[index] < 0.0f ? 0.0f : distances[index];
+        items.push_back(std::move(item));
+    }
+    just_godot::JcPropBatchBudget batch_budget;
+    batch_budget.max_instances_per_batch =
+        max_instances_per_batch <= 0 ? 1u : static_cast<std::uint32_t>(max_instances_per_batch);
+    batch_budget.max_batches = max_batches <= 0 ? 0u : static_cast<std::uint32_t>(max_batches);
+    budget["max_instances_per_batch"] = static_cast<int64_t>(batch_budget.max_instances_per_batch);
+    budget["max_batches"] = static_cast<int64_t>(batch_budget.max_batches);
+    result["budget"] = budget;
+
+    const just_godot::JcPropBatchPlan plan = just_godot::jc_plan_prop_batches(items, batch_budget);
+
+    // The family aggregate: first-seen family order (the plan's attach order),
+    // with the per-family instance/batch counts and the LOD levels that
+    // actually produced a batch (ascending).
+    Array family_rows;
+    Array groups;
+    for (const just_godot::JcPropBatchGroup &group : plan.groups) {
+        Dictionary row;
+        row["family"] = String(group.family.c_str());
+        row["lod_level"] = static_cast<int64_t>(group.lod_level);
+        row["batch"] = static_cast<int64_t>(group.batch);
+        row["instances"] = static_cast<int64_t>(group.item_indices.size());
+        row["first_item"] = static_cast<int64_t>(group.item_indices.front());
+        Array group_items;
+        for (const std::uint32_t item_index : group.item_indices) {
+            group_items.push_back(static_cast<int64_t>(item_index));
+        }
+        row["items"] = group_items;
+        groups.push_back(row);
+
+        bool merged = false;
+        for (int64_t index = 0; index < family_rows.size(); ++index) {
+            Dictionary existing = family_rows[index];
+            if (String(existing.get("family", String())) != String(group.family.c_str())) {
+                continue;
+            }
+            existing["instances"] = static_cast<int64_t>(existing.get("instances", 0)) +
+                                    static_cast<int64_t>(group.item_indices.size());
+            existing["batches"] = static_cast<int64_t>(existing.get("batches", 0)) + 1;
+            Array levels = existing.get("lod_levels", Array());
+            const int64_t level = static_cast<int64_t>(group.lod_level);
+            if (!levels.has(level)) {
+                levels.push_back(level);
+            }
+            existing["lod_levels"] = levels;
+            family_rows[index] = existing;
+            merged = true;
+            break;
+        }
+        if (!merged) {
+            Dictionary row_family;
+            row_family["family"] = String(group.family.c_str());
+            row_family["instances"] = static_cast<int64_t>(group.item_indices.size());
+            row_family["batches"] = static_cast<int64_t>(1);
+            Array levels;
+            levels.push_back(static_cast<int64_t>(group.lod_level));
+            row_family["lod_levels"] = levels;
+            family_rows.push_back(row_family);
+        }
+    }
+
+    result["families"] = family_rows;
+    result["groups"] = groups;
+    result["batch_count"] = static_cast<int64_t>(plan.batch_count);
+    result["batched_instances"] = static_cast<int64_t>(plan.batched_instances);
+    result["single_instances"] = static_cast<int64_t>(plan.single_instances);
+    result["flushed_batches"] = static_cast<int64_t>(plan.flushed_batches);
+    result["dropped_batches"] = static_cast<int64_t>(plan.dropped_batches);
+    result["dropped_instances"] = static_cast<int64_t>(plan.dropped_instances);
+    result["item_count"] = static_cast<int64_t>(items.size());
+    result["plan_hash"] = static_cast<int64_t>(plan.plan_hash);
+    return result;
+}
+
 Dictionary JCGameBridge::material_pass_policy_report() {
     // The W2.8 pass/alpha policy exposure (single source:
     // JCMaterialBuilder::pass_policy_report; deterministic).
@@ -5146,6 +5268,10 @@ void JCGameBridge::_bind_methods() {
                                 &JCGameBridge::decode_ai_graph);
     ClassDB::bind_static_method("JCGameBridge", D_METHOD("material_plan"),
                                 &JCGameBridge::material_plan);
+    ClassDB::bind_static_method("JCGameBridge",
+                                D_METHOD("prop_batch_plan_report", "families", "lod_levels",
+                                         "distances", "max_instances_per_batch", "max_batches"),
+                                &JCGameBridge::prop_batch_plan_report, DEFVAL(1024), DEFVAL(0));
     ClassDB::bind_static_method("JCGameBridge", D_METHOD("material_pass_policy_report"),
                                 &JCGameBridge::material_pass_policy_report);
     ClassDB::bind_static_method("JCGameBridge", D_METHOD("terrain_render_report"),

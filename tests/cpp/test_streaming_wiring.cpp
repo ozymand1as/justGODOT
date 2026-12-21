@@ -765,6 +765,111 @@ TEST_CASE("streaming wiring: the instance batch partitions by cell and groups",
     REQUIRE(jc_stream_record_cell(transform) == (JcChunkCell{1, 3}));
 }
 
+TEST_CASE("streaming wiring: the prop LOD policy reuses the native bands", "[streaming][wiring]") {
+    // Same documented native bands as the streaming LOD; the chain length is
+    // the decoded .lod level count and always clamps to its last level.
+    REQUIRE(jc_prop_lod_level_index(0, 0.0f) == 0); // no chain -> base level
+    REQUIRE(jc_prop_lod_level_index(1, 5000.0f) == 0);
+    REQUIRE(jc_prop_lod_level_index(3, 100.0f) == 0);
+    REQUIRE(jc_prop_lod_level_index(3, 256.0f) == 0);
+    REQUIRE(jc_prop_lod_level_index(3, 257.0f) == 1);
+    REQUIRE(jc_prop_lod_level_index(3, 1024.0f) == 1);
+    REQUIRE(jc_prop_lod_level_index(3, 1025.0f) == 2);
+    REQUIRE(jc_prop_lod_level_index(2, 1025.0f) == 1); // clamp to the chain
+    REQUIRE(jc_prop_lod_level_index(3, -5.0f) == 0);   // defensive negative
+}
+
+TEST_CASE("streaming wiring: the prop batch groups by family and LOD in item order",
+          "[streaming][wiring]") {
+    // Items: a/a/b/a; the first two a's are near (level 0), the third is far
+    // (level 1 with a 3-level chain). First-seen key order: (a,0), (a,1),
+    // (b,0). Item indices keep caller order within each key.
+    const std::vector<JcPropBatchItem> items = {
+        JcPropBatchItem{"a", 3, 10.0f},
+        JcPropBatchItem{"a", 3, 10.0f},
+        JcPropBatchItem{"b", 1, 10.0f},
+        JcPropBatchItem{"a", 3, 500.0f},
+    };
+    JcPropBatchBudget budget;
+    budget.max_instances_per_batch = 2;
+    const JcPropBatchPlan plan = jc_plan_prop_batches(items, budget);
+    REQUIRE(plan.groups.size() == 3);
+    REQUIRE(plan.groups[0].family == "a");
+    REQUIRE(plan.groups[0].lod_level == 0);
+    REQUIRE(plan.groups[0].batch == 0);
+    REQUIRE(plan.groups[0].item_indices == (std::vector<std::uint32_t>{0, 1}));
+    REQUIRE(plan.groups[1].family == "b");
+    REQUIRE(plan.groups[1].lod_level == 0);
+    REQUIRE(plan.groups[1].item_indices == (std::vector<std::uint32_t>{2}));
+    REQUIRE(plan.groups[2].family == "a");
+    REQUIRE(plan.groups[2].lod_level == 1);
+    REQUIRE(plan.groups[2].item_indices == (std::vector<std::uint32_t>{3}));
+    REQUIRE(plan.batch_count == 3);
+    REQUIRE(plan.batched_instances == 2); // the pair
+    REQUIRE(plan.single_instances == 2);  // the two singles stay individual
+    REQUIRE(plan.flushed_batches == 0);
+    REQUIRE(plan.dropped_batches == 0);
+    REQUIRE(plan.dropped_instances == 0);
+}
+
+TEST_CASE("streaming wiring: the prop batch budget flushes in order", "[streaming][wiring]") {
+    // One family, four near instances, budget 1: four batches in item order;
+    // the first three are flushes (more items behind them).
+    std::vector<JcPropBatchItem> items;
+    for (int index = 0; index < 4; ++index) {
+        items.push_back(JcPropBatchItem{"a", 1, 0.0f});
+    }
+    JcPropBatchBudget budget;
+    budget.max_instances_per_batch = 1;
+    const JcPropBatchPlan plan = jc_plan_prop_batches(items, budget);
+    REQUIRE(plan.batch_count == 4);
+    REQUIRE(plan.flushed_batches == 3);
+    REQUIRE(plan.single_instances == 4);
+    REQUIRE(plan.batched_instances == 0);
+    for (std::uint32_t index = 0; index < 4; ++index) {
+        REQUIRE(plan.groups[index].batch == index);
+        REQUIRE(plan.groups[index].item_indices == (std::vector<std::uint32_t>{index}));
+    }
+}
+
+TEST_CASE("streaming wiring: the prop batch cap drops the tail and counts it",
+          "[streaming][wiring]") {
+    // Two keys, one item each, budget 1 and cap 1: only the first batch
+    // survives; the second is a counted drop (never silent).
+    const std::vector<JcPropBatchItem> items = {
+        JcPropBatchItem{"a", 1, 0.0f},
+        JcPropBatchItem{"b", 1, 0.0f},
+        JcPropBatchItem{"b", 1, 0.0f},
+    };
+    JcPropBatchBudget budget;
+    budget.max_instances_per_batch = 1;
+    budget.max_batches = 1;
+    const JcPropBatchPlan plan = jc_plan_prop_batches(items, budget);
+    REQUIRE(plan.batch_count == 1);
+    REQUIRE(plan.groups.size() == 1);
+    REQUIRE(plan.dropped_batches == 2); // b's two batches
+    REQUIRE(plan.dropped_instances == 2);
+}
+
+TEST_CASE("streaming wiring: the prop batch plan hash is deterministic", "[streaming][wiring]") {
+    const std::vector<JcPropBatchItem> items = {
+        JcPropBatchItem{"a", 2, 5.0f},
+        JcPropBatchItem{"b", 1, 5000.0f},
+        JcPropBatchItem{"a", 2, 5.0f},
+    };
+    JcPropBatchBudget budget; // defaults
+    const JcPropBatchPlan first = jc_plan_prop_batches(items, budget);
+    const JcPropBatchPlan second = jc_plan_prop_batches(items, budget);
+    REQUIRE(first.plan_hash == second.plan_hash);
+    const std::vector<JcPropBatchItem> reordered = {items[1], items[0], items[2]};
+    REQUIRE(jc_plan_prop_batches(reordered, budget).plan_hash != first.plan_hash);
+    const std::vector<JcPropBatchItem> empty;
+    const JcPropBatchPlan empty_plan = jc_plan_prop_batches(empty, budget);
+    REQUIRE(empty_plan.batch_count == 0);
+    REQUIRE(empty_plan.groups.empty());
+    REQUIRE(empty_plan.plan_hash == jc_plan_prop_batches(empty, budget).plan_hash);
+}
+
 TEST_CASE("streaming wiring: the production config keeps the documented values",
           "[streaming][wiring]") {
     const JcChunkStreamerConfig config = jc_stream_production_config();

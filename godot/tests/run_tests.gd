@@ -41,6 +41,7 @@ const TEST_SUITES: Array[String] = [
 	"res://tests/test_particle_layer.gd",
 	"res://tests/test_physics_vehicle.gd",
 	"res://tests/test_projectiles_ragdolls.gd",
+	"res://tests/test_prop_batching.gd",
 	"res://tests/test_save_load_ui.gd",
 	"res://tests/test_shadow_mask.gd",
 	"res://tests/test_sky_water.gd",

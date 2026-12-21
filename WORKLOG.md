@@ -3577,3 +3577,43 @@ Legend for provenance of decisions:
   281/281 + smoke + shaders 17/17.
 - NEXT: W13 hardening/release (performance, determinism audit, docs,
   release checklist).
+
+### P7 Step 48 — W13.1 batching/streaming budgets
+- godot/scripts/prop_batch_layer.gd (500): one MultiMeshInstance3D per
+  (family, LOD level, budget batch) over ordered static prop nodes
+  (WorldInstance_* under the mission world root only; spawn-bridge
+  actors stay individual). Family key = batch_family meta > .rbm ref >
+  mesh path > per-call unique. Grouping/budget/attach order is the pure
+  C++ seam jc_plan_prop_batches (streaming_bridge); GDScript _plan_local
+  is the documented no-extension mirror.
+- Budget: 1024 instances/batch default (flush on full, next batch in
+  item order), max_batches cap 0 = unbounded; overflow counted in
+  flushed_batches, cap tail in dropped_batches/dropped_instances. Plan
+  digest FNV-1a over family/LOD/batch/item indices.
+- Chunk batching: the existing per-chunk shared terrain quad (512 m chunk
+  across cells) + per-cell MultiMesh already implement it; this step pins
+  drain FIFO = streamer canonical order and exposes counters
+  (terrain_chunk_nodes, terrain_shared_cells, instance_multimesh_groups,
+  instance_single_groups, drain_batch_limit, last_drain_order).
+- Async decode: LOD arithmetic on WorkerThreadPool over main-thread-
+  prepared plain arrays; attach strictly main-thread plan order. Mesh/
+  material resources never cross threads. Decode-mismatch cross-check
+  against the authoritative plan (0 mismatches). Note: add_group_task
+  never executed its callable in this headless build, so add_task +
+  wait_for_task_completion is used.
+- LOD: distance bands 256 m / 1024 m, labelled NATIVE (shared with the
+  streaming policy; .lod float semantics unknown per docs 2.3). Chain
+  length/meshes decoded when supplied.
+- Determinism: async vs sync plan hash, attach order, groups, node
+  census identical; simulation state hash unchanged by batching.
+- Deviations: batching is a presentation layer over world-assembler
+  nodes (originals hide, nodes stay for smoke tests) rather than an edit
+  to world_assembler.cpp; same-family items share the first item's
+  material (MultiMesh has no per-instance materials; conflicts counted,
+  never claimed identical); async covers numeric LOD decode only.
+- Tests: +5 C++ (1295 -> 1300), +9 GDScript (281 -> 290).
+- Verification: ctest 1300/1300; hygiene 0/0 (407 files); clang-format
+  clean; Godot headless import + run_tests 290/290 + smoke + shaders
+  17/17; exported symbols unchanged.
+- NEXT: W13.2 instrumentation, W13.3 cross-platform Jolt symbols, W13.4
+  packaging/docs, W13.5 two full A1M1 runs byte-identical + release gate.

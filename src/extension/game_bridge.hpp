@@ -14,6 +14,8 @@
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
+#include <godot_cpp/variant/packed_float32_array.hpp>
+#include <godot_cpp/variant/packed_int32_array.hpp>
 #include <godot_cpp/variant/packed_string_array.hpp>
 #include <godot_cpp/variant/transform3d.hpp>
 #include <godot_cpp/variant/vector3.hpp>
@@ -1007,6 +1009,35 @@ public:
     // canonical jc_material_plan_table_hash(). Each family also carries its
     // W2.8 "pass" policy. Pure and deterministic.
     static Dictionary material_plan();
+
+    // --- W13.1 static prop batching report (pure seam; deterministic) --------
+
+    // Plans static prop batches over parallel instance arrays: `families`
+    // (the shared-mesh key per prop), `lod_levels` (the decoded .lod chain
+    // length; 0 = no chain) and `distances` (metres to the player/camera).
+    // The arrays must have equal length; every value is validated (negative
+    // LOD counts and distances read as 0, budget floors at 1). The returned
+    // fixed-order Dictionary:
+    //   disposition, error,
+    //   families: Array of {family, instances, batches, lod_levels: Array}
+    //             (first-seen order),
+    //   groups: Array of {family, lod_level, batch, instances, first_item,
+    //           items: Array[int]} (attach order = ascending batch; `items`
+    //           are the caller's item indices in order),
+    //   batch_count, batched_instances, single_instances, flushed_batches,
+    //   dropped_batches, dropped_instances, item_count,
+    //   lod_bands: Array [near_m, far_m],
+    //   lod_threshold_provenance: "native",
+    //   budget: {max_instances_per_batch, max_batches},
+    //   plan_hash.
+    // The grouping/budget rule is just_godot::jc_plan_prop_batches
+    // (src/extension/streaming_bridge.hpp); the LOD selection is
+    // jc_prop_lod_level_index (native distance bands over the decoded chain).
+    static Dictionary prop_batch_plan_report(const PackedStringArray &families,
+                                             const PackedInt32Array &lod_levels,
+                                             const PackedFloat32Array &distances,
+                                             int64_t max_instances_per_batch = 1024,
+                                             int64_t max_batches = 0);
 
     // The W2.8 pass/alpha policy report (JCMaterialBuilder::pass_policy_report,
     // docs/decoding-reference.md sections 5.7/2.4/5.6 evidence): per-family
