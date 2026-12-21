@@ -84,6 +84,16 @@ name declared in `godot/just_godot.gdextension`
 (`libjust_godot.linux.so` on Linux, `libjust_godot.macos.dylib` on macOS).
 `godot/bin/` is ignored by git.
 
+The library exports one symbol only: the GDExtension entry point. Each
+platform restricts its export table with a list that mirrors the others:
+`-exported_symbols_list` on macOS (generated in the build directory),
+`cmake/just_godot_exports.linux.map` (ELF version script) on Linux, and
+`cmake/just_godot_exports.windows.def` on Windows. This keeps the
+statically linked JoltPhysics private, so Godot's own JoltPhysics cannot
+interleave with it. `tools/check_exported_symbols.py` (CTest
+`exported_symbols`) verifies that all lists agree with the `entry_symbol`
+in `godot/just_godot.gdextension`.
+
 When Godot is found (`godot`/`godot4` on `PATH`, or the macOS app bundles),
 CTest also runs an `extension_smoke` test that loads the built library in a
 headless probe project; it is skipped when no Godot executable is present.

@@ -734,14 +734,31 @@ target_link_libraries(just_godot PRIVATE
 # the binary interface to just_godot_library_init (the entry named in
 # godot/just_godot.gdextension); Godot reaches everything else through the
 # initialization function pointers, so no other symbol needs to be visible.
-# macOS-only here — the Linux/Windows loaders bind the entry symbol without an
-# export list.
+#
+# One list per platform, all mirroring the same entry point (W13.3):
+#   macOS   -exported_symbols_list (generated below; Mach-O adds "_")
+#   Linux   --version-script cmake/just_godot_exports.linux.map
+#   Windows cmake/just_godot_exports.windows.def
+# tools/check_exported_symbols.py (CTest "exported_symbols") verifies that the
+# three lists agree with the entry symbol declared in the .gdextension.
 if(APPLE)
     set(JC_GODOT_EXPORTED_SYMBOLS
         "${CMAKE_CURRENT_BINARY_DIR}/just_godot_exports.list")
     file(WRITE "${JC_GODOT_EXPORTED_SYMBOLS}" "_just_godot_library_init\n")
     target_link_options(just_godot PRIVATE
         "-Wl,-exported_symbols_list,${JC_GODOT_EXPORTED_SYMBOLS}")
+elseif(WIN32)
+    # MSVC/clang-cl consume a .def as a linker input; MinGW passes it to ld.
+    if(MINGW)
+        target_link_options(just_godot PRIVATE
+            "-Wl,${CMAKE_CURRENT_SOURCE_DIR}/cmake/just_godot_exports.windows.def")
+    else()
+        target_sources(just_godot PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/just_godot_exports.windows.def")
+    endif()
+elseif(UNIX)
+    target_link_options(just_godot PRIVATE
+        "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/cmake/just_godot_exports.linux.map")
 endif()
 
 # Godot loads the binary from godot/bin/; the path is listed in
@@ -786,6 +803,20 @@ if(BUILD_TESTING)
             NAME frame4230_gate_python
             COMMAND ${Python3_EXECUTABLE} -m unittest discover -s tests/python -v
             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+        )
+        # W13.3: the per-platform export lists must all mirror the entry point
+        # declared in godot/just_godot.gdextension. On macOS the generated
+        # Mach-O list is checked too; Linux/Windows read the tracked files.
+        set(JC_EXPORTED_SYMBOLS_TEST_ARGS --root "${CMAKE_CURRENT_SOURCE_DIR}")
+        if(APPLE)
+            list(APPEND JC_EXPORTED_SYMBOLS_TEST_ARGS
+                 --macos-list "${JC_GODOT_EXPORTED_SYMBOLS}")
+        endif()
+        add_test(
+            NAME exported_symbols
+            COMMAND ${Python3_EXECUTABLE}
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_exported_symbols.py"
+                    ${JC_EXPORTED_SYMBOLS_TEST_ARGS}
         )
     endif()
 endif()

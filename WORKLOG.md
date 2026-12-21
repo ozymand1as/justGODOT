@@ -3651,3 +3651,26 @@ Legend for provenance of decisions:
   17/17; exported symbols unchanged.
 - NEXT: W13.3 cross-platform Jolt symbols, W13.4 packaging/docs, W13.5
   two full A1M1 runs byte-identical + release gate.
+
+### P7 Step 50 — W13.3 cross-platform exported symbols
+- cmake/just_godot_exports.linux.map (version script: global
+  just_godot_library_init; local *) and cmake/just_godot_exports.windows.def
+  (EXPORTS just_godot_library_init), mirroring the macOS list (Mach-O keeps
+  the underscore). CMake wires the version script on Linux and the .def on
+  Windows (MSVC/clang-cl linker input or -Wl, for MinGW); the macOS branch
+  is unchanged.
+- tools/check_exported_symbols.py + CTest `exported_symbols` validates all
+  three lists against entry_symbol in godot/just_godot.gdextension (extra
+  globals like JPH_PhysicsSystem rejected; local clause must be *). It
+  compares to the entry symbol rather than literal text because Mach-O
+  adds the underscore; the generated macOS list is also checked exactly.
+- CI (.github/workflows/ci.yml, +94): hygiene list check, Linux binary
+  export check and a macOS/Windows extension-platforms smoke matrix.
+  Not executed here (no runner); YAML parsed, jobs unverified in CI.
+- Tests: +1 ctest (1308 -> 1309). Extra validation: the Linux map with
+  ld.lld and the Windows .def with lld-link both export only the entry
+  symbol; release dylib still nm -gU = _just_godot_library_init.
+- Verification: ctest 1309/1309; hygiene 0/0 (411 files); Godot headless
+  run_tests 295/295 + smoke + shaders 17/17.
+- NEXT: W13.4 packaging/user docs, W13.5 two full A1M1 runs byte-identical
+  + release gate.

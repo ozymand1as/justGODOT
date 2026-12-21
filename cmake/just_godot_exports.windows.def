@@ -1,0 +1,13 @@
+; PE export definition for the justGODOT GDExtension (W13.3).
+;
+; Mirrors the macOS exported-symbols list: the export table exposes only the
+; GDExtension entry point named by godot/just_godot.gdextension. Everything
+; else - JoltPhysics (JPH::*), godot-cpp and the JC libraries - stays private,
+; so the host's own JoltPhysics cannot interleave with the pinned v5.7.0
+; linked statically into this library.
+;
+; COFF symbol names carry no leading underscore on x64 (the macOS list writes
+; _just_godot_library_init because Mach-O decorates C symbols).
+; Wired in CMakeLists.txt as a linker input on WIN32.
+EXPORTS
+    just_godot_library_init

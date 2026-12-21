@@ -36,6 +36,9 @@ jobs:
       - name: Repository hygiene
         run: python3 tools/check_hygiene.py
 
+      - name: Exported-symbol lists agree
+        run: python3 tools/check_exported_symbols.py
+
       - name: Install style tools
         run: |
           sudo apt-get update
@@ -101,6 +104,18 @@ jobs:
       - name: Build
         run: cmake --build --preset release --parallel
 
+      - name: Check Linux exported symbols
+        run: |
+          nm -D --defined-only godot/bin/libjust_godot.linux.so | tee /tmp/just_godot_exports.txt
+          if ! grep -q ' just_godot_library_init$' /tmp/just_godot_exports.txt; then
+            echo "::error::just_godot_library_init is missing from the Linux export table"
+            exit 1
+          fi
+          if grep -Eq 'JPH|Jolt|PhysicsSystem' /tmp/just_godot_exports.txt; then
+            echo "::error::JoltPhysics symbols leaked into the Linux export table"
+            exit 1
+          fi
+
       - name: CTest
         run: ctest --preset release
 
@@ -155,3 +170,82 @@ jobs:
 
       - name: Run GDScript test harness
         run: /opt/godot/godot --headless --path godot --script res://tests/run_tests.gd
+
+  # W13.3: the extension must load and run in-Godot on each platform that
+  # ships a library. Linux is covered by the cpp + gdscript jobs above; this
+  # matrix adds the macOS and Windows builds and runs the same headless
+  # extension smoke test there. Symbol lists (exported_symbols CTest) are
+  # checked at configure time by the build, and the binaries are inspected
+  # after the build.
+  extension-platforms:
+    name: Extension smoke (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos
+            os: macos-14
+            godot_archive: Godot_v4.4-stable_macos.universal.zip
+            godot_binary: Godot.app/Contents/MacOS/Godot
+          - platform: windows
+            os: windows-2022
+            godot_archive: Godot_v4.4-stable_win64.exe.zip
+            godot_binary: Godot_v4.4-stable_win64.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Download pinned Godot (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p .tools/godot
+          url="https://github.com/godotengine/godot/releases/download/${GODOT_RELEASE}/${{ matrix.godot_archive }}"
+          curl -fsSL --retry 3 --retry-delay 2 -o /tmp/godot.zip "$url"
+          unzip -q -o /tmp/godot.zip -d .tools/godot
+          chmod +x ".tools/godot/${{ matrix.godot_binary }}"
+          ".tools/godot/${{ matrix.godot_binary }}" --version
+
+      - name: Download pinned Godot (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path .tools/godot | Out-Null
+          $url = "https://github.com/godotengine/godot/releases/download/$env:GODOT_RELEASE/${{ matrix.godot_archive }}"
+          Invoke-WebRequest -Uri $url -OutFile godot.zip
+          Expand-Archive -Path godot.zip -DestinationPath .tools/godot -Force
+          & ".tools/godot/${{ matrix.godot_binary }}" --version
+
+      - name: Build and run extension smoke (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          command -v ninja >/dev/null || brew install ninja
+          cmake --preset release \
+            "-DGODOT_EXECUTABLE=$PWD/.tools/godot/${{ matrix.godot_binary }}"
+          cmake --build --preset release --target just_godot --parallel
+          ctest --test-dir build/release -R extension_smoke --output-on-failure
+          nm -gU godot/bin/libjust_godot.macos.dylib | tee /tmp/just_godot_exports.txt
+          if ! grep -q ' _just_godot_library_init$' /tmp/just_godot_exports.txt; then
+            echo "::error::_just_godot_library_init is missing from the macOS export table"
+            exit 1
+          fi
+
+      - name: Build and run extension smoke (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cmake --preset release "-DGODOT_EXECUTABLE=$env:GITHUB_WORKSPACE/.tools/godot/${{ matrix.godot_binary }}"
+          cmake --build --preset release --target just_godot --parallel
+          ctest --test-dir build/release -R extension_smoke --output-on-failure
+          $dump = dumpbin /exports godot/bin/just_godot.windows.dll | Out-String
+          $dump
+          if ($dump -notmatch 'just_godot_library_init') {
+            throw "just_godot_library_init is missing from the Windows export table"
+          }
+          if ($dump -match 'JPH|Jolt') {
+            throw "JoltPhysics symbols leaked into the Windows export table"
+          }
