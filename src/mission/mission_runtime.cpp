@@ -366,7 +366,7 @@ MissionRuntime::MissionRuntime(const MissionDefinition &definition) : definition
             index_timer_lists(object);
         } else if (class_name == kClassRelay) {
             relay_rows_[index] = relays_.size();
-            relays_.push_back(MissionRelayState{index, false});
+            relays_.push_back(MissionRelayState{index, true, false});
             index_relay_lists(object);
         } else if (class_name == kClassGuiCounterObject) {
             counter_rows_[index] = counters_.size();
@@ -1075,27 +1075,30 @@ bool MissionRuntime::apply_relay_in(const MissionToken &token, std::size_t objec
     MissionRelayState &state = relays_[relay_rows_.at(object_index)];
     bool matched = false;
 
-    // The two extra lists are inputs (W12.3). The reference uses them to
-    // enable/disable the relay itself (jcause N2.6); this seam does not model
-    // that state yet - the pinned checkpoint format carries only `fired`, and
-    // changing it is W13 save-migration work. The tokens are recognized and
-    // recorded as handled (documented inert disposition, never an invented
-    // effect), so they are not reported as missing vocabulary.
-    if (list_contains(fields.extra_enable_tokens, token.text) ||
-        list_contains(fields.extra_disable_tokens, token.text)) {
+    // Per-event order is the reference CRelay order (jcause N2.6): enable,
+    // then in/out, then disable. A3M19's `Explode(relay)` authors its in token
+    // in its own disable list, so applying disable first would kill the relay
+    // on its only event. Enable/disable are recognized inputs whether or not
+    // they change the state (idempotent).
+    if (list_contains(fields.extra_enable_tokens, token.text)) {
         matched = true;
+        state.enabled = true; // inert after a fire: out_fired stays set
     }
     if (list_contains(fields.in_tokens, token.text)) {
         matched = true;
-        if (!state.fired) {
-            state.fired = true;
+        if (state.enabled && !state.out_fired) {
+            state.out_fired = true;
             const std::string origin =
                 definition_.objects[object_index].display.value_or(std::string());
             for (const std::string &event : fields.out_tokens) {
                 queue_token(event, origin);
             }
         }
-        // Already fired: handled, never re-applied (8.3).
+        // Disabled or already fired: handled, never applied (8.3).
+    }
+    if (list_contains(fields.extra_disable_tokens, token.text)) {
+        matched = true;
+        state.enabled = false;
     }
     return matched;
 }
@@ -1726,7 +1729,10 @@ void MissionRuntime::hash_section_into(std::size_t section, std::uint64_t &hash)
     case 4: { // relays
         mix_u64(hash, relays_.size());
         for (const MissionRelayState &state : relays_) {
-            mix_bool(hash, state.fired);
+            // Relay enable state is simulation state (W14.8): both fields
+            // are hashed in declaration order.
+            mix_bool(hash, state.enabled);
+            mix_bool(hash, state.out_fired);
         }
         break;
     }

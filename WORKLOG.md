@@ -3908,3 +3908,50 @@ Legend for provenance of decisions:
   `tests/cpp/test_mission_vm_handlers.cpp`.
 - NEXT: Wave B2 (`mission.relay_extra_lists` -> relay state machine + save
   migration).
+
+### Wave B2 — relay enable state machine + checkpoint migration (W14.8)
+- `MissionRelayState` now carries `enabled` (native default true: the relay
+  start flag 0xee2cc81d is not decoded) and `out_fired` (the one-shot in -> out
+  bookkeeping, renamed from `fired`). `extra_enable` sets enabled,
+  `extra_disable` clears it; a disabled relay never fires its out list, and a
+  fired relay never re-fires even after a later enable (one-shot rule, 8.3).
+- Per-event order follows the reference `CRelay` (`start_relay_token` in
+  `jcause/remaster/gameplay/mission.cpp`): enable, then in/out, then disable.
+  This keeps A3M19's `Explode(relay)` alive on the event that is both its in
+  and disable token.
+- Serialization: JCMF blob `kBlobVersion` 2 -> 3 (`src/mission/mission_flow.cpp`)
+  writes relay `enabled` + `out_fired`. The reader accepts v2 and v3: a v2 blob
+  restores `enabled = true` (pre-W14.8 behaviour). Inner v1 still rejects (no
+  distance-trigger migration). The `mission_flow` save record schema moves
+  1 -> 2 in `jc_record_kind_latest_schema_version`; schema 1 stays readable at
+  the same fixed payload size, so old saves still load.
+- Relay state joins `MissionRuntime::state_hash()` section 4 (enabled then
+  out_fired, declaration order): it is simulation state.
+- Tests: +6 C++ cases (1322 -> 1328 ctest). Relay gating (disabled inert,
+  enable fires, re-enable after fire inert), self-disable in+disable order,
+  enable-before-in order, v2 golden-blob restore with enabled=true, v3
+  round-trip of enabled/out_fired plus byte-identical re-capture, save record
+  schema pins (latest 2, schema 1 reads, schema 3 rejects).
+- Corpus pins moved deliberately: unhandled 828 -> 811 (ceiling; the card's
+  -160 was the W12.3 inert-era drop, already banked - this step's marginal
+  gating drop is 17), commands 5278 -> 5274, sweep report hash
+  `0x54966079cedcd17e` -> `0x8ad02188cee817f1`, census aggregate
+  `0x6f97e6120c3bca55` -> `0x8563728dc1a200c4` (printed, not pinned). Walk
+  tokens 13444, objectives 349/338, playable 123/201 and the status split are
+  unchanged.
+- A1M1 hashes moved (all six stages; token hash is unchanged):
+  start state `10d5277305720ba6` -> `8f46b84452bb3c93`;
+  walk command `bc7b115c13de62be` -> `00611f3de9d809d4`, state
+  `3a035db18561c457` -> `7991a46663d15bf3`;
+  positions/settle/outro/final command `a4f4f011e53ddd64` ->
+  `b6d1936c9a790742`, state `59abc51e161fcf25` -> `31d0a053278fb994`;
+  stage sequence `0d87f914c6fef6e6` -> `e7bf5cfdaa7773b6`. A1M1 acceptance:
+  complete 5/5, 290 commands, unhandled 68 -> 63.
+- Verification: `cmake --build --preset debug`; `ctest --preset debug`
+  1328/1328; mission corpus 12/12 (1843 assertions); hygiene 0/0;
+  clang-format 18 clean; `git diff --check` clean.
+- Closed `mission.relay_extra_lists`: open list 22 -> 21, closed registry
+  6 -> 7. Evidence: `src/mission/mission_runtime.cpp`,
+  `src/mission/mission_flow.cpp`, `tests/cpp/test_mission_runtime.cpp`,
+  `tests/cpp/test_mission_flow.cpp`.
+- NEXT: continue Wave B (B3 `movie.queue_drops_no_producer`).

@@ -736,7 +736,7 @@ TEST_CASE("chained zero-delay timers fire within the same advance", "[mission][r
     REQUIRE(runtime.unhandled_report().tokens.empty());
 }
 
-TEST_CASE("relay in fires out once and extra lists are consumed", "[mission][runtime]") {
+TEST_CASE("relay in fires out once and extra lists toggle the enable state", "[mission][runtime]") {
     const MissionDefinition definition = make_definition({
         make_relay(0, {"relay_in"}, {"relay_out"}, {"en_extra"}, {"dis_extra"}),
         make_objective(1, "OBJ_R", {"o_add"}, {"relay_out"}),
@@ -747,15 +747,17 @@ TEST_CASE("relay in fires out once and extra lists are consumed", "[mission][run
     REQUIRE(runtime.process(make_token("relay_in")).empty());
 
     // One-shot in -> out: out token chained into the objective completion.
-    REQUIRE(runtime.relays()[0].fired == true);
+    REQUIRE(runtime.relays()[0].enabled == true); // native default
+    REQUIRE(runtime.relays()[0].out_fired == true);
     REQUIRE(runtime.objectives()[0].status == MissionObjectiveStatus::completed);
     REQUIRE(runtime.objectives()[0].completed_tick == 0);
 
-    // Extra enable/disable tokens are recognized inputs (W12.3): handled,
-    // with the reference relay-state effect deferred to W13 (checkpoint
-    // format), never reported as missing vocabulary and never invented.
-    REQUIRE(runtime.process(make_token("en_extra")).empty());
+    // Extra enable/disable tokens toggle the enable state (W14.8, reference
+    // CRelay): handled, never reported as missing vocabulary.
     REQUIRE(runtime.process(make_token("dis_extra")).empty());
+    REQUIRE(runtime.relays()[0].enabled == false);
+    REQUIRE(runtime.process(make_token("en_extra")).empty());
+    REQUIRE(runtime.relays()[0].enabled == true);
     REQUIRE(runtime.unhandled_report().tokens.empty());
 
     // Re-firing the same in token: handled, never re-applied (8.3).
@@ -763,6 +765,75 @@ TEST_CASE("relay in fires out once and extra lists are consumed", "[mission][run
     REQUIRE(runtime.process(make_token("relay_in")).empty());
     REQUIRE(runtime.objectives()[0].completed_tick == 0);
     REQUIRE(runtime.unhandled_report().tokens.empty());
+}
+
+TEST_CASE("relay enable state gates the one-shot out list", "[mission][runtime]") {
+    const MissionDefinition definition = make_definition({
+        make_relay(0, {"relay_in"}, {"relay_out"}, {"en_extra"}, {"dis_extra"}),
+        make_objective(1, "OBJ_R", {"o_add"}, {"relay_out"}),
+    });
+    MissionRuntime runtime(definition);
+    runtime.process(make_token("o_add"));
+
+    // Disabled before any in token: inert (no out, not even fired).
+    REQUIRE(runtime.process(make_token("dis_extra")).empty());
+    REQUIRE(runtime.relays()[0].enabled == false);
+    REQUIRE(runtime.process(make_token("relay_in")).empty());
+    REQUIRE(runtime.relays()[0].out_fired == false);
+    REQUIRE(runtime.objectives()[0].status == MissionObjectiveStatus::active);
+
+    // Enable, then the in token fires normally.
+    REQUIRE(runtime.process(make_token("en_extra")).empty());
+    REQUIRE(runtime.process(make_token("relay_in")).empty());
+    REQUIRE(runtime.relays()[0].out_fired == true);
+    REQUIRE(runtime.objectives()[0].status == MissionObjectiveStatus::completed);
+
+    // Re-enable after a fire is inert: out_fired stays set, no second out.
+    REQUIRE(runtime.process(make_token("dis_extra")).empty());
+    REQUIRE(runtime.process(make_token("en_extra")).empty());
+    REQUIRE(runtime.process(make_token("relay_in")).empty());
+    REQUIRE(runtime.objectives()[0].completed_tick == 0);
+    REQUIRE(runtime.unhandled_report().tokens.empty());
+}
+
+TEST_CASE("relay applies enable, in/out, then disable for one token", "[mission][runtime]") {
+    // A3M19 `Explode(relay)` shape: the in token is also the disable token.
+    // The out list must fire on that event, then the relay goes disabled.
+    const MissionDefinition definition = make_definition({
+        make_relay(0, {"boom"}, {"relay_out"}, {}, {"boom"}),
+        make_objective(1, "OBJ_R", {"o_add"}, {"relay_out"}),
+        make_objective(2, "OBJ_S", {"s_add"}, {"relay_out"}),
+    });
+    MissionRuntime runtime(definition);
+    runtime.process(make_token("o_add"));
+    runtime.process(make_token("s_add"));
+    REQUIRE(runtime.process(make_token("boom")).empty());
+    REQUIRE(runtime.relays()[0].out_fired == true);
+    REQUIRE(runtime.relays()[0].enabled == false);
+    REQUIRE(runtime.objectives()[0].status == MissionObjectiveStatus::completed);
+    REQUIRE(runtime.objectives()[1].status == MissionObjectiveStatus::completed);
+
+    // A second event is inert: disabled and already fired.
+    REQUIRE(runtime.process(make_token("boom")).empty());
+    REQUIRE(runtime.objectives()[0].completed_tick == 0);
+    REQUIRE(runtime.objectives()[1].completed_tick == 0);
+    REQUIRE(runtime.unhandled_report().tokens.empty());
+}
+
+TEST_CASE("relay enable precedes the in check for one token", "[mission][runtime]") {
+    // The reference order enables first: a token in both lists fires even if
+    // the relay was disabled before it.
+    const MissionDefinition definition = make_definition({
+        make_relay(0, {"both"}, {"relay_out"}, {"both"}, {"off"}),
+        make_objective(1, "OBJ_R", {"o_add"}, {"relay_out"}),
+    });
+    MissionRuntime runtime(definition);
+    runtime.process(make_token("o_add"));
+    runtime.process(make_token("off"));
+    REQUIRE(runtime.relays()[0].enabled == false);
+    REQUIRE(runtime.process(make_token("both")).empty());
+    REQUIRE(runtime.relays()[0].out_fired == true);
+    REQUIRE(runtime.objectives()[0].status == MissionObjectiveStatus::completed);
 }
 
 TEST_CASE("counter counts, completes, resets and arms", "[mission][runtime]") {
@@ -1178,7 +1249,7 @@ TEST_CASE("W14.B1 case-variant tokens match decoded lists ASCII case-insensitive
     // enable/disable list variants are handled inputs.
     REQUIRE(runtime.process(make_token("OBJ_ADD")).empty());
     REQUIRE(runtime.process(make_token("RELAY_IN")).empty());
-    REQUIRE(runtime.relays()[0].fired);
+    REQUIRE(runtime.relays()[0].out_fired);
     REQUIRE(runtime.objectives()[2].status == MissionObjectiveStatus::completed);
     REQUIRE(runtime.process(make_token("EXTRA_EN")).empty());
     REQUIRE(runtime.process(make_token("EXTRA_DIS")).empty());

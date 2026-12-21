@@ -309,6 +309,10 @@ std::uint16_t jc_record_kind_latest_schema_version(JCRecordKind kind) noexcept {
         // v1 = checkpoint_id only; v2 appends mission_tick. Appending a
         // schema bumps only this value; the reader keeps accepting v1.
         return 2;
+    case JCRecordKind::mission_flow:
+        // v1 = the mission-flow blob through inner JCMF v2; v2 = JCMF v3
+        // (relay enable state, W14.8). The reader keeps accepting v1.
+        return 2;
     case JCRecordKind::mission_cursor:
     case JCRecordKind::player_state:
     case JCRecordKind::spawn_mask:
@@ -316,14 +320,12 @@ std::uint16_t jc_record_kind_latest_schema_version(JCRecordKind kind) noexcept {
     case JCRecordKind::vehicle_entry:
     case JCRecordKind::rng_state:
     case JCRecordKind::ragdoll_warm_state:
-    case JCRecordKind::mission_flow:
     case JCRecordKind::session_state:
     case JCRecordKind::vehicle_physics_state:
     case JCRecordKind::floating_body_state:
         // v1 = the versioned ragdoll warm-state blob (the blob carries its
         // own inner format version; appending an inner schema bumps the
-        // blob's version AND this record schema together). mission_flow
-        // follows the same rule: v1 = the current mission-flow inner format.
+        // blob's version AND this record schema together).
         return 1;
     }
     return 0;
@@ -360,9 +362,12 @@ std::uint16_t jc_record_payload_size(JCRecordKind kind, std::uint16_t schema_ver
         // the current inner format — inside the u16 record payload bound).
         return schema_version == 1 ? static_cast<std::uint16_t>(kJCRagdollWarmStateBlobBytes) : 0;
     case JCRecordKind::mission_flow:
-        // v1 = the complete versioned mission-flow blob (fixed capacity; the
-        // blob's own payload size field bounds the used prefix).
-        return schema_version == 1 ? static_cast<std::uint16_t>(kJCMissionCheckpointBlobBytes) : 0;
+        // v1/v2 = the complete versioned mission-flow blob (fixed capacity;
+        // the blob's own payload size field bounds the used prefix). The
+        // record schema tracks the inner JCMF version, so both sizes match.
+        return (schema_version == 1 || schema_version == 2)
+                   ? static_cast<std::uint16_t>(kJCMissionCheckpointBlobBytes)
+                   : 0;
     case JCRecordKind::session_state:
         // v1 = the JCSessionStateRecord field list (63 bytes, packed).
         return schema_version == 1 ? 63 : 0;

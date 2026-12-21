@@ -55,8 +55,12 @@ void mix_optional_u64(std::uint64_t &hash, const std::optional<std::uint64_t> &v
 // --- blob writer/reader (little-endian, bounds-checked) -----------------------
 
 constexpr std::uint32_t kBlobMagic = 0x464D434Au; // "JCMF"
-// Version 2 (W5.2) appends the CDistanceTrigger rows to the VM snapshot.
-constexpr std::uint16_t kBlobVersion = 2;
+// Version history of the VM snapshot payload:
+//   1 = the W5.5 flow + runtime snapshot
+//   2 = W5.2 appends the CDistanceTrigger rows
+//   3 = W14.8 appends the relay enable state (v2 blobs read it as true)
+constexpr std::uint16_t kBlobVersion = 3;
+constexpr std::uint16_t kOldestBlobVersion = 2;
 constexpr std::uint16_t kBlobHeaderSize = 20; // magic, version, header, size, hash
 constexpr std::uint32_t kNoIndex = 0xFFFFFFFFu;
 // Defensive allocation caps for restored row lists: a blob is at most
@@ -235,7 +239,9 @@ void write_runtime_snapshot(BlobWriter &writer, const MissionRuntimeSnapshot &sn
     }
     writer.u32(static_cast<std::uint32_t>(snapshot.relays.size()));
     for (const MissionRelayState &row : snapshot.relays) {
-        writer.boolean(row.fired);
+        // v3 (W14.8): relay enable state joins the one-shot out bookkeeping.
+        writer.boolean(row.enabled);
+        writer.boolean(row.out_fired);
     }
     writer.u32(static_cast<std::uint32_t>(snapshot.counters.size()));
     for (const MissionCounterState &row : snapshot.counters) {
@@ -326,7 +332,8 @@ void write_runtime_snapshot(BlobWriter &writer, const MissionRuntimeSnapshot &sn
     }
 }
 
-bool read_runtime_snapshot(BlobReader &reader, MissionRuntimeSnapshot &snapshot) {
+bool read_runtime_snapshot(BlobReader &reader, MissionRuntimeSnapshot &snapshot,
+                           std::uint16_t version) {
     if (!reader.u64(snapshot.tick) || !reader.u64(snapshot.token_sequence) ||
         !reader.u64(snapshot.command_sequence)) {
         return false;
@@ -379,7 +386,13 @@ bool read_runtime_snapshot(BlobReader &reader, MissionRuntimeSnapshot &snapshot)
     }
     snapshot.relays.resize(count);
     for (MissionRelayState &row : snapshot.relays) {
-        if (!reader.boolean(row.fired)) {
+        // v2 predates the relay enable state: restore it enabled, the
+        // pre-W14.8 behaviour. v3 stores enabled then out_fired.
+        row.enabled = true;
+        if (version >= 3 && !reader.boolean(row.enabled)) {
+            return false;
+        }
+        if (!reader.boolean(row.out_fired)) {
             return false;
         }
     }
@@ -910,7 +923,8 @@ bool MissionFlow::restore_checkpoint_blob(std::span<const std::uint8_t> bytes,
         !header.u32(payload_size) || !header.u64(stored_hash)) {
         return false;
     }
-    if (magic != kBlobMagic || version != kBlobVersion || header_size != kBlobHeaderSize) {
+    if (magic != kBlobMagic || version < kOldestBlobVersion || version > kBlobVersion ||
+        header_size != kBlobHeaderSize) {
         return false;
     }
     // The blob rides a fixed-capacity record payload: everything after the
@@ -945,7 +959,7 @@ bool MissionFlow::restore_checkpoint_blob(std::span<const std::uint8_t> bytes,
         return false;
     }
     MissionRuntimeSnapshot snapshot;
-    if (!read_runtime_snapshot(reader, snapshot) || reader.remaining() != 0) {
+    if (!read_runtime_snapshot(reader, snapshot, version) || reader.remaining() != 0) {
         return false;
     }
     if (progress.size() != movies_.size() || playing.size() != movies_.size()) {

@@ -115,6 +115,34 @@ std::span<const std::uint8_t> bytes_of(std::string_view text) {
                                          text.size());
 }
 
+MissionObject make_relay(std::size_t index, std::vector<std::string> in_tokens,
+                         std::vector<std::string> out_tokens,
+                         std::vector<std::string> extra_enable_tokens = {},
+                         std::vector<std::string> extra_disable_tokens = {}) {
+    MissionObject object = make_object(index, "CRelay", "Relay" + std::to_string(index));
+    MissionRelayFields fields;
+    fields.in_tokens = std::move(in_tokens);
+    fields.out_tokens = std::move(out_tokens);
+    fields.extra_enable_tokens = std::move(extra_enable_tokens);
+    fields.extra_disable_tokens = std::move(extra_disable_tokens);
+    object.relay = std::move(fields);
+    return object;
+}
+
+std::vector<std::uint8_t> hex_bytes(std::string_view hex) {
+    const auto nibble = [](char digit) -> std::uint8_t {
+        return digit <= '9' ? static_cast<std::uint8_t>(digit - '0')
+                            : static_cast<std::uint8_t>(digit - 'a' + 10);
+    };
+    std::vector<std::uint8_t> bytes;
+    bytes.reserve(hex.size() / 2);
+    for (std::size_t index = 0; index + 1 < hex.size(); index += 2) {
+        bytes.push_back(
+            static_cast<std::uint8_t>((nibble(hex[index]) << 4) | nibble(hex[index + 1])));
+    }
+    return bytes;
+}
+
 } // namespace
 
 TEST_CASE("mission flow: objective HUD resolves CSV text, markers and counters",
@@ -442,7 +470,8 @@ TEST_CASE("mission flow: checkpoint blob round-trips the flow and the full VM", 
     CHECK(flow.state_hash() == before_flow);
 
     // An OLDER inner blob version (v1 predates the W5.2 distance-trigger rows)
-    // is rejected cleanly: there is no migration path, and nothing changes.
+    // is still rejected cleanly: only v2 and v3 have a read path, and nothing
+    // changes on rejection.
     std::vector<std::uint8_t> old_version = blob;
     old_version[4] = 1; // version u16 little-endian at offset 4
     old_version[5] = 0;
@@ -450,6 +479,67 @@ TEST_CASE("mission flow: checkpoint blob round-trips the flow and the full VM", 
         std::span<const std::uint8_t>(old_version.data(), old_version.size()), runtime));
     CHECK(runtime.state_hash() == before_vm);
     CHECK(flow.state_hash() == before_flow);
+}
+
+TEST_CASE("mission flow: a v2 checkpoint blob restores relays enabled", "[mission][flow]") {
+    // Golden v2 blob (JCMF version 2, relay rows carry only the one-shot out
+    // flag), captured before W14.8 from this exact definition after feeding
+    // a_add and relay_in. v2 predates the relay enable state, so the read
+    // path must restore enabled=true (the pre-W14.8 behaviour) while keeping
+    // out_fired and the unhandled report.
+    const MissionDefinition definition = make_definition({
+        make_objective(0, "OBJ_A", {"a_add"}, {"a_done"}, MissionVec3{1.0f, 2.0f, 3.0f}),
+        make_relay(1, {"relay_in"}, {"relay_out"}, {"relay_en"}, {"relay_dis"}),
+    });
+    MissionRuntime runtime(definition);
+    MissionFlow flow(definition);
+    const std::vector<std::uint8_t> blob = hex_bytes(
+        "4a434d4602001400e200000011c21288710536a500000000000000000000000000000000000000ffffffff00"
+        "0000000000000001000000000000000000000000000000010000000000000000000000050000004f424a5f41"
+        "0000000000000000000000000000000000000000000001000000010000000000000000000000000000000000"
+        "0000000000000000000000000000000000000001000000000000000000000100000000000001000000070000"
+        "00756e6b6e6f776e0900000072656c61795f6f75740600000052656c61793100000000000000000000000000"
+        "0000000100000007000000756e6b6e6f776e0100000000000000");
+    REQUIRE(blob.size() > 6);
+    REQUIRE(blob[4] == 2); // stored JCMF version
+    REQUIRE(flow.restore_checkpoint_blob(std::span<const std::uint8_t>(blob), runtime));
+    REQUIRE(runtime.relays().size() == 1);
+    CHECK(runtime.relays()[0].enabled);
+    CHECK(runtime.relays()[0].out_fired);
+    REQUIRE(runtime.objectives().size() == 1);
+    CHECK(runtime.objectives()[0].status == MissionObjectiveStatus::active);
+    CHECK(runtime.objectives()[0].key == "OBJ_A");
+    REQUIRE(runtime.unhandled_report().tokens.size() == 1);
+    CHECK(runtime.unhandled_report().tokens[0].token.text == "relay_out");
+}
+
+TEST_CASE("mission flow: a v3 blob round-trips the relay enable state", "[mission][flow]") {
+    const MissionDefinition definition = make_definition({
+        make_objective(0, "OBJ_A", {"a_add"}, {"a_done"}),
+        make_relay(1, {"relay_in"}, {"relay_out"}, {"relay_en"}, {"relay_dis"}),
+    });
+    MissionRuntime runtime(definition);
+    MissionFlow flow(definition);
+    (void)runtime.process(make_token("a_add", 0));
+    (void)runtime.process(make_token("relay_dis", 1));
+    flow.observe(runtime);
+    REQUIRE_FALSE(runtime.relays()[0].enabled);
+    const std::vector<std::uint8_t> blob = flow.checkpoint_blob(runtime);
+    REQUIRE_FALSE(blob.empty());
+    REQUIRE(blob[4] == 3); // stored JCMF version
+
+    // Move the state forward (enable, fire), then restore: the disabled,
+    // unfired relay comes back exactly.
+    (void)runtime.process(make_token("relay_en", 2));
+    (void)runtime.process(make_token("relay_in", 3));
+    REQUIRE(runtime.relays()[0].enabled);
+    REQUIRE(runtime.relays()[0].out_fired);
+    REQUIRE(flow.restore_checkpoint_blob(std::span<const std::uint8_t>(blob), runtime));
+    CHECK_FALSE(runtime.relays()[0].enabled);
+    CHECK_FALSE(runtime.relays()[0].out_fired);
+
+    // Round-trip determinism: re-capturing the restored state is byte-identical.
+    CHECK(flow.checkpoint_blob(runtime) == blob);
 }
 
 TEST_CASE("mission flow: restore rejects a blob from a different mission", "[mission][flow]") {

@@ -173,13 +173,13 @@ original installation is untouched.
   Blocked reasons: `vm_no_objectives` 64, `vm_failed` 11,
   `vm_objectives_active` 3, `vm_missing_tokens` 30. Every blocked mission
   prints its exact `class:token` list; nothing is silently skipped.
-- The remaining 828 unhandled VM tokens are mostly producer-only events with
+- The remaining 811 unhandled VM tokens are mostly producer-only events with
   no decoded consumer in the reference either (`CTrigger.action`,
   `CRelay.out`, `CTimerObject.fire` origins). High-volume undecoded classes
   are listed in the W12 worklog entry.
 - **Release gate (W13.5):** two complete A1M1 acceptance runs are
   byte-identical across all six canonical stage captures (stage sequence
-  `0d87f914c6fef6e6`), and the full suite passes with the original
+  `e7bf5cfdaa7773b6`), and the full suite passes with the original
   installation mounted (1313/1313, all 61 corpus cases included). Every
   known-red item is listed with an owner and a reason in
   [`known-gaps.txt`](known-gaps.txt).

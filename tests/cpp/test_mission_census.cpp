@@ -746,7 +746,11 @@ TEST_CASE("corpus: every shipped mission runs the acceptance route when JC_GAME_
     // 5/5. W14.B1 (ASCII case-insensitive decoded token matching) lowered
     // unhandled 832 -> 828 (the only newly matched variants are
     // a2m07_objective02_activate x2 and a2m08_objectivetrain_activate x2);
-    // commands, objectives, walk tokens and A1M1 are unchanged.
+    // commands, objectives, walk tokens and A1M1 are unchanged. W14.B2
+    // (relay enable state) lowered unhandled 828 -> 811 and commands
+    // 5278 -> 5274: disabled relays no longer fire their out lists, so the
+    // unhandled out-token occurrences disappear (A1M1 acceptance 68 -> 63).
+    // Walk tokens, objectives and the mission status split are unchanged.
     CHECK(census.missions == 201);
     CHECK(census.complete == 123);
     CHECK(census.outro == 0);
@@ -756,8 +760,8 @@ TEST_CASE("corpus: every shipped mission runs the acceptance route when JC_GAME_
     CHECK(census.objectives_added == 349);
     CHECK(census.objectives_satisfied == 338);
     CHECK(census.walk_tokens == 13444);
-    CHECK(census.commands == 5278);
-    CHECK(census.unhandled <= 828);
+    CHECK(census.commands == 5274);
+    CHECK(census.unhandled <= 811);
     // Aggregation invariants (never a silent skip): every mission has one
     // status, and every retained token has one class.
     CHECK(census.complete + census.outro + census.playing + census.failed == census.missions);
@@ -822,8 +826,10 @@ TEST_CASE("corpus: every shipped mission runs the acceptance route when JC_GAME_
     CHECK(sweep_census.renderable == 201);
     // W14.B1 moved the sweep hash deliberately (per-mission missing-token
     // rows lost the four case-variant tokens above); every aggregate count is
-    // unchanged.
-    CHECK(sweep_census.report_hash == 0x54966079cedcd17eull);
+    // unchanged. W14.B2 moved it again: the relay enable state removes 17
+    // unhandled occurrences from the per-mission rows (A1M1 68 -> 63); every
+    // sweep aggregate count (playable/blocked/world) is unchanged.
+    CHECK(sweep_census.report_hash == 0x8ad02188cee817f1ull);
     // The sweep census is deterministic over the same records.
     CHECK(jc_mission_sweep_census(sweep).report_hash == sweep_census.report_hash);
     // Every non-playable mission is blocked with at least one reason and

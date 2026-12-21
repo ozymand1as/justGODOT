@@ -683,7 +683,7 @@ TEST_CASE("game session: trigger volume fires on entry and drives the relay chai
     REQUIRE(session->step(pattern_frame(0)).has_value());
     REQUIRE(session->mission()->triggers()[0].inside);
     REQUIRE(session->mission()->triggers()[0].enabled);
-    REQUIRE(session->mission()->relays()[0].fired);
+    REQUIRE(session->mission()->relays()[0].out_fired);
     REQUIRE(session->mission()->objectives()[0].status == MissionObjectiveStatus::completed);
 }
 

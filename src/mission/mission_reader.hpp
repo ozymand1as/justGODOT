@@ -363,10 +363,11 @@ struct MissionMusicFields {
 
 // Typed CRelay fields (docs section 8.2.1). `in_tokens` are the listened
 // events (0x285a76d3) and `out_tokens` the fired events (0x5a648587); the
-// runtime executes only the unambiguous in -> out rule. `extra_enable_tokens`
-// (0x39e82511) and `extra_disable_tokens` (0x884ed8bb) are the two further
-// authored event lists, decoded and consumed as inputs (the reference reads
-// them as relay enable/disable, jcause N2.6).
+// runtime executes the in -> out rule once, gated by the relay enable state.
+// `extra_enable_tokens` (0x39e82511) and `extra_disable_tokens` (0x884ed8bb)
+// are the two further authored event lists, decoded and consumed as the relay
+// enable/disable inputs (jcause N2.6). The authored start flag (0xee2cc81d) is
+// not decoded for relays: the native state defaults to enabled.
 struct MissionRelayFields {
     std::vector<std::string> in_tokens;            // 0x285A 76D3
     std::vector<std::string> out_tokens;           // 0x5A64 8587

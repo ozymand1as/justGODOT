@@ -12,6 +12,7 @@
 // repo, so byte-identity is a target, never a claim), capture -> mutate ->
 // restore == uninterrupted, and the DEFAULT-OFF restore gate (refusals are
 // named and leave the target untouched).
+#include "mission/mission_checkpoint.hpp"
 #include "runtime/save_system.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <cmath>
@@ -373,6 +374,13 @@ TEST_CASE("Save system: checkpoint schemas are appended and independently versio
     REQUIRE(jc_record_kind_latest_schema_version(JCRecordKind::player_state) == 1);
     REQUIRE(jc_record_payload_size(JCRecordKind::checkpoint_immediate, 1) == 4);
     REQUIRE(jc_record_payload_size(JCRecordKind::checkpoint_immediate, 2) == 8);
+    // The mission_flow record follows the inner JCMF version: schema 2 is the
+    // W14.8 relay-state blob, schema 1 stays readable at the same capacity.
+    REQUIRE(jc_record_kind_latest_schema_version(JCRecordKind::mission_flow) == 2);
+    REQUIRE(jc_record_payload_size(JCRecordKind::mission_flow, 1) ==
+            static_cast<std::uint16_t>(kJCMissionCheckpointBlobBytes));
+    REQUIRE(jc_record_payload_size(JCRecordKind::mission_flow, 2) ==
+            static_cast<std::uint16_t>(kJCMissionCheckpointBlobBytes));
     // The stored checkpoint record carries schema 2.
     const std::size_t checkpoint_offset = kSaveHeaderSize + 6 * 10 + 8 + 14 + 8 + 20 + 20 + 8;
     REQUIRE(read_u16(bytes, checkpoint_offset) ==
@@ -415,6 +423,33 @@ TEST_CASE("Save system: checkpoint schemas are appended and independently versio
         std::get<JCCheckpointRecord>(migrated_decoded.value()[0].payload);
     REQUIRE(migrated_checkpoint.checkpoint_id == 42);
     REQUIRE(migrated_checkpoint.mission_tick == 0);
+}
+
+TEST_CASE("Save system: the mission_flow record schema is appended independently") {
+    JCStateRecordSet records;
+    JCStateRecord record;
+    record.kind = JCRecordKind::mission_flow;
+    record.stable_id = 1;
+    record.payload = JCMissionFlowRecord{};
+    records.push_back(record);
+    std::vector<std::uint8_t> bytes = serialize_or_fail(records);
+    // The serializer writes the latest schema (2: JCMF v3 relay state).
+    REQUIRE(read_u16(bytes, kSaveHeaderSize) ==
+            static_cast<std::uint16_t>(JCRecordKind::mission_flow));
+    REQUIRE(read_u16(bytes, kSaveHeaderSize + 2) == 2);
+    // The previous schema (1: JCMF v2 blob) still reads.
+    bytes[kSaveHeaderSize + 2] = 1;
+    repair_payload_hash(bytes);
+    const JCResult<JCStateRecordSet> v1 = jc_deserialize_state_records(bytes);
+    REQUIRE(v1.has_value());
+    REQUIRE(v1.value().size() == 1);
+    REQUIRE(v1.value()[0].kind == JCRecordKind::mission_flow);
+    // A future schema (3) rejects with the named reason.
+    bytes[kSaveHeaderSize + 2] = 3;
+    repair_payload_hash(bytes);
+    const JCResult<JCStateRecordSet> future = jc_deserialize_state_records(bytes);
+    REQUIRE_FALSE(future.has_value());
+    REQUIRE(future.error().reason == "unknown_schema_version");
 }
 
 namespace {

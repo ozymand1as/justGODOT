@@ -64,10 +64,9 @@ namespace just_godot {
 //  - timers: delay/fire on listen_tokens; repeat is decoded but treated
 //    ONE-SHOT (8.2/8.3); start_by_name_tokens start the timer like a listen
 //    token (the command field the runtime listens to, jcause N3.4).
-//  - relays: the one-shot in -> out rule; the extra lists are recognized as
-//    inputs with a documented inert disposition (the reference reads them as
-//    relay enable/disable, jcause N2.6; that state is not in the pinned
-//    checkpoint format yet, W13).
+//  - relays: the one-shot in -> out rule gated by the relay enable state; the
+//    extra enable/disable lists toggle it per event (enable, in/out, disable:
+//    reference CRelay order, jcause N2.6).
 //  - counters: count (add/remove), complete (target reached or complete
 //    events), reset, enable (arming; native: counters start disarmed).
 //  - dialogs: start/finish; stop/abort end an active dialog (native: same
@@ -170,7 +169,14 @@ struct MissionTimerState {
 
 struct MissionRelayState {
     std::size_t object_index = 0;
-    bool fired = false; // one-shot in -> out rule (8.3 idempotence)
+    // Relay enable state. Native default true: the authored start flag
+    // (0xee2cc81d) is not decoded for relays, so every relay starts enabled.
+    // extra_enable sets it, extra_disable clears it (reference CRelay).
+    bool enabled = true;
+    // One-shot in -> out rule (8.3 idempotence): the out list fires at most
+    // once. Firing requires enabled && !out_fired, so re-enabling after a
+    // fire never re-arms it.
+    bool out_fired = false;
 };
 
 struct MissionCounterState {
@@ -416,12 +422,13 @@ public:
     //    deadline = tick + llround(delay_seconds * kMissionTicksPerSecond)
     //    (delay absent => deadline = current tick); listening again while
     //    started or fired is idempotent (one-shot, repeat ignored).
-    //  - relay extra lists (W12.3): the extra enable/disable tokens are
-    //    recognized as inputs with a documented inert disposition (the
-    //    reference reads them as relay enable/disable, jcause N2.6; that
-    //    state is not in the pinned checkpoint format yet, W13).
-    //  - relay in (one-shot): a not-yet-fired relay fires and queues its
-    //    out_tokens; a fired relay never re-fires (8.3).
+    //  - relay extra lists (W14.8): extra_enable sets the relay enabled,
+    //    extra_disable clears it (reference CRelay, jcause N2.6). Per event
+    //    the order is enable, then in/out, then disable, so a token in both
+    //    the in and disable lists still fires once (A3M19 self-disable).
+    //  - relay in (one-shot): an enabled, not-yet-fired relay fires and
+    //    queues its out_tokens; a disabled or fired relay never fires (8.3).
+    //    Re-enabling after a fire is inert because out_fired stays set.
     //  - counter enable: arms the counter (idempotent). add/remove count up/
     //    down only while armed (a disarmed counter ignores them — documented,
     //    handled, not unhandled); remove floors at zero. Reaching `target`

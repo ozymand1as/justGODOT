@@ -261,8 +261,8 @@ the macOS dev host with the original installation at `JC_GAME_ROOT`.
    captures (`start`, `walk`, `positions`, `settle`, `outro`, `final`) for both
    runs. It fails on any stage-state difference, any command-stream hash
    difference or a final-hash difference. Last run: A1M1 `complete` 5/5,
-   290 commands, 68 unhandled tokens, stage sequence
-   `0d87f914c6fef6e6`.
+   290 commands, 63 unhandled tokens, stage sequence
+   `e7bf5cfdaa7773b6`.
 2. **No known-red gate.** [`known-gaps.txt`](known-gaps.txt) is the checked
    allowlist: one exact gate id per line with an owner decision and a reason.
    `ctest --preset debug -R "release gate:"` fails when a red is undocumented

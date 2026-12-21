@@ -139,11 +139,11 @@ const MissionTokenCoverageRow kBaseRows[] = {
                             "CRelay in_tokens 0x285A76D3: one-shot fire; "
                             "out_tokens 0x5A648587 queue"},
     MissionTokenCoverageRow{"token.relay.extra_enable", kHandled, "relay",
-                            "relay extra_enable 0x39E82511 enables triggers "
-                            "naming the listed events (native interpretation)"},
+                            "relay extra_enable 0x39E82511 sets the relay "
+                            "enabled (reference CRelay state)"},
     MissionTokenCoverageRow{"token.relay.extra_disable", kHandled, "relay",
-                            "relay extra_disable 0x884ED8BB disables triggers "
-                            "naming the listed events (native interpretation)"},
+                            "relay extra_disable 0x884ED8BB clears the relay "
+                            "enabled state (reference CRelay)"},
     MissionTokenCoverageRow{"token.counter.enable", kHandled, "counter",
                             "CGuiCounterObject enable union 0xC9094354 / "
                             "0x5A71C04D: arms the counter"},
