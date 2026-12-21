@@ -308,6 +308,35 @@ Accept: headless bake hash stable across runs; icon/raster alignment unchanged
 minimap compared against an oracle minimap crop within a recorded tolerance.
 Residual, if any, is re-labelled as a bake-fidelity number, not "undecoded".
 
+**Advance (W14.15, headless part done; desktop capture is the user-run
+remainder).** `src/runtime/minimap_bake.{hpp,cpp}` now bakes the world data into
+the decoded 512-texel / 64 m grid (origin −16384, span 32768) and the raster
+stack's first layer is `world_data_bake` (the height-ramp stops remain only as
+its terrain shading table). Sources and provenance per layer:
+
+* terrain: decoded GlobalHeights heightfield; native 10-stop ramp + native
+  slope shade `clamp(1 − 0.30·|∇h|, 0.55, 1)`;
+* water: decoded 70 m level (or caller coverage/mask, carried verbatim);
+  native 1 m band rule and native tint (70,105,160) at 0.85·coverage;
+* roads: decoded `.rds` control-point polylines; native stroke
+  (168,165,163 at 0.75 alpha);
+* footprints: decoded `.blo` instance transforms; native yaw-rotated
+  rectangle with caller half extents (176,168,152 at 0.90 alpha).
+The camera-relative tile window (`jc_minimap_tile_window`) reuses the decoded
+8×8 tiles of 4096 m (64 decoded texels per tile) centred on the camera and
+clamped to the grid. The canonical hash is FNV-1a over the RGBA bytes and every
+layer row; per-layer texel hashes are finalized row-major over a visited mask.
+Verified: two bakes of the shipped heightfield + a shipped `jun<island>.rds`
+produce the same hash and byte-identical RGBA (corpus bake hash
+4204419379686482571, roads 4 texels, water 153345 texels); the corpus minimap
+test still places all 25 icon types at the decoded rect. Recorded tolerance for
+the desktop capture: capture the decoded minimap rect (0.874, 0.00995, 0.112,
+0.16 of the viewport), resample both crops to the same rect, and require
+per-channel MAE ≤ 24/255 and 95th-percentile per-channel error ≤ 48/255
+against the oracle minimap crop of the same frame; the measured numbers and
+the residual (a bake-fidelity number, never "undecoded") are recorded when
+the capture runs. The capture itself is not claimed on this host (no display).
+
 #### C6. `frontend.shader_pixels`
 Build `godot/tests/shader_pixels.gd` + a `--shader-pixels` capture mode: render
 each of the 17 shaders on a fixed quad/plane with fixed uniforms at 256×256,

@@ -261,6 +261,9 @@ add_library(jc_runtime STATIC
     src/runtime/hud_layout.cpp
     src/runtime/hud_plan.cpp
     src/runtime/minimap_plan.cpp
+    # C5 minimap.tile_bake: the world-data bake over the decoded grid
+    # (heightfield/roads/water/instances -> 512-texel RGBA + canonical hash).
+    src/runtime/minimap_bake.cpp
     # W11.2/W11.5: the front-end data/action plan (frontend_pc.bl + frontend.csv
     # join, page graph, navigator) consumed by the Godot menu layer.
     src/runtime/frontend_plan.cpp

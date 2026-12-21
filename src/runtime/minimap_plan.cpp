@@ -148,15 +148,12 @@ std::vector<JcMinimapCategoryRule> build_category_rules() {
 JcMinimapRasterPlan build_raster_plan() {
     JcMinimapRasterPlan plan;
     plan.layers.push_back(JcMinimapRasterLayer{
-        "height_ramp", JcMinimapRasterKind::height_ramp, JcHudProvenance::native,
-        "decoding-reference 6.4 native equivalent: the 10-stop "
-        "hypsometric ramp over the decoded heightfield (the guest tile "
-        "bake is undecodable, M79)"});
-    plan.layers.push_back(JcMinimapRasterLayer{
-        "jun<island>.rds", JcMinimapRasterKind::road_raster, JcHudProvenance::native,
-        "decoding-reference 6.4: the decoded jun<island>.rds road "
-        "splines drawn into the native equivalent (road colour "
-        "168,165,163 alpha 0.75)"});
+        "world_data_bake", JcMinimapRasterKind::world_data_bake, JcHudProvenance::native,
+        "decoding-reference 6.4 world-data bake (runtime/minimap_bake.hpp): terrain "
+        "height + slope from the decoded heightfield, water from the mask/coverage, "
+        "roads from the decoded .rds graph and building footprints from the assembled "
+        "instances; the guest 8x8 tile bake stays undecodable (M79) and is never "
+        "fabricated"});
     plan.layers.push_back(JcMinimapRasterLayer{
         "hud_minimap_mask.dds", JcMinimapRasterKind::mask, JcHudProvenance::decoded,
         "decoding-reference 6.2: CGuiMiniMap CreateChildren loads the "
@@ -306,10 +303,8 @@ const std::vector<JcMinimapCategoryRule> &jc_minimap_category_rules() {
 
 const char *jc_minimap_raster_kind_name(JcMinimapRasterKind kind) noexcept {
     switch (kind) {
-    case JcMinimapRasterKind::height_ramp:
-        return "height_ramp";
-    case JcMinimapRasterKind::road_raster:
-        return "road_raster";
+    case JcMinimapRasterKind::world_data_bake:
+        return "world_data_bake";
     case JcMinimapRasterKind::mask:
         return "mask";
     case JcMinimapRasterKind::ocean:

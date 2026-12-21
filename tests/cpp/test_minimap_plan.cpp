@@ -147,7 +147,7 @@ TEST_CASE("minimap marker categories keep decoded and native apart", "[minimap]"
 
 TEST_CASE("minimap raster stack keeps decoded and native layers apart", "[minimap]") {
     const JcMinimapRasterPlan &raster = jc_minimap_raster_plan();
-    REQUIRE(raster.layers.size() == 7);
+    REQUIRE(raster.layers.size() == 6);
     std::size_t decoded = 0;
     std::size_t native = 0;
     for (const JcMinimapRasterLayer &layer : raster.layers) {
@@ -160,7 +160,7 @@ TEST_CASE("minimap raster stack keeps decoded and native layers apart", "[minima
         }
     }
     REQUIRE(decoded == 4); // mask, ocean, frame, compass
-    REQUIRE(native == 3);  // height ramp, road raster, raster strip blend
+    REQUIRE(native == 2);  // world-data bake, raster strip blend
     REQUIRE(raster.bounds.decoded);
     REQUIRE(raster.bounds.origin_x == Approx(-16384.0));
     REQUIRE(raster.bounds.origin_z == Approx(-16384.0));
@@ -171,6 +171,9 @@ TEST_CASE("minimap raster stack keeps decoded and native layers apart", "[minima
     REQUIRE(raster.ocean_g == 130);
     REQUIRE(raster.ocean_b == 99);
     REQUIRE(std::string(jc_minimap_raster_kind_name(JcMinimapRasterKind::mask)) == "mask");
+    REQUIRE(std::string(jc_minimap_raster_kind_name(JcMinimapRasterKind::world_data_bake)) ==
+            "world_data_bake");
+    REQUIRE(raster.layers.front().kind == JcMinimapRasterKind::world_data_bake);
 }
 
 TEST_CASE("minimap world to UV uses the decoded 32768 m grid", "[minimap]") {
@@ -235,7 +238,7 @@ TEST_CASE("minimap plan is deterministic and hash-sensitive", "[minimap]") {
     REQUIRE(empty.icons.empty());
     REQUIRE_FALSE(empty.gui_decoded);
     REQUIRE(empty.categories.size() == 4);
-    REQUIRE(empty.raster.layers.size() == 7);
+    REQUIRE(empty.raster.layers.size() == 6);
     REQUIRE(empty.hash != first.hash);
     // One changed decoded field changes the hash.
     JcGuiHudCatalog changed_catalog = synthetic_catalog();

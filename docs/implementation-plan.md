@@ -392,7 +392,11 @@ Use `CanvasLayer` + `Control` for HUD. Layout comes from decoded GUI values and 
 The minimap has two implementations:
 
 1. **Research/fidelity target:** runtime tile baking inspired by the decoded guest path — 8×8 tiles of 512×512, one per 4096 m cell, using a `SubViewport` top-down world render or a proven CPU splat after the bake mechanism is established.
-2. **Current labelled equivalent:** height ramp + `hud_minimap_raster` + decoded jun roads, retained as an A/B until the guest tile bake is understood.
+2. **Current labelled equivalent:** the world-data bake
+   (`src/runtime/minimap_bake.hpp`: terrain height + slope, water coverage,
+   decoded jun roads and instance footprints on the decoded 512-texel grid) +
+   `hud_minimap_raster`, retained as an A/B until the guest tile bake is
+   understood.
 
 The decoded zoom curve is used in both:
 

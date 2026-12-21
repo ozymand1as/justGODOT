@@ -62,11 +62,16 @@ Dictionary jc_hud_art_report(just_godot::JCGameContent *content);
 
 // The W9.4 minimap report Dictionary: the draw-ordered icon type table (decoded
 // CGuiMapIconType fields + native role), the marker category policy, the raster
-// source stack with the decoded world bounds, the art presence census and one
+// source stack with the decoded world bounds, the art presence census, one
 // composed frame from `snapshot` (all keys optional: viewport, player position/
 // velocity, heading, hspeed, dt, zoom_z, orientation, markers, native actor/
-// vehicle marker opt-ins). Fixed field order:
-//   hash, content, icon_type_count, icons, categories, raster, art,
+// vehicle marker opt-ins) and the C5 world-data bake (requested with
+// snapshot "bake": true; sources are the GlobalHeights content record,
+// "island" for jun<island>.rds, optional "water" PackedByteArray with
+// water_width/water_height, "footprints" Array of {position|[x,z], half_x,
+// half_z, rotation}, "tiles_x"/"tiles_y" for the camera-relative window and
+// "bake_pixels" to include the RGBA bytes). Fixed field order:
+//   hash, content, icon_type_count, icons, categories, raster, bake, art,
 //   icon_art_present, provenance, frame, error
 // Works without content (empty icon table, fixed tables only).
 Dictionary jc_minimap_report(just_godot::JCGameContent *content, const Dictionary &snapshot);

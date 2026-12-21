@@ -30,7 +30,8 @@
 //    extent as a fraction of the decoded minimap rect width), the pixel
 //    placement (rel space is y-up in heading-up so the player's forward is up;
 //    north-up is the unrotated map), the raster transform decomposition, the
-//    height-ramp equivalent of the undecodable tile bake, the raster strip's
+//    world-data bake over the decoded inputs (runtime/minimap_bake.hpp; the
+//    guest tile bake stays undecoded), the raster strip's
 //    additive blend, and the actor/vehicle marker categories (no decoded icon
 //    type exists for them; the original plots neither).
 //  - `unknown`: the CGuiMiniMap padding 0.035 and the icon flag words carry
@@ -138,22 +139,23 @@ const std::vector<JcMinimapCategoryRule> &jc_minimap_category_rules();
 // One layer of the minimap raster stack. The guest base is 64 runtime
 // render-target tiles (8x8 of 512^2 per 4096 m cell) whose bake is undecodable
 // (M79: behind [0xd4d3d8], no M80) -- never fabricated. This table is the
-// equivalent stack the plan resolved to (decoding-reference 6.4).
+// equivalent stack the plan resolved to (decoding-reference 6.4): the
+// world-data bake (runtime/minimap_bake.hpp) replaces the old height-ramp
+// placeholder.
 enum class JcMinimapRasterKind : std::uint8_t {
-    height_ramp = 0,
-    road_raster = 1,
-    mask = 2,
-    ocean = 3,
-    raster_strip = 4,
-    frame = 5,
-    compass = 6,
+    world_data_bake = 0,
+    mask = 1,
+    ocean = 2,
+    raster_strip = 3,
+    frame = 4,
+    compass = 5,
 };
 
 const char *jc_minimap_raster_kind_name(JcMinimapRasterKind kind) noexcept;
 
 struct JcMinimapRasterLayer {
     std::string name;
-    JcMinimapRasterKind kind = JcMinimapRasterKind::height_ramp;
+    JcMinimapRasterKind kind = JcMinimapRasterKind::world_data_bake;
     JcHudProvenance provenance = JcHudProvenance::native;
     std::string evidence;
 };
@@ -180,13 +182,14 @@ struct JcMinimapRasterPlan {
     std::uint8_t ocean_b = 99;
 };
 
-// Fixed raster stack (stable address): height ramp, road raster, mask, ocean,
-// raster strip, frame, compass.
+// Fixed raster stack (stable address): world-data bake, mask, ocean, raster
+// strip, frame, compass.
 const JcMinimapRasterPlan &jc_minimap_raster_plan() noexcept;
 
-// `native` height-ramp equivalent (decoding-reference 6.4): 10 oracle-fitted
-// stops, linear interpolation, rounded channels, clamped below the first stop
-// and above the last.
+// `native` height-ramp stops (decoding-reference 6.4), the terrain shading
+// table inside the world-data bake (runtime/minimap_bake.hpp): 10 oracle-
+// fitted stops, linear interpolation, rounded channels, clamped below the
+// first stop and above the last.
 struct JcMinimapRampStop {
     double height_m = 0.0;
     std::uint8_t r = 0;

@@ -160,8 +160,8 @@ func test_bridge_minimap_state_without_content() -> void:
 	expect_false(bool(report.get("content", true)), "no content service")
 	expect_eq(int(report.get("icon_type_count", -1)), 0, "no icon types without content")
 	expect_eq((report.get("categories", []) as Array).size(), 4, "four category rows")
-	expect_eq(((report.get("raster", {}) as Dictionary).get("layers", []) as Array).size(), 7,
-			"seven raster layers")
+	expect_eq(((report.get("raster", {}) as Dictionary).get("layers", []) as Array).size(), 6,
+			"six raster layers")
 	expect_true(int(report.get("hash", 0)) != 0, "the plan hash is non-zero")
 	var frame: Dictionary = report.get("frame", {})
 	expect_false(frame.is_empty(), "the default frame still composes")
@@ -175,7 +175,14 @@ func test_bridge_minimap_state_without_content() -> void:
 	expect_true((report.get("error", {}) as Dictionary).is_empty(), "no compose error")
 	var provenance: Dictionary = report.get("provenance", {})
 	expect_eq(int(provenance.get("decoded", 0)), 6, "2 category rows + 4 decoded raster layers")
-	expect_eq(int(provenance.get("native", 0)), 5, "2 native category rows + 3 raster layers")
+	expect_eq(int(provenance.get("native", 0)), 4, "2 native category rows + 2 raster layers")
+	# The C5 world-data bake is opt-in and still bakes without content: no
+	# sources -> the ocean base only, four layer rows, a non-zero hash.
+	var bake_report: Dictionary = bridge.minimap_state({"bake": true}).get("bake", {})
+	expect_true(bool(bake_report.get("enabled", false)), "the bake is requested")
+	expect_true(int(bake_report.get("hash", 0)) != 0, "the bake hash is non-zero")
+	expect_eq((bake_report.get("layers", []) as Array).size(), 4, "four bake layers")
+	expect_eq(String(bake_report.get("heightfield", "")), "missing", "no content, no heightfield")
 
 
 func test_bridge_minimap_state_with_corpus() -> void:

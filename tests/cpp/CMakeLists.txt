@@ -663,6 +663,19 @@ target_link_libraries(jc_minimap_plan_tests PRIVATE jc_runtime Catch2::Catch2Wit
 
 catch_discover_tests(jc_minimap_plan_tests)
 
+# Minimap world-data bake tests (docs/known-gaps-plan.md C5;
+# src/runtime/minimap_bake.hpp): synthetic heightfield/roads/coverage/
+# footprints, layer provenance, deterministic hash across runs, per-source
+# hash sensitivity, the camera-relative tile window and input validation.
+# The corpus bake at the end of the file is opt-in via JC_GAME_ROOT.
+add_executable(jc_minimap_bake_tests
+    test_minimap_bake.cpp
+)
+jc_enable_warnings(jc_minimap_bake_tests)
+target_link_libraries(jc_minimap_bake_tests PRIVATE jc_runtime Catch2::Catch2WithMain)
+
+catch_discover_tests(jc_minimap_bake_tests)
+
 # World-command realizer tests (docs/next-steps.md step 2, WORLD COMMAND
 # CONSUMER -> REAL SIDE EFFECTS, the remaining sinks;
 # src/runtime/world_command_realizer.cpp): synthetic sound providers (injected

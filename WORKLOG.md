@@ -4129,6 +4129,25 @@ Legend for provenance of decisions:
   capture (`--frame4230` with the mission, then `frame4230_gate.py --rendered`).
   `docs/known-gaps.txt` keeps `shadows.projected_mask`.
 
+### Wave C5 headless part — minimap world-data bake (W14.15, gate stays open)
+- New `src/runtime/minimap_bake.{hpp,cpp}` bakes the assembled world data into
+  the decoded 512-texel / 64 m grid (origin -16384, span 32768): terrain height
+  plus slope shading from GlobalHeights, water coverage, `.rds` roads and
+  building footprints from `.blo` instances. Layers carry per-row provenance
+  (decoded inputs, native shading rules).
+- `minimap_plan` now reports the first raster layer as `world_data_bake`; the
+  height-ramp stops remain only as its terrain shading table. The camera-
+  relative tile window uses the decoded 8x8 tiles of 4096 m, clamped.
+- Determinism: FNV-1a over RGBA bytes and layer rows; two runs are byte-
+  identical. Corpus bake hash 4204419379686482571 (roads 4 texels, water
+  153345 texels). All 25 icon types still placed at the decoded rect.
+- Verification: `ctest --preset debug` 1348/1348; minimap bake + plan corpus
+  tests pass; Godot headless 305/305; hygiene 0/0 (427 files); clang-format
+  clean; `git diff --check` clean.
+- Gate NOT closed: a desktop capture of the minimap rect must be compared with
+  the oracle crop (recorded tolerance: per-channel MAE <= 24/255, p95 <= 48/255).
+  `docs/known-gaps.txt` keeps `minimap.tile_bake`.
+
 ### Wave C3 — ROI rects frozen from oracle row scans (W14.14)
 - `tools/frame4230_gate.py` DEFAULT_ROIS: terrain and water lost the APPROX
   label and became `derived`, each provenance naming the scan: rows 0..159

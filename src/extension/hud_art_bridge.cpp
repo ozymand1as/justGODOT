@@ -1,9 +1,12 @@
 #include "extension/hud_art_bridge.hpp"
 
 #include "archive/archive_reader.hpp"
+#include "assets/rds_reader.hpp"
+#include "assets/terrain_reader.hpp"
 #include "assets/texture_decoder.hpp"
 #include "extension/game_content.hpp"
 #include "extension/texture_bridge.hpp"
+#include "runtime/minimap_bake.hpp"
 #include "runtime/minimap_plan.hpp"
 
 #include <godot_cpp/classes/atlas_texture.hpp>
@@ -916,6 +919,42 @@ Dictionary minimap_frame_dictionary(const just_godot::JcMinimapState &state) {
     return frame;
 }
 
+// The C5 world-data bake row of the minimap report. `enabled` is false when
+// the snapshot did not request a bake; a requested bake always reports its
+// layers, the camera-relative tile window and the canonical hashes.
+Dictionary minimap_bake_dictionary(const just_godot::JcMinimapBake &bake,
+                                   const just_godot::JcMinimapTileWindow &window,
+                                   bool with_pixels) {
+    Dictionary report;
+    report["enabled"] = true;
+    report["hash"] = static_cast<int64_t>(bake.hash);
+    report["width"] = static_cast<int64_t>(bake.width);
+    report["height"] = static_cast<int64_t>(bake.height);
+    Array layers;
+    for (const just_godot::JcMinimapBakeLayerReport &layer : bake.layers) {
+        Dictionary row;
+        row["layer"] = to_godot_string(layer.name);
+        row["provenance"] = just_godot::jc_hud_provenance_name(layer.provenance);
+        row["source"] = to_godot_string(layer.source);
+        row["evidence"] = to_godot_string(layer.evidence);
+        row["covered_texels"] = static_cast<int64_t>(layer.covered_texels);
+        row["texel_hash"] = static_cast<int64_t>(layer.texel_hash);
+        layers.push_back(row);
+    }
+    report["layers"] = layers;
+    Dictionary tile_window;
+    tile_window["x"] = static_cast<int64_t>(window.x);
+    tile_window["y"] = static_cast<int64_t>(window.y);
+    tile_window["w"] = static_cast<int64_t>(window.w);
+    tile_window["h"] = static_cast<int64_t>(window.h);
+    report["window"] = tile_window;
+    report["window_hash"] = static_cast<int64_t>(jc_minimap_window_hash(bake, window));
+    if (with_pixels) {
+        report["rgba"] = packed_of(bake.rgba);
+    }
+    return report;
+}
+
 } // namespace
 
 Dictionary jc_minimap_report(just_godot::JCGameContent *content, const Dictionary &snapshot) {
@@ -964,6 +1003,143 @@ Dictionary jc_minimap_report(just_godot::JCGameContent *content, const Dictionar
     ocean_color.push_back(static_cast<int64_t>(plan.raster.ocean_b));
     raster["ocean_color"] = ocean_color;
     report["raster"] = raster;
+
+    // C5 world-data bake (runtime/minimap_bake.hpp): only when the snapshot
+    // asks for it -- the archive reads and the 512^2 RGBA bake are not free.
+    // Sources: the assembled heightfield (GlobalHeights record), the decoded
+    // jun<island>.rds graph (snapshot "island"), optional caller water coverage
+    // (PackedByteArray "water" + water_width/water_height) and building
+    // footprints (Array "footprints" of {position|[x,z], half_x, half_z,
+    // rotation}). The tile window follows the player position.
+    Dictionary bake_report;
+    bake_report["enabled"] = false;
+    if (dict_bool(snapshot, "bake", false)) {
+        just_godot::TerrainHeightfield heightfield;
+        bool heightfield_present = false;
+        if (content != nullptr) {
+            just_godot::JCResult<std::optional<std::vector<std::uint8_t>>> bytes =
+                content->resolve_record(just_godot::kTerrainGlobalHeightsRecordId);
+            if (bytes.has_value() && bytes.value().has_value()) {
+                just_godot::JCResult<just_godot::TerrainHeightfield> parsed =
+                    just_godot::jc_parse_global_heights(span_of(*bytes.value()),
+                                                        "GlobalHeights.raw");
+                if (parsed.has_value()) {
+                    heightfield = std::move(parsed).value();
+                    heightfield_present = true;
+                }
+            }
+        }
+        just_godot::RdsFile roads;
+        bool roads_present = false;
+        const std::string island = dict_string(snapshot, "island");
+        if (!island.empty()) {
+            const std::string road_name = "jun" + island + ".rds";
+            if (std::optional<std::vector<std::uint8_t>> bytes = read_entry(index, road_name);
+                bytes.has_value()) {
+                just_godot::JCResult<just_godot::RdsFile> parsed =
+                    just_godot::jc_parse_rds_file(span_of(*bytes), road_name);
+                if (parsed.has_value()) {
+                    roads = std::move(parsed).value();
+                    roads_present = true;
+                }
+            }
+        }
+        std::vector<std::uint8_t> water_storage;
+        just_godot::JcMinimapWaterCoverage coverage;
+        const Variant water_value = snapshot.get(StringName("water"), Variant());
+        if (water_value.get_type() == Variant::PACKED_BYTE_ARRAY) {
+            const PackedByteArray packed = water_value;
+            water_storage.resize(static_cast<std::size_t>(packed.size()));
+            if (!water_storage.empty()) {
+                std::memcpy(water_storage.data(), packed.ptr(), water_storage.size());
+            }
+            std::int64_t width =
+                static_cast<std::int64_t>(dict_number(snapshot, "water_width", 0.0));
+            std::int64_t height =
+                static_cast<std::int64_t>(dict_number(snapshot, "water_height", 0.0));
+            if ((width <= 0 || height <= 0) && !water_storage.empty()) {
+                const auto side = static_cast<std::int64_t>(
+                    std::llround(std::sqrt(static_cast<double>(water_storage.size()))));
+                if (static_cast<std::size_t>(side) * static_cast<std::size_t>(side) ==
+                    water_storage.size()) {
+                    width = side;
+                    height = side;
+                }
+            }
+            coverage.samples = std::span<const std::uint8_t>(water_storage);
+            coverage.width = static_cast<std::uint32_t>(std::max<std::int64_t>(width, 0));
+            coverage.height = static_cast<std::uint32_t>(std::max<std::int64_t>(height, 0));
+        }
+        std::vector<just_godot::JcMinimapFootprint> footprints;
+        const Variant footprint_value = snapshot.get(StringName("footprints"), Variant());
+        if (footprint_value.get_type() == Variant::ARRAY) {
+            const Array entries = footprint_value;
+            for (int64_t i = 0; i < entries.size(); ++i) {
+                const Variant entry_value = entries[i];
+                if (entry_value.get_type() != Variant::DICTIONARY) {
+                    continue;
+                }
+                const Dictionary entry = entry_value;
+                just_godot::JcMinimapFootprint footprint;
+                if (!variant_xz(entry.get(StringName("position"), Variant()), footprint.x,
+                                footprint.z)) {
+                    footprint.x = dict_number(entry, "x", 0.0);
+                    footprint.z = dict_number(entry, "z", 0.0);
+                }
+                footprint.half_x = dict_number(entry, "half_x", 0.0);
+                footprint.half_z = dict_number(entry, "half_z", 0.0);
+                footprint.rotation_rad = dict_number(entry, "rotation", 0.0);
+                footprints.push_back(footprint);
+            }
+        }
+        just_godot::JcMinimapBakeInput bake_input;
+        bake_input.heightfield = heightfield_present ? &heightfield : nullptr;
+        bake_input.roads = std::span<const just_godot::RdsSpline>(roads.splines);
+        bake_input.water = coverage;
+        bake_input.footprints =
+            std::span<const just_godot::JcMinimapFootprint>(footprints.data(), footprints.size());
+
+        double camera_x = 0.0;
+        double camera_z = 0.0;
+        const Variant camera_value = snapshot.get(StringName("player"), Variant());
+        if (camera_value.get_type() == Variant::DICTIONARY) {
+            const Dictionary camera = camera_value;
+            if (!variant_xz(camera.get(StringName("position"), Variant()), camera_x, camera_z)) {
+                variant_xz(snapshot.get(StringName("player_position"), Variant()), camera_x,
+                           camera_z);
+            }
+        } else {
+            variant_xz(snapshot.get(StringName("player_position"), Variant()), camera_x, camera_z);
+        }
+        const std::uint32_t tiles_x =
+            static_cast<std::uint32_t>(std::clamp(dict_number(snapshot, "tiles_x", 8.0), 1.0, 8.0));
+        const std::uint32_t tiles_y =
+            static_cast<std::uint32_t>(std::clamp(dict_number(snapshot, "tiles_y", 8.0), 1.0, 8.0));
+
+        just_godot::JCResult<just_godot::JcMinimapBake> baked =
+            just_godot::jc_bake_minimap(bake_input);
+        if (baked.has_value()) {
+            const just_godot::JcMinimapTileWindow window =
+                just_godot::jc_minimap_tile_window(camera_x, camera_z, tiles_x, tiles_y);
+            bake_report = minimap_bake_dictionary(baked.value(), window,
+                                                  dict_bool(snapshot, "bake_pixels", false));
+            bake_report["heightfield"] = heightfield_present ? "present" : "missing";
+            bake_report["roads"] = roads_present ? "present" : "missing";
+            bake_report["water"] = !coverage.samples.empty()
+                                       ? "coverage"
+                                       : (heightfield_present ? "heightfield" : "missing");
+            bake_report["footprint_count"] = static_cast<int64_t>(footprints.size());
+        } else {
+            bake_report["enabled"] = true;
+            bake_report["hash"] = static_cast<int64_t>(0);
+            Dictionary bake_error;
+            bake_error["code"] = static_cast<int64_t>(baked.error().code);
+            bake_error["source"] = to_godot_string(baked.error().source);
+            bake_error["reason"] = to_godot_string(baked.error().reason);
+            bake_report["error"] = bake_error;
+        }
+    }
+    report["bake"] = bake_report;
 
     // Art presence census: every authored icon texture plus the fixed raster
     // art the stack names.
