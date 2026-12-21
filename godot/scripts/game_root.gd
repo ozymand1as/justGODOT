@@ -16,6 +16,7 @@ const JCWaterFx = preload("res://scripts/water_fx.gd")
 const JCVegetationLayer = preload("res://scripts/vegetation_layer.gd")
 const JCPropBatchLayer = preload("res://scripts/prop_batch_layer.gd")
 const JCParticleLayer = preload("res://scripts/particle_layer.gd")
+const JCShadowCasterSet = preload("res://scripts/shadow_caster_set.gd")
 
 ## Emitted when the pause menu's Quit-to-desktop action runs (before the tree
 ## actually quits). Tests observe it without a tree; a real run then quits.
@@ -124,7 +125,9 @@ signal quit_requested
 ## --frame4230-keep-hud / --frame4230-keep-player keep what the composition
 ## baseline rendered off (the m11 re-measure used --hud off --no-player). The
 ## mode is headless-safe: without a display server it prints a labelled SKIP
-## with the frontend instructions and writes nothing. The printed gate command
+## with the frontend instructions and writes nothing. On a presented frame the
+## capture also enables the projected shadow mask (C2) with the real casters of
+## the followed 64 m cell. The printed gate command
 ## is tools/frame4230_gate.py with the reference from
 ## $JC_FRAME4230_REFERENCE (the oracle PPM is external, never committed).
 
@@ -563,6 +566,9 @@ var shadow_report: Dictionary = {}
 var shadow_enabled: bool = false
 ## The followed box centre (64 m cells; presentation only, never simulation).
 var shadow_centre: Vector3 = Vector3.ZERO
+## The last real-caster collection report (counts, culled, cell, plan hash,
+## simulation-hash before/after). Empty before the mask pass exists.
+var shadow_caster_report: Dictionary = {}
 
 ## Integer simulation tick. It only advances in step_once(), never in _process.
 var tick: int = 0
@@ -1569,10 +1575,12 @@ func spawn_particle_event(event_name: String, position: Vector3) -> Node3D:
 ##   - an orthographic Camera3D (ShadowLightCamera) oriented by the §5.6 light
 ##     basis (+Z = c13 to-sun; Godot looks along -Z) with the decoded extents
 ##     mapped onto `size`/near/far (the pure plan pins them);
-##   - a caster root (ShadowCasters) holding placeholder caster proxies drawn
-##     with the jc_shadow_mask coverage override material, squeezed along the
-##     light x axis so the square engine projection matches the decoded
-##     238.941 x 286.699 m box;
+##   - a caster root (ShadowCasters) holding the real world-assembly
+##     instances, agent and vehicle actors for the followed 64 m cell (C2),
+##     drawn with the jc_shadow_mask coverage override material and squeezed
+##     along the light x axis so the square engine projection matches the
+##     decoded 238.941 x 286.699 m box; the labelled placeholder proxies are
+##     the fallback when no mission world exists;
 ##   - a HUD TextureRect (ShadowOverlay) showing the mask with a multiply
 ##     CanvasItemMaterial (the A/B composite; jc_shadow_mask itself is
 ##     caster-side only and declares no sampler).
@@ -1622,6 +1630,10 @@ func _create_shadow_mask() -> void:
 	shadow_viewport.own_world_3d = true
 	shadow_viewport.transparent_bg = false
 	shadow_viewport.msaa_3d = Viewport.MSAA_DISABLED
+	# The decoded X8R8G8B8 target maps to the default 8-bit RGBA8 target (the X
+	# channel has no D3D meaning; Godot maps it to alpha = 1) - keep the
+	# non-HDR 8-bit path explicit.
+	shadow_viewport.use_hdr_2d = false
 	shadow_viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
 	add_child(shadow_viewport)
 
@@ -1659,22 +1671,18 @@ func _create_shadow_mask() -> void:
 	shadow_centre = _vector3_from_report_array(follow.get("captured_centre", []))
 	shadow_camera.global_position = _shadow_camera_position(shadow_centre)
 
-	# The caster root: placeholder proxies with the coverage override.
+	# The caster root: real world-assembly/actor casters (or the labelled
+	# placeholder fallback) with the coverage override.
 	shadow_caster_root = Node3D.new()
 	shadow_caster_root.name = SHADOW_CASTER_ROOT_NODE_NAME
 	shadow_viewport.add_child(shadow_caster_root)
-	_build_shadow_caster_proxies()
 	# The u-axis squeeze: the engine's square projection covers equal x/y
 	# extents (native), the decoded box is 238.941 x 286.699 m. Scaling the
 	# caster root along the light x axis by half_width/half_height reproduces
 	# the decoded non-uniform projection.
-	var aspect: float = float(projection.get("ortho_aspect", 1.0))
-	var rotation := Basis(
-		_vector3_from_report_array(basis_data.get("x", [])),
-		_vector3_from_report_array(basis_data.get("y", [])),
-		_vector3_from_report_array(basis_data.get("z", [])))
-	var squeeze: Basis = rotation * Basis.from_scale(Vector3(aspect, 1.0, 1.0)) * rotation.transposed()
+	var squeeze := _shadow_squeeze_basis()
 	shadow_caster_root.global_transform = Transform3D(squeeze, shadow_centre)
+	_rebuild_shadow_casters()
 
 	# The HUD composite (A/B): the mask multiplied over the screen. The
 	# jc_shadow_mask shader cannot do this itself (caster-side, no sampler),
@@ -1704,12 +1712,98 @@ func _create_shadow_mask() -> void:
 		])
 
 
-## W2.5 placeholder caster proxies: one mesh per decoded caster kind (§5.6
-## player, canopy, vegetation scatter, agents, vehicles) plus one white writer
-## (the captured 41 white draws). NATIVE placeholders - the real caster meshes
-## arrive with the world instances (W3/W6/W7); this proves the mask pass and
-## the override-material wiring without fabricating original geometry.
-func _build_shadow_caster_proxies() -> void:
+## The native u-axis squeeze basis: light rotation * scale(half_width/
+## half_height, 1, 1) * rotation^T. Reproduces the decoded non-uniform box on
+## the engine's square orthographic projection (§5.6 mapping, native).
+func _shadow_squeeze_basis() -> Basis:
+	var light: Dictionary = shadow_report.get("light", {})
+	var basis_data: Dictionary = light.get("basis", {})
+	var rotation := Basis(
+		_vector3_from_report_array(basis_data.get("x", [])),
+		_vector3_from_report_array(basis_data.get("y", [])),
+		_vector3_from_report_array(basis_data.get("z", [])))
+	var aspect: float = float(
+		shadow_report.get("projection", {}).get("ortho_aspect", 1.0))
+	return rotation * Basis.from_scale(Vector3(aspect, 1.0, 1.0)) * rotation.transposed()
+
+
+## The node the real casters come from: the mission world root when a mission is
+## assembled (WorldInstance_* meshes, realized agent/vehicle actors), else the
+## World3D node (no-mission runs keep the placeholder fallback).
+func _shadow_caster_source_root() -> Node:
+	if mission_world_root != null and is_instance_valid(mission_world_root):
+		return mission_world_root
+	return world_3d
+
+
+## C2: rebuilds the mask casters from the real world-assembly instances, agents
+## and vehicles for the current 64 m follow cell (JCShadowCasterSet.collect).
+## The labelled placeholder proxies remain only when no mission world exists;
+## an assembled world with no caster in the cell stays empty (never fabricated).
+## Presentation only: it records the bridge simulation hash before/after and
+## never steps or mutates the simulation. Returns the caster report.
+func _rebuild_shadow_casters() -> Dictionary:
+	if shadow_caster_root == null or shadow_material == null:
+		return {}
+	var bridge: RefCounted = game_bridge
+	var before: int = -1
+	if bridge != null and bridge.has_method("state_hash"):
+		before = int(bridge.state_hash())
+	for child: Node in shadow_caster_root.get_children():
+		child.free()
+	var collection: Dictionary = JCShadowCasterSet.collect(
+		_shadow_caster_source_root(), shadow_centre,
+		shadow_report.get("receiver", {}))
+	var rows: Array = collection.get("rows", [])
+	var mission_world: bool = mission_world_root != null and is_instance_valid(mission_world_root)
+	if rows.is_empty() and not mission_world:
+		# The labelled fallback exists only when no mission world was
+		# assembled: an empty real world stays empty (never fabricated).
+		_build_shadow_placeholder_casters()
+	elif not rows.is_empty():
+		for index: int in range(rows.size()):
+			var row: Dictionary = rows[index]
+			var caster := MeshInstance3D.new()
+			caster.name = "Caster_%s_%04d" % [str(row.get("kind", "")), index]
+			caster.mesh = row.get("mesh") as Mesh
+			caster.material_override = shadow_material
+			caster.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			caster.transform = row.get("local_transform", Transform3D())
+			shadow_caster_root.add_child(caster)
+	var after: int = -1
+	if bridge != null and bridge.has_method("state_hash"):
+		after = int(bridge.state_hash())
+	var cell := Vector2i(floori(shadow_centre.x / 64.0), floori(shadow_centre.z / 64.0))
+	shadow_caster_report = {
+		"provenance": "native",
+		"source_provenance": "decoded",
+		"real": not rows.is_empty(),
+		"fallback_placeholder": rows.is_empty() and not mission_world,
+		"empty": rows.is_empty(),
+		"total": int(collection.get("total", 0)),
+		"counts": collection.get("counts", {}),
+		"considered": int(collection.get("considered", 0)),
+		"culled": int(collection.get("culled", 0)),
+		"frustum_slack_m": float(collection.get("slack_m", 1.0)),
+		"plan_hash": int(collection.get("hash", 0)),
+		"cell": [cell.x, cell.y],
+		"cell_centre": [shadow_centre.x, shadow_centre.y, shadow_centre.z],
+		"cell_size_m": float(shadow_report.get("follow", {}).get("cell_size_m", 64.0)),
+		"simulation_hash_before": before,
+		"simulation_hash_after": after,
+		"simulation_hash_unchanged": before == after,
+		"note": ("caster sources are decoded world instances/actors; the "
+			+ "classification, light-frustum cull (1 m slack) and squeeze "
+			+ "composition are native wiring (§5.6)"),
+	}
+	return shadow_caster_report
+
+
+## W2.5 placeholder caster proxies (the labelled fallback when no mission world
+## exists): one mesh per decoded caster kind (§5.6 player, canopy, vegetation
+## scatter, agents, vehicles) plus one white writer (the captured 41 white
+## draws). NATIVE placeholders - never presented as the captured casters.
+func _build_shadow_placeholder_casters() -> void:
 	if shadow_caster_root == null or shadow_material == null:
 		return
 	var box := BoxMesh.new()
@@ -1767,26 +1861,30 @@ func _shadow_camera_position(centre: Vector3) -> Vector3:
 
 ## W2.5: per-rendered-frame follow update. Snaps the mask box to the decoded
 ## 64 m cells from the gameplay camera eye (the bridge is the single source of
-## the rule) and moves the light camera + caster root. Presentation only - it
+## the rule) and moves the light camera + caster root. On a cell change the
+## casters are re-collected for the new centre (C2). Presentation only - it
 ## never mutates simulation state. No-op while disabled, before the nodes
 ## exist, or without a gameplay camera.
-func _update_shadow_mask() -> void:
+func _update_shadow_mask(force_rebuild: bool = false) -> void:
 	if not shadow_enabled or shadow_camera == null or camera == null:
 		return
 	if game_bridge == null or not game_bridge.has_method("shadow_follow_centre"):
 		return
 	var eye: Vector3 = camera.global_position
 	var centre: Vector3 = game_bridge.shadow_follow_centre(eye)
-	if centre.is_equal_approx(shadow_centre):
-		return
-	shadow_centre = centre
-	shadow_camera.global_position = _shadow_camera_position(centre)
-	if shadow_caster_root != null:
-		shadow_caster_root.global_position = centre
+	var moved: bool = not centre.is_equal_approx(shadow_centre)
+	if moved:
+		shadow_centre = centre
+		shadow_camera.global_position = _shadow_camera_position(centre)
+		if shadow_caster_root != null:
+			shadow_caster_root.global_position = centre
+	if moved or force_rebuild:
+		_rebuild_shadow_casters()
 
 
 ## W2.5 A/B toggle: the square mask is opt-in (§5.6). Off stops the mask
-## render and hides the overlay; on renders it every frame.
+## render and hides the overlay; on renders it every frame. Enabling rebuilds
+## the real casters for the current follow cell (C2).
 func set_shadow_enabled(enabled: bool) -> void:
 	shadow_enabled = enabled
 	if shadow_viewport != null:
@@ -1795,7 +1893,7 @@ func set_shadow_enabled(enabled: bool) -> void:
 	if shadow_overlay != null:
 		shadow_overlay.visible = enabled
 	if enabled:
-		_update_shadow_mask()
+		_update_shadow_mask(true)
 
 
 ## The rendered mask texture (for the terrain-detail overlay's shadow_mask
@@ -1817,6 +1915,7 @@ func _free_shadow_mask() -> void:
 	shadow_viewport = null
 	shadow_camera = null
 	shadow_caster_root = null
+	shadow_caster_report = {}
 	shadow_material = null
 	shadow_report = {}
 	shadow_centre = Vector3.ZERO
@@ -3604,6 +3703,11 @@ func build_mission_world(mission_id: String) -> Dictionary:
 	# W13.1: batch the world's static prop nodes once the world is attached.
 	# Presentation only: the session state (and its hash) is untouched.
 	_build_prop_batching(root)
+	# C2: the attached world feeds the projected-mask casters (when the A/B
+	# mask is on). Presentation only: the simulation hash is recorded around
+	# the rebuild and never moves.
+	if shadow_enabled:
+		_rebuild_shadow_casters()
 	return result
 
 
@@ -3894,6 +3998,10 @@ func begin_mission(mission_id: String) -> Dictionary:
 			debug_log.warn("spawn realization rejected: %s" % str(spawns.get("error", {})))
 		# W6.3: index the realized actor nodes for the destroyed-actor swap.
 		_index_realized_actors(spawns)
+		# C2: realized agents/vehicles join the projected-mask caster set
+		# (presentation only; no simulation hash change).
+		if shadow_enabled:
+			_rebuild_shadow_casters()
 	elif debug_log != null:
 		debug_log.warn("spawn realization skipped: bridge lacks realize_pending_spawns")
 	set_loading_progress(4, 4)
@@ -4432,6 +4540,11 @@ func prepare_frame4230_capture(options: Dictionary) -> Dictionary:
 	# to the oracle eye explicitly (the _process recentre path is skipped in
 	# capture mode).
 	_update_water_clipmap(true)
+	# C2: the capture enables the projected shadow mask (A/B) so the frame
+	# carries the real casters of the followed 64 m cell. Presentation only:
+	# the simulation hash is captured in the report and never moves.
+	set_shadow_enabled(true)
+	report["shadow"] = shadow_caster_report
 	report["disposition"] = "ready"
 	report["label"] = "frame4230 capture: ready"
 	return report

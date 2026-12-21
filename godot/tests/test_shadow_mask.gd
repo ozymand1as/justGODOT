@@ -231,6 +231,21 @@ func test_shadow_scene_nodes_and_toggle() -> void:
 	if viewport is SubViewport:
 		expect_eq(viewport.size, Vector2i(1024, 1024), "viewport 1024^2 (§5.6)")
 		expect_true(viewport.own_world_3d, "mask world is separate")
+		expect_eq(viewport.msaa_3d, Viewport.MSAA_DISABLED, "mask MSAA is off")
+		expect_false(viewport.transparent_bg, "mask target is opaque")
+		var clear_node := viewport.get_node_or_null("ShadowClear") as WorldEnvironment
+		expect_true(clear_node is WorldEnvironment, "white-clear environment exists")
+		if clear_node is WorldEnvironment and clear_node.environment != null:
+			expect_eq(clear_node.environment.background_mode, Environment.BG_COLOR,
+				"clear is a background colour")
+			expect_true(clear_node.environment.background_color.is_equal_approx(
+				Color(1.0, 1.0, 1.0, 1.0)), "white clear (§5.6)")
+	var target: Dictionary = root.shadow_report.get("target", {})
+	expect_eq(int(target.get("width", 0)), 1024, "report mask width")
+	expect_eq(int(target.get("height", 0)), 1024, "report mask height")
+	expect_eq(str(target.get("format", "")), "X8R8G8B8", "report mask format")
+	expect_eq(str(target.get("godot_format", "")), "RGBA8", "native RGBA8 mapping")
+	var receiver_rows_before := str(root.shadow_report.get("receiver", {}).get("rows", []))
 	# The orthographic light camera.
 	var camera: Camera3D = root.shadow_camera
 	expect_true(camera is Camera3D, "shadow camera exists")
@@ -276,6 +291,8 @@ func test_shadow_scene_nodes_and_toggle() -> void:
 	root.set_shadow_enabled(false)
 	if overlay is TextureRect:
 		expect_false(overlay.visible, "overlay hidden when disabled")
+	expect_eq(str(root.shadow_report.get("receiver", {}).get("rows", [])),
+		receiver_rows_before, "the receiver UV rows are unchanged by the A/B toggle")
 	# The mask texture is available for the terrain-detail overlay sampler.
 	expect_true(root.shadow_mask_texture() is Texture2D, "mask texture accessor")
 	scene_tree.root.remove_child(root)
@@ -352,3 +369,177 @@ func test_shadow_headless_safe() -> void:
 			scene_tree.root.remove_child(root)
 			root.free()
 	set_game_root(previous)
+
+
+## One synthetic caster node: a MeshInstance3D with a real mesh, a world
+## position and (for actors) the spawn bridge's actor_kind meta.
+func _caster_node(mesh: Mesh, position: Vector3, node_name: String,
+		kind: String = "") -> MeshInstance3D:
+	var instance := MeshInstance3D.new()
+	instance.name = node_name
+	instance.mesh = mesh
+	instance.position = position
+	if not kind.is_empty():
+		instance.set_meta("actor_kind", kind)
+	return instance
+
+
+## A synthetic mission world carrying one world instance, one agent and one
+## vehicle near the captured box centre plus one far instance (culled).
+func _synthetic_mission_world() -> Dictionary:
+	var world := Node3D.new()
+	world.name = "SyntheticMissionWorld"
+	var box := BoxMesh.new()
+	world.add_child(_caster_node(box, CAPTURED_CENTRE + Vector3(4.0, 0.0, 0.0),
+		"WorldInstance_101"))
+	world.add_child(_caster_node(box, CAPTURED_CENTRE + Vector3(-4.0, 0.0, 0.0),
+		"CgdPlacement_2_0"))
+	world.add_child(_caster_node(box, CAPTURED_CENTRE + Vector3(8.0, 0.0, 0.0),
+		"Agent_1", "agent"))
+	world.add_child(_caster_node(box, CAPTURED_CENTRE + Vector3(-8.0, 0.0, 0.0),
+		"Vehicle_1", "vehicle"))
+	world.add_child(_caster_node(box, CAPTURED_CENTRE + Vector3(10000.0, 0.0, 0.0),
+		"WorldInstance_999"))
+	return {"world": world}
+
+
+func test_shadow_real_casters_from_world_assembly() -> void:
+	begin_test("test_shadow_real_casters_from_world_assembly")
+	if not ClassDB.class_exists("JCGameBridge") or not ClassDB.class_exists("JCMaterialBuilder"):
+		return
+	var root = _main_scene_in_tree()
+	if root == null:
+		return
+	root.camera.global_position = CAPTURED_EYE
+	var fixture: Dictionary = _synthetic_mission_world()
+	var world: Node3D = fixture["world"]
+	scene_tree.root.add_child(world)
+	root.mission_world_root = world
+	root.set_shadow_enabled(true)
+	var report: Dictionary = root.shadow_caster_report
+	expect_true(bool(report.get("real", false)), "real casters replace the placeholders")
+	expect_false(bool(report.get("fallback_placeholder", true)), "no placeholder fallback")
+	var counts: Dictionary = report.get("counts", {})
+	expect_eq(int(counts.get("world_instance", 0)), 2, "two world-assembly instances")
+	expect_eq(int(counts.get("agent", 0)), 1, "one agent")
+	expect_eq(int(counts.get("vehicle", 0)), 1, "one vehicle")
+	expect_eq(int(report.get("total", 0)), 4, "four casters survive the cull")
+	expect_eq(int(report.get("considered", 0)), 5, "five candidates considered")
+	expect_eq(int(report.get("culled", 0)), 1, "the far instance is frustum-culled")
+	expect_true(bool(report.get("simulation_hash_unchanged", false)),
+		"the simulation hash is unchanged by the caster build")
+	expect_eq(str(report.get("provenance", "")), "native",
+		"the caster wiring is labelled native")
+	expect_eq(str(report.get("source_provenance", "")), "decoded",
+		"the caster sources are labelled decoded")
+	expect_eq(root.shadow_caster_root.get_child_count(), 4, "four caster nodes")
+	for child: Node in root.shadow_caster_root.get_children():
+		var caster := child as MeshInstance3D
+		expect_true(caster is MeshInstance3D, "caster is a MeshInstance3D")
+		if caster is MeshInstance3D:
+			expect_true(caster.mesh != null, "caster carries a real mesh")
+			var override: Variant = caster.material_override
+			expect_true(override is ShaderMaterial, "caster override material")
+			if override is ShaderMaterial:
+				expect_eq((override as ShaderMaterial).get_shader().resource_path,
+					SHADOW_SHADER_PATH, "caster uses jc_shadow_mask")
+	# Deterministic: the same world and cell hash the same twice, and the
+	# sorted rows do not depend on tree insertion order.
+	var first_hash := int(report.get("plan_hash", 0))
+	root._rebuild_shadow_casters()
+	expect_eq(int(root.shadow_caster_report.get("plan_hash", -1)), first_hash,
+		"caster plan hash is deterministic")
+	world.move_child(world.get_child(0), world.get_child_count() - 1)
+	root._rebuild_shadow_casters()
+	expect_eq(int(root.shadow_caster_report.get("plan_hash", -1)), first_hash,
+		"caster plan hash is independent of tree insertion order")
+	root.mission_world_root = null
+	scene_tree.root.remove_child(root)
+	root.free()
+	world.free()
+
+
+func test_shadow_follow_cell_moves_real_casters() -> void:
+	begin_test("test_shadow_follow_cell_moves_real_casters")
+	if not ClassDB.class_exists("JCGameBridge") or not ClassDB.class_exists("JCMaterialBuilder"):
+		return
+	var root = _main_scene_in_tree()
+	if root == null:
+		return
+	root.camera.global_position = CAPTURED_EYE
+	var fixture: Dictionary = _synthetic_mission_world()
+	var world: Node3D = fixture["world"]
+	scene_tree.root.add_child(world)
+	root.mission_world_root = world
+	root.set_shadow_enabled(true)
+	var receiver_rows_before := str(root.shadow_report.get("receiver", {}).get("rows", []))
+	var bridge = _bridge_or_skip()
+	var uv_before: Vector3 = bridge.shadow_receiver_uv(CAPTURED_CENTRE) if bridge != null else Vector3.ZERO
+	expect_true(root.shadow_centre.is_equal_approx(CAPTURED_CENTRE),
+		"captured eye -> captured centre")
+	var first := root.shadow_caster_root.get_child(0) as MeshInstance3D
+	var local_before := first.position
+	# One decoded 64 m cell over in X: the box follows and the same world
+	# caster re-projects to the new cell (its root-local origin drops 64 m).
+	root.camera.global_position = CAPTURED_EYE + Vector3(64.0, 0.0, 0.0)
+	root._update_shadow_mask()
+	expect_true(is_equal_approx(root.shadow_centre.x, CAPTURED_CENTRE.x + 64.0),
+		"64 m follow cell, got %s" % [root.shadow_centre])
+	var after := root.shadow_caster_root.get_child(0) as MeshInstance3D
+	expect_true(after.position.is_equal_approx(local_before - Vector3(64.0, 0.0, 0.0)),
+		"the caster re-projects for the followed cell, got %s" % [after.position])
+	expect_eq(str(root.shadow_report.get("receiver", {}).get("rows", [])),
+		receiver_rows_before, "the receiver UV rows are unchanged by the follow")
+	if bridge != null:
+		expect_true(bridge.shadow_receiver_uv(CAPTURED_CENTRE).is_equal_approx(uv_before),
+			"the receiver UV of a fixed world point is unchanged by the follow")
+	root.mission_world_root = null
+	scene_tree.root.remove_child(root)
+	root.free()
+	world.free()
+
+
+func test_shadow_ab_toggle_preserves_simulation_hash() -> void:
+	begin_test("test_shadow_ab_toggle_preserves_simulation_hash")
+	if not ClassDB.class_exists("JCGameBridge") or not ClassDB.class_exists("JCMaterialBuilder"):
+		return
+	var previous: String = set_game_root("")
+	var plain := JCGameRoot.new()
+	var masked := JCGameRoot.new()
+	for root in [plain, masked]:
+		root.initialize()
+		root.world_3d = Node3D.new()
+		root.add_child(root.world_3d)
+		root.hud_layer = CanvasLayer.new()
+		root.add_child(root.hud_layer)
+		root.camera = Camera3D.new()
+		root.add_child(root.camera)
+		root.camera.global_position = CAPTURED_EYE
+		root._create_shadow_mask()
+		_to_playing(root.game_bridge)
+	masked.set_shadow_enabled(true)
+	expect_true(masked.shadow_enabled, "mask A/B on")
+	expect_false(plain.shadow_enabled, "mask A/B off")
+	for _index: int in range(10):
+		plain.step_once(JCGameRoot.FIXED_DT)
+		masked.step_once(JCGameRoot.FIXED_DT)
+	expect_eq(plain.tick, masked.tick, "identical tick counts")
+	expect_eq(plain.state_hash(), masked.state_hash(), "identical root state hashes")
+	expect_eq(plain.game_bridge.state_hash(), masked.game_bridge.state_hash(),
+		"A/B: the simulation canonical hash is identical with the mask on/off")
+	# Flipping the mask mid-run never moves the session hash.
+	var before_toggle := int(masked.game_bridge.state_hash())
+	masked.set_shadow_enabled(false)
+	masked.set_shadow_enabled(true)
+	expect_eq(int(masked.game_bridge.state_hash()), before_toggle,
+		"the toggle never mutates the simulation")
+	plain.free()
+	masked.free()
+	set_game_root(previous)
+
+
+## The bridge flow helper: frontend -> loading -> playing (no mission needed).
+func _to_playing(bridge) -> void:
+	bridge.menu_action("boot_complete")
+	bridge.menu_action("start_loading")
+	bridge.menu_action("loading_complete")

@@ -4107,3 +4107,24 @@ Legend for provenance of decisions:
   `src/extension/game_bridge.cpp`, `godot/scripts/game_root.gd`,
   `tests/cpp/test_water_clipmap.cpp`.
 - NEXT: Wave C2 (`shadows.projected_mask`).
+
+### Wave C2 headless part — real shadow casters + A/B contract (W14.13, gate stays open)
+- `godot/scripts/shadow_caster_set.gd` collects real casters from world-assembler
+  instances with meshes plus agent/vehicle actors, culls them against the light
+  frustum with 1 m slack, sorts deterministically and reports an FNV plan hash.
+  `game_root.gd` rebuilds the set when the decoded 64 m follow cell changes and
+  enables the mask in the frame-4230 capture; placeholder proxies remain only as
+  the labelled no-mission fallback.
+- Contract pins: 1024^2 decoded X8R8G8B8 (native Godot RGBA8), white clear,
+  MSAA off, opaque, non-HDR; receiver UV rows unchanged across the A/B toggle
+  and the follow cell; one cell in X moves the centre exactly 64 m.
+- A/B: two roots stepped 10 identical ticks with the mask off/on produce the
+  same `game_bridge.state_hash()`; toggling mid-run also leaves it unchanged.
+- `tools/frame4230_gate.py` labels the shadow ROI diagnostic-only until a screen
+  projection is decoded.
+- Verification: `ctest --preset debug` 1340/1340; `JC_GAME_ROOT` shadow subset
+  12/12; Godot headless 305/305; hygiene 0/0; clang-format clean; gate
+  self-test PASS.
+- Gate NOT closed: the rendered mask and frame metrics still need a desktop GPU
+  capture (`--frame4230` with the mission, then `frame4230_gate.py --rendered`).
+  `docs/known-gaps.txt` keeps `shadows.projected_mask`.

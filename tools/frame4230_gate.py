@@ -207,7 +207,8 @@ DEFAULT_ROIS = (
                        "1024^2 shadow-mask bbox x15..836,y104..900 is in mask "
                        "TEXTURE space with no decoded screen projection; the "
                        "composition baseline was measured with shadows off, "
-                       "so this ROI is diagnostic, not a gate input"),
+                       "so this ROI is diagnostic-only, not a gate input, "
+                       "until a screen projection is decoded"),
     },
     {
         "name": "hud",

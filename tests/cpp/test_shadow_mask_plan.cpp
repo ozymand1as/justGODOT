@@ -48,6 +48,8 @@ TEST_CASE("shadow mask target pins the captured render target", "[shadow][plan]"
     REQUIRE(plan.target.width == 1024u);
     REQUIRE(plan.target.height == 1024u);
     REQUIRE(plan.target.format == "X8R8G8B8");
+    // The Godot landing is a native format mapping of the decoded format.
+    REQUIRE(plan.target.godot_format == "RGBA8");
     REQUIRE(plan.target.provenance == JCProvenance::decoded);
     // White clear, black coverage; the 41 white writers set white per draw.
     REQUIRE(plan.target.clear_color[0] == Approx(1.0f));

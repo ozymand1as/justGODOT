@@ -197,8 +197,11 @@ entry is stale, so a new gap cannot appear silently.
   shipped converter writes VP8 `.webm`, so playback reports a labelled
   unsupported video stream (audio still loads). Re-encode to `.ogv` with a
   Theora-capable FFmpeg for in-engine playback.
-- **Shadows** are off in the baseline captures; the projected mask is a
-  labelled diagnostic placeholder until the decoded projection lands.
+- **Shadows** stay A/B. The projected mask pass now feeds real world-assembly
+  instances, agent and vehicle actors through the decoded 64 m follow cell, and
+  the frame-4230 capture enables it. The rendered mask and the frame comparison
+  still need a desktop GPU run, and the gate's shadow ROI is diagnostic-only
+  until a screen projection is decoded.
 - **World mapping for 158 of 201 missions** uses the labelled W1.2 fallback
   scene; revisit the cover rule.
 - **78 missions blocked** by mission-VM tokens (see above).
