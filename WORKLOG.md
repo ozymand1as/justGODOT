@@ -3799,3 +3799,19 @@ Legend for provenance of decisions:
 - Open list: 27 -> 26; closed registry: 1 -> 2.
 - Verification: ctest 1315/1315; hygiene 0/0; no code or hash change.
 - NEXT: Wave A4 (`frontend.missions_page` evidence sweep).
+
+### Wave A4 — close frontend.missions_page by decision (W14.4)
+- Evidence sweep: `frontend_pc.bl` decodes 177 objects / 14 page objects
+  (11 `CGuiAnimatedWindow` + 3 `CGuiWindowObject`); none is a mission-select
+  page. The jcause remaster's own `SELECT MISSION` page (N2.5) is a native
+  addition as well. Our page already labels every row
+  `JcFrontendProvenance::native` and its anchor evidence "no authored page"
+  (`src/runtime/frontend_plan.cpp:951`, `:1023`, `:1089`).
+- Recorded as a decision in `docs/playability-plan.md` §7 item 6; moved the
+  entry to `docs/known-gaps-closed.txt` (evidence:
+  `src/runtime/frontend_plan.cpp`, `tests/cpp/test_frontend_plan.cpp`).
+- Open list: 26 -> 25; closed registry: 2 -> 3.
+- Verification: `[known-gaps]` 130 assertions pass; hygiene 0/0; no code or
+  hash change.
+- NEXT: Wave A5 (`native_policy.values` split: decode-able items vs native
+  policy register).

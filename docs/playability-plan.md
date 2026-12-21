@@ -856,9 +856,15 @@ User answers + jcause investigation. Each resolution names its evidence.
    from `frontend_pc.bl` (177 objects, authored anchors/fonts/arrows/
    colours); strings `frontend.csv`; fonts `font_pda.dds` (255 codes +
    `.abc`) / `font_pda_small.dds`; shipped DDS art (largest decoded copy
-   wins, hashes kept). Missions page has no authored evidence → labelled
-   native composition. Settings *values/persistence* deferred; pages still
-   render/navigate like the original.
+   wins, hashes kept). Missions page has no authored evidence (A4 sweep:
+   `frontend_pc.bl` decodes 177 objects / 14 page objects — 11
+   `CGuiAnimatedWindow` + 3 `CGuiWindowObject`; none is a mission-select
+   page, and the jcause remaster's own `SELECT MISSION` page (N2.5) is a
+   native addition too) → recorded decision: it stays a labelled native
+   composition built from the registered mission list; every row carries
+   `JcFrontendProvenance::native` and the page anchor evidence reads "no
+   authored page" (`src/runtime/frontend_plan.cpp`), no gap remains.
+   Settings *values/persistence* remain deferred (Wave E4).
 7. **Minimap — RESOLVED: as close to the original as possible (W9.4).**
    Tile bake undecodable (M79: behind `[0xd4d3d8]`, no M80) — never
    fabricate. Equivalent stack, all decoded/oracle-measured: hypsometric
