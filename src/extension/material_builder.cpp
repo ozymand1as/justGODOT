@@ -1,6 +1,7 @@
 #include "extension/material_builder.hpp"
 
 #include "extension/material_plan.hpp"
+#include "extension/shadow_mask_plan.hpp"
 #include "extension/terrain_material_plan.hpp"
 #include "extension/texture_bridge.hpp"
 #include "extension/water_render_plan.hpp"
@@ -35,6 +36,8 @@ using just_godot::jc_material_plan_for_name;
 using just_godot::jc_material_plan_table;
 using just_godot::jc_material_plan_table_hash;
 using just_godot::jc_provenance_name;
+using just_godot::jc_shadow_mask_plan;
+using just_godot::jc_shadow_mask_plan_hash;
 using just_godot::jc_sky_atmosphere_constants;
 using just_godot::jc_sky_fog_mapping;
 using just_godot::jc_sky_light_basis;
@@ -50,6 +53,7 @@ using just_godot::jc_water_shader_constants;
 using just_godot::jc_water_texture_plan;
 using just_godot::JcDirectionalLightSetup;
 using just_godot::JcMaterialShaderPlan;
+using just_godot::JcShadowMaskPlan;
 using just_godot::JcSkyAtmosphereConstants;
 using just_godot::JcSkyFogMapping;
 using just_godot::JcSkyLightBasis;
@@ -269,10 +273,10 @@ Array water_uniform_wishlist() {
     return wishlist;
 }
 
-// The uniforms jc_water.gdshader actually declares (the declared-only scan
-// source for the report; an unloadable shader reports an empty list plus a
-// gap note — never a crash).
-Array water_declared_uniforms(const Ref<Shader> &shader) {
+// The uniform names a shader actually declares (the declared-only scan
+// source for the water and shadow reports; an unloadable shader reports an
+// empty list plus a gap note — never a crash).
+Array declared_uniforms(const Ref<Shader> &shader) {
     Array declared;
     if (!shader.is_valid()) {
         return declared;
@@ -296,6 +300,40 @@ Array water_uniform_gaps(const Ref<Shader> &shader) {
         return gaps;
     }
     const Array wishlist = water_uniform_wishlist();
+    for (int64_t i = 0; i < wishlist.size(); ++i) {
+        const String name = wishlist[i];
+        const CharString name_utf8 = name.utf8();
+        if (!shader_has_uniform(shader, std::string_view(name_utf8.get_data()))) {
+            gaps.push_back(name);
+        }
+    }
+    return gaps;
+}
+
+// --- W2.5 shadow mask builder helpers ---------------------------------------
+
+constexpr std::string_view kShadowShader = "res://shaders/jc_shadow_mask.gdshader";
+
+// The jc_shadow_mask uniform wishlist: coverage_color only. The shader is the
+// caster-side coverage write (§5.6) and declares exactly that one uniform;
+// the mask sampler and the receiver matrix are NOT settable through it (the
+// consumer tap is deferred to the terrain-detail overlay wiring).
+Array shadow_uniform_wishlist() {
+    Array wishlist;
+    wishlist.push_back(String("coverage_color"));
+    return wishlist;
+}
+
+// Scans the shadow wishlist against jc_shadow_mask.gdshader: the wishlist
+// uniforms the gdshader does not declare (empty when it declares them all).
+Array shadow_uniform_gaps(const Ref<Shader> &shader) {
+    Array gaps;
+    if (!shader.is_valid()) {
+        gaps.push_back(String("shader ") + string_from_view(kShadowShader) +
+                       String(" failed to load (gaps unknown)"));
+        return gaps;
+    }
+    const Array wishlist = shadow_uniform_wishlist();
     for (int64_t i = 0; i < wishlist.size(); ++i) {
         const String name = wishlist[i];
         const CharString name_utf8 = name.utf8();
@@ -334,6 +372,11 @@ void JCMaterialBuilder::_bind_methods() {
                                 &JCMaterialBuilder::sky_setup_report);
     ClassDB::bind_static_method("JCMaterialBuilder", D_METHOD("water_render_report"),
                                 &JCMaterialBuilder::water_render_report);
+    ClassDB::bind_static_method("JCMaterialBuilder",
+                                D_METHOD("build_shadow_mask_material", "white_writer"),
+                                &JCMaterialBuilder::build_shadow_mask_material);
+    ClassDB::bind_static_method("JCMaterialBuilder", D_METHOD("shadow_render_report"),
+                                &JCMaterialBuilder::shadow_render_report);
 }
 
 Dictionary JCMaterialBuilder::material_plan() {
@@ -1162,7 +1205,7 @@ Dictionary JCMaterialBuilder::water_render_report() {
     Ref<Shader> shader = load_plan_shader(kWaterShader);
     Dictionary uniforms;
     uniforms["shader"] = string_from_view(kWaterShader);
-    uniforms["declared"] = water_declared_uniforms(shader);
+    uniforms["declared"] = declared_uniforms(shader);
     Array set_list;
     for (std::string_view name : {"texture_detail", "water_c8", "water_c9", "reflection_enabled"}) {
         set_list.push_back(String(std::string(name).c_str()));
@@ -1186,6 +1229,227 @@ Dictionary JCMaterialBuilder::water_render_report() {
 
     result["reflection_default"] = String("off");
     result["hash"] = static_cast<int64_t>(jc_water_render_plan_hash());
+    return result;
+}
+
+Dictionary JCMaterialBuilder::build_shadow_mask_material(bool white_writer) {
+    // W2.5: the jc_shadow_mask caster coverage material (docs/decoding-
+    // reference.md §5.6). The captured mask clears white and casters write
+    // black; the 41 white writers write white per draw. Only coverage_color
+    // is declared by the shader, so only it is set. Structured result; every
+    // failure path reports instead of crashing (the W2.1 contract).
+    Dictionary result;
+    result["material"] = Variant();
+    result["built"] = false;
+    result["kind"] = String("standard");
+    result["family"] = String("ProjectedShadowMask");
+    result["shader"] = string_from_view(kShadowShader);
+    result["blend_policy"] = String("opaque");
+    result["blend_provenance"] = String("native");
+    result["provenance"] = String("decoded");
+    result["reason"] = String();
+    result["notes"] = Array();
+
+    Ref<Shader> shader = load_plan_shader(kShadowShader);
+    if (!shader.is_valid()) {
+        result["reason"] =
+            String("shader resource failed to load: ") + string_from_view(kShadowShader);
+        return result;
+    }
+
+    Ref<ShaderMaterial> material;
+    material.instantiate();
+    material->set_shader(shader);
+
+    Array notes;
+    // Coverage polarity (§5.6): black = caster silhouette over the white
+    // clear; the 41 white writers pass white_writer = true.
+    const std::array<float, 3> coverage = white_writer
+                                              ? jc_shadow_mask_plan().target.coverage_color_white
+                                              : jc_shadow_mask_plan().target.coverage_color;
+    set_terrain_vec3(material, shader, "coverage_color", coverage, notes);
+    notes.push_back(String("coverage_color: ") +
+                    String(white_writer ? "white writer (§5.6: 41 white draws)"
+                                        : "black caster (§5.6: 41 black + skinned + vegetation)"));
+    notes.push_back(String("mask sampler/receiver matrix: jc_shadow_mask declares no "
+                           "sampler (§5.6 caster-side only) - the consumer tap is "
+                           "deferred to the terrain-detail overlay wiring"));
+
+    material->set_meta(StringName("material_provenance"), String("decoded"));
+    material->set_meta(StringName("shader"), string_from_view(kShadowShader));
+    material->set_meta(StringName("blend_policy"), String("opaque"));
+    material->set_meta(StringName("blend_provenance"), String("native"));
+    material->set_meta(StringName("shadow_family"), String("ProjectedShadowMask"));
+    material->set_meta(StringName("caster_side"), String("true"));
+    material->set_meta(StringName("receiver_depth_compare"), String("false"));
+
+    result["material"] = material;
+    result["built"] = true;
+    result["kind"] = String("shader");
+    result["notes"] = notes;
+    return result;
+}
+
+Dictionary JCMaterialBuilder::shadow_render_report() {
+    // The W2.5 shadow-mask report (tests/UI): the captured target, the exact
+    // receiver rows, the light basis from c13, the orthographic projection
+    // mapping, the caster census + policy, the follow rule, the mask
+    // consumption parameters, the uniform declared/gap scan against
+    // jc_shadow_mask.gdshader and the canonical hash. Deterministic; loads
+    // only jc_shadow_mask.gdshader.
+    Dictionary result;
+    const JcShadowMaskPlan &plan = jc_shadow_mask_plan();
+    result["provenance"] = string_from_view(jc_provenance_name(plan.capture_provenance));
+    result["evidence"] = String("§5.6 (captured projected shadow mask 0x202623d0)");
+
+    auto push_vec = [](const auto &values) {
+        Array array;
+        for (const auto value : values) {
+            array.push_back(value);
+        }
+        return array;
+    };
+
+    // The captured target.
+    Dictionary target;
+    target["width"] = static_cast<int64_t>(plan.target.width);
+    target["height"] = static_cast<int64_t>(plan.target.height);
+    target["format"] = string_from_view(plan.target.format);
+    target["godot_format"] = string_from_view(plan.target.godot_format);
+    target["clear_color"] = push_vec(plan.target.clear_color);
+    target["coverage_color"] = push_vec(plan.target.coverage_color);
+    target["coverage_color_white"] = push_vec(plan.target.coverage_color_white);
+    target["captured_white_fraction"] = plan.target.captured_white_fraction;
+    target["captured_black_pixels"] = static_cast<int64_t>(plan.target.captured_black_pixels);
+    Array bbox;
+    for (const std::int32_t value : plan.target.captured_black_bbox) {
+        bbox.push_back(static_cast<int64_t>(value));
+    }
+    target["captured_black_bbox"] = bbox;
+    target["captured_rgba_fnv"] = static_cast<int64_t>(plan.target.captured_rgba_fnv);
+    target["provenance"] = string_from_view(jc_provenance_name(plan.target.provenance));
+    target["note"] = string_from_view(plan.target.note);
+    result["target"] = target;
+
+    // The exact receiver rows.
+    Dictionary receiver;
+    Array rows;
+    for (const std::array<float, 4> &row : plan.receiver.rows) {
+        rows.push_back(push_vec(row));
+    }
+    receiver["rows"] = rows;
+    receiver["row_lengths"] = push_vec(plan.receiver.row_lengths);
+    receiver["full_extents_m"] = push_vec(plan.receiver.full_extents_m);
+    receiver["half_extents_m"] = push_vec(plan.receiver.half_extents_m);
+    receiver["depth_span_m"] = plan.receiver.depth_span_m;
+    receiver["depth_axis_offset_deg"] = plan.receiver.depth_axis_offset_deg;
+    receiver["addressing"] = string_from_view(plan.receiver.addressing);
+    receiver["provenance"] = string_from_view(jc_provenance_name(plan.receiver.provenance));
+    receiver["note"] = string_from_view(plan.receiver.note);
+    result["receiver"] = receiver;
+
+    // The decoded sun + native basis.
+    Dictionary light;
+    light["to_sun"] = push_vec(plan.light.to_sun);
+    Dictionary basis;
+    basis["x"] = push_vec(plan.light.basis.x_axis);
+    basis["y"] = push_vec(plan.light.basis.y_axis);
+    basis["z"] = push_vec(plan.light.basis.z_axis);
+    basis["provenance"] = string_from_view(jc_provenance_name(plan.light.basis.provenance));
+    basis["note"] = string_from_view(plan.light.basis.note);
+    light["basis"] = basis;
+    light["direction_provenance"] =
+        string_from_view(jc_provenance_name(plan.light.direction_provenance));
+    light["note"] = string_from_view(plan.light.note);
+    result["light"] = light;
+
+    // The orthographic projection mapping.
+    Dictionary projection;
+    projection["half_width_m"] = plan.projection.half_width_m;
+    projection["half_height_m"] = plan.projection.half_height_m;
+    projection["depth_span_m"] = plan.projection.depth_span_m;
+    projection["ortho_size_m"] = plan.projection.ortho_size_m;
+    projection["ortho_aspect"] = plan.projection.ortho_aspect;
+    projection["eye_distance_m"] = plan.projection.eye_distance_m;
+    projection["near_m"] = plan.projection.near_m;
+    projection["far_m"] = plan.projection.far_m;
+    projection["extent_provenance"] =
+        string_from_view(jc_provenance_name(plan.projection.extent_provenance));
+    projection["mapping_provenance"] =
+        string_from_view(jc_provenance_name(plan.projection.mapping_provenance));
+    projection["note"] = string_from_view(plan.projection.note);
+    result["projection"] = projection;
+
+    // The caster census + policy.
+    Dictionary casters;
+    Array kinds;
+    for (const std::string_view kind : plan.casters.kinds) {
+        kinds.push_back(string_from_view(kind));
+    }
+    casters["kinds"] = kinds;
+    Dictionary writers;
+    writers["black_point_instanced"] =
+        static_cast<int64_t>(plan.casters.writers.black_point_instanced);
+    writers["white_point_instanced"] =
+        static_cast<int64_t>(plan.casters.writers.white_point_instanced);
+    writers["skinned_player"] = static_cast<int64_t>(plan.casters.writers.skinned_player);
+    writers["vegetation"] = static_cast<int64_t>(plan.casters.writers.vegetation);
+    writers["total"] = static_cast<int64_t>(plan.casters.writers.total);
+    writers["provenance"] = string_from_view(jc_provenance_name(plan.casters.writers.provenance));
+    casters["captured_writers"] = writers;
+    casters["base_mesh_only"] = plan.casters.base_mesh_only;
+    casters["light_frustum_cull"] = plan.casters.light_frustum_cull;
+    casters["frustum_slack_m"] = plan.casters.frustum_slack_m;
+    casters["receiver_depth_compare"] = plan.casters.receiver_depth_compare;
+    casters["native_depth_compare_regression"] = plan.casters.native_depth_compare_regression;
+    casters["alpha_test_silhouette"] = plan.casters.alpha_test_silhouette;
+    casters["kinds_provenance"] =
+        string_from_view(jc_provenance_name(plan.casters.kinds_provenance));
+    casters["policy_provenance"] =
+        string_from_view(jc_provenance_name(plan.casters.policy_provenance));
+    casters["note"] = string_from_view(plan.casters.note);
+    result["casters"] = casters;
+
+    // The follow rule.
+    Dictionary follow;
+    follow["cell_size_m"] = plan.follow.cell_size_m;
+    follow["captured_eye"] = push_vec(plan.follow.captured_eye);
+    follow["captured_centre"] = push_vec(plan.follow.captured_centre);
+    follow["captured_cell_reproduces_matrix"] = plan.follow.captured_cell_reproduces_matrix;
+    follow["sun_match_dot"] = plan.follow.sun_match_dot;
+    follow["captured_provenance"] =
+        string_from_view(jc_provenance_name(plan.follow.captured_provenance));
+    follow["composition_provenance"] =
+        string_from_view(jc_provenance_name(plan.follow.composition_provenance));
+    follow["note"] = string_from_view(plan.follow.note);
+    result["follow"] = follow;
+
+    // The mask consumption parameters + the uniform declared/gap scan
+    // (declared-only, never invented).
+    Ref<Shader> shader = load_plan_shader(kShadowShader);
+    Dictionary overlay;
+    overlay["family"] = string_from_view(plan.overlay.family);
+    overlay["shader"] = string_from_view(plan.overlay.shader);
+    overlay["blend_policy"] = string_from_view(plan.overlay.blend_policy);
+    overlay["sample_channel"] = string_from_view(plan.overlay.sample_channel);
+    overlay["bilinear"] = plan.overlay.bilinear;
+    overlay["clamp_to_edge"] = plan.overlay.clamp_to_edge;
+    overlay["receiver_depth_compare"] = plan.overlay.receiver_depth_compare;
+    overlay["mask_term_base"] = plan.overlay.mask_term_base;
+    overlay["mask_term_scale"] = plan.overlay.mask_term_scale;
+    overlay["overlay_blend"] = string_from_view(plan.overlay.overlay_blend);
+    Array wanted;
+    for (const std::string_view name : plan.overlay.wanted_uniforms) {
+        wanted.push_back(string_from_view(name));
+    }
+    overlay["wanted"] = wanted;
+    overlay["declared"] = declared_uniforms(shader);
+    overlay["gaps"] = shadow_uniform_gaps(shader);
+    overlay["provenance"] = string_from_view(jc_provenance_name(plan.overlay.provenance));
+    overlay["note"] = string_from_view(plan.overlay.note);
+    result["overlay"] = overlay;
+
+    result["hash"] = static_cast<int64_t>(jc_shadow_mask_plan_hash());
     return result;
 }
 

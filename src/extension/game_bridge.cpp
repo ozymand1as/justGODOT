@@ -9,6 +9,7 @@
 #include "extension/game_content.hpp"
 #include "extension/hud_art_bridge.hpp"
 #include "extension/material_builder.hpp"
+#include "extension/shadow_mask_plan.hpp"
 #include "extension/spawn_bridge.hpp"
 #include "extension/terrain_bridge.hpp"
 #include "extension/water_render_plan.hpp"
@@ -3376,6 +3377,27 @@ Dictionary JCGameBridge::water_render_report() {
     return JCMaterialBuilder::water_render_report();
 }
 
+Dictionary JCGameBridge::shadow_render_report() {
+    // The W2.5 shadow-mask report exposure (single source: the pure shadow
+    // plan via JCMaterialBuilder::shadow_render_report; deterministic, loads
+    // only jc_shadow_mask.gdshader).
+    return JCMaterialBuilder::shadow_render_report();
+}
+
+Vector3 JCGameBridge::shadow_follow_centre(const Vector3 &eye) {
+    // §5.6 follow rule, no ground sample: 64 m cells + camera-height delta.
+    const std::array<float, 3> centre =
+        just_godot::jc_shadow_mask_follow_centre({eye.x, eye.y, eye.z});
+    return Vector3(centre[0], centre[1], centre[2]);
+}
+
+Vector3 JCGameBridge::shadow_receiver_uv(const Vector3 &world) {
+    // §5.6 exact receiver rows: (u, v, depth).
+    const std::array<float, 3> uv =
+        just_godot::jc_shadow_mask_receiver_uv({world.x, world.y, world.z});
+    return Vector3(uv[0], uv[1], uv[2]);
+}
+
 Dictionary JCGameBridge::hud_plan() {
     // W9.1: the HUD data/art plan over the opened content service (pure table
     // plus decoded gui_pc.bl records, .abc metrics and art dispositions).
@@ -4377,6 +4399,12 @@ void JCGameBridge::_bind_methods() {
                                 &JCGameBridge::sky_setup_report);
     ClassDB::bind_static_method("JCGameBridge", D_METHOD("water_render_report"),
                                 &JCGameBridge::water_render_report);
+    ClassDB::bind_static_method("JCGameBridge", D_METHOD("shadow_render_report"),
+                                &JCGameBridge::shadow_render_report);
+    ClassDB::bind_static_method("JCGameBridge", D_METHOD("shadow_follow_centre", "eye"),
+                                &JCGameBridge::shadow_follow_centre);
+    ClassDB::bind_static_method("JCGameBridge", D_METHOD("shadow_receiver_uv", "world"),
+                                &JCGameBridge::shadow_receiver_uv);
     ClassDB::bind_method(D_METHOD("hud_plan"), &JCGameBridge::hud_plan);
     ClassDB::bind_method(D_METHOD("hud_art"), &JCGameBridge::hud_art);
     // W10 audio.

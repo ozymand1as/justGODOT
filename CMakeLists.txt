@@ -681,6 +681,10 @@ add_library(just_godot SHARED
     # t3 record level-0 resolver; the Godot-side builder lives in
     # material_builder.cpp).
     src/extension/water_render_plan.cpp
+    # W2.5: the pure shadow-mask plan (target/receiver rows/light basis/caster
+    # policy/follow rule pins; the Godot-side builder lives in
+    # material_builder.cpp).
+    src/extension/shadow_mask_plan.cpp
     src/extension/world_assembler.cpp
     src/extension/register_types.cpp
 )

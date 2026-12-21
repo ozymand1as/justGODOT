@@ -14,6 +14,7 @@
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
 #include <godot_cpp/variant/transform3d.hpp>
+#include <godot_cpp/variant/vector3.hpp>
 
 #include <array>
 #include <cstddef>
@@ -1056,6 +1057,33 @@ public:
     // (jc_water_render_plan_hash). Loads only jc_water.gdshader. Pure and
     // deterministic.
     static Dictionary water_render_report();
+
+    // --- W2.5 shadow mask report + follow helpers (pure seam) -------------------
+
+    // The W2.5 projected shadow-mask report as a Dictionary for tests/UI
+    // (JCMaterialBuilder::shadow_render_report; docs/decoding-reference.md
+    // section 5.6 evidence): "target" (1024^2 X8R8G8B8, white clear, coverage
+    // colours, the captured 99.57%/1,312/bbox/FNV), "receiver" (the exact UV
+    // rows + row lengths + extents + depth + the 2.67 deg note), "light" (the
+    // decoded c13 to-sun + the native basis x/y/z), "projection" (the decoded
+    // extents mapped onto the Godot Camera3D), "casters" (decoded kinds +
+    // writer census 41+41+23+6 = 111 + the native policy), "follow" (the 64 m
+    // cell rule + captured eye/centre), "overlay" (the mask consumption
+    // parameters + the declared/gap uniform scan against jc_shadow_mask.
+    // gdshader) and "hash" (jc_shadow_mask_plan_hash). Loads only
+    // jc_shadow_mask.gdshader. Pure and deterministic.
+    static Dictionary shadow_render_report();
+
+    // The followed shadow box centre for an eye position, no ground sample:
+    // X/Z by whole 64 m cells from the captured frame-4230 eye, Y by the
+    // camera-height delta (jc_shadow_mask_follow_centre, §5.6 rule). The
+    // captured eye returns the captured centre exactly. Pure.
+    static Vector3 shadow_follow_centre(const Vector3 &eye);
+
+    // The exact receiver mask UV/depth of a world point under the captured
+    // projection rows (jc_shadow_mask_receiver_uv, §5.6): (u, v, depth), no
+    // receiver compare. Pure.
+    static Vector3 shadow_receiver_uv(const Vector3 &world);
 
 private:
     // Builds the snapshot Dictionary from the session's live public state    // (fixed field order;

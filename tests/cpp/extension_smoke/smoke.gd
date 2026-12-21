@@ -4019,6 +4019,113 @@ func _test_sky_water() -> bool:
 	return true
 
 
+## W2.5 shadow mask (docs/playability-plan.md W2.5; docs/decoding-reference.md
+## §5.6): the report pins (1024^2 X8R8G8B8 white clear, exact receiver rows,
+## light basis, 111-writer census, 64 m follow rule, declared-only uniforms),
+## hash determinism, the jc_shadow_mask coverage material (black caster /
+## white writer) and the follow/receiver helpers. Pure values only.
+func _test_shadow_mask() -> bool:
+	var report: Dictionary = JCGameBridge.shadow_render_report()
+	var target: Dictionary = report.get("target", {})
+	if not _check(int(target.get("width", -1)) == 1024
+			and int(target.get("height", -1)) == 1024
+			and str(target.get("format", "")) == "X8R8G8B8"
+			and str(target.get("provenance", "")) == "decoded"
+			and int(target.get("captured_black_pixels", -1)) == 1312,
+			"shadow: §5.6 target %s" % [target]):
+		return false
+	var clear: Array = target.get("clear_color", [])
+	if not _check(clear.size() == 4
+			and is_equal_approx(float(clear[0]), 1.0)
+			and is_equal_approx(float(clear[1]), 1.0)
+			and is_equal_approx(float(clear[2]), 1.0),
+			"shadow: white clear %s" % [clear]):
+		return false
+	var receiver: Dictionary = report.get("receiver", {})
+	var rows: Array = receiver.get("rows", [])
+	if not _check(rows.size() == 3
+			and is_equal_approx(float(rows[0][0]), 0.00361076)
+			and is_equal_approx(float(rows[0][3]), -81.819)
+			and is_equal_approx(float(rows[2][0]), -0.000693778)
+			and is_equal_approx(float(receiver.get("depth_span_m", 0.0)), 395.26481),
+			"shadow: §5.6 receiver rows %s" % [rows]):
+		return false
+	var light: Dictionary = report.get("light", {})
+	var basis: Dictionary = light.get("basis", {})
+	var z_axis: Array = basis.get("z", [])
+	var x_axis: Array = basis.get("x", [])
+	var y_axis: Array = basis.get("y", [])
+	var z := Vector3(float(z_axis[0]), float(z_axis[1]), float(z_axis[2]))
+	var x := Vector3(float(x_axis[0]), float(x_axis[1]), float(x_axis[2]))
+	var y := Vector3(float(y_axis[0]), float(y_axis[1]), float(y_axis[2]))
+	if not _check(str(light.get("direction_provenance", "")) == "decoded"
+			and str(basis.get("provenance", "")) == "native"
+			and absf(x.dot(y)) < 0.00001 and absf(x.dot(z)) < 0.00001
+			and x.cross(y).distance_to(z) < 0.00001,
+			"shadow: light basis %s" % [basis]):
+		return false
+	var casters: Dictionary = report.get("casters", {})
+	var writers: Dictionary = casters.get("captured_writers", {})
+	if not _check(int(writers.get("total", -1)) == 111
+			and int(writers.get("black_point_instanced", -1)) == 41
+			and int(writers.get("white_point_instanced", -1)) == 41
+			and int(writers.get("skinned_player", -1)) == 23
+			and int(writers.get("vegetation", -1)) == 6
+			and not bool(casters.get("receiver_depth_compare", true)),
+			"shadow: §5.6 caster census %s" % [writers]):
+		return false
+	var follow: Dictionary = report.get("follow", {})
+	if not _check(is_equal_approx(float(follow.get("cell_size_m", 0.0)), 64.0),
+			"shadow: 64 m follow cells"):
+		return false
+	var overlay: Dictionary = report.get("overlay", {})
+	if not _check(overlay.get("declared", []) == ["coverage_color"]
+			and overlay.get("wanted", []) == ["coverage_color"]
+			and (overlay.get("gaps", []) as Array).is_empty(),
+			"shadow: declared-only uniforms %s" % [overlay]):
+		return false
+	if not _check(int(report.get("hash", -1))
+			== int(JCGameBridge.shadow_render_report().get("hash", -2)),
+			"shadow: report hash determinism"):
+		return false
+	# The coverage material: black by default, white for the white writers.
+	var built: Dictionary = JCMaterialBuilder.build_shadow_mask_material(false)
+	if not _check(bool(built.get("built", false))
+			and built.get("material") is ShaderMaterial,
+			"shadow: material built %s" % [built.get("reason", "")]):
+		return false
+	var material: ShaderMaterial = built.get("material")
+	var coverage: Vector3 = material.get_shader_parameter("coverage_color")
+	if not _check(material.get_shader().resource_path
+			== "res://shaders/jc_shadow_mask.gdshader"
+			and coverage.is_equal_approx(Vector3(0.0, 0.0, 0.0))
+			and str(material.get_meta("caster_side")) == "true",
+			"shadow: black coverage material"):
+		return false
+	var white: Dictionary = JCMaterialBuilder.build_shadow_mask_material(true)
+	if not _check(white.get("material") is ShaderMaterial
+			and ((white.get("material") as ShaderMaterial)
+				.get_shader_parameter("coverage_color") as Vector3)
+				.is_equal_approx(Vector3(1.0, 1.0, 1.0)),
+			"shadow: white writer material"):
+		return false
+	# The follow rule helpers: the captured eye is the identity cell.
+	var captured_eye := Vector3(14803.628, 123.680, -13790.794)
+	var captured_centre := Vector3(14729.7539, 66.9762, -13768.7523)
+	if not _check(JCGameBridge.shadow_follow_centre(captured_eye)
+			.is_equal_approx(captured_centre)
+			and JCGameBridge.shadow_follow_centre(
+				captured_eye + Vector3(64.0, 0.0, 0.0)).x
+				> captured_centre.x + 63.9,
+			"shadow: follow helper"):
+		return false
+	var uv: Vector3 = JCGameBridge.shadow_receiver_uv(captured_centre)
+	if not _check(absf(uv.x - 0.5) < 0.01 and absf(uv.y - 0.5) < 0.01,
+			"shadow: receiver UV at the centre %s" % [uv]):
+		return false
+	return true
+
+
 func _initialize() -> void:
 	if not _test_probe():
 		return
@@ -4083,6 +4190,8 @@ func _initialize() -> void:
 	if not _test_streaming():
 		return
 	if not _test_sky_water():
+		return
+	if not _test_shadow_mask():
 		return
 	var probe := JCProbe.new()
 	var info: Dictionary = probe.get_build_info()

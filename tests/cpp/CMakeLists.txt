@@ -989,6 +989,10 @@ add_executable(jc_material_plan_tests
     # corpus census; the Godot-side builder lives in material_builder.cpp
     # (smoke + GDScript coverage).
     test_water_render_plan.cpp
+    # W2.5: the projected shadow-mask plan (target/receiver rows/light basis/
+    # caster census/follow rule pins + the canonical hash); no corpus case -
+    # the captured mask is a runtime render target, not an archive record.
+    test_shadow_mask_plan.cpp
     ${CMAKE_SOURCE_DIR}/src/extension/material_plan.cpp
     # W2.2: the terrain render plan (family -> shader, texture slots, sun/
     # atmosphere seam) is the pure half beside the W2.1 plan; the Godot-side
@@ -997,6 +1001,10 @@ add_executable(jc_material_plan_tests
     # W2.4: the water render plan pure half (jc_water_detail_level0 needs
     # jc_decode_dds from jc_assets, already linked below).
     ${CMAKE_SOURCE_DIR}/src/extension/water_render_plan.cpp
+    # W2.5: the shadow-mask plan pure half (the light basis reuses
+    # jc_sky_light_basis from terrain_material_plan.cpp, already in this
+    # target).
+    ${CMAKE_SOURCE_DIR}/src/extension/shadow_mask_plan.cpp
 )
 jc_enable_warnings(jc_material_plan_tests)
 target_link_libraries(jc_material_plan_tests PRIVATE

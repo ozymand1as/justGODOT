@@ -131,6 +131,30 @@ public:
     static Dictionary build_water_material(const Ref<Texture2D> &detail_texture,
                                            bool detail_missing);
 
+    // --- W2.5 shadow mask (jc_shadow_mask) --------------------------------------
+    //
+    // Same contract as the terrain builders: structured results, only uniforms
+    // the shader declares are ever set. MAIN THREAD ONLY.
+
+    // Builds the jc_shadow_mask caster coverage material (docs/decoding-
+    // reference.md §5.6): coverage_color black for the caster draws, white
+    // when white_writer is true (the captured 41 white writers). The shader is
+    // the caster-side coverage write and declares exactly that one uniform;
+    // the mask sampler/receiver matrix is not settable through it (the
+    // consumer tap is deferred to the terrain-detail overlay wiring). Returns
+    // the same Dictionary shape as build_shader_material.
+    static Dictionary build_shadow_mask_material(bool white_writer);
+
+    // The W2.5 shadow-mask report for tests/UI: the captured target (1024^2
+    // X8R8G8B8, white clear, coverage colours, 99.57%/1,312/bbox/FNV), the
+    // exact receiver UV rows + extents + depth, the decoded c13 to-sun and
+    // the native light basis, the orthographic projection mapping, the caster
+    // census (41+41+23+6 = 111) + native policy, the 64 m follow rule, the mask
+    // consumption parameters and the uniform declared/gap scan against
+    // jc_shadow_mask.gdshader (declared-only, never invented). Deterministic;
+    // loads only jc_shadow_mask.gdshader.
+    static Dictionary shadow_render_report();
+
     // W2.3: the sky/atmosphere setup report for tests/UI: the native §5.10
     // constants (jc_sky_atmosphere_constants), the fog mapping (the §5.10
     // law evaluated at the pinned native inputs, landing on Godot 4.4

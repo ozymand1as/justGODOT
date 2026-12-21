@@ -3197,3 +3197,39 @@ Legend for provenance of decisions:
 - NEXT: P6 full presentation — W2.5 shadows, W2.6 vegetation, W2.7
   particles, W2.8/2.9 material/HUD rest, W9.4, W10 rest, W11.2 front-end,
   W11.4, W11.5; then P7 (W12 all missions, W13 hardening).
+
+### P6 Step 38 — W2.5 shadows
+- src/extension/shadow_mask_plan.{hpp,cpp} (297+414): pure plan + hash pin
+  0x744714f22b0378c9. DECODED (5.6): 1024^2 X8R8G8B8, white clear, black
+  coverage + 41 white writers (99.57% white, 1,312 black, bbox, RGBA FNV),
+  receiver u/v/d rows + lengths, extents 238.941x286.699, depth 395.26481,
+  c13 to-sun, caster kinds + census 41+41+23+6 = 111, 64 m follow cell,
+  captured eye/centre, bilinear clamp tap (no receiver compare), overlay
+  term 0.6+0.4*mask, SRCALPHA/INVSRCALPHA/ADD.
+- NATIVE (labelled): RGBA8 target mapping, look-at basis construction,
+  Camera3D mapping (size 2*half_height, u squeeze 0.83355, eye depth/2,
+  near 1, far 396.26481), sun-match tolerance 0.99999, Y composition,
+  caster policy rules (base mesh, AABB cull 1 m, alpha-test), placeholder
+  caster proxies, HUD multiply composite.
+- Godot: mask pass (SubViewport 1024^2, light camera from the basis,
+  caster override material, white clear), overlay + A/B toggle, 64 m
+  camera-follow (per rendered frame = camera cadence, documented).
+  Headless-safe. game_bridge exposes shadow_render_report/
+  shadow_follow_centre/shadow_receiver_uv. material_builder gains
+  build_shadow_mask_material + shadow_render_report.
+- Uniform gap (reported): jc_shadow_mask.gdshader declares only
+  coverage_color (no sampler) — the mask consumer tap and overlay
+  composite cannot ride it; HUD overlay uses CanvasItemMaterial multiply
+  and game_root.shadow_mask_texture() feeds the terrain-detail overlay's
+  shadow_mask sampler. Receiver matrix stays in the plan.
+- Deviations: overlay node does not carry the jc_shadow_mask shader
+  (spatial caster shader with no sampler; gap documented); casters are
+  native placeholder proxies (real casters arrive with W3/W6/W7
+  instances); no corpus case (captured target 0x202623d0 is a runtime
+  render target, not an archive record).
+- Tests: +11 C++ (1196 -> 1207), +5 GDScript (230 -> 235), +smoke.
+- Verification: ctest 1207/1207; hygiene 0/0 (372 files); clang-format
+  clean; Godot headless import + run_tests 235/235 + smoke + shaders
+  17/17. Frontend frame diff user-run.
+- NEXT: W2.6 vegetation, W2.7 particles, W2.8 pass policy, W2.9 gate,
+  W9.4 minimap, W11.2 front-end, W11.5 screens.

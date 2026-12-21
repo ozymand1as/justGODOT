@@ -433,6 +433,32 @@ var water_mesh_instance: MeshInstance3D = null
 ## texture/uniforms/hash); empty until built.
 var water_report: Dictionary = {}
 
+## W2.5 projected shadow mask: the 1024^2 SubViewport (white clear, own
+## World3D), its orthographic light camera oriented by the decoded §5.6 light
+## basis, the caster root carrying the jc_shadow_mask coverage override
+## material and the HUD TextureRect that composites the mask (multiply).
+## Null without the extension / World3D / HudLayer - every consumer
+## null-checks (the guarded path never fails a run; headless-safe: the dummy
+## renderer produces empty mask pixels, never a crash).
+const SHADOW_VIEWPORT_NODE_NAME: String = "ShadowMaskViewport"
+const SHADOW_CAMERA_NODE_NAME: String = "ShadowLightCamera"
+const SHADOW_CASTER_ROOT_NODE_NAME: String = "ShadowCasters"
+const SHADOW_OVERLAY_NODE_NAME: String = "ShadowOverlay"
+var shadow_viewport: SubViewport = null
+var shadow_camera: Camera3D = null
+var shadow_caster_root: Node3D = null
+var shadow_overlay: TextureRect = null
+## The jc_shadow_mask caster coverage material (black writers).
+var shadow_material: ShaderMaterial = null
+## The full shadow_render_report() Dictionary (target/receiver/light/
+## projection/casters/follow/overlay/hash); empty until built.
+var shadow_report: Dictionary = {}
+## A/B toggle: the square mask stays opt-in (§5.6). False stops the mask
+## render and hides the overlay; set_shadow_enabled() flips it.
+var shadow_enabled: bool = false
+## The followed box centre (64 m cells; presentation only, never simulation).
+var shadow_centre: Vector3 = Vector3.ZERO
+
 ## Integer simulation tick. It only advances in step_once(), never in _process.
 var tick: int = 0
 ## Last delta handed to step_once(). Diagnostics only; it never scales the tick.
@@ -463,6 +489,8 @@ func _process(delta: float) -> void:
 	# W5.4: the sequencer camera override and fade are applied after the rig
 	# (the override wins while a sequence is active). Presentation only.
 	apply_sequencer_presentation(last_snapshot)
+	# W2.5: the shadow box follows the final camera (64 m cells; opt-in).
+	_update_shadow_mask()
 	_streaming_frame()
 	# W10: listener sync + director event flush (presentation only).
 	_audio_frame()
@@ -558,6 +586,7 @@ func initialize(root_path: String = "") -> void:
 	# fresh composition; the scene nodes below are re-resolved).
 	_free_sky()
 	_free_water()
+	_free_shadow_mask()
 	debug_log = JCDebugLog.new()
 	asset_manifest = JCAssetManifest.new()
 
@@ -601,6 +630,8 @@ func initialize(root_path: String = "") -> void:
 	# presentation, never simulation).
 	_create_sky()
 	_create_water()
+	# W2.5: the projected shadow-mask pass + HUD composite (A/B opt-in).
+	_create_shadow_mask()
 	# W3.4: the player character on the rig (guarded; a skipped build keeps
 	# the existing empty structure and the run continues).
 	build_player_character()
@@ -789,6 +820,7 @@ func shutdown() -> void:
 	_free_sequence_visuals()
 	_free_sky()
 	_free_water()
+	_free_shadow_mask()
 	_free_water_fx()
 	hud_art = {}
 	game_bridge = null
@@ -1103,6 +1135,268 @@ func _free_water() -> void:
 		water_mesh_instance.free()
 		water_mesh_instance = null
 	water_report = {}
+
+
+## --- W2.5: projected shadow mask (jc_shadow_mask) ---------------------------
+
+## Builds the projected shadow-mask pass and its HUD composite:
+##   - a 1024^2 SubViewport named ShadowMaskViewport with its OWN World3D,
+##     MSAA off and a BG_COLOR Environment cleared white (§5.6 white clear) -
+##     the decoded target;
+##   - an orthographic Camera3D (ShadowLightCamera) oriented by the §5.6 light
+##     basis (+Z = c13 to-sun; Godot looks along -Z) with the decoded extents
+##     mapped onto `size`/near/far (the pure plan pins them);
+##   - a caster root (ShadowCasters) holding placeholder caster proxies drawn
+##     with the jc_shadow_mask coverage override material, squeezed along the
+##     light x axis so the square engine projection matches the decoded
+##     238.941 x 286.699 m box;
+##   - a HUD TextureRect (ShadowOverlay) showing the mask with a multiply
+##     CanvasItemMaterial (the A/B composite; jc_shadow_mask itself is
+##     caster-side only and declares no sampler).
+## A/B: `shadow_enabled` is false by default (§5.6: square mask is opt-in);
+## set_shadow_enabled() flips it. The box follows the gameplay camera in
+## _update_shadow_mask() every rendered frame.
+## Guarded: without the extension, the shader, World3D or HudLayer the run
+## keeps going. Headless-safe: a dummy renderer produces empty mask pixels,
+## never a crash. Main-thread node creation. Safe to call again.
+func _create_shadow_mask() -> void:
+	_free_shadow_mask()
+	if not ClassDB.class_exists("JCGameBridge") or not ClassDB.class_exists("JCMaterialBuilder"):
+		if debug_log != null:
+			debug_log.info("shadow mask skipped: JCGameBridge/JCMaterialBuilder not registered")
+		return
+	if world_3d == null:
+		if debug_log != null:
+			debug_log.info("shadow mask skipped: no World3D node")
+		return
+	var bridge: RefCounted = game_bridge
+	if bridge == null:
+		bridge = ClassDB.instantiate("JCGameBridge") as RefCounted
+	if bridge == null or not bridge.has_method("shadow_render_report"):
+		if debug_log != null:
+			debug_log.info("shadow mask skipped: JCGameBridge has no shadow report")
+		return
+	shadow_report = bridge.shadow_render_report()
+
+	var builder := ClassDB.instantiate("JCMaterialBuilder") as RefCounted
+	if builder == null:
+		if debug_log != null:
+			debug_log.warn("shadow mask skipped: JCMaterialBuilder instantiation failed")
+		return
+	var built: Dictionary = builder.build_shadow_mask_material(false)
+	if built.get("built", false) != true:
+		if debug_log != null:
+			debug_log.warn("shadow material rejected: %s" % str(built.get("reason", "")))
+		return
+	shadow_material = built.get("material") as ShaderMaterial
+
+	# The decoded target: 1024^2 X8R8G8B8 -> a 1024^2 RGBA8 SubViewport.
+	var target: Dictionary = shadow_report.get("target", {})
+	var mask_size := Vector2i(int(target.get("width", 1024)), int(target.get("height", 1024)))
+	shadow_viewport = SubViewport.new()
+	shadow_viewport.name = SHADOW_VIEWPORT_NODE_NAME
+	shadow_viewport.size = mask_size
+	shadow_viewport.own_world_3d = true
+	shadow_viewport.transparent_bg = false
+	shadow_viewport.msaa_3d = Viewport.MSAA_DISABLED
+	shadow_viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	add_child(shadow_viewport)
+
+	# White clear (§5.6): a BG_COLOR Environment over the mask world. No
+	# ambient light: the coverage material is unshaded.
+	var clear_environment := Environment.new()
+	clear_environment.background_mode = Environment.BG_COLOR
+	clear_environment.background_color = Color(1.0, 1.0, 1.0, 1.0)
+	clear_environment.ambient_light_source = Environment.AMBIENT_SOURCE_DISABLED
+	var clear_node := WorldEnvironment.new()
+	clear_node.name = "ShadowClear"
+	clear_node.environment = clear_environment
+	shadow_viewport.add_child(clear_node)
+
+	# The light camera: decoded extents mapped onto the native Camera3D.
+	var light: Dictionary = shadow_report.get("light", {})
+	var basis_data: Dictionary = light.get("basis", {})
+	var light_basis := Basis(
+		_vector3_from_report_array(basis_data.get("x", [])),
+		_vector3_from_report_array(basis_data.get("y", [])),
+		_vector3_from_report_array(basis_data.get("z", [])))
+	var projection: Dictionary = shadow_report.get("projection", {})
+	shadow_camera = Camera3D.new()
+	shadow_camera.name = SHADOW_CAMERA_NODE_NAME
+	shadow_camera.projection = Camera3D.PROJECTION_ORTHOGONAL
+	shadow_camera.size = float(projection.get("ortho_size_m", 286.699))
+	shadow_camera.near = float(projection.get("near_m", 1.0))
+	shadow_camera.far = float(projection.get("far_m", 396.265))
+	shadow_camera.current = true
+	shadow_viewport.add_child(shadow_camera)
+	# Set the basis after parenting: +Z is the unit to-sun, -Z the emission.
+	shadow_camera.global_basis = light_basis
+
+	var follow: Dictionary = shadow_report.get("follow", {})
+	shadow_centre = _vector3_from_report_array(follow.get("captured_centre", []))
+	shadow_camera.global_position = _shadow_camera_position(shadow_centre)
+
+	# The caster root: placeholder proxies with the coverage override.
+	shadow_caster_root = Node3D.new()
+	shadow_caster_root.name = SHADOW_CASTER_ROOT_NODE_NAME
+	shadow_viewport.add_child(shadow_caster_root)
+	_build_shadow_caster_proxies()
+	# The u-axis squeeze: the engine's square projection covers equal x/y
+	# extents (native), the decoded box is 238.941 x 286.699 m. Scaling the
+	# caster root along the light x axis by half_width/half_height reproduces
+	# the decoded non-uniform projection.
+	var aspect: float = float(projection.get("ortho_aspect", 1.0))
+	var rotation := Basis(
+		_vector3_from_report_array(basis_data.get("x", [])),
+		_vector3_from_report_array(basis_data.get("y", [])),
+		_vector3_from_report_array(basis_data.get("z", [])))
+	var squeeze: Basis = rotation * Basis.from_scale(Vector3(aspect, 1.0, 1.0)) * rotation.transposed()
+	shadow_caster_root.global_transform = Transform3D(squeeze, shadow_centre)
+
+	# The HUD composite (A/B): the mask multiplied over the screen. The
+	# jc_shadow_mask shader cannot do this itself (caster-side, no sampler),
+	# so the overlay uses a built-in multiply CanvasItemMaterial and the
+	# ShaderMaterial stays on the casters.
+	if hud_layer != null:
+		shadow_overlay = TextureRect.new()
+		shadow_overlay.name = SHADOW_OVERLAY_NODE_NAME
+		shadow_overlay.texture = shadow_viewport.get_texture()
+		shadow_overlay.set_anchors_preset(Control.PRESET_FULL_RECT)
+		shadow_overlay.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		shadow_overlay.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+		shadow_overlay.stretch_mode = TextureRect.STRETCH_SCALE
+		var composite := CanvasItemMaterial.new()
+		composite.blend_mode = CanvasItemMaterial.BLEND_MODE_MUL
+		shadow_overlay.material = composite
+		shadow_overlay.modulate = Color(1.0, 1.0, 1.0, 0.6)
+		hud_layer.add_child(shadow_overlay)
+		hud_layer.move_child(shadow_overlay, 0)
+		shadow_overlay.visible = shadow_enabled
+
+	if debug_log != null:
+		debug_log.info("shadow mask attached (%s^2 %s, %d casters, %d m cells, A/B %s)" % [
+			str(mask_size.x), str(target.get("format", "")),
+			int(shadow_report.get("casters", {}).get("captured_writers", {}).get("total", 0)),
+			int(follow.get("cell_size_m", 0)), "on" if shadow_enabled else "off"
+		])
+
+
+## W2.5 placeholder caster proxies: one mesh per decoded caster kind (§5.6
+## player, canopy, vegetation scatter, agents, vehicles) plus one white writer
+## (the captured 41 white draws). NATIVE placeholders - the real caster meshes
+## arrive with the world instances (W3/W6/W7); this proves the mask pass and
+## the override-material wiring without fabricating original geometry.
+func _build_shadow_caster_proxies() -> void:
+	if shadow_caster_root == null or shadow_material == null:
+		return
+	var box := BoxMesh.new()
+	box.size = Vector3(2.0, 2.0, 2.0)
+	var agent_box := BoxMesh.new()
+	agent_box.size = Vector3(0.8, 1.8, 0.8)
+	var canopy := QuadMesh.new()
+	canopy.size = Vector2(6.0, 4.0)
+	var vegetation := CylinderMesh.new()
+	vegetation.top_radius = 1.2
+	vegetation.bottom_radius = 1.5
+	vegetation.height = 5.0
+	var specs: Array = [
+		["player_proxy", box, Vector3(-12.0, 0.0, 0.0)],
+		["canopy_proxy", canopy, Vector3(12.0, 0.0, 0.0)],
+		["vegetation_proxy", vegetation, Vector3(0.0, 0.0, -12.0)],
+		["agent_proxy", agent_box, Vector3(0.0, 0.0, 12.0)],
+		["vehicle_proxy", box, Vector3(0.0, 0.0, 0.0)],
+	]
+	for spec: Array in specs:
+		var instance := MeshInstance3D.new()
+		instance.name = String(spec[0])
+		instance.mesh = spec[1]
+		instance.material_override = shadow_material
+		instance.position = spec[2]
+		instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		shadow_caster_root.add_child(instance)
+	# One white writer (§5.6: 41 white point-instanced draws). Over the white
+	# clear it is a no-op by design; it exercises the coverage_color white path.
+	if ClassDB.class_exists("JCMaterialBuilder"):
+		var builder := ClassDB.instantiate("JCMaterialBuilder") as RefCounted
+		if builder != null:
+			var white_built: Dictionary = builder.build_shadow_mask_material(true)
+			var white_material: Variant = white_built.get("material")
+			if white_material is ShaderMaterial:
+				var white_instance := MeshInstance3D.new()
+				white_instance.name = "white_writer_proxy"
+				var white_box := BoxMesh.new()
+				white_box.size = Vector3(1.0, 1.0, 1.0)
+				white_instance.mesh = white_box
+				white_instance.material_override = white_material
+				white_instance.position = Vector3(20.0, 0.0, 0.0)
+				white_instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+				shadow_caster_root.add_child(white_instance)
+
+
+## The light-camera position for a box centre: centre + to_sun * eye_distance
+## (half the decoded depth). Reads the built report only.
+func _shadow_camera_position(centre: Vector3) -> Vector3:
+	var to_sun := _vector3_from_report_array(
+		shadow_report.get("light", {}).get("to_sun", [])).normalized()
+	var distance: float = float(shadow_report.get("projection", {}).get("eye_distance_m", 0.0))
+	return centre + to_sun * distance
+
+
+## W2.5: per-rendered-frame follow update. Snaps the mask box to the decoded
+## 64 m cells from the gameplay camera eye (the bridge is the single source of
+## the rule) and moves the light camera + caster root. Presentation only - it
+## never mutates simulation state. No-op while disabled, before the nodes
+## exist, or without a gameplay camera.
+func _update_shadow_mask() -> void:
+	if not shadow_enabled or shadow_camera == null or camera == null:
+		return
+	if game_bridge == null or not game_bridge.has_method("shadow_follow_centre"):
+		return
+	var eye: Vector3 = camera.global_position
+	var centre: Vector3 = game_bridge.shadow_follow_centre(eye)
+	if centre.is_equal_approx(shadow_centre):
+		return
+	shadow_centre = centre
+	shadow_camera.global_position = _shadow_camera_position(centre)
+	if shadow_caster_root != null:
+		shadow_caster_root.global_position = centre
+
+
+## W2.5 A/B toggle: the square mask is opt-in (§5.6). Off stops the mask
+## render and hides the overlay; on renders it every frame.
+func set_shadow_enabled(enabled: bool) -> void:
+	shadow_enabled = enabled
+	if shadow_viewport != null:
+		shadow_viewport.render_target_update_mode = (
+			SubViewport.UPDATE_ALWAYS if enabled else SubViewport.UPDATE_DISABLED)
+	if shadow_overlay != null:
+		shadow_overlay.visible = enabled
+	if enabled:
+		_update_shadow_mask()
+
+
+## The rendered mask texture (for the terrain-detail overlay's shadow_mask
+## sampler), or null while the pass does not exist.
+func shadow_mask_texture() -> Texture2D:
+	if shadow_viewport == null:
+		return null
+	return shadow_viewport.get_texture()
+
+
+## Frees the shadow-mask pass and its overlay (if any). Guarded: no-op
+## without the nodes.
+func _free_shadow_mask() -> void:
+	if shadow_overlay != null and is_instance_valid(shadow_overlay):
+		shadow_overlay.free()
+	shadow_overlay = null
+	if shadow_viewport != null and is_instance_valid(shadow_viewport):
+		shadow_viewport.free()
+	shadow_viewport = null
+	shadow_camera = null
+	shadow_caster_root = null
+	shadow_material = null
+	shadow_report = {}
+	shadow_centre = Vector3.ZERO
 
 
 ## --- W3.3/W3.4: player character on the rig + animation driver -------------
