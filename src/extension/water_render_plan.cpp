@@ -97,10 +97,12 @@ const JcWaterGeometryPlan &jc_water_geometry_plan() noexcept {
         JCProvenance::decoded,
         "§5.5 captured grid: 28 strips (13x572 + 15x44 primitives, "
         "primitive_count = 2N^2-6, N=17 within 112 m else N=5); the "
-        "clipmap (levels 5..12, 8x8 cells, window -4..+3, sea mask below "
-        "70 m) is the original runtime rule — deferred runtime geometry "
-        "(P2). The strip -> grid layout is not decoded (A/B capture); the "
-        "scene coverage is the native reconstruction.",
+        "clipmap (levels 5..12, 8x8 cells, window -4..+3, centre/corner sea "
+        "mask, 32 m recentre) is the original runtime rule, now implemented "
+        "in extension/water_clipmap.hpp (W14.12). The captured strip's raw "
+        "index bytes are not decoded (A/B capture); the strip layout is the "
+        "documented native reconstruction and the single-plane scene "
+        "coverage is the labelled fallback.",
     };
     return kPlan;
 }
@@ -115,13 +117,15 @@ const JcWaterSceneCoverage &jc_water_scene_coverage() noexcept {
         32768.0f + 2.0f * 4096.0f,  // extent_m = 40960
         32768.0f,                   // island_extent_m (§5.1)
         4096.0f,                    // ocean_margin_m (coarsest clipmap level, §5.5)
-        "ONE fixed plane at the decoded water level (70) covering the "
-        "32768 m island (§5.1) plus a 4096 m ocean margin per axis "
-        "(4096 m = the coarsest clipmap level, §5.5): the simplest correct "
-        "surface for every sea view the default camera far reaches. The "
-        "original runtime rule is the §5.5 clipmap (deferred, P2). The "
-        "A1M1 scene-local water level (-4.217, source origin Y 74.217) is "
-        "a mission-world concern (W5), not the global sea level.",
+        "LABELLED FALLBACK: one fixed plane at the decoded water level (70) "
+        "covering the 32768 m island (§5.1) plus a 4096 m ocean margin per "
+        "axis (4096 m = the coarsest clipmap level, §5.5), used only when "
+        "the terrain heightfield is unavailable. The original runtime rule "
+        "is the §5.5 clipmap, implemented in extension/water_clipmap.hpp "
+        "(W14.12: levels 5..12, 8x8 window, 112 m split, 32 m recentre). The "
+        "A1M1 scene-local water level (-4.217, source origin Y 74.217) comes "
+        "from the mission world assembly; the global sea level is the "
+        "fallback.",
         JCProvenance::native,
     };
     return kCoverage;

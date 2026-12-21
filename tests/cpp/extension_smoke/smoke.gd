@@ -1385,6 +1385,13 @@ func _test_mission_world_assembler() -> bool:
 	if not _check(int(again.get("scene_hash", -1)) == int(result.get("scene_hash", -2)),
 			"mission world: scene_hash determinism"):
 		return false
+	# W14.12: the source origin is the placed-instance union AABB centre (the
+	# reference scene recentre rule, native derivation) and is deterministic.
+	var scene_origin: Variant = result.get("scene_origin")
+	if not _check(scene_origin is Vector3
+			and (again.get("scene_origin") as Vector3).is_equal_approx(scene_origin as Vector3),
+			"mission world: scene_origin %s" % [scene_origin]):
+		return false
 
 	# No parseable container: a structured error, never a crash.
 	var broken: Dictionary = JCWorldAssembler.build_mission_world_scene(
@@ -3948,6 +3955,23 @@ func _test_sky_water() -> bool:
 	if not _check(int(water.get("hash", -1))
 			== int(JCGameBridge.water_render_report().get("hash", -2)),
 			"sky/water: water report hash determinism"):
+		return false
+	# 2b. W14.12 (C1): the clipmap rule entry + the live plan's no-terrain skip
+	#     (the smoke project has no installation, so the labelled single-plane
+	#     fallback stays).
+	var clipmap: Dictionary = water.get("clipmap", {})
+	if not _check(int(clipmap.get("accept_frame4230_tiles", -1)) == 406
+			and int(clipmap.get("accept_default_start_triangles", -1)) == 31200
+			and str(clipmap.get("provenance", "")) == "decoded",
+			"sky/water: clipmap rule pins %s" % [clipmap]):
+		return false
+	var clip_bridge := JCGameBridge.new()
+	clip_bridge.boot("")
+	var clip: Dictionary = clip_bridge.water_clipmap_plan(0.0, 70.0, 0.0, 70.0, 0.0)
+	if not _check(str(clip.get("disposition", "")) == "skipped"
+			and (clip.get("vertices") as PackedVector3Array).is_empty()
+			and str(clip.get("reason", "")).contains("terrain"),
+			"sky/water: clipmap plan skips without terrain %s" % [clip.get("reason", "")]):
 		return false
 	# 3. The jc_water material builds with a synthetic texture: ShaderMaterial,
 	#    the mapped shader path, the decoded constants, reflection off, no

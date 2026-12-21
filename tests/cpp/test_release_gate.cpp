@@ -428,7 +428,6 @@ std::vector<std::string> current_red_gates() {
         "navigation.interior_ceiling",
         "shadows.projected_mask",
         "terrain.regrounding_unproven",
-        "water.coverage_4230",
         "world_mapping.fallback_scene",
     };
 }
@@ -538,23 +537,24 @@ TEST_CASE("release gate: closing a gap needs evidence and a green gate", "[relea
 
     // The same gate in both lists fails, and the union check stays satisfied
     // only because the duplicate is caught by the disjointness rule.
-    const std::vector<ClosedGap> closed_open = {ClosedGap{
-        "water.coverage_4230", "W99.1", "proved by docs/known-gaps-plan.md [release][known-gaps]"}};
+    const std::vector<ClosedGap> closed_open = {
+        ClosedGap{"shadows.projected_mask", "W99.1",
+                  "proved by docs/known-gaps-plan.md [release][known-gaps]"}};
     const std::vector<std::string> both =
         check_gap_registry(open, closed_open, current_red_gates());
     REQUIRE(std::find(both.begin(), both.end(),
-                      "gate is both open and closed: water.coverage_4230") != both.end());
+                      "gate is both open and closed: shadows.projected_mask") != both.end());
 
     // A gate missing from both lists fails (silent deletion).
     std::vector<KnownGap> short_open = open;
     short_open.erase(std::find_if(short_open.begin(), short_open.end(), [](const KnownGap &gap) {
-        return gap.gate == "water.coverage_4230";
+        return gap.gate == "shadows.projected_mask";
     }));
     std::vector<std::string> reds = current_red_gates();
-    reds.erase(std::find(reds.begin(), reds.end(), "water.coverage_4230"));
+    reds.erase(std::find(reds.begin(), reds.end(), "shadows.projected_mask"));
     const std::vector<std::string> missing = check_gap_registry(short_open, {}, reds);
     REQUIRE(std::find(missing.begin(), missing.end(),
-                      "registry gate is in neither list: water.coverage_4230") != missing.end());
+                      "registry gate is in neither list: shadows.projected_mask") != missing.end());
 }
 
 TEST_CASE("release gate: a new red fails until documented and a stale entry fails",

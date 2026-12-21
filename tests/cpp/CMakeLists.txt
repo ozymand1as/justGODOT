@@ -1064,6 +1064,25 @@ target_link_libraries(jc_material_plan_tests PRIVATE
 
 catch_discover_tests(jc_material_plan_tests)
 
+# W14.12 (C1): the pure water clipmap geometry plan (decoded section 5.5 rule:
+# 8x8 window per level, ownership cut, centre/corner sea mask, 112 m split),
+# the serpentine strip layout (primitive_count = 2N^2-6) and the 32 m
+# recentre anchor. The corpus case (frame-4230 camera 406 tiles / 26,432
+# triangles; A1M1 default start 375 / 31,200) is opt-in via JC_GAME_ROOT.
+add_executable(jc_water_clipmap_tests
+    test_water_clipmap.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/water_clipmap.cpp
+    ${CMAKE_SOURCE_DIR}/src/extension/water_render_plan.cpp
+)
+jc_enable_warnings(jc_water_clipmap_tests)
+target_link_libraries(jc_water_clipmap_tests PRIVATE
+    jc_assets
+    jc_archive
+    Catch2::Catch2WithMain
+)
+
+catch_discover_tests(jc_water_clipmap_tests)
+
 # W2.6 vegetation: the XML table reader (VegetationTypes/VegetationSet/
 # GrassTypes) and the pure placement plan (native scatter over the decoded
 # land-cover map + heightfield, card expansion, fallback list, canonical hash).

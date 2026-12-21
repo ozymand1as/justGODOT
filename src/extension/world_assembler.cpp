@@ -20,6 +20,7 @@
 #include <godot_cpp/classes/texture2d.hpp>
 #include <godot_cpp/core/math.hpp>
 #include <godot_cpp/core/memory.hpp>
+#include <godot_cpp/variant/aabb.hpp>
 #include <godot_cpp/variant/string.hpp>
 #include <godot_cpp/variant/transform3d.hpp>
 #include <godot_cpp/variant/vector3.hpp>
@@ -1422,6 +1423,12 @@ Dictionary JCWorldAssembler::build_mission_world_scene(const Array &blo_containe
     result["scene_hash"] = static_cast<int64_t>(0);
     result["material_provenance"] = String();
     result["textures"] = Dictionary();
+    // The mission world's source origin: the centre of the placed instances'
+    // union AABB (the reference viewer's scene recentre rule). Native
+    // derivation over decoded placements; the global sea level is the
+    // fallback when no instance is placed.
+    result["scene_origin"] = Vector3();
+    result["scene_bounds"] = AABB();
     result["error"] = Dictionary();
 
     // Asset lookups over the supplied Dictionaries: exact basenames, no
@@ -1594,6 +1601,28 @@ Dictionary JCWorldAssembler::build_mission_world_scene(const Array &blo_containe
         report["placements"] = placements;
         cgd_reports.push_back(report);
         cgd_hash_inputs.emplace_back(source, cgd_plan.cgd_hash);
+    }
+
+    // The source origin: the centre of the placed instances' union AABB (the
+    // reference viewer's scene recentre rule, native derivation over decoded
+    // placements). Computed in root space before the root is parented, so the
+    // value is independent of where the caller attaches it.
+    {
+        AABB union_bounds;
+        bool have_bounds = false;
+        for (int child = 0; child < root->get_child_count(); ++child) {
+            MeshInstance3D *instance = Object::cast_to<MeshInstance3D>(root->get_child(child));
+            if (instance == nullptr || instance->get_mesh().is_null()) {
+                continue;
+            }
+            const AABB placed = instance->get_transform().xform(instance->get_aabb());
+            union_bounds = have_bounds ? union_bounds.merge(placed) : placed;
+            have_bounds = true;
+        }
+        if (have_bounds) {
+            result["scene_origin"] = union_bounds.get_center();
+            result["scene_bounds"] = union_bounds;
+        }
     }
 
     // The combined scene hash: the primary (first parsed) container's scene

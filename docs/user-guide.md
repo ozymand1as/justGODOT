@@ -197,9 +197,6 @@ entry is stale, so a new gap cannot appear silently.
   shipped converter writes VP8 `.webm`, so playback reports a labelled
   unsupported video stream (audio still loads). Re-encode to `.ogv` with a
   Theora-capable FFmpeg for in-engine playback.
-- **Water coverage at frame 4230.** The water surface is a fixed plane at the
-  world origin, about 20 km from the frame-4230 eye, so the water ROI cannot
-  match until coverage is camera/player-relative.
 - **Shadows** are off in the baseline captures; the projected mask is a
   labelled diagnostic placeholder until the decoded projection lands.
 - **World mapping for 158 of 201 missions** uses the labelled W1.2 fallback

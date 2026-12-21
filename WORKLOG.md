@@ -4050,3 +4050,60 @@ Legend for provenance of decisions:
   release-gate red set drops it and the open/closed fixture now uses
   `water.coverage_4230`.
 - NEXT: Wave C (`water.coverage_4230`).
+
+### Wave C1 — camera-relative water clipmap (W14.12)
+- The decoded §5.5 clipmap is now real geometry, not a report pin:
+  `src/extension/water_clipmap.{hpp,cpp}` selects the tile set for one eye
+  (8x8 window per level 5..12 = 32..4096 m, window `floor(eye/size)-4..+3`,
+  a coarser cell drops only when fully inside a finer footprint, centre or
+  inset-corner sea mask, N=17 within 112 m else N=5 by 3D eye distance with
+  `dy = sea level - eye.y`), orders tiles deterministically (level, then
+  origin Z, then origin X) and hashes the plan and the mesh with FNV-1a.
+  The serpentine strip layout (quad bands, rows r and r+1 in the same
+  direction, direction alternating per band, two degenerate indices between
+  bands) reproduces the decoded `primitive_count = 2N^2-6` exactly:
+  2N^2-4 indices, 2(N-1)^2 real triangles, 4(N-2) degenerate row joins.
+  For N=17: 574 indices / 572 primitives / 512 real; N=5: 46 / 44 / 32.
+- `JCGameBridge.water_clipmap_plan(eye, level, scene_origin_y)` samples the
+  attached terrain heightfield (`load_terrain_global` first) for the mask and
+  returns the tiles, counts, hashes, `PackedVector3Array` vertices and the
+  `PackedInt32Array` strip. `game_root.gd` builds the `ArrayMesh`
+  (PRIMITIVE_TRIANGLE_STRIP) with the existing `jc_water` material, recentres
+  on 32 m eye crossings, and keeps the single `PlaneMesh` only as the
+  labelled `single_plane_fallback` (node meta + `water_geometry`).
+- Mission scene-local level: the mission world assembly now reports
+  `scene_origin` (centre of the placed instances' union AABB, the reference
+  recentre rule; native derivation over decoded placements) and game_root
+  feeds its Y to the water mask. A1M1 measures origin
+  `(14653.24, 74.4405, -13815.67)` -> scene level -4.4405, against the
+  reference's captured origin `(14652.669, 74.217, -13815.869)` -> -4.217:
+  a 0.2236 m residual from the differing placed-instance set, reported, not
+  tuned. Origin 0 (the global sea level fallback) applies before a mission.
+- The captured reference mask compares the scene-local ground height with
+  the WORLD level (ground - origin.y < 70 - 0.2), which is what reproduces
+  the captured counts; the `scene_origin_y` argument makes that frame
+  explicit instead of hiding it.
+- Hard headless accept (corpus, `[water][clipmap][corpus]`):
+  frame-4230 camera `(14803.628,123.680,-13790.794)` -> **406 tiles /
+  26,432 real triangles** (28 high + 378 low, plan hash
+  `0xfc976fc3abb608e9`); A1M1 default start
+  `(14652.669,81.396,-13815.869)` -> **375 / 31,200** (40 high + 335 low,
+  hash `0xc9de23762df0110c`). Two builds agree on both hashes.
+- ROI: the no-mission 640x480 window capture reports the water band mean
+  luma 66.68 against the oracle's 53.78 (previously out of range); the
+  mission capture is a white loading overlay because capture mode freezes
+  the overlay fade, so no mission-scene ROI is measurable headlessly. The
+  full frame gate still fails on `frontend.frame4230_psnr` (C4, a separate
+  open gate); this entry covers coverage only.
+- Deliberate hash update: `jc_water_render_plan_hash()` moves because the
+  geometry note and the coverage rule text changed (no numeric pin exists;
+  the determinism test re-hashes twice).
+- Verification: `cmake --build --preset debug`; `ctest --preset debug`
+  1340/1340 (no JC_GAME_ROOT); `JC_GAME_ROOT=... ctest -R "water|clipmap"`
+  64/64; Godot headless `run_tests.gd` 302/302; hygiene 423 files 0/0;
+  clang-format clean on every changed C++ file; `git diff --check` clean.
+- Closed `water.coverage_4230`: open list 18 -> 17, closed registry
+  10 -> 11. Evidence: `src/extension/water_clipmap.cpp`,
+  `src/extension/game_bridge.cpp`, `godot/scripts/game_root.gd`,
+  `tests/cpp/test_water_clipmap.cpp`.
+- NEXT: Wave C2 (`shadows.projected_mask`).

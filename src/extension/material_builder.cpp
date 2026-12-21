@@ -5,6 +5,7 @@
 #include "extension/terrain_material_plan.hpp"
 #include "extension/texture_bridge.hpp"
 #include "extension/vegetation_plan.hpp"
+#include "extension/water_clipmap.hpp"
 #include "extension/water_render_plan.hpp"
 
 #include <godot_cpp/classes/base_material3d.hpp>
@@ -1619,6 +1620,59 @@ Dictionary JCMaterialBuilder::water_render_report() {
         string_from_view(jc_provenance_name(geometry.capture_provenance));
     geometry_entry["note"] = string_from_view(geometry.note);
     result["geometry"] = geometry_entry;
+
+    // W14.12 (C1): the decoded clipmap rule now drives the runtime water
+    // geometry; the single fixed plane below is the labelled fallback. This
+    // static entry pins the rule; the live per-camera counts + mesh come from
+    // JCGameBridge.water_clipmap_plan(eye, level, scene_origin_y).
+    Dictionary clipmap_entry;
+    Array clipmap_levels;
+    clipmap_levels.push_back(static_cast<int64_t>(just_godot::kJcWaterClipmapFinestLevel));
+    clipmap_levels.push_back(static_cast<int64_t>(just_godot::kJcWaterClipmapCoarsestLevel));
+    clipmap_entry["levels"] = clipmap_levels;
+    clipmap_entry["cells_per_axis"] = static_cast<int64_t>(just_godot::kJcWaterClipmapCellsPerAxis);
+    Array clipmap_window;
+    clipmap_window.push_back(static_cast<int64_t>(just_godot::kJcWaterClipmapWindowMin));
+    clipmap_window.push_back(static_cast<int64_t>(just_godot::kJcWaterClipmapWindowMax));
+    clipmap_entry["window"] = clipmap_window;
+    clipmap_entry["high_proximity_m"] =
+        static_cast<int64_t>(just_godot::kJcWaterClipmapHighDetailDistanceM);
+    clipmap_entry["high_grid_n"] = static_cast<int64_t>(just_godot::kJcWaterClipmapHighGridN);
+    clipmap_entry["low_grid_n"] = static_cast<int64_t>(just_godot::kJcWaterClipmapLowGridN);
+    clipmap_entry["recentre_step_m"] =
+        static_cast<int64_t>(just_godot::kJcWaterClipmapRecentreStepM);
+    clipmap_entry["reserve_tiles"] = static_cast<int64_t>(just_godot::kJcWaterClipmapReserveTiles);
+    clipmap_entry["reserve_vertices_per_tile"] =
+        static_cast<int64_t>(just_godot::kJcWaterClipmapReserveVerticesPerTile);
+    clipmap_entry["reserve_indices"] =
+        static_cast<int64_t>(just_godot::kJcWaterClipmapReserveIndices);
+    clipmap_entry["primitive_formula"] = String("primitive_count = 2N^2-6 (2N^2-4 indices); "
+                                                "2(N-1)^2 real triangles");
+    clipmap_entry["strip_layout"] =
+        String("serpentine quad bands (rows r and r+1 same direction, alternating per "
+               "band), two degenerate indices between bands, four between tiles");
+    clipmap_entry["tile_order"] = String("level ascending, origin z ascending, origin x ascending");
+    clipmap_entry["ownership"] =
+        String("a coarser cell drops only when fully inside a finer level's footprint");
+    clipmap_entry["sea_mask"] =
+        String("centre or any inset corner over water; the caller's predicate decides "
+               "(scene-local ground vs world level)");
+    clipmap_entry["accept_frame4230_tiles"] = static_cast<int64_t>(geometry.frame4230_tiles);
+    clipmap_entry["accept_frame4230_triangles"] =
+        static_cast<int64_t>(geometry.frame4230_real_triangles);
+    clipmap_entry["accept_default_start_tiles"] =
+        static_cast<int64_t>(geometry.default_start_tiles);
+    clipmap_entry["accept_default_start_triangles"] =
+        static_cast<int64_t>(geometry.default_start_triangles);
+    clipmap_entry["live_source"] = String("JCGameBridge.water_clipmap_plan(eye, level, "
+                                          "scene_origin_y)");
+    clipmap_entry["provenance"] = String("decoded");
+    clipmap_entry["note"] =
+        String("§5.5 clipmap: decoded capture evidence. The strip layout reproduces the "
+               "decoded primitive formula; the captured strip's raw index bytes are not "
+               "retained. The single fixed plane in scene_coverage is the labelled native "
+               "fallback when no terrain is attached.");
+    result["clipmap"] = clipmap_entry;
 
     Dictionary coverage_entry;
     coverage_entry["level_m"] = coverage.level_m;

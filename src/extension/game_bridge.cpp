@@ -15,6 +15,7 @@
 #include "extension/spawn_bridge.hpp"
 #include "extension/terrain_bridge.hpp"
 #include "extension/vegetation_plan.hpp"
+#include "extension/water_clipmap.hpp"
 #include "extension/water_render_plan.hpp"
 #include "extension/world_assembler.hpp"
 #include "mission/mission_world_map.hpp"
@@ -33,6 +34,7 @@
 #include <godot_cpp/classes/node3d.hpp>
 #include <godot_cpp/classes/object.hpp>
 #include <godot_cpp/variant/array.hpp>
+#include <godot_cpp/variant/packed_vector3_array.hpp>
 #include <godot_cpp/variant/string.hpp>
 #include <godot_cpp/variant/variant.hpp>
 #include <godot_cpp/variant/vector3.hpp>
@@ -2564,6 +2566,10 @@ Dictionary JCGameBridge::build_mission_world(const String &mission_id) {
     result["scene_hash"] = static_cast<int64_t>(0);
     result["spawn_points"] = Dictionary();
     result["terrain"] = Dictionary();
+    // The mission world's source origin (the reference scene recentre rule
+    // over the placed instances; W14.12 uses its Y for the water clipmap's
+    // scene-local mask). Zero when no scene is built (the global fallback).
+    result["scene_origin"] = Vector3();
     Array skips;
     result["skips"] = skips;
     Array seams;
@@ -2784,6 +2790,7 @@ Dictionary JCGameBridge::build_mission_world(const String &mission_id) {
             result["provenance"] = scene.get(StringName("provenance"), Variant());
             result["plan"] = scene.get(StringName("plan"), Dictionary());
             result["scene_hash"] = scene.get(StringName("scene_hash"), Variant());
+            result["scene_origin"] = scene.get(StringName("scene_origin"), Vector3());
         } else {
             // No container parsed: a structured skip, not a crash (the
             // per-container errors live in the assembler's plan report).
@@ -3688,6 +3695,105 @@ Dictionary JCGameBridge::water_render_report() {
     // plan via JCMaterialBuilder::water_render_report; deterministic, loads
     // only jc_water.gdshader).
     return JCMaterialBuilder::water_render_report();
+}
+
+Dictionary JCGameBridge::water_clipmap_plan(double eye_x, double eye_y, double eye_z,
+                                            double level_m, double scene_origin_y) {
+    // W14.12 (C1): the per-camera clipmap from the attached terrain plan. The
+    // tile rule and strip layout are the pure water_clipmap module; this
+    // wrapper only samples the session heightfield for the sea mask and packs
+    // the result for Godot. Fixed key presence on every path.
+    Dictionary result;
+    result["disposition"] = String("skipped");
+    result["reason"] = String();
+    result["level_m"] = level_m;
+    result["scene_origin_y"] = scene_origin_y;
+    result["scene_local_level_m"] = level_m - scene_origin_y;
+    Array anchor;
+    anchor.push_back(static_cast<int64_t>(0));
+    anchor.push_back(static_cast<int64_t>(0));
+    result["anchor"] = anchor;
+    result["tile_count"] = static_cast<int64_t>(0);
+    result["high_tiles"] = static_cast<int64_t>(0);
+    result["low_tiles"] = static_cast<int64_t>(0);
+    result["real_triangles"] = static_cast<int64_t>(0);
+    result["strip_primitives"] = static_cast<int64_t>(0);
+    result["hash"] = static_cast<int64_t>(0);
+    result["mesh_hash"] = static_cast<int64_t>(0);
+    result["vertices"] = PackedVector3Array();
+    result["indices"] = PackedInt32Array();
+    result["tiles"] = Array();
+    result["provenance"] = String("decoded");
+    result["note"] = String("section 5.5 clipmap; the sea mask is the caller's heightfield "
+                            "comparison (scene-local ground vs world level)");
+    if (session_ == nullptr) {
+        result["disposition"] = String("error");
+        result["reason"] = String("water_clipmap_plan: boot() has not run");
+        return result;
+    }
+    const just_godot::TerrainWorldPlan *terrain = session_->terrain_plan();
+    if (terrain == nullptr || !terrain->capsule_field.has_value()) {
+        result["reason"] = String("no terrain heightfield attached (load_terrain_global first)");
+        return result;
+    }
+    const just_godot::TerrainHeightfield &field = *terrain->capsule_field;
+    const float level = static_cast<float>(level_m);
+    const float origin_y = static_cast<float>(scene_origin_y);
+    const just_godot::JcWaterMask mask = [&field, level, origin_y](float world_x, float world_z) {
+        const auto ground = just_godot::jc_terrain_sample_bilinear(
+            field, world_x, world_z, just_godot::TerrainSourceSlot::Drawn);
+        if (!ground.has_value()) {
+            return true; // outside the decoded heightfield = open sea
+        }
+        return ground.value() - origin_y < level - 0.2f;
+    };
+    const just_godot::JcWaterClipmapEye eye{static_cast<float>(eye_x), static_cast<float>(eye_y),
+                                            static_cast<float>(eye_z)};
+    const just_godot::JcWaterClipmapPlan plan =
+        just_godot::jc_water_clipmap_plan(eye, level, origin_y, mask);
+    if (plan.tiles.empty()) {
+        result["reason"] = String("the clipmap selected no tile (dry mask or non-finite eye)");
+        result["hash"] = static_cast<int64_t>(plan.hash);
+        return result;
+    }
+    const just_godot::JcWaterClipmapMesh mesh = just_godot::jc_water_clipmap_mesh(plan);
+    PackedVector3Array vertices;
+    vertices.resize(static_cast<int64_t>(mesh.vertices.size()));
+    for (std::size_t i = 0; i < mesh.vertices.size(); ++i) {
+        vertices[static_cast<int64_t>(i)] =
+            Vector3(mesh.vertices[i].x, mesh.vertices[i].y, mesh.vertices[i].z);
+    }
+    PackedInt32Array indices;
+    indices.resize(static_cast<int64_t>(mesh.indices.size()));
+    for (std::size_t i = 0; i < mesh.indices.size(); ++i) {
+        indices[static_cast<int64_t>(i)] = static_cast<int32_t>(mesh.indices[i]);
+    }
+    Array tiles;
+    for (const just_godot::JcWaterClipmapTile &tile : plan.tiles) {
+        Dictionary entry;
+        entry["level"] = static_cast<int64_t>(tile.level);
+        entry["origin_x"] = tile.origin_x;
+        entry["origin_z"] = tile.origin_z;
+        entry["size"] = tile.size;
+        entry["grid_n"] = static_cast<int64_t>(tile.grid_n);
+        entry["real_triangles"] = static_cast<int64_t>(tile.real_triangles);
+        tiles.push_back(entry);
+    }
+    anchor[0] = static_cast<int64_t>(plan.anchor_x);
+    anchor[1] = static_cast<int64_t>(plan.anchor_z);
+    result["anchor"] = anchor;
+    result["tile_count"] = static_cast<int64_t>(plan.tiles.size());
+    result["high_tiles"] = static_cast<int64_t>(plan.high_tiles);
+    result["low_tiles"] = static_cast<int64_t>(plan.low_tiles);
+    result["real_triangles"] = static_cast<int64_t>(plan.real_triangles);
+    result["strip_primitives"] = static_cast<int64_t>(plan.strip_primitives);
+    result["hash"] = static_cast<int64_t>(plan.hash);
+    result["mesh_hash"] = static_cast<int64_t>(mesh.hash);
+    result["vertices"] = vertices;
+    result["indices"] = indices;
+    result["tiles"] = tiles;
+    result["disposition"] = String("ok");
+    return result;
 }
 
 Dictionary JCGameBridge::shadow_render_report() {
@@ -5365,6 +5471,9 @@ void JCGameBridge::_bind_methods() {
     ClassDB::bind_method(D_METHOD("content_cache_key"), &JCGameBridge::content_cache_key);
     ClassDB::bind_method(D_METHOD("content_info"), &JCGameBridge::content_info);
     ClassDB::bind_method(D_METHOD("water_detail_texture"), &JCGameBridge::water_detail_texture);
+    ClassDB::bind_method(
+        D_METHOD("water_clipmap_plan", "eye_x", "eye_y", "eye_z", "level_m", "scene_origin_y"),
+        &JCGameBridge::water_clipmap_plan, DEFVAL(0.0));
     ClassDB::bind_method(D_METHOD("water_particle_texture", "record_id", "source_name"),
                          &JCGameBridge::water_particle_texture);
     ClassDB::bind_method(D_METHOD("load_terrain_global"), &JCGameBridge::load_terrain_global);

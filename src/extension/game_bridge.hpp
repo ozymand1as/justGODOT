@@ -597,6 +597,28 @@ public:
     // "error" with the structured reason on a lookup/decode failure.
     Dictionary water_detail_texture();
 
+    // --- W14.12 (C1) per-camera water clipmap ------------------------------------
+
+    // Builds the decoded section 5.5 water clipmap for one eye from the
+    // terrain plan attached to the session (load_terrain_global /
+    // load_terrain_for_rect must have run): the 8x8 window per level 5..12,
+    // the finer-level ownership cut, the centre/corner sea mask and the
+    // 112 m N=17/N=5 split, then the serpentine strip mesh. `level_m` is the
+    // WORLD water level (70, kJCTerrainWaterLevelMeters); `scene_origin_y` is
+    // the mission world assembly's source origin Y (0.0 = the global sea
+    // level fallback). The sea mask compares the scene-local ground height
+    // (world height - scene_origin_y) with `level_m - 0.2`, the captured
+    // reference comparison. Returns the fixed-key Dictionary
+    // {disposition, reason, level_m, scene_origin_y, scene_local_level_m,
+    // anchor:[x,z], tile_count, high_tiles, low_tiles, real_triangles,
+    // strip_primitives, hash, mesh_hash, vertices (PackedVector3Array),
+    // indices (PackedInt32Array strip), tiles (Array of per-tile
+    // Dictionaries), provenance, note}. disposition is "ok", "skipped"
+    // (no terrain attached / empty plan) or "error". Deterministic;
+    // read-only; no wall clock.
+    Dictionary water_clipmap_plan(double eye_x, double eye_y, double eye_z, double level_m,
+                                  double scene_origin_y = 0.0);
+
     // --- W8.3 water contact particle textures ----------------------------------
 
     // Resolves + decodes one water contact particle atlas by shipped record id

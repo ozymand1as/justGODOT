@@ -87,9 +87,11 @@ signal quit_requested
 ## (WorldEnvironment with a ProceduralSkyMaterial + FOG_MODE_DEPTH fog + the
 ## DirectionalLight3D, all mapped from the native §5.10 constants via
 ## JCGameBridge.sky_setup_report() — the report is the single source) and
-## the water surface (one fixed PlaneMesh at the decoded water level 70 with
-## the jc_water ShaderMaterial; the t3 texture record 2815089603 resolves
-## from the archive, a miss stands the diagnostic checker in). Both guarded
+## the water surface (W14.12: the decoded §5.5 clipmap ArrayMesh that follows
+## the camera on 32 m crossings, or the labelled single-PlaneMesh fallback
+## when no terrain heightfield is attached; the jc_water ShaderMaterial and
+## the t3 texture record 2815089603 resolve from the archive, a miss stands
+## the diagnostic checker in). Both guarded
 ## (no extension / no World3D keeps the run going), headless-safe and
 ## presentation-only (never mutates simulation). The Godot mapping is a
 ## built-in mapping — no new .gdshader files (the library stays 17).
@@ -502,9 +504,17 @@ var sky_report: Dictionary = {}
 ## null-checks (the guarded path never fails a run).
 const WATER_SURFACE_NODE_NAME: String = "WaterSurface"
 var water_mesh_instance: MeshInstance3D = null
-## The full water_render_report() Dictionary (geometry/scene_coverage/
+## The full water_render_report() Dictionary (geometry/clipmap/scene_coverage/
 ## texture/uniforms/hash); empty until built.
 var water_report: Dictionary = {}
+## W14.12 (C1): the live per-camera clipmap plan (tiles/triangles/mesh hash)
+## from JCGameBridge.water_clipmap_plan; the 32 m recentre anchor and the
+## mission world assembly's source origin Y (0 = global sea level fallback).
+var water_clipmap_report: Dictionary = {}
+var water_anchor: Vector2i = Vector2i(2147483647, 2147483647)
+var water_scene_origin_y: float = 0.0
+## "decoded_clipmap" or "single_plane_fallback" (the labelled native plane).
+var water_geometry: String = ""
 
 ## W2.6 vegetation: the MultiMesh instancing layer (one MultiMeshInstance3D
 ## per type) attached under World3D. The plan comes from
@@ -622,6 +632,8 @@ func _process(delta: float) -> void:
 	apply_sequencer_presentation(last_snapshot)
 	# W2.5: the shadow box follows the final camera (64 m cells; opt-in).
 	_update_shadow_mask()
+	# W14.12 (C1): the water clipmap recentres on 32 m eye crossings.
+	_update_water_clipmap()
 	_streaming_frame()
 	# W10: listener sync + director event flush (presentation only).
 	_audio_frame()
@@ -1262,23 +1274,39 @@ func _create_water() -> void:
 			debug_log.info("water material ready; no World3D node to attach")
 			return
 
-	# The surface: one fixed plane at the decoded water level (the native
-	# coverage rule from the report — the extent/level are single-sourced).
-	var coverage: Dictionary = report.get("scene_coverage", {})
-	var extent: float = float(coverage.get("extent_m", 0.0))
+	# W14.12 (C1): the decoded clipmap is the runtime geometry. It needs the
+	# attached terrain heightfield; without it the single fixed plane stays as
+	# the labelled native fallback (extent/level single-sourced from the report).
 	water_mesh_instance = MeshInstance3D.new()
 	water_mesh_instance.name = WATER_SURFACE_NODE_NAME
-	var plane := PlaneMesh.new()
-	plane.size = Vector2(extent, extent)
-	water_mesh_instance.mesh = plane
 	water_mesh_instance.material_override = built.get("material")
-	water_mesh_instance.position = Vector3(0.0, float(coverage.get("level_m", 0.0)), 0.0)
+	var clip := _build_water_clipmap_mesh(bridge)
+	if not clip.is_empty():
+		water_mesh_instance.mesh = clip.get("mesh")
+		water_mesh_instance.position = Vector3.ZERO
+		water_geometry = "decoded_clipmap"
+		water_mesh_instance.set_meta("water_geometry", "decoded_clipmap")
+		var eye: Vector3 = _water_eye(float(water_clipmap_report.get("level_m", 70.0)))
+		water_anchor = Vector2i(floori(eye.x / 32.0), floori(eye.z / 32.0))
+	else:
+		var coverage: Dictionary = report.get("scene_coverage", {})
+		var extent: float = float(coverage.get("extent_m", 0.0))
+		var plane := PlaneMesh.new()
+		plane.size = Vector2(extent, extent)
+		water_mesh_instance.mesh = plane
+		water_mesh_instance.position = Vector3(0.0, float(coverage.get("level_m", 0.0)), 0.0)
+		water_geometry = "single_plane_fallback"
+		water_mesh_instance.set_meta("water_geometry", "single_plane_fallback")
 	world_3d.add_child(water_mesh_instance)
+	water_report["clipmap_live"] = water_clipmap_report
+	water_report["water_geometry"] = water_geometry
 
 	if debug_log != null:
-		debug_log.info("water surface attached under World3D (level %s m, extent %s m, t3 %s)" % [
-			str(coverage.get("level_m", 0.0)), str(extent),
-			str(detail.get("disposition", "skipped"))
+		debug_log.info("water surface attached under World3D (%s, level %s m, tiles %s, triangles %s, t3 %s)" % [
+			water_geometry, str(water_clipmap_report.get("level_m", 70.0)),
+			str(water_clipmap_report.get("tile_count", 0)),
+			str(water_clipmap_report.get("real_triangles", 0)),
+			str(detail.get("disposition", "skipped")),
 		])
 
 
@@ -1289,6 +1317,77 @@ func _free_water() -> void:
 		water_mesh_instance.free()
 		water_mesh_instance = null
 	water_report = {}
+	water_clipmap_report = {}
+	water_anchor = Vector2i(2147483647, 2147483647)
+	water_scene_origin_y = 0.0
+	water_geometry = ""
+
+
+## W14.12 (C1): the eye the clipmap follows (the rendered camera; the player
+## rig before a camera exists; the world origin at the water level otherwise).
+func _water_eye(level: float) -> Vector3:
+	if camera != null:
+		return camera.global_position
+	if player_rig != null:
+		return player_rig.global_position
+	return Vector3(0.0, level, 0.0)
+
+
+## W14.12 (C1): builds the decoded clipmap ArrayMesh from the bridge plan
+## (JCGameBridge.water_clipmap_plan: the section 5.5 tile set + serpentine
+## strip over the attached terrain heightfield). Returns {mesh, report} or an
+## empty Dictionary when the terrain/bridge is unavailable (the caller keeps
+## the labelled single-plane fallback). Guarded on every path; no wall clock.
+func _build_water_clipmap_mesh(bridge: RefCounted) -> Dictionary:
+	if bridge == null or not bridge.has_method("water_clipmap_plan"):
+		return {}
+	var coverage: Dictionary = water_report.get("scene_coverage", {})
+	var level: float = float(coverage.get("level_m", 70.0))
+	var eye: Vector3 = _water_eye(level)
+	var plan: Dictionary = bridge.water_clipmap_plan(eye.x, eye.y, eye.z, level,
+			water_scene_origin_y)
+	water_clipmap_report = plan
+	if str(plan.get("disposition", "")) != "ok":
+		return {}
+	var vertices: PackedVector3Array = plan.get("vertices", PackedVector3Array())
+	var indices: PackedInt32Array = plan.get("indices", PackedInt32Array())
+	if vertices.is_empty() or indices.is_empty():
+		return {}
+	var arrays := []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = vertices
+	arrays[Mesh.ARRAY_INDEX] = indices
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLE_STRIP, arrays)
+	if mesh.get_surface_count() != 1:
+		return {}
+	return {"mesh": mesh, "report": plan}
+
+
+## W14.12 (C1): recentres the clipmap when the eye crosses the decoded 32 m
+## finest-cell boundary (never per frame: the tile set is stable inside a
+## cell). `force` rebuilds once after a mission world (source origin) change.
+func _update_water_clipmap(force: bool = false) -> void:
+	if water_mesh_instance == null or game_bridge == null:
+		return
+	if water_geometry != "decoded_clipmap" and not force:
+		return
+	var coverage: Dictionary = water_report.get("scene_coverage", {})
+	var level: float = float(coverage.get("level_m", 70.0))
+	var eye: Vector3 = _water_eye(level)
+	var anchor := Vector2i(floori(eye.x / 32.0), floori(eye.z / 32.0))
+	if not force and anchor == water_anchor:
+		return
+	var clip := _build_water_clipmap_mesh(game_bridge)
+	if clip.is_empty():
+		return
+	water_anchor = anchor
+	water_geometry = "decoded_clipmap"
+	water_mesh_instance.mesh = clip.get("mesh")
+	water_mesh_instance.position = Vector3.ZERO
+	water_mesh_instance.set_meta("water_geometry", "decoded_clipmap")
+	water_report["clipmap_live"] = water_clipmap_report
+	water_report["water_geometry"] = water_geometry
 
 
 ## --- W2.6: vegetation instancing (jc_vegetation_*) ------------------------
@@ -3480,6 +3579,14 @@ func build_mission_world(mission_id: String) -> Dictionary:
 		# No World3D node (tests): the root stays unparented and this object
 		# owns it (shutdown frees it).
 		add_child(root)
+	# W14.12 (C1): the mission world assembly's source origin gives the water
+	# clipmap its scene-local mask frame (the reference A1M1 origin Y is
+	# 74.217 -> scene level -4.217; this assembly reports its own measured
+	# origin). Without it the global sea level is the fallback (origin 0).
+	var scene_origin: Variant = result.get("scene_origin", Vector3.ZERO)
+	if scene_origin is Vector3:
+		water_scene_origin_y = (scene_origin as Vector3).y
+	_update_water_clipmap(true)
 	if debug_log != null:
 		var spawn_points: Dictionary = result.get("spawn_points", {})
 		debug_log.info(
@@ -3813,6 +3920,9 @@ func _free_mission_world() -> void:
 		mission_world_root.free()
 		mission_world_root = null
 	mission_world_report = {}
+	# W14.12: back to the global sea level fallback for the mask frame.
+	water_scene_origin_y = 0.0
+	_update_water_clipmap(true)
 
 
 ## W1.5: starts the chunk-streaming stack under the given parent (the mission
@@ -4318,6 +4428,10 @@ func prepare_frame4230_capture(options: Dictionary) -> Dictionary:
 		report["label"] = "frame4230 capture: SKIP (%s)" % report["reason"]
 		report["instructions"] = _frame4230_instructions()
 		return report
+	# W14.12: the capture owns the camera, so the water clipmap must recentre
+	# to the oracle eye explicitly (the _process recentre path is skipped in
+	# capture mode).
+	_update_water_clipmap(true)
 	report["disposition"] = "ready"
 	report["label"] = "frame4230 capture: ready"
 	return report

@@ -32,5 +32,4 @@ mission_vm.unhandled_tokens|decision §7.5|811 VM tokens remain unhandled overal
 navigation.interior_ceiling|plan §7 remaining unknowns|Interiors and multi-level navigation are not supported beyond the current single-level ceiling (next-steps step 13).
 shadows.projected_mask|plan §8|Shadows are off in the baseline captures; the projected mask is a labelled diagnostic placeholder until the decoded projection lands.
 terrain.regrounding_unproven|decision §7.2|Guest static-placement re-grounding is unproven; authored transforms are kept as-is under the resolved rule, so no re-grounding switch exists.
-water.coverage_4230|plan §8 (D4 gate)|The water surface is a fixed plane at the world origin, about 20 km from the frame-4230 eye, so the water ROI cannot match until coverage is camera/player-relative.
 world_mapping.fallback_scene|decision §7.1|158 of 201 missions use the labelled deterministic W1.2 fallback scene; the cover rule is capped by the positions the mission definition exposes.

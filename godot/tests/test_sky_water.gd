@@ -291,6 +291,20 @@ func test_water_render_report_shape_and_pins() -> void:
 		"coverage level 70")
 	expect_true(is_equal_approx(float(coverage.get("extent_m", 0.0)), 40960.0),
 		"coverage extent 40960 (island + 2 x 4096 margin)")
+	# W14.12 (C1): the decoded clipmap rule entry (the live per-camera counts
+	# come from JCGameBridge.water_clipmap_plan).
+	var clipmap: Dictionary = report.get("clipmap", {})
+	expect_eq(clipmap.get("levels", []), [5, 12], "clipmap levels 5..12")
+	expect_eq(int(clipmap.get("cells_per_axis", -1)), 8, "clipmap 8x8 cells")
+	expect_eq(clipmap.get("window", []), [-4, 3], "clipmap window -4..+3")
+	expect_eq(int(clipmap.get("high_proximity_m", -1)), 112, "clipmap 112 m split")
+	expect_eq(int(clipmap.get("accept_frame4230_tiles", -1)), 406, "frame4230 tiles pin")
+	expect_eq(int(clipmap.get("accept_frame4230_triangles", -1)), 26432,
+		"frame4230 triangles pin")
+	expect_eq(int(clipmap.get("accept_default_start_tiles", -1)), 375, "default tiles pin")
+	expect_eq(int(clipmap.get("accept_default_start_triangles", -1)), 31200,
+		"default triangles pin")
+	expect_eq(str(clipmap.get("provenance", "")), "decoded", "clipmap provenance decoded")
 	# The texture plan (record 2815089603).
 	var texture: Dictionary = report.get("texture", {})
 	expect_eq(int(texture.get("record_id", -1)), 2815089603, "t3 record 2815089603 (§5.5)")
@@ -394,8 +408,12 @@ func test_water_surface_node() -> void:
 		# The surface sits at the decoded water level (70).
 		expect_true(is_equal_approx(float(surface.position.y), 70.0),
 			"water surface at y=70 (§5.5)")
-		# The extent comes from the native coverage rule.
-		expect_true(surface.mesh is PlaneMesh, "water mesh is a plane")
+		# No terrain attached in this test: the single plane is the LABELLED
+		# native fallback (the decoded clipmap needs the heightfield).
+		expect_eq(str(surface.get_meta("water_geometry", "")), "single_plane_fallback",
+			"no terrain -> labelled single-plane fallback")
+		expect_eq(root.water_geometry, "single_plane_fallback", "water geometry label")
+		expect_true(surface.mesh is PlaneMesh, "water mesh is a plane fallback")
 		if surface.mesh is PlaneMesh:
 			expect_true(is_equal_approx(float((surface.mesh as PlaneMesh).size.x), 40960.0),
 				"plane extent 40960 (native coverage rule)")

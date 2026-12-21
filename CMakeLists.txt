@@ -692,6 +692,10 @@ add_library(just_godot SHARED
     # t3 record level-0 resolver; the Godot-side builder lives in
     # material_builder.cpp).
     src/extension/water_render_plan.cpp
+    # W14.12 (C1): the pure water clipmap geometry plan (tile selection,
+    # serpentine strips, canonical hashes; the Godot-side mesh/bridge wiring
+    # lives in game_root.gd / game_bridge.cpp).
+    src/extension/water_clipmap.cpp
     # W2.5: the pure shadow-mask plan (target/receiver rows/light basis/caster
     # policy/follow rule pins; the Godot-side builder lives in
     # material_builder.cpp).
