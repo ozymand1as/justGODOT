@@ -210,7 +210,9 @@ entry is stale, so a new gap cannot appear silently.
 - **Physics islands** are caller-fed (Jolt exposes no island count) and the
   movie-queue-drop counter has no producer yet; neither is fabricated.
 - Several values are labelled **native** policy (bitrate, codec, warm-up
-  frames, LOD distances) because no decoded value exists.
+  frames, LOD distances, clutch floor, ragdoll defaults, sky/atmosphere)
+  because no decoded value exists; they are indexed in
+  [`native-policy-register.md`](native-policy-register.md).
 
 ## Troubleshooting
 

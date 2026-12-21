@@ -900,6 +900,18 @@ User answers + jcause investigation. Each resolution names its evidence.
    policy for checkpoints, and a reader that rejects unknown schemas
    cleanly. No byte-identity with the original is claimed or required.
 
+10. **Native policy values — RESOLVED: permanent labelled native policy with a
+    register (A5, W14.5).** The values named by the gap (FMV
+    container/codec/bitrate/warm-up, LOD distances, clutch
+    `max(derived,100)`, motion-7 = static, ragdoll masses/damping, vehicle
+    defaults, sky/atmosphere) have no decoded source in the shipped data:
+    `.lod` float semantics are unknown and runtime thresholds are computed
+    (`decoding-reference.md` §2.3), the Jolt clutch stand-in failed five
+    derived forms (§7.12), ragdolls have no shipped constraint set (§7.10),
+    and no day/weather table exists (§5.10). They are indexed in
+    `docs/native-policy-register.md` with site, value, reason and the
+    evidence that would promote each one. None is promoted to decoded.
+
 **Remaining unknowns (non-blocking, tracked in code/docs):** interior /
 multi-level navigation ceiling (next-steps step 13); `.spg` kdtree bytes
 (opaque, unused); `mission.level` semantics beyond hint; guest static-

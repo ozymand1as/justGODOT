@@ -34,7 +34,6 @@ mission.relay_extra_lists|plan §7.5 + W13 migration|Relay extra_enable/extra_di
 mission_vm.blocked_missions|decision §7.5|78 of 201 shipped missions stop before the completion definition (64 vm_no_objectives, 11 vm_failed, 3 vm_objectives_active, 30 vm_missing_tokens); every one prints its exact class:token list.
 mission_vm.unhandled_tokens|decision §7.5|832 VM tokens remain unhandled overall (A1M1 acceptance walk: 68; the A1M1 runtime token-surface walk ceiling is 49). Mostly producer-only events with no decoded consumer, as in the reference.
 movie.queue_drops_no_producer|plan §8|The movie-queue-drop diagnostics counter has no producer yet; it is counted and reported but never fabricated.
-native_policy.values|plan §8|Values with no decoded source stay labelled native policy: FMV bitrate/codec/warm-up, LOD distances, clutch max(derived,100), motion-7 = static, ragdoll masses/damping, vehicle defaults and sky/atmosphere. Each site documents its label.
 navigation.interior_ceiling|plan §7 remaining unknowns|Interiors and multi-level navigation are not supported beyond the current single-level ceiling (next-steps step 13).
 physics.islands_caller_fed|plan §8|Jolt exposes no island count, so physics_islands is caller-fed and never invented by the diagnostics block.
 shadows.projected_mask|plan §8|Shadows are off in the baseline captures; the projected mask is a labelled diagnostic placeholder until the decoded projection lands.

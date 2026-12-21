@@ -3815,3 +3815,26 @@ Legend for provenance of decisions:
   hash change.
 - NEXT: Wave A5 (`native_policy.values` split: decode-able items vs native
   policy register).
+
+### Wave A5 — close native_policy.values with a register (W14.5)
+- Decode check on each named value: `.lod` trailing float semantics are
+  unknown and runtime LOD thresholds are computed (`decoding-reference.md`
+  §2.3); the Jolt clutch stand-in `max(derived,100)` failed five derived
+  forms (§7.12); engine inertia 0.5/damping 0.2 are Jolt defaults (§7.12);
+  motion-type byte mapping covers only 4=dynamic and 7=static
+  (`src/physics/pfx_shape_mapping.hpp:240`); ragdolls have no shipped
+  constraint set (§7.10); vehicle keys default when absent
+  (`src/extension/physics_bridge.hpp`); no sky/weather table exists (§5.10);
+  FMV bitrate/codec/warm-up are tooling/capture policy
+  (`tools/convert_fmv.py`, `tools/capture_frame4230.gd`). No sub-item is
+  decodable today.
+- New `docs/native-policy-register.md`: one row per value with site,
+  current value, why native, and what would promote it to decoded.
+  `docs/playability-plan.md` §7 item 10 records the decision;
+  `docs/user-guide.md` points at the register.
+- Moved `native_policy.values` to `docs/known-gaps-closed.txt`.
+  Open list: 25 -> 24; closed registry: 3 -> 4.
+- Verification: `[known-gaps]` 128 assertions pass; hygiene 0/0; no code or
+  hash change.
+- NEXT: Wave A6 (`physics.islands_caller_fed` -> real deterministic island
+  producer).

@@ -430,7 +430,6 @@ std::vector<std::string> current_red_gates() {
         "mission_vm.blocked_missions",
         "mission_vm.unhandled_tokens",
         "movie.queue_drops_no_producer",
-        "native_policy.values",
         "navigation.interior_ceiling",
         "physics.islands_caller_fed",
         "shadows.projected_mask",
