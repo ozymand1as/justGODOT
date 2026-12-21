@@ -94,6 +94,40 @@ const char *jc_mission_acceptance_status_name(MissionAcceptanceStatus status) no
     return "unknown";
 }
 
+namespace {
+
+std::string hex_u64(std::uint64_t value) {
+    static constexpr char kDigits[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(16);
+    for (int shift = 60; shift >= 0; shift -= 4) {
+        out.push_back(kDigits[(value >> shift) & 0xFu]);
+    }
+    return out;
+}
+
+} // namespace
+
+std::string jc_mission_acceptance_stage_line(const MissionAcceptanceStage &stage) {
+    return stage.name + " tick=" + std::to_string(stage.tick) +
+           " token=" + hex_u64(stage.token_hash) + " command=" + hex_u64(stage.command_hash) +
+           " state=" + hex_u64(stage.state_hash) + " commands=" + std::to_string(stage.commands);
+}
+
+std::uint64_t
+jc_mission_acceptance_stage_sequence_hash(std::span<const MissionAcceptanceStage> stages) {
+    std::uint64_t hash = kFnvOffsetBasis;
+    for (const MissionAcceptanceStage &stage : stages) {
+        mix_string(hash, stage.name);
+        mix_u64(hash, stage.tick);
+        mix_u64(hash, stage.token_hash);
+        mix_u64(hash, stage.command_hash);
+        mix_u64(hash, stage.state_hash);
+        mix_u64(hash, stage.commands);
+    }
+    return hash;
+}
+
 std::string jc_mission_token_class(std::string_view mission_id, std::string_view token) {
     const std::string_view engine = jc_global_mission_event_system(token);
     if (!engine.empty()) {
@@ -151,9 +185,22 @@ MissionAcceptanceRun run_mission_acceptance(std::string_view id,
             feed(text, origin);
         }
     };
+    // Fixed-boundary stage capture: the running hashes at this point of the
+    // route, appended in route order (see the header's stage list).
+    auto capture = [&](std::string_view name) {
+        MissionAcceptanceStage stage;
+        stage.name = std::string(name);
+        stage.tick = runtime.tick();
+        stage.token_hash = token_hash;
+        stage.command_hash = command_hash;
+        stage.state_hash = runtime.state_hash();
+        stage.commands = result.commands;
+        result.stages.push_back(std::move(stage));
+    };
 
     append(runtime.start_level());
     flow.observe(runtime);
+    capture("start");
 
     // Authored token walk: every decoded list the reader exposes, in root
     // order and the W5.3 fixed field order. Origins name the owning class and
@@ -265,6 +312,7 @@ MissionAcceptanceRun run_mission_acceptance(std::string_view id,
         relation_fields("relation_control", object.relation_control);
         relation_fields("faction_relation_setter", object.faction_relation_setter);
     }
+    capture("walk");
 
     // Scripted player route: authored positions in root order, fixed settle
     // ticks after each. sample_triggers drives the trigger geometry (volume
@@ -303,12 +351,14 @@ MissionAcceptanceRun run_mission_acceptance(std::string_view id,
             }
         }
     }
+    capture("positions");
 
     // Settle the fixed mission clock, then end a movie-gated outro.
     while (runtime.tick() < options.settle_ticks) {
         append(runtime.advance(1));
     }
     flow.observe(runtime);
+    capture("settle");
     while (options.finish_outro_movies && flow.outcome() == MissionOutcome::outro &&
            result.movies_finished < options.max_outro_movies) {
         const MissionMovieFinish finish = runtime.finish_movie(false);
@@ -319,6 +369,7 @@ MissionAcceptanceRun run_mission_acceptance(std::string_view id,
         flow.observe(runtime);
         ++result.movies_finished;
     }
+    capture("outro");
 
     // A shipped gameover token can be chained from a trigger/timer/relay and
     // never pass through observe_token; the unhandled report retains it, so
@@ -337,6 +388,8 @@ MissionAcceptanceRun run_mission_acceptance(std::string_view id,
         }
     }
 
+    capture("final");
+    result.stage_sequence_hash = jc_mission_acceptance_stage_sequence_hash(result.stages);
     result.token_hash = token_hash;
     result.command_hash = command_hash;
     result.state_hash = runtime.state_hash();

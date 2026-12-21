@@ -6,10 +6,12 @@ integrity check and the installation write guard.
 No FFmpeg, no original assets: the pure helpers are exercised directly.
 """
 
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 TOOLS = Path(__file__).resolve().parents[2] / "tools"
 sys.path.insert(0, str(TOOLS))
@@ -113,6 +115,23 @@ class InstallationGuardTest(unittest.TestCase):
             install.mkdir()
             default_out = TOOLS.parent / "build" / "import" / "video" / "0123"
             self.assertFalse(convert_fmv.is_inside_directory(default_out, install))
+
+    def test_main_refuses_to_write_inside_the_installation(self) -> None:
+        # End to end through main(): a valid .bik source, an output directory
+        # inside JC_GAME_ROOT -> exit 1 before any conversion, no output
+        # directory created (FFmpeg is never invoked).
+        with tempfile.TemporaryDirectory() as directory:
+            install = Path(directory) / "JustCause"
+            source = install / "PC" / "FMV" / "M01Intro.bik"
+            source.parent.mkdir(parents=True)
+            source.write_bytes(b"BIK synthetic")
+            for output in (install, install / "build" / "video"):
+                argv = ["convert_fmv", "--source", str(source),
+                        "--output-dir", str(output)]
+                with mock.patch.object(sys, "argv", argv), \
+                        mock.patch.dict(os.environ, {"JC_GAME_ROOT": str(install)}):
+                    self.assertEqual(convert_fmv.main(), 1)
+                self.assertFalse(output.exists() and output != install)
 
 
 if __name__ == "__main__":

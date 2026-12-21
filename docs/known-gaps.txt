@@ -1,0 +1,41 @@
+# justGODOT known-red gate allowlist (docs/playability-plan.md W13.5).
+#
+# Every OPEN labelled item of the release gate is listed here with the exact
+# gate id, an owner decision reference and a reason. tests/cpp/test_release_gate.cpp
+# asserts this file equals the current red set EXACTLY: a new red fails the gate
+# until it is listed here, and a stale entry fails until it is removed. Reds
+# observed at run time from the A1M1 corpus route are additionally checked as a
+# subset of this list. Do not hide a red here with a vague reason: each entry
+# names one gate and the concrete evidence for it.
+#
+# Format: gate|owner|reason   (one entry per line, sorted by gate; the reason
+# may contain '|', the gate may not).
+
+ai.npc_heading_residual|decision §7.3|NPC heading keeps a residual of about 9 degrees against the recovered oracle states; the conversion is decoded but the last orientation term is not.
+ai.spg_kdtree|decision §7.3|The .spg kdtree bytes are opaque and unused; only the node/edge graph is interpreted, so spatial queries are linear over the decoded graph.
+audio.frontend_unverified|plan §6 frontend gates|Headless CI has no audio device: banks, director events and music/dialogue routing are tested as data, but nothing is ever heard. Audio parity stays user-run.
+ci.cross_platform_unverified|plan W13.3|The Linux version script, the Windows .def and the CI matrix were added but never executed here (no runner): only the macOS extension is built and smoke-tested on this host.
+content.case_sensitive_matching|plan §8|SARC and mission lookups match exact case, mirroring the decoded MissionToken/reader rule; no case-insensitive fallback exists for oddly-cased installations.
+fmv.playback_frontend_unverified|plan W11.1|The movie layer (manifest-driven video + audio, skip input, never advancing mission state on decode) has no headless playback test: actual FMV presentation is user-run on the frontend.
+fmv.webm_codec|plan W11.1|The shipped converter writes VP8 .webm and Godot 4.4's VideoStreamPlayer decodes Theora .ogv only, so playback reports a labelled unsupported video stream (audio still loads). Re-encode with a Theora-capable FFmpeg.
+frontend.frame4230_psnr|decision §7.4|The frame-4230 comparison does not reach the oracle target (16.3561 dB PSNR / 0.604380 SSIM / 19.6193 composition+sun); captures are user-run on a desktop GPU, never in headless CI.
+frontend.menu_oracle_shots|decision §7.6 / §7.8|Menu screenshots compared against the jcause SW renderer are user-run; no headless frame exists, so front-end parity is not machine-verified.
+frontend.missions_page|decision §7.6|The Missions page has no authored page evidence in frontend_pc.bl; it stays a labelled native composition.
+frontend.roi_rects|plan §7 remaining unknowns|ROI screen rects are APPROX and frontend-confirmable; the batch gate scores them but cannot refine them headlessly.
+frontend.settings_values|decision §7.6 (user decision)|Settings values and persistence are deferred: the pages render and navigate, but the values are not persisted.
+frontend.shader_pixels|decision §7.4|All 17 shaders parse headless, but no pixel output is verified without a GPU frontend run.
+minimap.tile_bake|decision §7.7|The guest 8x8 render-target tile bake is undecoded (M79, behind [0xd4d3d8]); the minimap is the labelled decoded equivalent (height ramp + road raster + mask + PDA icons).
+minimap.vehicle_icons|decision §7.7|No vehicle icon type is decoded, so the minimap draws no vehicle markers; only objective/player/objective-clamped markers from decoded icon assets are drawn.
+mission.level_hint_semantics|decision §7.1|mission.level (0x6b7d9fdd) is consumed as a hint only; its full semantics are not decoded and it never selects a world.
+mission.relay_extra_lists|plan §7.5 + W13 migration|Relay extra_enable/extra_disable tokens are recognized but inert: the reference toggles relay state, and the pinned checkpoint format carries only `fired`. Modelling the state is save-migration work.
+mission_vm.blocked_missions|decision §7.5|78 of 201 shipped missions stop before the completion definition (64 vm_no_objectives, 11 vm_failed, 3 vm_objectives_active, 30 vm_missing_tokens); every one prints its exact class:token list.
+mission_vm.unhandled_tokens|decision §7.5|832 VM tokens remain unhandled overall (A1M1 acceptance walk: 68; the A1M1 runtime token-surface walk ceiling is 49). Mostly producer-only events with no decoded consumer, as in the reference.
+movie.queue_drops_no_producer|plan §8|The movie-queue-drop diagnostics counter has no producer yet; it is counted and reported but never fabricated.
+native_policy.values|plan §8|Values with no decoded source stay labelled native policy: FMV bitrate/codec/warm-up, LOD distances, clutch max(derived,100), motion-7 = static, ragdoll masses/damping, vehicle defaults and sky/atmosphere. Each site documents its label.
+navigation.interior_ceiling|plan §7 remaining unknowns|Interiors and multi-level navigation are not supported beyond the current single-level ceiling (next-steps step 13).
+physics.islands_caller_fed|plan §8|Jolt exposes no island count, so physics_islands is caller-fed and never invented by the diagnostics block.
+save.native_layout_undecoded|plan §8|The native JC26SAVE layout is not decoded; the save/checkpoint format is a native reimplementation with a version policy, a fidelity target and never a byte-identity claim.
+shadows.projected_mask|plan §8|Shadows are off in the baseline captures; the projected mask is a labelled diagnostic placeholder until the decoded projection lands.
+terrain.regrounding_unproven|decision §7.2|Guest static-placement re-grounding is unproven; authored transforms are kept as-is under the resolved rule, so no re-grounding switch exists.
+water.coverage_4230|plan §8 (D4 gate)|The water surface is a fixed plane at the world origin, about 20 km from the frame-4230 eye, so the water ROI cannot match until coverage is camera/player-relative.
+world_mapping.fallback_scene|decision §7.1|158 of 201 missions use the labelled deterministic W1.2 fallback scene; the cover rule is capped by the positions the mission definition exposes.

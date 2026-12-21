@@ -70,6 +70,34 @@ struct MissionAcceptanceOptions {
     std::size_t max_outro_movies = 16;
 };
 
+// One canonical stage capture: a fixed boundary of the acceptance route with
+// the running hashes at that point (the headless equivalent of the reference's
+// per-stage captures). The route captures, in order: "start" (after
+// start_level), "walk" (after the authored token walk), "positions" (after the
+// scripted player positions), "settle" (after the mission clock settles),
+// "outro" (after movie-gated outro ends) and "final" (after the outcome scan).
+// Two runs are byte-identical when every stage's hashes are.
+struct MissionAcceptanceStage {
+    std::string name;
+    std::uint64_t tick = 0;         // mission clock at the boundary
+    std::uint64_t token_hash = 0;   // running fed-token stream hash
+    std::uint64_t command_hash = 0; // running emitted-command stream hash
+    std::uint64_t state_hash = 0;   // MissionRuntime::state_hash() at the boundary
+    std::size_t commands = 0;       // emitted commands so far
+
+    friend bool operator==(const MissionAcceptanceStage &lhs,
+                           const MissionAcceptanceStage &rhs) = default;
+};
+
+// Deterministic one-line stage capture for test output:
+// "<name> tick=<n> token=<hex> command=<hex> state=<hex> commands=<n>".
+std::string jc_mission_acceptance_stage_line(const MissionAcceptanceStage &stage);
+
+// FNV-1a over every stage (name, tick, hashes, command count) in order: the
+// stage-sequence identity. Equal for two identical runs.
+std::uint64_t
+jc_mission_acceptance_stage_sequence_hash(std::span<const MissionAcceptanceStage> stages);
+
 // One objective row reached by the route (VM order: add order).
 struct MissionAcceptanceObjective {
     std::size_t object_index = 0;
@@ -97,6 +125,10 @@ struct MissionAcceptanceRun {
     std::uint64_t token_hash = 0;   // FNV-1a over the fed token stream
     std::uint64_t command_hash = 0; // FNV-1a over the emitted command stream
     std::uint64_t state_hash = 0;   // MissionRuntime::state_hash() at the end
+    // Per-stage canonical captures (fixed route boundaries, in order) and
+    // their sequence identity. stages.back() holds the final hashes.
+    std::vector<MissionAcceptanceStage> stages;
+    std::uint64_t stage_sequence_hash = 0;
 
     std::size_t unhandled = 0;
     std::map<std::string, std::size_t> unhandled_by_system;

@@ -440,6 +440,16 @@ TEST_CASE("mission flow: checkpoint blob round-trips the flow and the full VM", 
         std::span<const std::uint8_t>(blob.data(), blob.size() / 2), runtime));
     CHECK(runtime.state_hash() == before_vm);
     CHECK(flow.state_hash() == before_flow);
+
+    // An OLDER inner blob version (v1 predates the W5.2 distance-trigger rows)
+    // is rejected cleanly: there is no migration path, and nothing changes.
+    std::vector<std::uint8_t> old_version = blob;
+    old_version[4] = 1; // version u16 little-endian at offset 4
+    old_version[5] = 0;
+    CHECK_FALSE(flow.restore_checkpoint_blob(
+        std::span<const std::uint8_t>(old_version.data(), old_version.size()), runtime));
+    CHECK(runtime.state_hash() == before_vm);
+    CHECK(flow.state_hash() == before_flow);
 }
 
 TEST_CASE("mission flow: restore rejects a blob from a different mission", "[mission][flow]") {

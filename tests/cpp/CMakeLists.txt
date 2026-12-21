@@ -72,6 +72,10 @@ catch_discover_tests(jc_archive_tests)
 # the W12.2 global engine-event rows (each class has its own test: routed,
 # handled, no mission-VM state effect) and the opt-in full 201-mission census
 # (catalog order, two runs per mission identical, aggregate pins).
+# test_release_gate.cpp covers W13.5: the known-red allowlist
+# (docs/known-gaps.txt, exact-set checked) and the opt-in two-run A1M1 gate that
+# compares every canonical stage capture, command stream hash and final state.
+# JC_SOURCE_ROOT lets the test read the checked allowlist from the source tree.
 add_executable(jc_mission_tests
     test_mission_reader.cpp
     test_mission_csv.cpp
@@ -84,8 +88,10 @@ add_executable(jc_mission_tests
     test_mission_flow.cpp
     mission_acceptance_harness.cpp
     test_mission_census.cpp
+    test_release_gate.cpp
 )
 jc_enable_warnings(jc_mission_tests)
+target_compile_definitions(jc_mission_tests PRIVATE JC_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 target_link_libraries(jc_mission_tests PRIVATE jc_mission Catch2::Catch2WithMain)
 
 catch_discover_tests(jc_mission_tests)

@@ -91,6 +91,12 @@ func test_dump_refuses_the_installation() -> void:
 		return
 	write_fixture_text(dir, "pc.tab", "TABv1")
 	write_fixture_text(dir, "pc00.arc", "ARCHIVE-ZERO")
+	# The installation is read-only by contract: model it (no write bit) and
+	# prove the guard refuses before touching the filesystem.
+	if OS.get_name() != "Windows":
+		OS.execute("chmod", ["-R", "a-w", dir])
+	var names_before: Array[String] = list_file_names(dir)
+	var snapshot_before: Dictionary = snapshot_files(dir)
 	var previous: String = set_game_root(dir)
 	var root := JCGameRoot.new()
 	root.initialize()
@@ -100,6 +106,36 @@ func test_dump_refuses_the_installation() -> void:
 	var reason: String = String((dumped.get("error", {}) as Dictionary).get("reason", ""))
 	expect_true(reason.contains("installation"), "reason names the installation")
 	expect_false(FileAccess.file_exists(output), "nothing written into the installation")
+	# A nested path is refused the same way (the guard is prefix-based).
+	var nested: Dictionary = root.dump_diagnostics(dir.path_join("build/diagnostics.txt"))
+	expect_eq(String(nested.get("disposition", "")), "error", "nested installation path refused")
+	expect_false(FileAccess.file_exists(dir.path_join("build")), "no directory created in the install")
+	expect_eq(list_file_names(dir), names_before, "no file added to the installation")
+	expect_eq(snapshot_files(dir), snapshot_before, "no installation file changed")
+	root.free()
+	set_game_root(previous)
+	if OS.get_name() != "Windows":
+		OS.execute("chmod", ["-R", "u+rwX", dir])
+	remove_tree(dir)
+
+
+func test_dump_unwritable_path_is_a_labelled_error() -> void:
+	begin_test("dump_unwritable_path_is_a_labelled_error")
+	var dir: String = create_temp_dir("diagnostics_unwritable")
+	if dir.is_empty():
+		return
+	var previous: String = set_game_root("")
+	var root := JCGameRoot.new()
+	root.initialize()
+	# The parent "blocker" is a regular file: the directory cannot be created
+	# and the target cannot be opened. A structured error, never a crash.
+	write_fixture_text(dir, "blocker", "not a directory")
+	var target: String = dir.path_join("blocker").path_join("diagnostics.txt")
+	var dumped: Dictionary = root.dump_diagnostics(target)
+	expect_eq(String(dumped.get("disposition", "")), "error", "unwritable path is an error")
+	var reason: String = String((dumped.get("error", {}) as Dictionary).get("reason", ""))
+	expect_true(reason.contains("cannot open"), "reason is the named open failure")
+	expect_false(FileAccess.file_exists(target), "nothing written")
 	root.free()
 	set_game_root(previous)
 	remove_tree(dir)

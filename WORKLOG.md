@@ -3702,3 +3702,48 @@ Legend for provenance of decisions:
 - NEXT: W13.5 final gate — two full A1M1 runs byte-identical in canonical
   state and stage captures; no known-red gate; save migrations; install
   robustness.
+
+### P7 Step 52 — W13.5 release gate (FINAL PLAN STEP)
+- Stage captures: the W12.2 acceptance harness now records six canonical
+  route boundaries (start, walk, positions, settle, outro, final), each with
+  the mission tick, running token-stream hash, running command-stream hash,
+  MissionRuntime state hash and command count, plus a stage-sequence hash.
+  The list is part of MissionAcceptanceRun equality, so every existing
+  two-run determinism check covers it too.
+- Two full A1M1 runs byte-identical (new corpus test): both runs complete
+  5/5 with 290 commands and 68 unhandled tokens. Stage list (identical in
+  both runs):
+  start tick=0 token=cbf29ce484222325 command=d5d7a6c7778930b5 state=10d5277305720ba6 commands=1;
+  walk tick=0 token=90e8dd6399dde8f3 command=bc7b115c13de62be state=3a035db18561c457 commands=286;
+  positions tick=3750 token=90e8dd6399dde8f3 command=a4f4f011e53ddd64 state=59abc51e161fcf25 commands=290;
+  settle/outro/final hold the same hashes at tick=3750.
+  Final: token=90e8dd6399dde8f3 command=a4f4f011e53ddd64 state=59abc51e161fcf25
+  stage sequence=0d87f914c6fef6e6.
+- Known-red gate: docs/known-gaps.txt (28 entries, `gate|owner|reason`) is
+  the checked allowlist. The release test requires EXACT set equality with
+  the current red list: a new undocumented red fails and a stale entry
+  fails; malformed/unsorted/duplicate rows fail; corpus-observed reds are
+  subset-checked. Reasons name the concrete evidence, never a vague
+  umbrella.
+- Save migrations: per-kind version policy over all 13 record kinds (latest
+  schema round-trips; schema 0 and latest+1 reject unknown_schema_version;
+  payload-size table matches the serialized bytes). Migration path: an old
+  checkpoint v1 record still reads and re-serializes at v2. A mission-flow
+  v1 inner blob is rejected cleanly (no migration exists). A slot with a
+  future inner schema reports `slot_payload_invalid: unknown_schema_version`;
+  a read-only slot directory is `slot_write_failed`.
+- Install robustness: diagnostics refuses the read-only installation (direct
+  and nested path; directory snapshot unchanged), an unwritable output path
+  is a labelled `cannot open ...` error, convert_fmv refuses installation
+  outputs end to end through main(), slots stay outside the install.
+- Tests: +4 C++ (1309 -> 1313: 3 release gate + 1 save version policy),
+  +1 GDScript (299 -> 300), +1 Python (8 -> 9).
+- Verification: ctest 1313/1313; FULL CORPUS ctest with JC_GAME_ROOT
+  1313/1313 (1453.57 s, all 61 corpus cases); hygiene 0/0; clang-format 18
+  clean; Godot headless import + run_tests 300/300 + smoke + shaders 17/17;
+  exported symbols unchanged (_just_godot_library_init only).
+- NEXT: none - the playability plan is complete. Remaining open items are
+  all labelled in docs/known-gaps.txt with owners (frontend captures are
+  user-run; 78 missions blocked on VM vocabulary; 158 fallback world
+  mappings; FMV webm codec; water coverage; minimap tile bake; settings
+  values; cross-platform CI unverified on this host).

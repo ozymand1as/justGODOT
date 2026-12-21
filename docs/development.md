@@ -249,6 +249,49 @@ Shipped code, tools, tests and docs must use `JC_GAME_ROOT`, a relative path
 or a placeholder. The rule and its self-check live in
 `tools/check_hygiene.py` and `tests/python/test_hygiene.py`.
 
+## Release checklist (W13.5)
+
+The final plan step is the release gate. Run the per-change checks above plus
+the four items below. The numbers in parentheses are the last recorded run on
+the macOS dev host with the original installation at `JC_GAME_ROOT`.
+
+1. **Two full A1M1 runs byte-identical.**
+   `ctest --preset debug -R "two full A1M1"` with `JC_GAME_ROOT` set runs the
+   W12.2 acceptance route twice from scratch and prints the six canonical stage
+   captures (`start`, `walk`, `positions`, `settle`, `outro`, `final`) for both
+   runs. It fails on any stage-state difference, any command-stream hash
+   difference or a final-hash difference. Last run: A1M1 `complete` 5/5,
+   290 commands, 68 unhandled tokens, stage sequence
+   `0d87f914c6fef6e6`.
+2. **No known-red gate.** [`known-gaps.txt`](known-gaps.txt) is the checked
+   allowlist: one exact gate id per line with an owner decision and a reason.
+   `ctest --preset debug -R "release gate:"` fails when a red is undocumented
+   (not in the file) or an entry is stale (no longer red). Do not add a vague
+   umbrella entry: name the exact gate.
+3. **Save migrations.** The save/checkpoint version policy is tested per record
+   kind: the latest schema round-trips, schema 0 and latest+1 reject with
+   `unknown_schema_version`, an older checkpoint schema still reads and
+   re-serializes at the latest version, and a slot carrying a future inner
+   schema fails as `slot_payload_invalid: unknown_schema_version`.
+4. **Install robustness.** Missing `JC_GAME_ROOT`: corpus tests self-skip and
+   the content bridge returns a labelled `invalid_argument`. Invalid path: a
+   structured error, never a crash. Installation writes: diagnostics refuses
+   any path inside the install (a read-only install is modelled in the test and
+   its directory snapshot must not change), `convert_fmv` refuses an output
+   directory inside the install before invoking FFmpeg, and save slots live
+   under `user://` only. Diagnostics to an unwritable path is a labelled
+   `cannot open ...` error, not a crash.
+
+The final gate is the whole suite with the original installation mounted:
+
+```sh
+JC_GAME_ROOT="/path/to/Just Cause" ctest --preset debug
+```
+
+Last recorded run: **1313/1313 passed** (1453.57 s), including all 61 corpus
+cases. Without `JC_GAME_ROOT` the same suite passes with the corpus cases
+self-skipping.
+
 ## Continuous integration
 
 `.github/workflows/ci.yml` runs on pushes and pull requests on Linux

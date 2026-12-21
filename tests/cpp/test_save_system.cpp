@@ -405,6 +405,130 @@ TEST_CASE("Save system: checkpoint schemas are appended and independently versio
     const auto &old_checkpoint = std::get<JCCheckpointRecord>(old_decoded.value()[0].payload);
     REQUIRE(old_checkpoint.checkpoint_id == 42);
     REQUIRE(old_checkpoint.mission_tick == 0); // v1 carries no tick
+    // The migration path: a decoded v1 set re-serializes at the latest schema
+    // (v2), deterministically, and still restores the same checkpoint id.
+    const std::vector<std::uint8_t> migrated = serialize_or_fail(old_decoded.value());
+    REQUIRE(read_u16(migrated, kSaveHeaderSize + 2) == 2);
+    const JCResult<JCStateRecordSet> migrated_decoded = jc_deserialize_state_records(migrated);
+    REQUIRE(migrated_decoded.has_value());
+    const auto &migrated_checkpoint =
+        std::get<JCCheckpointRecord>(migrated_decoded.value()[0].payload);
+    REQUIRE(migrated_checkpoint.checkpoint_id == 42);
+    REQUIRE(migrated_checkpoint.mission_tick == 0);
+}
+
+namespace {
+
+// One record per kind with a default (finite, deterministic) payload, used by
+// the version-policy gate below. Identity fields are set so the set validates.
+JCStateRecord default_record(JCRecordKind kind, std::uint32_t stable_id) {
+    JCStateRecord record;
+    record.kind = kind;
+    record.stable_id = stable_id;
+    switch (kind) {
+    case JCRecordKind::mission_cursor:
+        record.payload = JCMissionCursorRecord{1, 2};
+        break;
+    case JCRecordKind::player_state:
+        record.payload = JCPlayerStateRecord{100.0F, 25.0F, 30, 1};
+        break;
+    case JCRecordKind::spawn_mask:
+        record.payload = JCSpawnMaskRecord{0x1u};
+        break;
+    case JCRecordKind::agent_entry:
+        record.payload = JCAgentStateRecord{stable_id, 1.0F, 2.0F, 3.0F, 1.0F};
+        break;
+    case JCRecordKind::vehicle_entry:
+        record.payload = JCVehicleStateRecord{stable_id, 1.0F, 2.0F, 3.0F, 4.0F};
+        break;
+    case JCRecordKind::rng_state:
+        record.payload = JCRngStateRecord{0x1234u};
+        break;
+    case JCRecordKind::checkpoint_immediate:
+    case JCRecordKind::checkpoint_delayed:
+        record.payload = JCCheckpointRecord{7, 8};
+        break;
+    case JCRecordKind::ragdoll_warm_state:
+        record.payload = JCRagdollWarmStateRecord{};
+        break;
+    case JCRecordKind::mission_flow:
+        record.payload = JCMissionFlowRecord{};
+        break;
+    case JCRecordKind::session_state:
+        record.payload = JCSessionStateRecord{};
+        break;
+    case JCRecordKind::vehicle_physics_state:
+        record.payload = JCVehiclePhysicsStateRecord{};
+        break;
+    case JCRecordKind::floating_body_state:
+        record.payload = JCFloatingBodyStateRecord{};
+        break;
+    }
+    return record;
+}
+
+} // namespace
+
+TEST_CASE("Save system: the version policy is uniform across every record kind") {
+    // Every known kind has a latest schema, a payload size for it, a stable
+    // name, and no payload at schema 0 or at latest+1 (the rejection table).
+    const std::uint16_t last = static_cast<std::uint16_t>(JCRecordKind::floating_body_state);
+    REQUIRE(last >= 1);
+    JCStateRecordSet latest;
+    std::uint32_t stable_id = 1;
+    for (std::uint16_t value = 1; value <= last; ++value) {
+        const auto kind = static_cast<JCRecordKind>(value);
+        INFO(jc_record_kind_name(kind));
+        const std::uint16_t version = jc_record_kind_latest_schema_version(kind);
+        REQUIRE(version >= 1);
+        REQUIRE(jc_record_payload_size(kind, version) > 0);
+        REQUIRE(jc_record_payload_size(kind, 0) == 0);
+        REQUIRE(jc_record_payload_size(kind, static_cast<std::uint16_t>(version + 1)) == 0);
+        const char *name = jc_record_kind_name(kind);
+        REQUIRE(std::string(name) != "unknown");
+        REQUIRE(jc_record_kind_from_name(name) == kind);
+        latest.push_back(default_record(kind, stable_id++));
+    }
+    REQUIRE(latest.size() == last);
+
+    // The current (latest) schema round-trips for every kind in one set.
+    const std::vector<std::uint8_t> bytes = serialize_or_fail(latest);
+    const JCResult<JCStateRecordSet> decoded = jc_deserialize_state_records(bytes);
+    REQUIRE(decoded.has_value());
+    REQUIRE(decoded.value().size() == latest.size());
+    REQUIRE(jc_state_set_hash(decoded.value()) == jc_state_set_hash(latest));
+
+    // Walk the records: the stored schema is the latest, the payload size is
+    // the table value, and a bumped (future) or zero schema rejects the whole
+    // file cleanly - for EVERY kind, so no kind silently accepts an unknown
+    // version.
+    std::size_t offset = kSaveHeaderSize;
+    for (std::uint16_t value = 1; value <= last; ++value) {
+        const auto kind = static_cast<JCRecordKind>(value);
+        INFO(jc_record_kind_name(kind));
+        REQUIRE(read_u16(bytes, offset) == value);
+        const std::uint16_t version = read_u16(bytes, offset + 2);
+        REQUIRE(version == jc_record_kind_latest_schema_version(kind));
+        const std::uint16_t payload_size = read_u16(bytes, offset + 8);
+        REQUIRE(payload_size == jc_record_payload_size(kind, version));
+
+        std::vector<std::uint8_t> future = bytes;
+        future[offset + 2] = static_cast<std::uint8_t>(version + 1);
+        repair_payload_hash(future);
+        const JCResult<JCStateRecordSet> future_result = jc_deserialize_state_records(future);
+        REQUIRE_FALSE(future_result.has_value());
+        REQUIRE(future_result.error().reason == "unknown_schema_version");
+
+        std::vector<std::uint8_t> zero = bytes;
+        zero[offset + 2] = 0;
+        repair_payload_hash(zero);
+        const JCResult<JCStateRecordSet> zero_result = jc_deserialize_state_records(zero);
+        REQUIRE_FALSE(zero_result.has_value());
+        REQUIRE(zero_result.error().reason == "unknown_schema_version");
+
+        offset += 10 + payload_size;
+    }
+    REQUIRE(offset == bytes.size());
 }
 TEST_CASE("Save system: native v1 byte-identity is a fidelity target, not a claim") {
     // The native remaster save format is named JC26SAVE in
@@ -774,6 +898,28 @@ TEST_CASE("Save slots: invalid directory, slot and metadata are named failures")
     REQUIRE_FALSE(mismatched.has_value());
     REQUIRE(mismatched.error().reason == "slot_metadata_invalid");
 
+    // A read-only slot directory (the installation is read-only by contract;
+    // slots belong outside it) is a named write failure, never a crash or a
+    // half-written slot. A privileged process can bypass the permission, so
+    // the assertion applies only when the write is actually refused.
+    {
+        const TempSlotDir readonly_dir;
+        std::error_code ec;
+        std::filesystem::permissions(readonly_dir.path(), std::filesystem::perms::owner_write,
+                                     std::filesystem::perm_options::remove, ec);
+        const JCSaveSlotStore readonly_store(readonly_dir.path());
+        const JCResult<JCSaveSlotEntry> refused =
+            readonly_store.save(0, make_slot_metadata(0, "x"), make_sample_set());
+        std::filesystem::permissions(readonly_dir.path(), std::filesystem::perms::owner_all,
+                                     std::filesystem::perm_options::add, ec);
+        if (!refused.has_value()) {
+            REQUIRE(refused.error().reason == "slot_write_failed");
+            REQUIRE_FALSE(readonly_store.exists(0));
+        } else {
+            REQUIRE(readonly_store.remove(0).has_value());
+        }
+    }
+
     // An invalid record set is rejected before any file exists.
     JCStateRecordSet duplicate = make_sample_set();
     duplicate.push_back(duplicate[0]);
@@ -840,6 +986,33 @@ TEST_CASE("Save slots: corrupt and wrong-version files are rejected cleanly") {
     const JCResult<JCSaveSlotData> rejected = store.load(0);
     REQUIRE_FALSE(rejected.has_value());
     REQUIRE(rejected.error().reason.rfind("slot_payload_invalid", 0) == 0);
+
+    // A FUTURE inner record schema is rejected cleanly too: the slot layer
+    // wraps the record set's named failure, never a partial decode. The first
+    // record is mission_cursor (latest schema 1); bump it to 2 and repair both
+    // hashes (record-set header and slot payload).
+    corrupt = good;
+    const std::uint16_t inner_mission = read_u16(corrupt, 32);
+    const std::uint16_t inner_label = read_u16(corrupt, 34);
+    const std::uint16_t inner_objective = read_u16(corrupt, 36);
+    const std::size_t inner_start =
+        kSaveSlotPrefixSize + inner_mission + inner_label + inner_objective;
+    corrupt[inner_start + kSaveHeaderSize + 2] = 2; // schema_version = latest + 1
+    const std::uint64_t inner_hash = fnv_payload_hash(
+        std::vector<std::uint8_t>(corrupt.begin() + inner_start + kSaveHeaderSize, corrupt.end()));
+    for (int index = 0; index < 8; ++index) {
+        corrupt[inner_start + kSaveHeaderSize - 12 + index] =
+            static_cast<std::uint8_t>((inner_hash >> (8 * index)) & 0xFFu);
+    }
+    const std::uint64_t outer_hash =
+        fnv_payload_hash(std::vector<std::uint8_t>(corrupt.begin() + inner_start, corrupt.end()));
+    for (int index = 0; index < 8; ++index) {
+        corrupt[24 + index] = static_cast<std::uint8_t>((outer_hash >> (8 * index)) & 0xFFu);
+    }
+    write_slot_file(path, corrupt);
+    const JCResult<JCSaveSlotData> future = store.load(0);
+    REQUIRE_FALSE(future.has_value());
+    REQUIRE(future.error().reason == "slot_payload_invalid: unknown_schema_version");
 
     // The listing reports the file as invalid (never silently dropped).
     const JCResult<JCSaveSlotListing> listed = store.list();

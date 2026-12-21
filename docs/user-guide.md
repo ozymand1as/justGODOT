@@ -177,10 +177,19 @@ original installation is untouched.
   no decoded consumer in the reference either (`CTrigger.action`,
   `CRelay.out`, `CTimerObject.fire` origins). High-volume undecoded classes
   are listed in the W12 worklog entry.
+- **Release gate (W13.5):** two complete A1M1 acceptance runs are
+  byte-identical across all six canonical stage captures (stage sequence
+  `0d87f914c6fef6e6`), and the full suite passes with the original
+  installation mounted (1313/1313, all 61 corpus cases included). Every
+  known-red item is listed with an owner and a reason in
+  [`known-gaps.txt`](known-gaps.txt).
 
 ## Known labelled gaps
 
-These are honest, documented gaps - not hidden failures:
+These are honest, documented gaps - not hidden failures. The checked,
+machine-readable list is [`known-gaps.txt`](known-gaps.txt): the release gate
+(`ctest -R "release gate:"`) fails when a red item is missing from it or an
+entry is stale, so a new gap cannot appear silently.
 
 - **Frontend parity is user-run.** Headless CI cannot present a frame, so the
   frame-4230 gate, shader pixels and menu screenshots need a desktop GPU run.
