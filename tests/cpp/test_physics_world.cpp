@@ -354,3 +354,66 @@ TEST_CASE("world is movable and keeps its state") {
     for (std::size_t i = 0; i < snaps_b2.size(); ++i)
         REQUIRE(transforms_bit_equal(snaps_b2[i], snaps_c[i]));
 }
+
+TEST_CASE("island count helper counts connected dynamic components only") {
+    using Edges = std::vector<std::pair<std::uint32_t, std::uint32_t>>;
+    const std::vector<std::uint8_t> three_dynamic = {1, 1, 1, 0, 0};
+    REQUIRE(jc_count_physics_islands(three_dynamic.size(), three_dynamic, Edges{}) == 3);
+    REQUIRE(jc_count_physics_islands(three_dynamic.size(), three_dynamic, Edges{{0, 1}}) == 2);
+    // A static body is never an island and never merges two components.
+    REQUIRE(jc_count_physics_islands(three_dynamic.size(), three_dynamic, Edges{{0, 3}}) == 3);
+    REQUIRE(jc_count_physics_islands(three_dynamic.size(), three_dynamic, Edges{{0, 1}, {1, 2}}) ==
+            1);
+    // Self, out-of-range and static-to-static edges are ignored.
+    REQUIRE(jc_count_physics_islands(three_dynamic.size(), three_dynamic,
+                                     Edges{{0, 0}, {1, 99}, {3, 4}, {0, 2}, {2, 0}}) == 2);
+    const std::vector<std::uint8_t> statics_only = {0, 0};
+    REQUIRE(jc_count_physics_islands(statics_only.size(), statics_only, Edges{{0, 1}}) == 0);
+    // A mismatched dynamic table is rejected, never read past its end.
+    REQUIRE(jc_count_physics_islands(3, std::span<const std::uint8_t>(three_dynamic).first(2),
+                                     Edges{}) == 0);
+}
+
+TEST_CASE("physics islands count dynamic contact components deterministically") {
+    // Empty and static-only worlds have no islands.
+    {
+        JCPhysicsWorld empty;
+        REQUIRE(empty.stats().islands == 0);
+    }
+    {
+        JCPhysicsWorld ground = make_world({make_ground()});
+        for (int i = 0; i < 30; ++i)
+            REQUIRE(ground.step());
+        REQUIRE(ground.stats().islands == 0);
+    }
+    // Two separated boxes resting on the same static ground are two islands.
+    {
+        JCPhysicsBodyDesc second = make_box();
+        second.position = {6.0f, 2.0f, 0.0f};
+        second.stable_ordinal = kOrdinalSphere;
+        JCPhysicsWorld world = make_world({make_ground(), make_box(), second});
+        for (int i = 0; i < kStepCount; ++i)
+            REQUIRE(world.step());
+        const JCPhysicsWorldStats stats = world.stats();
+        REQUIRE(stats.bodies == 3);
+        REQUIRE(stats.islands == 2);
+    }
+    // Two stacked boxes are one contact-connected island, and the count is
+    // identical on a second run.
+    {
+        JCPhysicsBodyDesc lower = make_box();
+        lower.position = {0.0f, 0.5f, 0.0f};
+        JCPhysicsBodyDesc upper = make_box();
+        upper.position = {0.0f, 1.5f, 0.0f};
+        upper.stable_ordinal = kOrdinalSphere;
+        const auto run = [&] {
+            JCPhysicsWorld world = make_world({make_ground(), lower, upper});
+            for (int i = 0; i < kStepCount; ++i)
+                REQUIRE(world.step());
+            return world.stats();
+        };
+        const JCPhysicsWorldStats first = run();
+        REQUIRE(first.islands == 1);
+        REQUIRE(first == run());
+    }
+}

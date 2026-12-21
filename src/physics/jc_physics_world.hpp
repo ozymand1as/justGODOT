@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace just_godot {
@@ -620,13 +621,26 @@ struct JCPhysicsSeaChassisDesc {
 // W13.2 physics readback for the instrumentation registry: the deterministic
 // census of the attached world (no wall clock). `bodies` counts registered
 // bodies; `active_bodies` is Jolt's active rigid-body count after the last
-// step. Both are plain counts, safe to hash.
+// step; `islands` is the deterministic connected-component count over the
+// dynamic bodies (contacts recorded during the last step plus ragdoll joint
+// edges, native union-find — Jolt's public API exposes no island count).
+// All three are plain counts, safe to hash.
 struct JCPhysicsWorldStats {
     std::uint64_t bodies = 0;
     std::uint64_t active_bodies = 0;
+    std::uint64_t islands = 0;
 
     bool operator==(const JCPhysicsWorldStats &other) const = default;
 };
+
+// Pure island count (exposed for unit tests): one island is one connected
+// component of dynamic bodies. `dynamic[i] == 0` marks a static body: it is
+// never an island and never merges two components. Edges reference handle
+// indices; out-of-range, self-referencing or static endpoints are ignored.
+// Deterministic: the union root is always the smaller handle index.
+[[nodiscard]] std::uint64_t
+jc_count_physics_islands(std::size_t body_count, std::span<const std::uint8_t> dynamic,
+                         std::span<const std::pair<std::uint32_t, std::uint32_t>> edges) noexcept;
 
 // A minimal deterministic rigid-body world over the pinned, patched Jolt
 // (stage 1). Move-only; non-copyable. The constructor is infallible: it
@@ -711,9 +725,10 @@ public:
 
     // W13.2 physics readback: the live Jolt census after the last step. Bodies
     // is the number of registered bodies (same value as body_count()); active
-    // bodies is Jolt's own active rigid-body count. Islands are not exposed by
-    // Jolt's public API, so the diagnostics registry's physics_islands counter
-    // stays caller-fed (documented, never fabricated here).
+    // bodies is Jolt's own active rigid-body count. W14.6: islands is the
+    // world's deterministic union-find count over dynamic bodies (contact
+    // pairs recorded during the last step plus ragdoll joint edges) — Jolt's
+    // public API exposes no island count, so this is the native producer.
     [[nodiscard]] JCPhysicsWorldStats stats() const noexcept;
 
     // Advances the simulation by exactly one fixed tick of

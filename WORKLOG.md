@@ -3838,3 +3838,31 @@ Legend for provenance of decisions:
   hash change.
 - NEXT: Wave A6 (`physics.islands_caller_fed` -> real deterministic island
   producer).
+
+### Wave A6 — real deterministic physics-island producer (W14.6)
+- `JCPhysicsWorld` now counts islands itself: `JCPhysicsWorldStats::islands`
+  is filled each `step()` by the pure `jc_count_physics_islands` union-find
+  over dynamic bodies only (static bodies are never islands and never merge
+  components), with edges from a deterministic sweep over the dynamic
+  bodies' world-space AABBs after the step plus the joint edges of every
+  ragdoll (one island per ragdoll). Vehicle wheels are virtual (ray-cast, not
+  bodies), so a vehicle constraint adds no edge. Contact callbacks were
+  rejected as the source: Jolt stops processing contacts for sleeping pairs
+  and its island builder is internal.
+- `JCGameSession` feeds `JCDiagnosticCounter::physics_islands` from
+  `physics_->stats().islands` on every stepped physics tick (gated on
+  `instrumentation_enabled_` like every other feed); the caller-fed comment
+  is gone.
+- Tests: +2 C++ (1315 -> 1317): the pure helper (empty, edges, static
+  exclusions, self/out-of-range edges ignored, table-size mismatch) and the
+  world (empty/static-only = 0, two separated boxes on ground = 2, stacked
+  boxes = 1 and identical on a second run). `test_game_session` now expects
+  the counter to move from the workload (3 after 3 steps) and adds +2 on the
+  synthetic note.
+- Verification: ctest 1317/1317; `[known-gaps]` 126 assertions pass;
+  A1M1 two-run gate with JC_GAME_ROOT passes unchanged
+  (`token=90e8dd6399dde8f3 state=59abc51e161fcf25 stages=0d87f914c6fef6e6`,
+  5/5 objectives, 68 unhandled); hygiene 0/0; clang-format clean.
+- Closed `physics.islands_caller_fed`: open list 24 -> 23, closed registry
+  5 -> 6. `docs/user-guide.md` gap bullet updated.
+- NEXT: Wave C (presentation parity), starting with C1 `water.coverage_4230`.

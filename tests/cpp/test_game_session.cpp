@@ -1129,7 +1129,11 @@ TEST_CASE("game session: instrumentation categories move under a synthetic workl
     REQUIRE(snapshot.meshes >= 1);
     REQUIRE(snapshot.mesh_instances >= 1);
     REQUIRE(snapshot.physics_active_bodies <= 1);
+    // W14.6: the world produces its own island count (one dynamic box = one
+    // island per step), so physics_islands moves from the real workload.
+    REQUIRE(snapshot.physics_islands == 3);
 
+    const std::uint64_t islands_before_note = snapshot.physics_islands;
     const std::uint64_t simulation_before = session->state_hash();
     const std::uint64_t diagnostics_before = session->diagnostics().state_hash();
     // The SARC/content, movie and batching categories are fed by their own
@@ -1152,7 +1156,7 @@ TEST_CASE("game session: instrumentation categories move under a synthetic workl
     REQUIRE(snapshot.package_cache_bytes == 2048);
     REQUIRE(snapshot.draws == 7);
     REQUIRE(snapshot.triangles == 700);
-    REQUIRE(snapshot.physics_islands == 2);
+    REQUIRE(snapshot.physics_islands == islands_before_note + 2);
     REQUIRE(snapshot.audio_underruns == 1);
     REQUIRE(snapshot.movie_queue_drops == 1);
 

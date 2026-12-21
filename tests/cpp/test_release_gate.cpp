@@ -431,7 +431,6 @@ std::vector<std::string> current_red_gates() {
         "mission_vm.unhandled_tokens",
         "movie.queue_drops_no_producer",
         "navigation.interior_ceiling",
-        "physics.islands_caller_fed",
         "shadows.projected_mask",
         "terrain.regrounding_unproven",
         "water.coverage_4230",

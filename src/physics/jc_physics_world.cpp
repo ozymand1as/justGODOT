@@ -352,6 +352,49 @@ JCResult<JPH::RefConst<JPH::Shape>> make_body_shape(const JCPhysicsBodyDesc &des
 
 } // namespace
 
+std::uint64_t
+jc_count_physics_islands(std::size_t body_count, std::span<const std::uint8_t> dynamic,
+                         std::span<const std::pair<std::uint32_t, std::uint32_t>> edges) noexcept {
+    if (dynamic.size() != body_count)
+        return 0;
+    std::vector<std::uint32_t> parent(body_count);
+    for (std::size_t i = 0; i < body_count; ++i) {
+        parent[i] = static_cast<std::uint32_t>(i);
+    }
+    const auto find = [&parent](std::uint32_t index) noexcept {
+        while (parent[index] != index) {
+            parent[index] = parent[parent[index]];
+            index = parent[index];
+        }
+        return index;
+    };
+    // Deterministic union: the smaller handle index becomes the root.
+    const auto unite = [&](std::uint32_t first, std::uint32_t second) noexcept {
+        if (first >= body_count || second >= body_count || dynamic[first] == 0 ||
+            dynamic[second] == 0) {
+            return;
+        }
+        const std::uint32_t a = find(first);
+        const std::uint32_t b = find(second);
+        if (a == b)
+            return;
+        if (a < b)
+            parent[b] = a;
+        else
+            parent[a] = b;
+    };
+    for (const std::pair<std::uint32_t, std::uint32_t> &edge : edges) {
+        unite(edge.first, edge.second);
+    }
+    std::uint64_t islands = 0;
+    for (std::size_t i = 0; i < body_count; ++i) {
+        if (dynamic[i] != 0 && find(static_cast<std::uint32_t>(i)) == i) {
+            ++islands;
+        }
+    }
+    return islands;
+}
+
 // One land vehicle record (step 8 part 2). The constraint is held by shared
 // Ref: PhysicsSystem::AddConstraint stores it in the ConstraintManager as a
 // Ref<Constraint>, so the manager and this record share ownership and the
@@ -416,6 +459,9 @@ struct JCPhysicsWorld::Impl {
     // ragdoll records below release their refs first, and these keep the
     // tables alive through the PhysicsSystem teardown — no dangling window).
     std::vector<JPH::Ref<JPH::GroupFilterTable>> ragdoll_group_filters;
+    // W14.6: island count of the last step (deterministic union-find over
+    // the dynamic bodies' world-space AABBs plus the ragdoll joint edges).
+    std::uint64_t last_islands = 0;
     JPH::PhysicsSystem physics;
     // Handle -> Jolt body id, in creation order. Handles are stable because
     // stage 1 has no body removal.
@@ -832,19 +878,98 @@ std::size_t JCPhysicsWorld::body_count() const noexcept {
 
 JCPhysicsWorldStats JCPhysicsWorld::stats() const noexcept {
     // W13.2: bodies from the handle table (the world's own truth), active
-    // bodies from Jolt's body manager. Island count is not exposed by Jolt's
-    // public API; the registry's physics_islands counter is caller-fed.
+    // bodies from Jolt's body manager. W14.6: islands is the world's own
+    // deterministic union-find count from the last step (see step()); Jolt's
+    // public API exposes no island count.
     JCPhysicsWorldStats stats;
     stats.bodies = static_cast<std::uint64_t>(impl_->handles.size());
     stats.active_bodies =
         static_cast<std::uint64_t>(impl_->physics.GetNumActiveBodies(JPH::EBodyType::RigidBody));
+    stats.islands = impl_->last_islands;
     return stats;
 }
 
 bool JCPhysicsWorld::step() {
-    const JPH::EPhysicsUpdateError err =
-        impl_->physics.Update(kJCPhysicsWorldDefaultDt, 1 /* one collision substep */,
-                              &impl_->temp_allocator, &impl_->jobs);
+    Impl &impl = *impl_;
+    const JPH::EPhysicsUpdateError err = impl.physics.Update(
+        kJCPhysicsWorldDefaultDt, 1 /* one collision substep */, &impl.temp_allocator, &impl.jobs);
+
+    // W14.6 island count: one island is one connected component of dynamic
+    // bodies. Edges come from the world-space AABB overlap of the dynamic
+    // bodies after the step (a deterministic sweep over broad-phase bounds,
+    // static bodies never join islands) plus the joint edges of every ragdoll
+    // (its parts are jointed even when they do not touch). This is the
+    // world's own native count: Jolt's island builder is internal and its
+    // contact callbacks stop for sleeping pairs, so the count is derived
+    // from the bodies' bounds instead. Vehicle wheels are virtual (ray-cast,
+    // not bodies), so a vehicle constraint adds no edge.
+    struct IslandBody {
+        std::uint32_t handle = 0;
+        std::array<float, 3> min{};
+        std::array<float, 3> max{};
+    };
+    const JPH::BodyLockInterface &lock_interface = impl.physics.GetBodyLockInterface();
+    const std::size_t body_count = impl.handles.size();
+    std::vector<std::uint8_t> dynamic(body_count, 0);
+    std::vector<IslandBody> island_bodies;
+    island_bodies.reserve(body_count);
+    for (std::size_t i = 0; i < body_count; ++i) {
+        const JPH::BodyLockRead lock(lock_interface, impl.handles[i]);
+        if (!lock.Succeeded())
+            continue;
+        const JPH::Body &body = lock.GetBody();
+        if (body.GetMotionType() != JPH::EMotionType::Dynamic)
+            continue;
+        dynamic[i] = 1;
+        const JPH::AABox &box = body.GetWorldSpaceBounds();
+        IslandBody entry;
+        entry.handle = static_cast<std::uint32_t>(i);
+        entry.min = {box.mMin.GetX(), box.mMin.GetY(), box.mMin.GetZ()};
+        entry.max = {box.mMax.GetX(), box.mMax.GetY(), box.mMax.GetZ()};
+        island_bodies.push_back(entry);
+    }
+    // Sweep and prune on X (tie-break on handle: deterministic order).
+    std::sort(island_bodies.begin(), island_bodies.end(),
+              [](const IslandBody &lhs, const IslandBody &rhs) {
+        if (lhs.min[0] != rhs.min[0])
+            return lhs.min[0] < rhs.min[0];
+        return lhs.handle < rhs.handle;
+    });
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> edges;
+    for (std::size_t a = 0; a < island_bodies.size(); ++a) {
+        const IslandBody &left = island_bodies[a];
+        for (std::size_t b = a + 1; b < island_bodies.size(); ++b) {
+            const IslandBody &right = island_bodies[b];
+            if (right.min[0] > left.max[0])
+                break;
+            if (right.min[1] > left.max[1] || right.max[1] < left.min[1] ||
+                right.min[2] > left.max[2] || right.max[2] < left.min[2]) {
+                continue;
+            }
+            edges.emplace_back(left.handle, right.handle);
+        }
+    }
+    // Ragdoll parts share joint constraints, so each ragdoll is one island.
+    // The ragdoll record holds Jolt ids; the handle index order matches
+    // creation order, so map each part id to its handle once.
+    for (const RagdollRecord &ragdoll : impl.ragdolls) {
+        std::uint32_t first = 0;
+        bool have_first = false;
+        for (const JPH::BodyID &part : ragdoll.part_ids) {
+            for (std::size_t i = 0; i < body_count; ++i) {
+                if (impl.handles[i] == part) {
+                    if (!have_first) {
+                        first = static_cast<std::uint32_t>(i);
+                        have_first = true;
+                    } else {
+                        edges.emplace_back(first, static_cast<std::uint32_t>(i));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    impl.last_islands = jc_count_physics_islands(body_count, dynamic, edges);
     return err == JPH::EPhysicsUpdateError::None;
 }
 

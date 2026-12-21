@@ -4165,9 +4165,12 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
     if (physics_stepped) {
         note(JCDiagnosticCounter::physics_steps, 1);
         // W13.2 physics readback: bodies created (delta) plus the active-body
-        // gauge. Islands are not exposed by Jolt's public API; the
-        // physics_islands counter stays caller-fed (never fabricated).
+        // gauge. W14.6: the world produces its own deterministic island count
+        // (last step's contact pairs plus ragdoll joint edges); the "islands
+        // solved" work counter accumulates that per-step count. Every feed is
+        // gated on instrumentation_enabled_ (passive).
         const JCPhysicsWorldStats physics_stats = physics_->stats();
+        note(JCDiagnosticCounter::physics_islands, physics_stats.islands);
         // A re-attached world may hold fewer bodies: the delta never wraps.
         note(JCDiagnosticCounter::physics_bodies, physics_stats.bodies >= last_physics_bodies_
                                                       ? physics_stats.bodies - last_physics_bodies_
