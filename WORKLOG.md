@@ -4166,6 +4166,27 @@ Legend for provenance of decisions:
   (`Godot --path godot -- --shader-pixels`); `frontend.shader_pixels` stays in
   `docs/known-gaps.txt`.
 
+### Wave C7 narrowing — frontend oracle shots and comparison (W14.17, gate stays open)
+- New `tools/capture_frontend.gd` (page arg, deterministic navigation, fixed
+  warm-up, capture-or-skip on the dummy renderer) and
+  `tools/frontend_oracle_compare.py` (per-page PPM/PNG compare, recorded
+  thresholds MAE <= 24 / p95 <= 48, text+JSON report, synthetic self-test).
+- Nine pages from the frontend page order: main, options, saveload, missions,
+  general, hud, video, audio, controls.
+- Oracle shots: 9/9 generated with the jcause SW viewer into the external
+  `$TMPDIR/justgodot_frontend_oracle` (640x360 PPM; command recorded in the
+  tool docstring). Repeated `main` is byte-identical.
+- Captures: 9/9 on this host's Metal renderer (headless Godot skips with a
+  labelled reason). Repeated `main` byte-identical.
+- Comparison: 9 compared, 0 passed, 9 failed - MAE 63.96..78.29, p95 246..247.
+  Visible findings: shipped bitmap-font glyphs and background/layout mismatch.
+  The thresholds were not raised.
+- Verification: compare self-test 10/10; Godot headless 310/310; ctest
+  1348/1348; hygiene 0/0 (431 files); `git diff --check` clean.
+- Gate NOT closed (narrowed to the failing pages with numbers):
+  `frontend.menu_oracle_shots` stays in `docs/known-gaps.txt` until the pages
+  pass the recorded thresholds.
+
 ### Wave C3 — ROI rects frozen from oracle row scans (W14.14)
 - `tools/frame4230_gate.py` DEFAULT_ROIS: terrain and water lost the APPROX
   label and became `derived`, each provenance naming the scan: rows 0..159

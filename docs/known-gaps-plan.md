@@ -357,6 +357,38 @@ Accept: 9 pages captured; comparison report per page with a threshold; the
 entry closes when the report exists and passes on this host (or narrows to the
 failing pages with numbers).
 
+**Advance (W14.17, tooling + both 9-page sets captured; the gate narrows to the
+nine failing pages with numbers).** `tools/capture_frontend.gd` takes
+`--page=` (the nine PAGE_ORDER pages) and `--output=`, builds the game's menu
+tree with the bridge plan/art (the report prints `plan=decoded art=bridge` or
+`fallback`), calls `show_page()` with selection 0 and saves `<page>.png` after
+a fixed 4-frame warm-up. Under `--headless` it prints
+`frontend capture: SKIP (headless display server (dummy renderer)) page=<page>`
+and writes nothing; on this host the non-headless Godot run uses Metal
+(Apple M1 Pro), so all 9 pages were captured for real (640x360 PNG; with
+`JC_GAME_ROOT` set, a repeated main run is byte-identical, SHA-256
+`cbfd76d6...`). `tools/frontend_oracle_compare.py`
+decodes the oracle P6 PPM and the capture PNG with stdlib zlib/struct (shared
+with `frame4230_gate.py`), reports per page MAE, nearest-rank p95 of the
+per-pixel max-channel error and non-blank/distinct counters against
+`PAGE_THRESHOLDS`, and its synthetic-image `--self-test` passes 10/10 checks.
+The jcause remaster frontend viewer generated all 9 oracle PPMs (640x360,
+external temp dir, never committed; a repeated main run is byte-identical,
+SHA-256 `704171a4...`):
+`<jcause-tree>/build-remaster/jc2026_viewer --frontend --headless --menu-config off --no-audio --menu-background off --menu-page <page> --menu-select 0 --window-size 640x360 --stop-after-frames 1 --screenshot <oracle-dir>/<page>.ppm --root "$JC_GAME_ROOT"`.
+The comparison report (provisional C5-shape threshold MAE <= 24, p95 <= 48)
+compares 9/9 pages and passes 0/9 with the decoded `frontend_pc.bl` plan and the
+shipped art (`JC_GAME_ROOT` set):
+main 65.5564/247, options 65.9096/247, saveload 65.5213/247,
+missions 78.2912/246, general 64.8531/247, hud 65.0068/247,
+video 63.9632/246, audio 64.4936/247, controls 67.3498/247 (MAE/p95).
+Without `JC_GAME_ROOT` (the native fallback table) the same run measures
+34.2692-55.7494 MAE and 97-197 p95, so the decoded bitmap-font/layout path is
+the larger divergence. The gate stays open: the remaining work is front-end
+visual parity (background/font/layout) until the pages pass the recorded
+thresholds; thresholds are re-pinned only from measured parity, never to force
+a pass.
+
 ---
 
 ### Wave D — content coverage
