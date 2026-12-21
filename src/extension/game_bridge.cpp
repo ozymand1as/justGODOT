@@ -1600,6 +1600,133 @@ int64_t JCGameBridge::state_hash() {
     return session_ != nullptr ? static_cast<int64_t>(session_->state_hash()) : 0;
 }
 
+// --- W13.2 instrumentation ---------------------------------------------------------
+
+namespace {
+
+std::optional<just_godot::JCDiagnosticCounter> counter_from_name(const String &name) {
+    for (std::size_t index = 0; index < just_godot::jc_diagnostic_counter_count; ++index) {
+        const auto counter = static_cast<just_godot::JCDiagnosticCounter>(index);
+        if (string_from_view(just_godot::jc_diagnostic_counter_name(counter)) == name) {
+            return counter;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<just_godot::JCDiagnosticPhase> phase_from_name(const String &name) {
+    for (std::size_t index = 0; index < just_godot::jc_diagnostic_phase_count; ++index) {
+        const auto phase = static_cast<just_godot::JCDiagnosticPhase>(index);
+        if (string_from_view(just_godot::jc_diagnostic_phase_name(phase)) == name) {
+            return phase;
+        }
+    }
+    return std::nullopt;
+}
+
+} // namespace
+
+Dictionary JCGameBridge::diagnostics_report() {
+    Dictionary result;
+    result["disposition"] = String("inactive");
+    result["enabled"] = false;
+    result["counters"] = Dictionary();
+    result["phase_ticks"] = Dictionary();
+    result["phase_wall_ms"] = Dictionary();
+    result["presentation_only"] = true;
+    result["physics_active_bodies"] = static_cast<int64_t>(0);
+    result["mission_state_hash"] = static_cast<int64_t>(0);
+    result["state_hash"] = static_cast<int64_t>(0);
+    result["simulation_hash"] = static_cast<int64_t>(0);
+    result["report"] = String();
+    result["presentation_report"] = String();
+    Dictionary content;
+    content["record_count"] = static_cast<int64_t>(0);
+    content["arc_count"] = static_cast<int64_t>(0);
+    content["cache_key"] = String();
+    content["lookups"] = static_cast<int64_t>(0);
+    content["hits"] = static_cast<int64_t>(0);
+    content["misses"] = static_cast<int64_t>(0);
+    content["errors"] = static_cast<int64_t>(0);
+    content["bytes"] = static_cast<int64_t>(0);
+    if (content_ != nullptr) {
+        content["record_count"] = static_cast<int64_t>(content_->record_count());
+        content["arc_count"] = static_cast<int64_t>(content_->arc_count());
+        content["cache_key"] = content_->cache_key();
+        const just_godot::JCGameContentCounters &counters = content_->counters();
+        content["lookups"] = static_cast<int64_t>(counters.lookups);
+        content["hits"] = static_cast<int64_t>(counters.hits);
+        content["misses"] = static_cast<int64_t>(counters.misses);
+        content["errors"] = static_cast<int64_t>(counters.errors);
+        content["bytes"] = static_cast<int64_t>(counters.bytes);
+    }
+    result["content"] = content;
+    result["error"] = Dictionary();
+    if (session_ == nullptr) {
+        return result; // no session: the zeroed fixed shape, never a crash
+    }
+    const just_godot::JCDiagnostics &diagnostics = session_->diagnostics();
+    Dictionary counters;
+    for (std::size_t index = 0; index < just_godot::jc_diagnostic_counter_count; ++index) {
+        const auto counter = static_cast<just_godot::JCDiagnosticCounter>(index);
+        counters[String(just_godot::jc_diagnostic_counter_name(counter))] =
+            static_cast<int64_t>(diagnostics.counter(counter));
+    }
+    result["counters"] = counters;
+    Dictionary phase_ticks;
+    Dictionary phase_wall_ms;
+    const just_godot::JCDiagnosticsPresentation presentation = diagnostics.presentation();
+    for (std::size_t index = 0; index < just_godot::jc_diagnostic_phase_count; ++index) {
+        const auto phase = static_cast<just_godot::JCDiagnosticPhase>(index);
+        const String name(just_godot::jc_diagnostic_phase_name(phase));
+        phase_ticks[name] = static_cast<int64_t>(diagnostics.phase_ticks(phase));
+        phase_wall_ms[name] = presentation.phase_wall_ms[index];
+    }
+    result["phase_ticks"] = phase_ticks;
+    result["phase_wall_ms"] = phase_wall_ms;
+    result["disposition"] = String("ok");
+    result["enabled"] = session_->instrumentation_enabled();
+    const just_godot::JCDiagnosticsSnapshot snapshot = diagnostics.snapshot();
+    result["physics_active_bodies"] = static_cast<int64_t>(snapshot.physics_active_bodies);
+    result["mission_state_hash"] = static_cast<int64_t>(snapshot.mission_state_hash);
+    result["state_hash"] = static_cast<int64_t>(diagnostics.state_hash());
+    result["simulation_hash"] = static_cast<int64_t>(session_->state_hash());
+    result["report"] = string_from_view(diagnostics.report());
+    result["presentation_report"] = string_from_view(diagnostics.presentation_report());
+    return result;
+}
+
+bool JCGameBridge::diagnostics_set_enabled(bool enabled) {
+    if (session_ == nullptr) {
+        return false;
+    }
+    session_->set_instrumentation_enabled(enabled);
+    return true;
+}
+
+bool JCGameBridge::diagnostics_note(const String &counter, int64_t delta) {
+    if (session_ == nullptr || delta < 0) {
+        return false;
+    }
+    const std::optional<just_godot::JCDiagnosticCounter> resolved = counter_from_name(counter);
+    if (!resolved.has_value()) {
+        return false;
+    }
+    return session_->note_instrumentation(*resolved, static_cast<std::uint64_t>(delta)).has_value();
+}
+
+bool JCGameBridge::diagnostics_set_phase_wall_ms(const String &phase, double milliseconds) {
+    if (session_ == nullptr || !std::isfinite(milliseconds) || milliseconds < 0.0) {
+        return false;
+    }
+    const std::optional<just_godot::JCDiagnosticPhase> resolved = phase_from_name(phase);
+    if (!resolved.has_value()) {
+        return false;
+    }
+    session_->set_phase_wall_ms(*resolved, milliseconds);
+    return true;
+}
+
 // --- W11.1 FMV seam ---------------------------------------------------------------
 
 Dictionary JCGameBridge::movie_state() {
@@ -3389,11 +3516,13 @@ Dictionary JCGameBridge::prop_batch_plan_report(const PackedStringArray &familie
                                                 const PackedInt32Array &lod_levels,
                                                 const PackedFloat32Array &distances,
                                                 int64_t max_instances_per_batch,
-                                                int64_t max_batches) {
+                                                int64_t max_batches,
+                                                const PackedInt64Array &triangle_counts) {
     // W13.1: the static prop batching plan exposure. Fixed field order on
     // every path; the grouping/budget rule lives in the pure seam
     // (just_godot::jc_plan_prop_batches), the LOD bands in
-    // jc_prop_lod_level_index.
+    // jc_prop_lod_level_index. W13.2 adds the optional per-item triangle
+    // census and the instrumentation `stats` block.
     Dictionary result;
     result["disposition"] = String("ok");
     result["error"] = Dictionary();
@@ -3406,6 +3535,8 @@ Dictionary JCGameBridge::prop_batch_plan_report(const PackedStringArray &familie
     result["dropped_batches"] = static_cast<int64_t>(0);
     result["dropped_instances"] = static_cast<int64_t>(0);
     result["item_count"] = static_cast<int64_t>(0);
+    result["batched_triangles"] = static_cast<int64_t>(0);
+    result["single_triangles"] = static_cast<int64_t>(0);
     Array lod_bands;
     lod_bands.push_back(static_cast<double>(just_godot::kJCStreamLodBandNearMeters));
     lod_bands.push_back(static_cast<double>(just_godot::kJCStreamLodBandFarMeters));
@@ -3415,6 +3546,13 @@ Dictionary JCGameBridge::prop_batch_plan_report(const PackedStringArray &familie
     budget["max_instances_per_batch"] = static_cast<int64_t>(1);
     budget["max_batches"] = static_cast<int64_t>(0);
     result["budget"] = budget;
+    Dictionary stats;
+    stats["meshes"] = static_cast<int64_t>(0);
+    stats["draws"] = static_cast<int64_t>(0);
+    stats["triangles"] = static_cast<int64_t>(0);
+    stats["dropped_instances"] = static_cast<int64_t>(0);
+    stats["plan_hash"] = static_cast<int64_t>(0);
+    result["stats"] = stats;
     result["plan_hash"] = static_cast<int64_t>(0);
 
     if (families.size() != lod_levels.size() || families.size() != distances.size()) {
@@ -3422,6 +3560,12 @@ Dictionary JCGameBridge::prop_batch_plan_report(const PackedStringArray &familie
             result, just_godot::JCError{just_godot::JCErrorCode::invalid_argument, "game_bridge", 0,
                                         "prop_batch_plan_report: families, lod_levels "
                                         "and distances must have equal length"});
+    }
+    if (triangle_counts.size() != 0 && triangle_counts.size() != families.size()) {
+        return with_error(
+            result, just_godot::JCError{just_godot::JCErrorCode::invalid_argument, "game_bridge", 0,
+                                        "prop_batch_plan_report: triangle_counts must be "
+                                        "empty or the same length as families"});
     }
 
     std::vector<just_godot::JcPropBatchItem> items;
@@ -3432,6 +3576,8 @@ Dictionary JCGameBridge::prop_batch_plan_report(const PackedStringArray &familie
         item.lod_levels =
             lod_levels[index] < 0 ? 0u : static_cast<std::uint32_t>(lod_levels[index]);
         item.distance_meters = distances[index] < 0.0f ? 0.0f : distances[index];
+        const int64_t triangles = triangle_counts.size() == 0 ? 0 : triangle_counts[index];
+        item.triangles = triangles <= 0 ? 0u : static_cast<std::uint32_t>(triangles);
         items.push_back(std::move(item));
     }
     just_godot::JcPropBatchBudget batch_budget;
@@ -3503,6 +3649,16 @@ Dictionary JCGameBridge::prop_batch_plan_report(const PackedStringArray &familie
     result["dropped_batches"] = static_cast<int64_t>(plan.dropped_batches);
     result["dropped_instances"] = static_cast<int64_t>(plan.dropped_instances);
     result["item_count"] = static_cast<int64_t>(items.size());
+    result["batched_triangles"] = static_cast<int64_t>(plan.batched_triangles);
+    result["single_triangles"] = static_cast<int64_t>(plan.single_triangles);
+    const just_godot::JcPropBatchStats plan_stats = just_godot::jc_prop_batch_stats(plan);
+    Dictionary stats_out;
+    stats_out["meshes"] = static_cast<int64_t>(plan_stats.meshes);
+    stats_out["draws"] = static_cast<int64_t>(plan_stats.draws);
+    stats_out["triangles"] = static_cast<int64_t>(plan_stats.triangles);
+    stats_out["dropped_instances"] = static_cast<int64_t>(plan_stats.dropped_instances);
+    stats_out["plan_hash"] = static_cast<int64_t>(plan_stats.plan_hash);
+    result["stats"] = stats_out;
     result["plan_hash"] = static_cast<int64_t>(plan.plan_hash);
     return result;
 }
@@ -5186,6 +5342,13 @@ void JCGameBridge::_bind_methods() {
     ClassDB::bind_method(D_METHOD("snapshot"), &JCGameBridge::snapshot);
     ClassDB::bind_method(D_METHOD("set_mission_text", "bytes"), &JCGameBridge::set_mission_text);
     ClassDB::bind_method(D_METHOD("state_hash"), &JCGameBridge::state_hash);
+    ClassDB::bind_method(D_METHOD("diagnostics_report"), &JCGameBridge::diagnostics_report);
+    ClassDB::bind_method(D_METHOD("diagnostics_set_enabled", "enabled"),
+                         &JCGameBridge::diagnostics_set_enabled);
+    ClassDB::bind_method(D_METHOD("diagnostics_note", "counter", "delta"),
+                         &JCGameBridge::diagnostics_note);
+    ClassDB::bind_method(D_METHOD("diagnostics_set_phase_wall_ms", "phase", "milliseconds"),
+                         &JCGameBridge::diagnostics_set_phase_wall_ms);
     // W11.1 FMV seam.
     ClassDB::bind_method(D_METHOD("movie_state"), &JCGameBridge::movie_state);
     ClassDB::bind_method(D_METHOD("movie_finish", "skipped"), &JCGameBridge::movie_finish);
@@ -5268,10 +5431,11 @@ void JCGameBridge::_bind_methods() {
                                 &JCGameBridge::decode_ai_graph);
     ClassDB::bind_static_method("JCGameBridge", D_METHOD("material_plan"),
                                 &JCGameBridge::material_plan);
-    ClassDB::bind_static_method("JCGameBridge",
-                                D_METHOD("prop_batch_plan_report", "families", "lod_levels",
-                                         "distances", "max_instances_per_batch", "max_batches"),
-                                &JCGameBridge::prop_batch_plan_report, DEFVAL(1024), DEFVAL(0));
+    ClassDB::bind_static_method(
+        "JCGameBridge",
+        D_METHOD("prop_batch_plan_report", "families", "lod_levels", "distances",
+                 "max_instances_per_batch", "max_batches", "triangle_counts"),
+        &JCGameBridge::prop_batch_plan_report, DEFVAL(1024), DEFVAL(0), DEFVAL(PackedInt64Array()));
     ClassDB::bind_static_method("JCGameBridge", D_METHOD("material_pass_policy_report"),
                                 &JCGameBridge::material_pass_policy_report);
     ClassDB::bind_static_method("JCGameBridge", D_METHOD("terrain_render_report"),

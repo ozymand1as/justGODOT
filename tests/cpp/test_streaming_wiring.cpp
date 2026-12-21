@@ -870,6 +870,44 @@ TEST_CASE("streaming wiring: the prop batch plan hash is deterministic", "[strea
     REQUIRE(empty_plan.plan_hash == jc_plan_prop_batches(empty, budget).plan_hash);
 }
 
+TEST_CASE("streaming wiring: the prop batch instrumentation stats are deterministic",
+          "[streaming][wiring]") {
+    // W13.2: triangle counts are caller-supplied per item and aggregate into
+    // the batched/single totals (never into the grouping plan hash).
+    const std::vector<JcPropBatchItem> items = {
+        JcPropBatchItem{"a", 1, 0.0f, 10},
+        JcPropBatchItem{"a", 1, 0.0f, 20},
+        JcPropBatchItem{"b", 1, 0.0f, 5},
+    };
+    JcPropBatchBudget budget;
+    budget.max_instances_per_batch = 2;
+    const JcPropBatchPlan plan = jc_plan_prop_batches(items, budget);
+    REQUIRE(plan.batch_count == 2);
+    REQUIRE(plan.batched_instances == 2);
+    REQUIRE(plan.single_instances == 1);
+    REQUIRE(plan.batched_triangles == 30);
+    REQUIRE(plan.single_triangles == 5);
+
+    const JcPropBatchStats stats = jc_prop_batch_stats(plan);
+    REQUIRE(stats.meshes == 3);     // batched + single instances
+    REQUIRE(stats.draws == 2);      // one draw per batch
+    REQUIRE(stats.triangles == 35); // batched + single triangles
+    REQUIRE(stats.dropped_instances == 0);
+    REQUIRE(stats.plan_hash == plan.plan_hash);
+    REQUIRE(stats == jc_prop_batch_stats(jc_plan_prop_batches(items, budget)));
+
+    // Unknown triangle counts (the default) stay zero without changing the
+    // grouping digest.
+    const std::vector<JcPropBatchItem> no_triangles = {
+        JcPropBatchItem{"a", 1, 0.0f},
+        JcPropBatchItem{"a", 1, 0.0f},
+    };
+    const JcPropBatchPlan plain = jc_plan_prop_batches(no_triangles, budget);
+    REQUIRE(plain.batched_triangles == 0);
+    REQUIRE(plain.single_triangles == 0);
+    REQUIRE(jc_prop_batch_stats(plain).triangles == 0);
+}
+
 TEST_CASE("streaming wiring: the production config keeps the documented values",
           "[streaming][wiring]") {
     const JcChunkStreamerConfig config = jc_stream_production_config();

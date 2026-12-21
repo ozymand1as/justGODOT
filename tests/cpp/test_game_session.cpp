@@ -1054,6 +1054,136 @@ TEST_CASE("game session: diagnostics counters are deterministic and monotone") {
     REQUIRE(second->state_hash() == session->state_hash());
 }
 
+// --- W13.2 instrumentation -------------------------------------------------------
+
+TEST_CASE("game session: instrumentation A/B preserves the simulation canonical hash") {
+    JCInMemoryAssetResolver resolver = make_resolver();
+    JCPhysicsWorld physics_instrumented;
+    JCPhysicsWorld physics_plain;
+    auto instrumented = create_playing_session(make_spawn_definition(), &resolver);
+    auto plain = create_playing_session(make_spawn_definition(), &resolver);
+    add_ground_box(*instrumented);
+    add_ground_box(*plain);
+    instrumented->attach_physics_world(&physics_instrumented);
+    plain->attach_physics_world(&physics_plain);
+    REQUIRE(instrumented->instrumentation_enabled());
+    plain->set_instrumentation_enabled(false);
+    REQUIRE_FALSE(plain->instrumentation_enabled());
+
+    for (std::uint64_t i = 0; i < 120; ++i) {
+        auto with = instrumented->step(pattern_frame(i));
+        auto without = plain->step(pattern_frame(i));
+        REQUIRE(with.has_value());
+        REQUIRE(without.has_value());
+        // The whole snapshot (including its canonical hash) is identical:
+        // instrumentation is passive.
+        REQUIRE(with.value() == without.value());
+        REQUIRE(instrumented->state_hash() == plain->state_hash());
+    }
+
+    // The instrumentation blocks differ: the instrumented run recorded work
+    // ticks and counters, the plain run recorded nothing.
+    REQUIRE(instrumented->diagnostics().phase_ticks(JCDiagnosticPhase::input) == 120);
+    REQUIRE(instrumented->diagnostics().phase_ticks(JCDiagnosticPhase::snapshot) == 120);
+    REQUIRE(plain->diagnostics().phase_ticks(JCDiagnosticPhase::input) == 0);
+    REQUIRE(plain->diagnostics().snapshot() == JCDiagnosticsSnapshot{});
+    REQUIRE(instrumented->diagnostics().state_hash() != plain->diagnostics().state_hash());
+}
+
+TEST_CASE("game session: one work tick per phase per successful step") {
+    auto session = create_playing_session_no_mission();
+    add_ground_box(*session);
+    for (std::uint64_t i = 0; i < 7; ++i) {
+        REQUIRE(session->step(pattern_frame(i)).has_value());
+    }
+    // Fixed phase order, one tick per phase per step.
+    for (std::size_t index = 0; index < jc_diagnostic_phase_count; ++index) {
+        REQUIRE(session->diagnostics().phase_ticks(static_cast<JCDiagnosticPhase>(index)) == 7);
+    }
+}
+
+TEST_CASE("game session: instrumentation categories move under a synthetic workload") {
+    JCInMemoryAssetResolver resolver = make_resolver();
+    JCPhysicsWorld physics;
+    JCPhysicsBodyDesc body;
+    body.shape = JCPhysicsShapeKind::box;
+    body.motion = JCPhysicsMotionKind::dynamic;
+    body.box_half_extents = {0.5f, 0.5f, 0.5f};
+    body.position = {0.0f, 5.0f, 0.0f};
+    body.mass = 1.0f;
+    REQUIRE(physics.add_body(body).has_value());
+
+    auto session = create_playing_session(make_spawn_definition(), &resolver);
+    add_ground_box(*session);
+    session->attach_physics_world(&physics);
+    for (std::uint64_t i = 0; i < 3; ++i) {
+        REQUIRE(session->step(pattern_frame(i)).has_value());
+    }
+
+    // The seam-owned categories moved from the real workload: mission ticks,
+    // physics steps/bodies, spawn meshes/instances, physics gauge.
+    JCDiagnosticsSnapshot snapshot = session->diagnostics().snapshot();
+    REQUIRE(snapshot.mission_ticks == 3);
+    REQUIRE(snapshot.physics_steps == 3);
+    REQUIRE(snapshot.physics_bodies == 1);
+    REQUIRE(snapshot.meshes >= 1);
+    REQUIRE(snapshot.mesh_instances >= 1);
+    REQUIRE(snapshot.physics_active_bodies <= 1);
+
+    const std::uint64_t simulation_before = session->state_hash();
+    const std::uint64_t diagnostics_before = session->diagnostics().state_hash();
+    // The SARC/content, movie and batching categories are fed by their own
+    // seams through the narrow accessor (a synthetic workload here).
+    REQUIRE(session->note_instrumentation(JCDiagnosticCounter::archive_reads, 4));
+    REQUIRE(session->note_instrumentation(JCDiagnosticCounter::archive_bytes_read, 4096));
+    REQUIRE(session->note_instrumentation(JCDiagnosticCounter::package_cache_hits, 2));
+    REQUIRE(session->note_instrumentation(JCDiagnosticCounter::package_cache_misses, 1));
+    REQUIRE(session->note_instrumentation(JCDiagnosticCounter::package_cache_bytes, 2048));
+    REQUIRE(session->note_instrumentation(JCDiagnosticCounter::draws, 7));
+    REQUIRE(session->note_instrumentation(JCDiagnosticCounter::triangles, 700));
+    REQUIRE(session->note_instrumentation(JCDiagnosticCounter::physics_islands, 2));
+    REQUIRE(session->note_instrumentation(JCDiagnosticCounter::audio_underruns, 1));
+    REQUIRE(session->note_instrumentation(JCDiagnosticCounter::movie_queue_drops, 1));
+    snapshot = session->diagnostics().snapshot();
+    REQUIRE(snapshot.archive_reads == 4);
+    REQUIRE(snapshot.archive_bytes_read == 4096);
+    REQUIRE(snapshot.package_cache_hits == 2);
+    REQUIRE(snapshot.package_cache_misses == 1);
+    REQUIRE(snapshot.package_cache_bytes == 2048);
+    REQUIRE(snapshot.draws == 7);
+    REQUIRE(snapshot.triangles == 700);
+    REQUIRE(snapshot.physics_islands == 2);
+    REQUIRE(snapshot.audio_underruns == 1);
+    REQUIRE(snapshot.movie_queue_drops == 1);
+
+    // Instrumentation is passive: the simulation hash never moves, only the
+    // diagnostics block hash does.
+    REQUIRE(session->state_hash() == simulation_before);
+    REQUIRE(session->diagnostics().state_hash() != diagnostics_before);
+
+    // Presentation-only wall time is excluded from both canonical hashes.
+    const std::uint64_t diagnostics_with_wall = session->diagnostics().state_hash();
+    session->set_phase_wall_ms(JCDiagnosticPhase::physics, 3.5);
+    REQUIRE(session->diagnostics()
+                .presentation()
+                .phase_wall_ms[static_cast<std::size_t>(JCDiagnosticPhase::physics)] == 3.5);
+    REQUIRE(session->diagnostics().state_hash() == diagnostics_with_wall);
+    REQUIRE(session->state_hash() == simulation_before);
+
+    // Disabled instrumentation: the accessor is a labelled no-op.
+    session->set_instrumentation_enabled(false);
+    auto muted = session->note_instrumentation(JCDiagnosticCounter::archive_reads, 1);
+    REQUIRE(muted);
+    REQUIRE(muted.value() == 0);
+    REQUIRE(session->diagnostics().snapshot().archive_reads == 4);
+
+    // An unknown counter is rejected and never mutates.
+    session->set_instrumentation_enabled(true);
+    auto invalid = session->note_instrumentation(static_cast<JCDiagnosticCounter>(200), 1);
+    REQUIRE_FALSE(invalid);
+    REQUIRE(invalid.error().code == JCErrorCode::invalid_argument);
+}
+
 // --- W0.1 mission-less safety + flow gating ---------------------------------------------------
 
 TEST_CASE("game session: stepping without a mission is safe and flow gates step/start") {

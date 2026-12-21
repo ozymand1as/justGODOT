@@ -3617,3 +3617,37 @@ Legend for provenance of decisions:
   17/17; exported symbols unchanged.
 - NEXT: W13.2 instrumentation, W13.3 cross-platform Jolt symbols, W13.4
   packaging/docs, W13.5 two full A1M1 runs byte-identical + release gate.
+
+### P7 Step 49 — W13.2 instrumentation
+- Diagnostics model (src/runtime/diagnostics, extended): counters in fixed
+  enum order (existing 15 + archive_reads, package_cache_misses,
+  package_cache_bytes, draws, triangles); JCDiagnosticPhase 12 entries
+  (input, mission, player, agents, vehicles, projectiles, physics, apply,
+  animation, checkpoint, diagnostics, snapshot) as phase_ticks[12];
+  gauges physics_active_bodies (last-write-wins, never summed) +
+  mission_state_hash + caller-fed frame samples. Canonical FNV-1a hash
+  over domain tag, counters, phase ticks, mission hash, body gauge, frame
+  samples; canonical text report in the same order.
+- Presentation-only wall timings live OUTSIDE the canonical hash
+  (JCDiagnosticsPresentation.phase_wall_ms[12], separate report with
+  presentation_only=1, no state_hash line).
+- Real feeds: 12 phase ticks per step, mission ticks, physics steps/
+  bodies, spawn meshes/instances, audio voices + reclamations as
+  underruns, checkpoint bytes; narrow note_instrumentation for archive/
+  movie/batching seams; JCGameContent lookup counters; prop batching
+  stats (meshes/draws/triangles/dropped/hash).
+- The session canonical hash NO LONGER includes the diagnostics hash
+  (required by the A/B rule; no baseline test pins a literal session
+  hash). A/B: 120 steps with/without instrumentation -> full snapshot
+  equality every tick; GDScript 10 steps on two bridges -> state_hash
+  equal.
+- Deviations: Jolt exposes no island count (physics_islands caller-fed,
+  never fabricated); movie drops have no real producer yet (counter +
+  note API exist); content_open counters are archive-lookup counters (no
+  runtime package byte cache exists).
+- Tests: +8 C++ (1300 -> 1308), +5 GDScript (290 -> 295).
+- Verification: ctest 1308/1308; hygiene 0/0 (408 files); clang-format
+  clean; Godot headless import + run_tests 295/295 + smoke + shaders
+  17/17; exported symbols unchanged.
+- NEXT: W13.3 cross-platform Jolt symbols, W13.4 packaging/docs, W13.5
+  two full A1M1 runs byte-identical + release gate.

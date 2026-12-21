@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <span>
 #include <string_view>
@@ -3826,6 +3827,28 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
 
     const std::uint64_t post_tick = tick_ + 1;
 
+    // W13.2 instrumentation: one WORK tick per executed phase, plus the
+    // presentation-only wall time since the previous mark. The clock is read
+    // ONLY while instrumentation is enabled, and its value goes to
+    // JCDiagnosticsPresentation, which is never hashed: the simulation
+    // canonical hash is identical with instrumentation on or off. With it
+    // off nothing is recorded.
+    auto phase_clock = std::chrono::steady_clock::time_point{};
+    if (instrumentation_enabled_) {
+        phase_clock = std::chrono::steady_clock::now();
+    }
+    const auto mark_phase = [this, &phase_clock](JCDiagnosticPhase phase) {
+        if (!instrumentation_enabled_) {
+            return;
+        }
+        const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+        const double milliseconds =
+            std::chrono::duration<double, std::milli>(now - phase_clock).count();
+        diagnostics_.set_phase_wall_ms(phase, milliseconds);
+        (void)diagnostics_.add_phase_ticks(phase, 1);
+        phase_clock = now;
+    };
+
     // Phase 1: consume one quantized JCInputFrame, filtered through the
     // W0.6 allowed-inputs table (menu/FMV/pause/modal states consume every
     // action and axis; Playing passes them through).
@@ -3853,6 +3876,7 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
     // suspends the capsule controller and the exiting tick already resumes it.
     // In a gunner seat the same frame drives the mounted gun (look aim + fire).
     update_vehicle_mount(consumed, post_tick);
+    mark_phase(JCDiagnosticPhase::input);
 
     // Phase 2: mission VM boundary. Order (labelled native): (a) the VM
     // advances one tick and fires due timers; (b) every enabled trigger with
@@ -3909,6 +3933,7 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
         }
         streamer_->advance(view);
     }
+    mark_phase(JCDiagnosticPhase::mission);
 
     // Phase 3: player and agent controllers — the player runs the fixed
     // capsule tick with the filtered frame, OR — while a freefall/parachute
@@ -3998,6 +4023,7 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
             run_combat_tick(consumed, post_tick);
         }
     }
+    mark_phase(JCDiagnosticPhase::player);
 
     // Phase 4 (W6.4): agent AI decisions. The agent runtime registers newly
     // realized agent spawns (ascending spawn index, capped by the native
@@ -4020,6 +4046,11 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
     // water/projectile/floating read-outs (no nodes, no audio; the Godot
     // driver consumes the snapshot block).
     step_water_fx(post_tick);
+    mark_phase(JCDiagnosticPhase::agents);
+    // Phases 5-6 are no-op seams at this stage; they still consume their
+    // phase tick so the per-phase census stays one tick per executed phase.
+    mark_phase(JCDiagnosticPhase::vehicles);
+    mark_phase(JCDiagnosticPhase::projectiles);
 
     // Phase 7: physics step in stable ordinal order — one fixed Jolt tick
     // when a world is attached; otherwise a labelled no-op seam (owner:
@@ -4041,6 +4072,7 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
     if (vehicle_mount_.mounted) {
         apply_vehicle_mount_player_state();
     }
+    mark_phase(JCDiagnosticPhase::physics);
 
     // Phase 8: apply outcomes (bounded) — bridge the consumer's
     // checkpoint-request effects into the checkpoint service, apply the
@@ -4059,6 +4091,7 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
     // W6.3: seed the damageable profile of newly realized agent spawns from
     // the decoded prototype (max health 0x721305f0, death tokens 0xa0cc3516).
     apply_spawn_damage_profiles();
+    mark_phase(JCDiagnosticPhase::apply);
 
     // Phase 9 (W3.3): animation cursors and presentation state — the
     // player's JcAnimCursor advances one fixed tick against the POST-step
@@ -4090,6 +4123,7 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
         anim_cursor_ = jc_anim_cursor_advance(anim_cursor_, player_->state(), anim_input,
                                               static_cast<float>(kJCGameFixedDt));
     }
+    mark_phase(JCDiagnosticPhase::animation);
 
     // Phase 10: checkpoint request service — service every pending request
     // whose servicing tick is due at the post-step tick, capturing the
@@ -4100,31 +4134,55 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
     if (!served.has_value()) {
         return JCResult<JCGameSnapshot>::err(served.error());
     }
-    for (const JCServicedCheckpoint &entry : served.value()) {
-        diagnostics_.add(JCDiagnosticCounter::checkpoint_bytes, entry.blob.size());
+    if (instrumentation_enabled_) {
+        for (const JCServicedCheckpoint &entry : served.value()) {
+            diagnostics_.add(JCDiagnosticCounter::checkpoint_bytes, entry.blob.size());
+        }
     }
+    mark_phase(JCDiagnosticPhase::checkpoint);
 
     // Phase 11: diagnostics + canonical hash. The tick advances by exactly
-    // one per successful step (plan section 6.1 fixed clock). W0.7: the
-    // per-phase counters are WORK counters fed here (mission ticks, physics
-    // steps, checkpoint bytes, spawned meshes/instances, played voices) —
-    // tick counts, never wall-clock measurements; the existing
-    // JCDiagnosticCounter enum covers the plan's set, so the registry is
-    // not extended.
+    // one per successful step (plan section 6.1 fixed clock). W0.7/W13.2:
+    // the per-phase counters are WORK counters fed here (mission ticks,
+    // physics steps/bodies, checkpoint bytes, spawned meshes/instances,
+    // played voices, audio reclamations) — tick counts, never wall-clock
+    // measurements. W13.2 gates every feed on instrumentation_enabled_:
+    // instrumentation is passive, so the canonical hash below is identical
+    // with it on or off. The diagnostics registry's own hash is NOT part of
+    // compute_state_hash() (see the comment there).
     tick_ = post_tick;
+    const auto note = [this](JCDiagnosticCounter counter, std::uint64_t delta) {
+        if (instrumentation_enabled_) {
+            (void)diagnostics_.add(counter, delta);
+        }
+    };
     if (mission_.has_value()) {
-        diagnostics_.add(JCDiagnosticCounter::mission_ticks, 1);
-        diagnostics_.set_mission_state_hash(mission_->state_hash());
+        note(JCDiagnosticCounter::mission_ticks, 1);
+        if (instrumentation_enabled_) {
+            diagnostics_.set_mission_state_hash(mission_->state_hash());
+        }
     }
     if (physics_stepped) {
-        diagnostics_.add(JCDiagnosticCounter::physics_steps, 1);
+        note(JCDiagnosticCounter::physics_steps, 1);
+        // W13.2 physics readback: bodies created (delta) plus the active-body
+        // gauge. Islands are not exposed by Jolt's public API; the
+        // physics_islands counter stays caller-fed (never fabricated).
+        const JCPhysicsWorldStats physics_stats = physics_->stats();
+        // A re-attached world may hold fewer bodies: the delta never wraps.
+        note(JCDiagnosticCounter::physics_bodies, physics_stats.bodies >= last_physics_bodies_
+                                                      ? physics_stats.bodies - last_physics_bodies_
+                                                      : 0);
+        last_physics_bodies_ = physics_stats.bodies;
+        if (instrumentation_enabled_) {
+            diagnostics_.set_physics_active_bodies(physics_stats.active_bodies);
+        }
     }
     if (spawn_sink_.has_value()) {
         const std::vector<JCSpawnSinkEntry> &entries = spawn_sink_->report().entries;
         for (std::size_t i = last_spawn_entries_; i < entries.size(); ++i) {
             if (entries[i].status == JCSpawnSinkStatus::spawned) {
-                diagnostics_.add(JCDiagnosticCounter::meshes, 1);
-                diagnostics_.add(JCDiagnosticCounter::mesh_instances, 1);
+                note(JCDiagnosticCounter::meshes, 1);
+                note(JCDiagnosticCounter::mesh_instances, 1);
             }
         }
         last_spawn_entries_ = entries.size();
@@ -4133,16 +4191,45 @@ JCResult<JCGameSnapshot> JCGameSession::step(const JCInputFrame &frame) {
         const std::vector<JCWorldCommandAudioEntry> &entries = command_realizer_->report().audio;
         for (std::size_t i = last_audio_entries_; i < entries.size(); ++i) {
             if (entries[i].status == JCWorldCommandAudioStatus::played) {
-                diagnostics_.add(JCDiagnosticCounter::audio_voices, 1);
+                note(JCDiagnosticCounter::audio_voices, 1);
             }
         }
         last_audio_entries_ = entries.size();
     }
+    if (audio_ != nullptr) {
+        // W13.2 audio readback: a reclaimed voice is the deterministic
+        // stand-in for an underrun (the pool was full and the oldest voice
+        // was dropped). Voices allocated are counted from the play entries
+        // above; this is the loss side.
+        const std::uint64_t reclaimed = audio_->reclaimed_count();
+        // A swapped director may report fewer reclamations: never wrap.
+        note(JCDiagnosticCounter::audio_underruns,
+             reclaimed >= last_audio_reclaimed_ ? reclaimed - last_audio_reclaimed_ : 0);
+        last_audio_reclaimed_ = reclaimed;
+    }
     state_hash_ = compute_state_hash();
+    mark_phase(JCDiagnosticPhase::diagnostics);
 
     // Phase 12: visual interpolation state — the read-only snapshot below
     // (rendering interpolates only; never mutates simulation).
+    mark_phase(JCDiagnosticPhase::snapshot);
     return JCResult<JCGameSnapshot>::ok(build_snapshot());
+}
+
+JCResult<std::uint64_t> JCGameSession::note_instrumentation(JCDiagnosticCounter counter,
+                                                            std::uint64_t delta) {
+    // W13.2 narrow counter accessor: passive by construction (the registry is
+    // not part of the simulation hash), a no-op while instrumentation is off.
+    // The enumerator is validated either way, so a bad counter is always an
+    // error, never a silent no-op.
+    if (jc_diagnostic_counter_name(counter) == nullptr) {
+        return JCResult<std::uint64_t>::err(
+            session_error(JCErrorCode::invalid_argument, "unknown diagnostic counter enumerator"));
+    }
+    if (!instrumentation_enabled_) {
+        return JCResult<std::uint64_t>::ok(0);
+    }
+    return diagnostics_.add(counter, delta);
 }
 
 JCFloatingBodySnapshot JCGameSession::build_floating_body_snapshot() const {
@@ -4265,7 +4352,10 @@ std::uint64_t JCGameSession::compute_state_hash() const noexcept {
     hash = fnv_feed_u64(hash, checkpoint_service_.state_hash());
     hash = fnv_feed_u64(hash, streamer_ != nullptr ? streamer_->state_hash() : 0ull);
     hash = fnv_feed_u64(hash, audio_ != nullptr ? audio_->state_hash() : 0ull);
-    hash = fnv_feed_u64(hash, diagnostics_.state_hash());
+    // W13.2: the diagnostics registry is deliberately NOT fed into this hash.
+    // Instrumentation is passive: the simulation canonical hash must be
+    // identical with instrumentation on or off (the per-phase work ticks and
+    // every counter live in their own diagnostics block/hash).
     hash = fnv_feed_u8(hash, physics_ != nullptr ? 1u : 0u);
     hash = fnv_feed_u64(hash, physics_ != nullptr ? physics_->body_count() : 0ull);
     // Terrain (W1.3): attached flag + body handle + the plan's canonical

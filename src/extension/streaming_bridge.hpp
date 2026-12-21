@@ -210,6 +210,10 @@ struct JcPropBatchItem {
     std::string family;
     std::uint32_t lod_levels = 1;
     float distance_meters = 0.0f;
+    // W13.2 instrumentation input: the item's triangle count (0 when the
+    // caller has no geometry census). Aggregated into the plan's triangle
+    // totals only; never part of the grouping or plan hash.
+    std::uint32_t triangles = 0;
 };
 
 // The documented batching budget: a MultiMesh batch never exceeds
@@ -248,7 +252,27 @@ struct JcPropBatchPlan {
     std::uint32_t flushed_batches = 0;
     std::uint32_t dropped_batches = 0;
     std::uint32_t dropped_instances = 0;
+    // W13.2 instrumentation: summed triangles of the instances that landed in
+    // a MultiMesh batch vs a single-instance group (caller-supplied per item,
+    // 0 when unknown). Not part of plan_hash (the grouping digest).
+    std::uint64_t batched_triangles = 0;
+    std::uint64_t single_triangles = 0;
     std::uint64_t plan_hash = 0;
+};
+
+// W13.2 instrumentation view of one batching plan: the counters the
+// diagnostics registry consumes (meshes = realized instances, draws =
+// batches, triangles = batched + single). Pure; deterministic; no Godot
+// types. `plan_hash` carries the plan's grouping digest through so an
+// overlay can pair the counters with the plan they came from.
+struct JcPropBatchStats {
+    std::uint64_t meshes = 0;
+    std::uint64_t draws = 0;
+    std::uint64_t triangles = 0;
+    std::uint64_t dropped_instances = 0;
+    std::uint64_t plan_hash = 0;
+
+    bool operator==(const JcPropBatchStats &other) const = default;
 };
 
 // Selects the LOD level index for one prop: the same native distance bands as
@@ -264,6 +288,11 @@ std::uint32_t jc_prop_lod_level_index(std::uint32_t lod_levels, float distance_m
 // deterministic; no Godot types.
 JcPropBatchPlan jc_plan_prop_batches(std::span<const JcPropBatchItem> items,
                                      const JcPropBatchBudget &budget) noexcept;
+
+// W13.2: the instrumentation counters of a plan (meshes = batched + single
+// instances, draws = batch count, triangles = batched + single triangle
+// totals, dropped_instances, plan_hash). Pure; deterministic.
+JcPropBatchStats jc_prop_batch_stats(const JcPropBatchPlan &plan) noexcept;
 
 // --- the production streaming configuration ----------------------------------
 

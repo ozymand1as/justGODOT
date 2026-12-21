@@ -16,6 +16,7 @@
 #include <godot_cpp/variant/packed_byte_array.hpp>
 #include <godot_cpp/variant/packed_float32_array.hpp>
 #include <godot_cpp/variant/packed_int32_array.hpp>
+#include <godot_cpp/variant/packed_int64_array.hpp>
 #include <godot_cpp/variant/packed_string_array.hpp>
 #include <godot_cpp/variant/transform3d.hpp>
 #include <godot_cpp/variant/vector3.hpp>
@@ -463,6 +464,39 @@ public:
     // first step / without a session). Bit pattern preserved; equality is
     // what matters.
     int64_t state_hash();
+
+    // --- W13.2 instrumentation ---------------------------------------------------
+
+    // The deterministic instrumentation block (fixed field order):
+    //   disposition: "ok" with a session, "inactive" without one;
+    //   enabled: the session instrumentation switch;
+    //   counters: {<canonical counter name>: int} in enum order;
+    //   phase_ticks: {<phase name>: int} in phase order (WORK ticks, hashed);
+    //   phase_wall_ms: {<phase name>: float} presentation-only, NEVER hashed;
+    //   presentation_only: true (the marker for phase_wall_ms);
+    //   physics_active_bodies / mission_state_hash: the snapshot gauges;
+    //   state_hash: the diagnostics block's canonical hash;
+    //   simulation_hash: the session's canonical hash (diagnostics excluded
+    //   by construction, so it is identical with instrumentation on or off);
+    //   report / presentation_report: the canonical text forms;
+    //   content: {record_count, arc_count, cache_key, lookups, hits, misses,
+    //   errors, bytes} from the archive content service (zeroed without it);
+    //   error: structured, empty on success.
+    Dictionary diagnostics_report();
+
+    // Enables/disables passive instrumentation on the session. Returns false
+    // without a session.
+    bool diagnostics_set_enabled(bool enabled);
+
+    // Feeds one counter by canonical name ("movie_queue_drops", ...) by
+    // `delta`. Returns false for an unknown name, a negative delta, or no
+    // session. Passive: never touches simulation state.
+    bool diagnostics_note(const String &counter, int64_t delta);
+
+    // Sets one phase's presentation-only wall time (milliseconds) by phase
+    // name ("input", ...). Returns false for an unknown phase, a negative or
+    // non-finite value, or no session. Never hashed.
+    bool diagnostics_set_phase_wall_ms(const String &phase, double milliseconds);
 
     // --- W11.1 FMV seam ---------------------------------------------------------
 
@@ -1026,18 +1060,22 @@ public:
     //           are the caller's item indices in order),
     //   batch_count, batched_instances, single_instances, flushed_batches,
     //   dropped_batches, dropped_instances, item_count,
+    //   batched_triangles, single_triangles,
     //   lod_bands: Array [near_m, far_m],
     //   lod_threshold_provenance: "native",
     //   budget: {max_instances_per_batch, max_batches},
+    //   stats: {meshes, draws, triangles, dropped_instances, plan_hash},
     //   plan_hash.
     // The grouping/budget rule is just_godot::jc_plan_prop_batches
     // (src/extension/streaming_bridge.hpp); the LOD selection is
     // jc_prop_lod_level_index (native distance bands over the decoded chain).
-    static Dictionary prop_batch_plan_report(const PackedStringArray &families,
-                                             const PackedInt32Array &lod_levels,
-                                             const PackedFloat32Array &distances,
-                                             int64_t max_instances_per_batch = 1024,
-                                             int64_t max_batches = 0);
+    // triangle_counts (W13.2) is the optional per-item geometry census fed
+    // into the plan's triangle totals (empty = unknown, all zero).
+    static Dictionary
+    prop_batch_plan_report(const PackedStringArray &families, const PackedInt32Array &lod_levels,
+                           const PackedFloat32Array &distances,
+                           int64_t max_instances_per_batch = 1024, int64_t max_batches = 0,
+                           const PackedInt64Array &triangle_counts = PackedInt64Array());
 
     // The W2.8 pass/alpha policy report (JCMaterialBuilder::pass_policy_report,
     // docs/decoding-reference.md sections 5.7/2.4/5.6 evidence): per-family

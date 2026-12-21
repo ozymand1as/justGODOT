@@ -152,7 +152,17 @@ JCResult<std::optional<std::vector<std::uint8_t>>>
 JCGameContent::resolve(std::string_view name) const {
     // The resolver is the single source of truth for match semantics:
     // record order then entry order, first match wins, bounded payload read.
-    return resolver_->resolve(name);
+    auto outcome = resolver_->resolve(name);
+    ++counters_.lookups;
+    if (!outcome.has_value()) {
+        ++counters_.errors;
+    } else if (outcome.value().has_value()) {
+        ++counters_.hits;
+        counters_.bytes += outcome.value()->size();
+    } else {
+        ++counters_.misses;
+    }
+    return outcome;
 }
 
 bool JCGameContent::has(std::string_view name) const {
@@ -161,7 +171,14 @@ bool JCGameContent::has(std::string_view name) const {
     }
     // find_entries reads entry tables only (never payloads), so this is the
     // cheap existence check; a failed lookup reads as false (no io error).
-    return !reader_->find_entries(name).empty();
+    const bool found = !reader_->find_entries(name).empty();
+    ++counters_.lookups;
+    if (found) {
+        ++counters_.hits;
+    } else {
+        ++counters_.misses;
+    }
+    return found;
 }
 
 JCResult<std::optional<std::vector<std::uint8_t>>>
@@ -239,13 +256,18 @@ JCGameContent::resolve_record(std::uint32_t id) const {
     // search over the sorted pc.tab ids, read_payload the bounded
     // record-size read. An absent record is a labelled miss, not an error.
     const std::optional<PcTabRecord> record = reader_->find_record(id);
+    ++counters_.lookups;
     if (!record.has_value()) {
+        ++counters_.misses;
         return JCResult<std::optional<std::vector<std::uint8_t>>>::ok(std::nullopt);
     }
     auto payload = reader_->read_payload(*record);
     if (!payload.has_value()) {
+        ++counters_.errors;
         return JCResult<std::optional<std::vector<std::uint8_t>>>::err(std::move(payload.error()));
     }
+    ++counters_.hits;
+    counters_.bytes += payload.value().size();
     return JCResult<std::optional<std::vector<std::uint8_t>>>::ok(std::move(payload.value()));
 }
 
@@ -257,13 +279,18 @@ JCGameContent::resolve_sarc_entry(std::uint32_t record_id, std::string_view entr
     // is a lookup error (out_of_range naming the entry) — read_entry's own
     // contract, kept verbatim.
     const std::optional<PcTabRecord> record = reader_->find_record(record_id);
+    ++counters_.lookups;
     if (!record.has_value()) {
+        ++counters_.misses;
         return JCResult<std::optional<std::vector<std::uint8_t>>>::ok(std::nullopt);
     }
     auto payload = reader_->read_entry(*record, entry_name);
     if (!payload.has_value()) {
+        ++counters_.errors;
         return JCResult<std::optional<std::vector<std::uint8_t>>>::err(std::move(payload.error()));
     }
+    ++counters_.hits;
+    counters_.bytes += payload.value().size();
     return JCResult<std::optional<std::vector<std::uint8_t>>>::ok(std::move(payload.value()));
 }
 

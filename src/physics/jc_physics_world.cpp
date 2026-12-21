@@ -830,6 +830,17 @@ std::size_t JCPhysicsWorld::body_count() const noexcept {
     return impl_->handles.size();
 }
 
+JCPhysicsWorldStats JCPhysicsWorld::stats() const noexcept {
+    // W13.2: bodies from the handle table (the world's own truth), active
+    // bodies from Jolt's body manager. Island count is not exposed by Jolt's
+    // public API; the registry's physics_islands counter is caller-fed.
+    JCPhysicsWorldStats stats;
+    stats.bodies = static_cast<std::uint64_t>(impl_->handles.size());
+    stats.active_bodies =
+        static_cast<std::uint64_t>(impl_->physics.GetNumActiveBodies(JPH::EBodyType::RigidBody));
+    return stats;
+}
+
 bool JCPhysicsWorld::step() {
     const JPH::EPhysicsUpdateError err =
         impl_->physics.Update(kJCPhysicsWorldDefaultDt, 1 /* one collision substep */,

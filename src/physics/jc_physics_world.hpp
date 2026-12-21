@@ -617,6 +617,17 @@ struct JCPhysicsSeaChassisDesc {
     std::uint32_t stable_ordinal = 0; // caller stamps the vehicle stable slot
 };
 
+// W13.2 physics readback for the instrumentation registry: the deterministic
+// census of the attached world (no wall clock). `bodies` counts registered
+// bodies; `active_bodies` is Jolt's active rigid-body count after the last
+// step. Both are plain counts, safe to hash.
+struct JCPhysicsWorldStats {
+    std::uint64_t bodies = 0;
+    std::uint64_t active_bodies = 0;
+
+    bool operator==(const JCPhysicsWorldStats &other) const = default;
+};
+
 // A minimal deterministic rigid-body world over the pinned, patched Jolt
 // (stage 1). Move-only; non-copyable. The constructor is infallible: it
 // initializes a single-threaded Jolt system with fixed limits and the
@@ -697,6 +708,13 @@ public:
 
     // Number of bodies added so far (handles 0..body_count()-1 are valid).
     [[nodiscard]] std::size_t body_count() const noexcept;
+
+    // W13.2 physics readback: the live Jolt census after the last step. Bodies
+    // is the number of registered bodies (same value as body_count()); active
+    // bodies is Jolt's own active rigid-body count. Islands are not exposed by
+    // Jolt's public API, so the diagnostics registry's physics_islands counter
+    // stays caller-fed (documented, never fabricated here).
+    [[nodiscard]] JCPhysicsWorldStats stats() const noexcept;
 
     // Advances the simulation by exactly one fixed tick of
     // kJCPhysicsWorldDefaultDt with one collision substep. Returns false

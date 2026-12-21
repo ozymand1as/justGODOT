@@ -347,10 +347,16 @@ JcPropBatchPlan jc_plan_prop_batches(std::span<const JcPropBatchItem> items,
             group.item_indices.assign(full.item_indices.begin() +
                                           static_cast<std::ptrdiff_t>(begin),
                                       full.item_indices.begin() + static_cast<std::ptrdiff_t>(end));
+            std::uint64_t group_triangles = 0;
+            for (const std::uint32_t item_index : group.item_indices) {
+                group_triangles += items[item_index].triangles;
+            }
             if (group.item_indices.size() >= 2) {
                 plan.batched_instances += static_cast<std::uint32_t>(group.item_indices.size());
+                plan.batched_triangles += group_triangles;
             } else {
                 ++plan.single_instances;
+                plan.single_triangles += group_triangles;
             }
             plan.groups.push_back(std::move(group));
             if (end < full.item_indices.size()) {
@@ -370,6 +376,17 @@ JcPropBatchPlan jc_plan_prop_batches(std::span<const JcPropBatchItem> items,
     }
     plan.plan_hash = hash;
     return plan;
+}
+
+JcPropBatchStats jc_prop_batch_stats(const JcPropBatchPlan &plan) noexcept {
+    JcPropBatchStats stats;
+    stats.meshes = static_cast<std::uint64_t>(plan.batched_instances) +
+                   static_cast<std::uint64_t>(plan.single_instances);
+    stats.draws = plan.batch_count;
+    stats.triangles = plan.batched_triangles + plan.single_triangles;
+    stats.dropped_instances = plan.dropped_instances;
+    stats.plan_hash = plan.plan_hash;
+    return stats;
 }
 
 JcChunkStreamerConfig jc_stream_production_config() noexcept {

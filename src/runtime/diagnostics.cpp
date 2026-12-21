@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iomanip>
+#include <iterator>
 #include <locale>
 #include <sstream>
 #include <string>
@@ -81,10 +82,53 @@ JCError make_error(JCErrorCode code, std::string_view source, std::string reason
     return error;
 }
 
+// One counter field of the snapshot: the canonical name and where it lives.
+// The table order is the enum order (static_assert below), so the report can
+// never drift from the canonical field order.
+struct CounterField {
+    const char *name;
+    std::uint64_t JCDiagnosticsSnapshot::*member;
+};
+
+constexpr CounterField kCounterFields[] = {
+    {"archive_bytes_read", &JCDiagnosticsSnapshot::archive_bytes_read},
+    {"package_cache_hits", &JCDiagnosticsSnapshot::package_cache_hits},
+    {"jobs", &JCDiagnosticsSnapshot::jobs},
+    {"meshes", &JCDiagnosticsSnapshot::meshes},
+    {"mesh_instances", &JCDiagnosticsSnapshot::mesh_instances},
+    {"physics_bodies", &JCDiagnosticsSnapshot::physics_bodies},
+    {"physics_islands", &JCDiagnosticsSnapshot::physics_islands},
+    {"physics_steps", &JCDiagnosticsSnapshot::physics_steps},
+    {"physics_sleeps", &JCDiagnosticsSnapshot::physics_sleeps},
+    {"physics_contact_pairs", &JCDiagnosticsSnapshot::physics_contact_pairs},
+    {"audio_voices", &JCDiagnosticsSnapshot::audio_voices},
+    {"audio_underruns", &JCDiagnosticsSnapshot::audio_underruns},
+    {"movie_queue_drops", &JCDiagnosticsSnapshot::movie_queue_drops},
+    {"mission_ticks", &JCDiagnosticsSnapshot::mission_ticks},
+    {"checkpoint_bytes", &JCDiagnosticsSnapshot::checkpoint_bytes},
+    {"archive_reads", &JCDiagnosticsSnapshot::archive_reads},
+    {"package_cache_misses", &JCDiagnosticsSnapshot::package_cache_misses},
+    {"package_cache_bytes", &JCDiagnosticsSnapshot::package_cache_bytes},
+    {"draws", &JCDiagnosticsSnapshot::draws},
+    {"triangles", &JCDiagnosticsSnapshot::triangles},
+};
+
+static_assert(std::size(kCounterFields) == jc_diagnostic_counter_count,
+              "the report table must cover every storage counter in enum order");
+
+constexpr const char *kPhaseNames[] = {
+    "input",   "mission", "player",    "agents",     "vehicles",    "projectiles",
+    "physics", "apply",   "animation", "checkpoint", "diagnostics", "snapshot",
+};
+
+static_assert(std::size(kPhaseNames) == jc_diagnostic_phase_count,
+              "the phase table must cover every phase in enum order");
+
 // Canonical state hash over a snapshot in fixed field order: domain tag,
-// counters in enum order, mission_state_hash, then the frame samples as
-// IEEE-754 double bit patterns. Used by both state_hash() and the report's
-// trailing state_hash= line, so the two can never drift apart.
+// counters in enum order, phase work ticks in phase order, mission_state_hash,
+// then the frame samples as IEEE-754 double bit patterns. Used by both
+// state_hash() and the report's trailing state_hash= line, so the two can
+// never drift apart.
 std::uint64_t hash_snapshot(const JCDiagnosticsSnapshot &snapshot) noexcept {
     std::uint64_t hash = kFnvOffsetBasis;
     mix_string(hash, kDiagnosticsDomain);
@@ -103,7 +147,16 @@ std::uint64_t hash_snapshot(const JCDiagnosticsSnapshot &snapshot) noexcept {
     mix_u64(hash, snapshot.movie_queue_drops);
     mix_u64(hash, snapshot.mission_ticks);
     mix_u64(hash, snapshot.checkpoint_bytes);
+    mix_u64(hash, snapshot.archive_reads);
+    mix_u64(hash, snapshot.package_cache_misses);
+    mix_u64(hash, snapshot.package_cache_bytes);
+    mix_u64(hash, snapshot.draws);
+    mix_u64(hash, snapshot.triangles);
+    for (const std::uint64_t ticks : snapshot.phase_ticks) {
+        mix_u64(hash, ticks);
+    }
     mix_u64(hash, snapshot.mission_state_hash);
+    mix_u64(hash, snapshot.physics_active_bodies);
     const JCDiagnosticsFrameSamples &frames = snapshot.frame_samples;
     mix_double(hash, frames.p50_ms);
     mix_double(hash, frames.p99_ms);
@@ -119,83 +172,58 @@ std::uint64_t hash_snapshot(const JCDiagnosticsSnapshot &snapshot) noexcept {
     return hash;
 }
 
+bool is_storage_counter(JCDiagnosticCounter counter) noexcept {
+    return static_cast<std::uint8_t>(counter) <
+           static_cast<std::uint8_t>(JCDiagnosticCounter::count);
+}
+
+bool is_storage_phase(JCDiagnosticPhase phase) noexcept {
+    return static_cast<std::uint8_t>(phase) < static_cast<std::uint8_t>(JCDiagnosticPhase::count);
+}
+
+std::uint64_t &counter_slot(JCDiagnosticsSnapshot &snapshot, JCDiagnosticCounter counter) {
+    return snapshot.*(kCounterFields[static_cast<std::size_t>(counter)].member);
+}
+
 } // namespace
 
 const char *jc_diagnostic_counter_name(JCDiagnosticCounter counter) noexcept {
-    switch (counter) {
-    case JCDiagnosticCounter::archive_bytes_read:
-        return "archive_bytes_read";
-    case JCDiagnosticCounter::package_cache_hits:
-        return "package_cache_hits";
-    case JCDiagnosticCounter::jobs:
-        return "jobs";
-    case JCDiagnosticCounter::meshes:
-        return "meshes";
-    case JCDiagnosticCounter::mesh_instances:
-        return "mesh_instances";
-    case JCDiagnosticCounter::physics_bodies:
-        return "physics_bodies";
-    case JCDiagnosticCounter::physics_islands:
-        return "physics_islands";
-    case JCDiagnosticCounter::physics_steps:
-        return "physics_steps";
-    case JCDiagnosticCounter::physics_sleeps:
-        return "physics_sleeps";
-    case JCDiagnosticCounter::physics_contact_pairs:
-        return "physics_contact_pairs";
-    case JCDiagnosticCounter::audio_voices:
-        return "audio_voices";
-    case JCDiagnosticCounter::audio_underruns:
-        return "audio_underruns";
-    case JCDiagnosticCounter::movie_queue_drops:
-        return "movie_queue_drops";
-    case JCDiagnosticCounter::mission_ticks:
-        return "mission_ticks";
-    case JCDiagnosticCounter::checkpoint_bytes:
-        return "checkpoint_bytes";
-    case JCDiagnosticCounter::count:
-        break; // Sentinel: not a storage counter.
+    if (!is_storage_counter(counter)) {
+        return nullptr;
     }
-    return nullptr;
+    return kCounterFields[static_cast<std::size_t>(counter)].name;
+}
+
+const char *jc_diagnostic_phase_name(JCDiagnosticPhase phase) noexcept {
+    if (!is_storage_phase(phase)) {
+        return nullptr;
+    }
+    return kPhaseNames[static_cast<std::size_t>(phase)];
 }
 
 std::string jc_format_diagnostics_report(const JCDiagnosticsSnapshot &snapshot) {
     std::string report;
     report += "jc_diagnostics\n";
     // Counters in enum order (the canonical field order).
-    report += "archive_bytes_read=";
-    report += std::to_string(snapshot.archive_bytes_read);
-    report += "\npackage_cache_hits=";
-    report += std::to_string(snapshot.package_cache_hits);
-    report += "\njobs=";
-    report += std::to_string(snapshot.jobs);
-    report += "\nmeshes=";
-    report += std::to_string(snapshot.meshes);
-    report += "\nmesh_instances=";
-    report += std::to_string(snapshot.mesh_instances);
-    report += "\nphysics_bodies=";
-    report += std::to_string(snapshot.physics_bodies);
-    report += "\nphysics_islands=";
-    report += std::to_string(snapshot.physics_islands);
-    report += "\nphysics_steps=";
-    report += std::to_string(snapshot.physics_steps);
-    report += "\nphysics_sleeps=";
-    report += std::to_string(snapshot.physics_sleeps);
-    report += "\nphysics_contact_pairs=";
-    report += std::to_string(snapshot.physics_contact_pairs);
-    report += "\naudio_voices=";
-    report += std::to_string(snapshot.audio_voices);
-    report += "\naudio_underruns=";
-    report += std::to_string(snapshot.audio_underruns);
-    report += "\nmovie_queue_drops=";
-    report += std::to_string(snapshot.movie_queue_drops);
-    report += "\nmission_ticks=";
-    report += std::to_string(snapshot.mission_ticks);
-    report += "\ncheckpoint_bytes=";
-    report += std::to_string(snapshot.checkpoint_bytes);
+    for (const CounterField &field : kCounterFields) {
+        report += field.name;
+        report += '=';
+        report += std::to_string(snapshot.*(field.member));
+        report += '\n';
+    }
+    // Per-phase work ticks, phase order (wall time is presentation-only).
+    for (std::size_t index = 0; index < jc_diagnostic_phase_count; ++index) {
+        report += "phase_";
+        report += kPhaseNames[index];
+        report += "_ticks=";
+        report += std::to_string(snapshot.phase_ticks[index]);
+        report += '\n';
+    }
     // Caller-supplied state values (never measured here).
-    report += "\nmission_state_hash=";
+    report += "mission_state_hash=";
     report += format_u64_hex(snapshot.mission_state_hash);
+    report += "\nphysics_active_bodies=";
+    report += std::to_string(snapshot.physics_active_bodies);
     const JCDiagnosticsFrameSamples &frames = snapshot.frame_samples;
     report += "\nframe_p50_ms=";
     report += format_fixed6(frames.p50_ms);
@@ -225,72 +253,78 @@ std::string jc_format_diagnostics_report(const JCDiagnosticsSnapshot &snapshot) 
     return report;
 }
 
+std::string jc_format_diagnostics_presentation(const JCDiagnosticsPresentation &presentation) {
+    std::string report;
+    report += "jc_diagnostics_presentation\n";
+    report += "presentation_only=1\n";
+    for (std::size_t index = 0; index < jc_diagnostic_phase_count; ++index) {
+        report += "phase_";
+        report += kPhaseNames[index];
+        report += "_wall_ms=";
+        report += format_fixed6(presentation.phase_wall_ms[index]);
+        report += '\n';
+    }
+    return report;
+}
+
 JCResult<std::uint64_t> JCDiagnostics::add(JCDiagnosticCounter counter, std::uint64_t delta) {
-    const std::uint8_t raw = static_cast<std::uint8_t>(counter);
-    if (raw >= static_cast<std::uint8_t>(JCDiagnosticCounter::count)) {
+    if (!is_storage_counter(counter)) {
         return JCResult<std::uint64_t>::err(make_error(JCErrorCode::invalid_argument,
                                                        "jc_diagnostics",
                                                        "unknown diagnostic counter enumerator"));
     }
-    switch (counter) {
-    case JCDiagnosticCounter::archive_bytes_read:
-        state_.archive_bytes_read += delta;
-        return JCResult<std::uint64_t>::ok(state_.archive_bytes_read);
-    case JCDiagnosticCounter::package_cache_hits:
-        state_.package_cache_hits += delta;
-        return JCResult<std::uint64_t>::ok(state_.package_cache_hits);
-    case JCDiagnosticCounter::jobs:
-        state_.jobs += delta;
-        return JCResult<std::uint64_t>::ok(state_.jobs);
-    case JCDiagnosticCounter::meshes:
-        state_.meshes += delta;
-        return JCResult<std::uint64_t>::ok(state_.meshes);
-    case JCDiagnosticCounter::mesh_instances:
-        state_.mesh_instances += delta;
-        return JCResult<std::uint64_t>::ok(state_.mesh_instances);
-    case JCDiagnosticCounter::physics_bodies:
-        state_.physics_bodies += delta;
-        return JCResult<std::uint64_t>::ok(state_.physics_bodies);
-    case JCDiagnosticCounter::physics_islands:
-        state_.physics_islands += delta;
-        return JCResult<std::uint64_t>::ok(state_.physics_islands);
-    case JCDiagnosticCounter::physics_steps:
-        state_.physics_steps += delta;
-        return JCResult<std::uint64_t>::ok(state_.physics_steps);
-    case JCDiagnosticCounter::physics_sleeps:
-        state_.physics_sleeps += delta;
-        return JCResult<std::uint64_t>::ok(state_.physics_sleeps);
-    case JCDiagnosticCounter::physics_contact_pairs:
-        state_.physics_contact_pairs += delta;
-        return JCResult<std::uint64_t>::ok(state_.physics_contact_pairs);
-    case JCDiagnosticCounter::audio_voices:
-        state_.audio_voices += delta;
-        return JCResult<std::uint64_t>::ok(state_.audio_voices);
-    case JCDiagnosticCounter::audio_underruns:
-        state_.audio_underruns += delta;
-        return JCResult<std::uint64_t>::ok(state_.audio_underruns);
-    case JCDiagnosticCounter::movie_queue_drops:
-        state_.movie_queue_drops += delta;
-        return JCResult<std::uint64_t>::ok(state_.movie_queue_drops);
-    case JCDiagnosticCounter::mission_ticks:
-        state_.mission_ticks += delta;
-        return JCResult<std::uint64_t>::ok(state_.mission_ticks);
-    case JCDiagnosticCounter::checkpoint_bytes:
-        state_.checkpoint_bytes += delta;
-        return JCResult<std::uint64_t>::ok(state_.checkpoint_bytes);
-    case JCDiagnosticCounter::count:
-        break; // Unreachable: rejected by the range check above.
+    std::uint64_t &slot = counter_slot(state_, counter);
+    slot += delta;
+    return JCResult<std::uint64_t>::ok(slot);
+}
+
+JCResult<std::uint64_t> JCDiagnostics::add_phase_ticks(JCDiagnosticPhase phase,
+                                                       std::uint64_t delta) {
+    if (!is_storage_phase(phase)) {
+        return JCResult<std::uint64_t>::err(make_error(JCErrorCode::invalid_argument,
+                                                       "jc_diagnostics",
+                                                       "unknown diagnostic phase enumerator"));
     }
-    return JCResult<std::uint64_t>::err(make_error(JCErrorCode::invalid_argument, "jc_diagnostics",
-                                                   "unknown diagnostic counter enumerator"));
+    std::uint64_t &slot = state_.phase_ticks[static_cast<std::size_t>(phase)];
+    slot += delta;
+    return JCResult<std::uint64_t>::ok(slot);
+}
+
+std::uint64_t JCDiagnostics::phase_ticks(JCDiagnosticPhase phase) const noexcept {
+    if (!is_storage_phase(phase)) {
+        return 0;
+    }
+    return state_.phase_ticks[static_cast<std::size_t>(phase)];
+}
+
+std::uint64_t JCDiagnostics::counter(JCDiagnosticCounter counter) const noexcept {
+    if (!is_storage_counter(counter)) {
+        return 0;
+    }
+    return state_.*(kCounterFields[static_cast<std::size_t>(counter)].member);
 }
 
 void JCDiagnostics::set_mission_state_hash(std::uint64_t hash) noexcept {
     state_.mission_state_hash = hash;
 }
 
+void JCDiagnostics::set_physics_active_bodies(std::uint64_t active) noexcept {
+    state_.physics_active_bodies = active;
+}
+
 void JCDiagnostics::set_frame_samples(const JCDiagnosticsFrameSamples &samples) noexcept {
     state_.frame_samples = samples;
+}
+
+void JCDiagnostics::set_phase_wall_ms(JCDiagnosticPhase phase, double milliseconds) noexcept {
+    if (!is_storage_phase(phase)) {
+        return;
+    }
+    presentation_.phase_wall_ms[static_cast<std::size_t>(phase)] = milliseconds;
+}
+
+JCDiagnosticsPresentation JCDiagnostics::presentation() const noexcept {
+    return presentation_;
 }
 
 JCDiagnosticsSnapshot JCDiagnostics::snapshot() const noexcept {
@@ -299,6 +333,7 @@ JCDiagnosticsSnapshot JCDiagnostics::snapshot() const noexcept {
 
 void JCDiagnostics::reset() noexcept {
     state_ = JCDiagnosticsSnapshot{};
+    presentation_ = JCDiagnosticsPresentation{};
 }
 
 std::uint64_t JCDiagnostics::state_hash() const noexcept {
@@ -307,6 +342,10 @@ std::uint64_t JCDiagnostics::state_hash() const noexcept {
 
 std::string JCDiagnostics::report() const {
     return jc_format_diagnostics_report(state_);
+}
+
+std::string JCDiagnostics::presentation_report() const {
+    return jc_format_diagnostics_presentation(presentation_);
 }
 
 } // namespace just_godot

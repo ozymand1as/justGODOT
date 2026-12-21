@@ -1077,7 +1077,7 @@ struct JCGameSnapshot {
 // flags), mission-active flag, mission state hash, entity registry hash,
 // spawn realizer hash, world-command consumer hash, command realizer hash,
 // checkpoint service hash, chunk streamer hash, audio director hash,
-// diagnostics hash, physics-attached flag + body count, terrain-attached
+// physics-attached flag + body count, terrain-attached
 // flag + terrain body handle + terrain plan canonical hash, and — W3.3 —
 // the player animation cursor (jc_anim_cursor_hash: state byte,
 // time_in_state IEEE-754 bits, tick). The cursor is in the hash so a
@@ -1784,6 +1784,27 @@ public:
 
     [[nodiscard]] const JCDiagnostics &diagnostics() const noexcept { return diagnostics_; }
 
+    // W13.2 instrumentation switch: when disabled, step() feeds no counters
+    // and no phase ticks (the per-phase wall timings stay presentation-only
+    // either way). Instrumentation is PASSIVE: the simulation canonical hash
+    // is identical with it on or off (the A/B determinism gate). Enabled by
+    // default.
+    [[nodiscard]] bool instrumentation_enabled() const noexcept { return instrumentation_enabled_; }
+    void set_instrumentation_enabled(bool enabled) noexcept { instrumentation_enabled_ = enabled; }
+
+    // W13.2 narrow counter accessor for seams outside the session (archive/
+    // content cache, movie layer, batching): accumulates `delta` into the
+    // session's diagnostics registry and returns the new value. A no-op
+    // (returns 0) while instrumentation is disabled; never touches
+    // simulation state. Errors: invalid_argument for an unknown counter.
+    JCResult<std::uint64_t> note_instrumentation(JCDiagnosticCounter counter, std::uint64_t delta);
+
+    // W13.2 presentation-only wall time of one phase (milliseconds): stored
+    // outside the canonical hash (JCDiagnosticsPresentation), for overlays.
+    void set_phase_wall_ms(JCDiagnosticPhase phase, double milliseconds) noexcept {
+        diagnostics_.set_phase_wall_ms(phase, milliseconds);
+    }
+
     [[nodiscard]] EntityRegistry &entity_registry() noexcept { return registry_; }
     [[nodiscard]] const EntityRegistry &entity_registry() const noexcept { return registry_; }
 
@@ -2318,7 +2339,12 @@ private:
     std::map<SpawnIndex, std::uint32_t> ragdoll_physics_handles_;
     bool ragdoll_physics_enabled_ = false;
 
-    JCDiagnostics diagnostics_;    // owned
+    JCDiagnostics diagnostics_;           // owned
+    bool instrumentation_enabled_ = true; // W13.2 A/B switch (passive)
+    // W13.2 counter-feed cursors: the last observed totals, so each step adds
+    // only the delta (bodies created, voices reclaimed, ...).
+    std::uint64_t last_physics_bodies_ = 0;
+    std::uint64_t last_audio_reclaimed_ = 0;
     std::uint64_t state_hash_ = 0; // the most recent step's hash (0 before)
 
     // W5.4 sequencer (sequencer.hpp): decoded `.seq` timelines keyed by the

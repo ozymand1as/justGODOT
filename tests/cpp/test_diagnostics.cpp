@@ -27,6 +27,11 @@ const std::vector<JCDiagnosticCounter> kAllCounters = {
     JCDiagnosticCounter::movie_queue_drops,
     JCDiagnosticCounter::mission_ticks,
     JCDiagnosticCounter::checkpoint_bytes,
+    JCDiagnosticCounter::archive_reads,
+    JCDiagnosticCounter::package_cache_misses,
+    JCDiagnosticCounter::package_cache_bytes,
+    JCDiagnosticCounter::draws,
+    JCDiagnosticCounter::triangles,
 };
 
 const std::vector<const char *> kCanonicalNames = {
@@ -45,6 +50,24 @@ const std::vector<const char *> kCanonicalNames = {
     "movie_queue_drops",
     "mission_ticks",
     "checkpoint_bytes",
+    "archive_reads",
+    "package_cache_misses",
+    "package_cache_bytes",
+    "draws",
+    "triangles",
+};
+
+// Every phase in canonical enum order, for coverage/order gates.
+const std::vector<JCDiagnosticPhase> kAllPhases = {
+    JCDiagnosticPhase::input,      JCDiagnosticPhase::mission,     JCDiagnosticPhase::player,
+    JCDiagnosticPhase::agents,     JCDiagnosticPhase::vehicles,    JCDiagnosticPhase::projectiles,
+    JCDiagnosticPhase::physics,    JCDiagnosticPhase::apply,       JCDiagnosticPhase::animation,
+    JCDiagnosticPhase::checkpoint, JCDiagnosticPhase::diagnostics, JCDiagnosticPhase::snapshot,
+};
+
+const std::vector<const char *> kCanonicalPhaseNames = {
+    "input",   "mission", "player",    "agents",     "vehicles",    "projectiles",
+    "physics", "apply",   "animation", "checkpoint", "diagnostics", "snapshot",
 };
 
 // Renders a value as "0x" + 16 lowercase hex digits, the canonical form the
@@ -297,4 +320,113 @@ TEST_CASE("diagnostics report is canonical and deterministic", "[runtime]") {
     // The trailing state_hash line matches state_hash() exactly.
     const std::string hash_line = "state_hash=" + format_hex(diagnostics.state_hash());
     REQUIRE(report.find(hash_line + "\n") != std::string::npos);
+}
+
+// --- W13.2: per-phase work ticks, presentation-only wall time, census --------
+
+TEST_CASE("diagnostic phase names and count are canonical", "[runtime]") {
+    REQUIRE(jc_diagnostic_phase_count == kAllPhases.size());
+    for (std::size_t index = 0; index < kAllPhases.size(); ++index) {
+        const char *name = jc_diagnostic_phase_name(kAllPhases[index]);
+        REQUIRE(name != nullptr);
+        REQUIRE(std::string(name) == kCanonicalPhaseNames[index]);
+    }
+    // The sentinel and out-of-range casts have no name.
+    REQUIRE(jc_diagnostic_phase_name(JCDiagnosticPhase::count) == nullptr);
+    REQUIRE(jc_diagnostic_phase_name(static_cast<JCDiagnosticPhase>(200)) == nullptr);
+}
+
+TEST_CASE("per-phase work ticks are deterministic and in fixed field order", "[runtime]") {
+    JCDiagnostics first;
+    JCDiagnostics second;
+    for (std::size_t index = 0; index < kAllPhases.size(); ++index) {
+        const std::uint64_t delta = static_cast<std::uint64_t>(index + 1);
+        auto added = first.add_phase_ticks(kAllPhases[index], delta);
+        REQUIRE(added);
+        REQUIRE(added.value() == delta);
+        REQUIRE(second.add_phase_ticks(kAllPhases[index], delta));
+    }
+    // Same feed -> same snapshot/report/hash; every phase is covered.
+    REQUIRE(first.snapshot() == second.snapshot());
+    REQUIRE(first.report() == second.report());
+    REQUIRE(first.state_hash() == second.state_hash());
+    for (std::size_t index = 0; index < kAllPhases.size(); ++index) {
+        REQUIRE(first.phase_ticks(kAllPhases[index]) == index + 1);
+        REQUIRE(first.snapshot().phase_ticks[index] == index + 1);
+    }
+
+    // The same total on a different phase changes the hash: the phase
+    // position is part of the fixed field order.
+    JCDiagnostics relocated;
+    REQUIRE(relocated.add_phase_ticks(JCDiagnosticPhase::physics, 1));
+    JCDiagnostics elsewhere;
+    REQUIRE(elsewhere.add_phase_ticks(JCDiagnosticPhase::apply, 1));
+    REQUIRE(relocated.state_hash() != elsewhere.state_hash());
+
+    // The report lists phase lines in phase order between the counters and
+    // the state values.
+    const std::string report = first.report();
+    std::size_t previous = report.find("triangles=");
+    REQUIRE(previous != std::string::npos);
+    for (const char *name : kCanonicalPhaseNames) {
+        const std::string line = std::string("phase_") + name + "_ticks=";
+        const std::size_t position = report.find(line, previous);
+        REQUIRE(position != std::string::npos);
+        previous = position + line.size();
+    }
+    REQUIRE(report.find("mission_state_hash=0x", previous) != std::string::npos);
+}
+
+TEST_CASE("add_phase_ticks validates the phase enumerator", "[runtime]") {
+    JCDiagnostics diagnostics;
+    auto invalid = diagnostics.add_phase_ticks(static_cast<JCDiagnosticPhase>(200), 1);
+    REQUIRE_FALSE(invalid);
+    REQUIRE(invalid.error().code == JCErrorCode::invalid_argument);
+    REQUIRE(invalid.error().source == "jc_diagnostics");
+    auto sentinel = diagnostics.add_phase_ticks(JCDiagnosticPhase::count, 1);
+    REQUIRE_FALSE(sentinel);
+    // delta 0 is a valid no-op.
+    auto zero = diagnostics.add_phase_ticks(JCDiagnosticPhase::input, 0);
+    REQUIRE(zero);
+    REQUIRE(zero.value() == 0);
+    // Out-of-range reads are 0, never a crash.
+    REQUIRE(diagnostics.phase_ticks(static_cast<JCDiagnosticPhase>(200)) == 0);
+    REQUIRE(diagnostics.counter(static_cast<JCDiagnosticCounter>(200)) == 0);
+}
+
+TEST_CASE("wall timings are presentation-only and never hashed", "[runtime]") {
+    JCDiagnostics diagnostics;
+    REQUIRE(diagnostics.add(JCDiagnosticCounter::physics_steps, 3));
+    REQUIRE(diagnostics.add_phase_ticks(JCDiagnosticPhase::physics, 3));
+    const JCDiagnosticsSnapshot snapshot_before = diagnostics.snapshot();
+    const std::uint64_t hash_before = diagnostics.state_hash();
+    const std::string report_before = diagnostics.report();
+
+    // Feeding wall times changes neither the snapshot, the canonical hash
+    // nor the canonical report.
+    diagnostics.set_phase_wall_ms(JCDiagnosticPhase::input, 0.125);
+    diagnostics.set_phase_wall_ms(JCDiagnosticPhase::physics, 12.5);
+    diagnostics.set_phase_wall_ms(JCDiagnosticPhase::snapshot, 0.5);
+    // An out-of-range phase is ignored.
+    diagnostics.set_phase_wall_ms(static_cast<JCDiagnosticPhase>(200), 1.0);
+    REQUIRE(diagnostics.snapshot() == snapshot_before);
+    REQUIRE(diagnostics.state_hash() == hash_before);
+    REQUIRE(diagnostics.report() == report_before);
+
+    // The presentation view carries them, explicitly labelled, with no
+    // state_hash line.
+    const JCDiagnosticsPresentation presentation = diagnostics.presentation();
+    REQUIRE(presentation.phase_wall_ms[static_cast<std::size_t>(JCDiagnosticPhase::input)] ==
+            0.125);
+    REQUIRE(presentation.phase_wall_ms[static_cast<std::size_t>(JCDiagnosticPhase::physics)] ==
+            12.5);
+    const std::string presentation_report = diagnostics.presentation_report();
+    REQUIRE(presentation_report.find("jc_diagnostics_presentation\n") == 0);
+    REQUIRE(presentation_report.find("presentation_only=1\n") != std::string::npos);
+    REQUIRE(presentation_report.find("phase_physics_wall_ms=12.500000\n") != std::string::npos);
+    REQUIRE(presentation_report.find("state_hash=") == std::string::npos);
+
+    // reset() clears the presentation view too.
+    diagnostics.reset();
+    REQUIRE(diagnostics.presentation() == JCDiagnosticsPresentation{});
 }

@@ -276,6 +276,20 @@ func test_native_plan_report_matches_layer() -> void:
 		"the batch counts agree")
 	expect_eq(int(local.get("flushed_batches", 0)), int(native.get("flushed_batches", -1)),
 		"the flush counts agree")
+	# W13.2: the optional per-item triangle census feeds the stats block.
+	var triangled: Dictionary = bridge.prop_batch_plan_report(
+		families, levels, distances, 2, 0, PackedInt64Array([30, 20, 10, 5, 15]))
+	var stats: Dictionary = triangled.get("stats", {})
+	expect_eq(int(triangled.get("batched_triangles", -1)), 45, "the batched triangle total")
+	expect_eq(int(triangled.get("single_triangles", -1)), 35, "the single triangle total")
+	expect_eq(int(stats.get("meshes", -1)), 5, "every instance is a mesh")
+	expect_eq(int(stats.get("draws", -1)), 4, "one draw per batch")
+	expect_eq(int(stats.get("triangles", -1)), 80, "the summed triangle total")
+	expect_eq(int(stats.get("plan_hash", 0)), int(triangled.get("plan_hash", -1)),
+		"the stats carry the grouping digest")
+	expect_eq(str(bridge.prop_batch_plan_report(families, levels, distances, 2, 0,
+		PackedInt64Array([1])).get("disposition", "")), "error",
+		"a mismatched triangle census is rejected")
 	layer.free()
 	_free_nodes(nodes)
 

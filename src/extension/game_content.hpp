@@ -86,6 +86,21 @@ jc_resolve_archive_directory(const std::filesystem::path &root);
 inline constexpr std::string_view kJCGameContentImporterSchema = "importer_schema_v1";
 inline constexpr std::string_view kJCGameContentGodotVersion = "4.4.stable.mono.official.4c311cbee";
 
+// W13.2 archive/cache instrumentation: the lookup census of one content
+// service. A "lookup" is one name/record/entry resolution; a "hit" returned
+// bytes, a "miss" was the labelled absent case and an "error" was a failed
+// lookup (io/malformed/out_of_range). `bytes` sums the payload sizes of the
+// hits. Deterministic counters only (no wall clock).
+struct JCGameContentCounters {
+    std::uint64_t lookups = 0;
+    std::uint64_t hits = 0;
+    std::uint64_t misses = 0;
+    std::uint64_t errors = 0;
+    std::uint64_t bytes = 0;
+
+    bool operator==(const JCGameContentCounters &other) const = default;
+};
+
 // --- pure content service -----------------------------------------------------
 
 // One opened installation: the ArchiveReader, the JCArchiveAssetResolver
@@ -232,6 +247,11 @@ public:
     std::uint64_t cache_key() const noexcept { return cache_key_; }
     [[nodiscard]] std::string cache_key_text() const;
 
+    // W13.2 archive/cache census: lookups, hits, misses, errors and hit
+    // bytes accumulated since open(). Mutable instrumentation only (const
+    // lookups count); it never changes a lookup's result.
+    const JCGameContentCounters &counters() const noexcept { return counters_; }
+
     // --- read-only content handles ------------------------------------------------
 
     // The resolver the spawn realizer resolves through (W1.6): borrowed by
@@ -255,6 +275,9 @@ private:
     std::filesystem::path root_;
     std::filesystem::path archive_directory_;
     std::uint64_t cache_key_ = 0;
+    // W13.2 instrumentation: mutated by the const lookups (counters only,
+    // never a lookup result).
+    mutable JCGameContentCounters counters_;
 };
 
 } // namespace just_godot
