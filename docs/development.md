@@ -2,7 +2,8 @@
 
 How to configure, build, test and lint justGODOT on a workstation and in CI.
 Read [implementation-plan.md](implementation-plan.md) section 13 before
-sending changes.
+sending changes. For running the game, saves, diagnostics and current
+playability, see [user-guide.md](user-guide.md).
 
 **M0 status.** The repository is a scaffold: C++20 GDExtension skeleton,
 empty Godot project, C++ and GDScript test harnesses, tooling and CI. It does
@@ -133,6 +134,29 @@ autoload logs a missing-extension error. Opening the project in the editor is
 `godot --path godot --editor` (interactive; not used in CI). Do not commit
 `.godot/` or `godot/bin/`.
 
+## Diagnostics dump
+
+The W13.2 instrumentation (counters, per-phase work ticks, presentation-only
+wall timings, state hashes) has a canonical text form. Dump it from a running
+session with a user argument:
+
+```sh
+# build/diagnostics.txt, every 120 ticks, plus one dump at boot and on exit
+godot --headless --path godot -- --diagnostics
+
+# explicit path / cadence (0 = boot and exit only) / stdout
+godot --headless --path godot -- --diagnostics=res://../build/run1.txt --diagnostics-interval=600
+godot --headless --path godot -- --diagnostics=-
+```
+
+The dump contains `jc_diagnostics` (hashed counters and work ticks),
+`jc_diagnostics_presentation` (labelled `presentation_only=1`, never hashed)
+and a content census line with the package cache key. Compare
+`simulation_hash`, `state_hash`, counters and `phase_<name>_ticks`; never
+compare `phase_<name>_wall_ms`. The dump refuses paths inside the original
+installation and is covered by `godot/tests/test_diagnostics_output.gd`.
+[user-guide.md](user-guide.md) explains every field.
+
 ## Original installation manifest and `JC_GAME_ROOT`
 
 Original game content is **never committed**. To run optional corpus tests or
@@ -156,6 +180,14 @@ cache_key = hash(pc.tab bytes + ordered pc*.arc sizes/hashes + importer_schema +
 corpus-dependent tests skip cleanly and only synthetic fixtures run. Base CI
 never sets `JC_GAME_ROOT` and never downloads original data. Do not commit
 local manifests, absolute personal paths or captured original bytes.
+
+Converted-content caches use the same discipline: FMV output is
+`build/import/video/<source-hash>/` (untracked) and its `metadata.json`
+records the schema and FFmpeg toolchain versions, so the invalidation key is
+source content hash + schema version + tool version. The package cache key
+formula is above; the runtime content service pins it with the importer
+schema and the engine version. [user-guide.md](user-guide.md) documents both
+keys and where each cache lives.
 
 ## Fixture and corpus policy
 
@@ -209,7 +241,13 @@ version-sensitive; CI pins clang-format 18 and gdtoolkit 4.3.3 (+ setuptools
 
 `tools/check_hygiene.py` checks the set of files git would commit. It exits 0
 with a short summary when clean and lists each violation as
-`error: path: reason` with exit status 1 otherwise.
+`error: path: reason` with exit status 1 otherwise. Besides forbidden
+directories, oversized files, asset types, CRLF and ignore probes, it rejects
+hardcoded personal/source-tree absolute paths in text files: a POSIX home
+directory under `/Users` or `/home`, or a Windows `C:` profile directory.
+Shipped code, tools, tests and docs must use `JC_GAME_ROOT`, a relative path
+or a placeholder. The rule and its self-check live in
+`tools/check_hygiene.py` and `tests/python/test_hygiene.py`.
 
 ## Continuous integration
 

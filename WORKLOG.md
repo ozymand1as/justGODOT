@@ -3674,3 +3674,31 @@ Legend for provenance of decisions:
   run_tests 295/295 + smoke + shaders 17/17.
 - NEXT: W13.4 packaging/user docs, W13.5 two full A1M1 runs byte-identical
   + release gate.
+
+### P7 Step 51 — W13.4 packaging/user docs
+- docs/user-guide.md (215, new): running with the original install
+  (JC_GAME_ROOT), converted content + cache keys, reading diagnostics,
+  user:// saves, playability status (A1M1 + W12 sweep 123 playable / 78
+  blocked of 201), labelled gaps (frontend parity user-run, FMV webm
+  codec gap, water coverage at frame 4230, ...), troubleshooting.
+- Diagnostics output: game_root --diagnostics[=PATH],
+  --diagnostics-interval=N, --diagnostics=- (stdout); periodic +
+  _exit_tree dump of the canonical text; refuses installation paths.
+  Default res://../build/diagnostics.txt.
+- Path hygiene: check_hygiene.py now flags absolute source-tree paths
+  (/Users/<name>/, /home/<name>/, C:\Users\<name>\) in every file except
+  WORKLOG.md (historical install path), itself and its test. Audit:
+  no hardcoded paths in shipped code/tools/tests/docs.
+- Cache invalidation: package cache key already existed (importer_schema
+  _v1 + Godot version); FMV dir is source-hash-keyed and the FFmpeg
+  toolchain version now joins the freshness check (convert_fmv refuses
+  output inside JC_GAME_ROOT). No on-disk texture cache exists. build/
+  and build/import/ confirmed ignored after a corpus run.
+- Tests: +4 GDScript (295 -> 299), +14 Python (test_convert_fmv 8,
+  test_hygiene 6). ctest count unchanged (Python tests ride the existing
+  discovery).
+- Verification: ctest 1309/1309; hygiene 0/0 (415 files); Godot headless
+  import + run_tests 299/299 + smoke + shaders 17/17.
+- NEXT: W13.5 final gate — two full A1M1 runs byte-identical in canonical
+  state and stage captures; no known-red gate; save migrations; install
+  robustness.

@@ -27,11 +27,14 @@ Determinism: the metadata.json layout is deterministic (fixed key order,
 derived duration, no timestamps), and an existing output directory whose
 recording still describes the source and whose files are intact (sizes +
 content hashes) is NEVER modified or re-encoded — re-running the driver on
-a converted movie is a no-op. Caveat: this FFmpeg build's libvpx encoder is
-not bit-exact across independent re-encodes (verified over repeated runs;
-x264 is, but departs from the video.ogv|webm target and libtheora is not
-built), so deleting an output directory and re-converting the same source
-may yield byte-different video.webm. The manifest always records the hashes
+a converted movie is a no-op. The cache invalidation key is the source
+content hash (the output directory name) plus the manifest schema version
+and the recorded FFmpeg toolchain version: a changed source, schema or
+encoder re-converts instead of reusing stale bytes. Caveat: this FFmpeg
+build's libvpx encoder is not bit-exact across independent re-encodes
+(verified over repeated runs; x264 is, but departs from the video.ogv|webm
+target and libtheora is not built), so deleting an output directory and
+re-converting the same source may yield byte-different video.webm. The manifest always records the hashes
 of the actual outputs, and the pure C++ seam (src/assets/fmv_manifest.cpp)
 hashes whatever bytes it is given — conversion freshness is a toolchain
 property, not a seam property.
@@ -213,15 +216,22 @@ def encode_audio_track(ffmpeg: str, source: Path, audio_position: int,
     )
 
 
-def recorded_matches_source(recorded: dict, facts: dict) -> bool:
+def recorded_matches_source(recorded: dict, facts: dict,
+                            toolchain: str | None = None) -> bool:
     """True when a recorded metadata.json still describes `facts`.
 
     Checks the decoded facts the manifest claims (source hash, frame
     size/count, fps, and every track's index/name/rate/channels). The
     derived duration is recomputed from the recorded facts, not compared
-    as stored text.
+    as stored text. `toolchain` is the current FFmpeg version line: when
+    given, a recording made by a different encoder is stale (the manifest
+    schema version is checked too, so source content hash + tool version +
+    schema version form the invalidation key). None skips the tool check for
+    pure callers.
     """
     if recorded.get("schema_version") != 1:
+        return False
+    if toolchain is not None and recorded.get("ffmpeg_version") != toolchain:
         return False
     for key in ("source_path", "source_hash", "frame_width", "frame_height",
                 "frame_count", "fps_num", "fps_den", "video_output_name"):
@@ -310,7 +320,8 @@ def convert(source: Path, out_dir: Path, ffmpeg: str, ffprobe: str,
             recorded = json.loads(metadata_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             recorded = None
-        if (isinstance(recorded, dict) and recorded_matches_source(recorded, facts)
+        if (isinstance(recorded, dict)
+                and recorded_matches_source(recorded, facts, ffmpeg_version_line(ffmpeg))
                 and outputs_intact(out_dir, recorded)):
             print(f"convert_fmv: up-to-date {out_dir} (nothing re-encoded)")
             return recorded
@@ -369,6 +380,20 @@ def convert(source: Path, out_dir: Path, ffmpeg: str, ffprobe: str,
     return metadata
 
 
+def is_inside_directory(path: Path, root: Path) -> bool:
+    """True when `path` resolves at or under `root` (both resolved).
+
+    Used to refuse writing converted content into the original installation;
+    a missing path still resolves lexically, so the check works before any
+    output directory is created.
+    """
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except ValueError:
+        return False
+
+
 def default_source_label(source: Path) -> str:
     """Portable source_path label: relative to JC_GAME_ROOT when the source
     lives inside the original installation, else the normalized path."""
@@ -408,6 +433,14 @@ def main() -> int:
         repo_root = Path(__file__).resolve().parent.parent
         source_hash = fnv1a64(file_bytes(source))
         out_dir = repo_root / "build" / "import" / "video" / ("%016x" % source_hash)
+
+    # The original installation is read-only by contract: refuse an output
+    # path inside it (the default build/ path never is).
+    install_root = os.environ.get("JC_GAME_ROOT")
+    if install_root and is_inside_directory(out_dir, Path(install_root)):
+        print(f"convert_fmv: refusing to write inside the original installation: "
+              f"{out_dir} (JC_GAME_ROOT={install_root})", file=sys.stderr)
+        return 1
 
     try:
         metadata = convert(source, out_dir, args.ffmpeg, args.ffprobe,

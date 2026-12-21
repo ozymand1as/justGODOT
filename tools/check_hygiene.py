@@ -10,6 +10,8 @@ Fails when something that must never be committed would be committed:
 * original or binary asset types outside ``tests/fixtures/`` (``.bik``,
   ``.arc``, ``pc.tab``, ``.dds``, executables, saves, ...);
 * CRLF line endings in text files;
+* hardcoded personal/source-tree absolute paths (``/Users/<name>/``,
+  ``/home/<name>/``, ``C:\\Users\\<name>\\``) in text files;
 * a malformed ``godot-version.txt``;
 * ignore rules that no longer cover the paths above.
 
@@ -53,6 +55,10 @@ FORBIDDEN_PREFIXES = (
 # Paths that must be ignored by git. Checked with `git check-ignore`.
 REQUIRED_IGNORES = (
     "build/probe.txt",
+    # W13.4: converted content (FMV manifests/video/audio) stays under
+    # build/import/ and is never committed.
+    "build/import/video/probe/metadata.json",
+    "build/import/video/probe/video.webm",
     "out/probe.txt",
     "godot/bin/libprobe.so",
     "godot/.godot/probe.txt",
@@ -135,6 +141,34 @@ TEXT_NAMES = {
 VERSION_RE = re.compile(r"^\d+\.\d+(?:\.\d+)?\.(?:stable|beta|rc\d*)(?:\.mono)?\.official\.[0-9a-f]{9}$")
 
 FIXTURES_PREFIX = "tests/fixtures/"
+
+# Absolute personal/source-tree paths that must never be committed. A path
+# into a developer's home directory pins the machine (and often the checkout)
+# it was written on; shipped code, tools, tests and docs must use a relative
+# path, JC_GAME_ROOT or a placeholder instead. Synthetic fixture paths such as
+# "C:\\build\\delta.pfx" (the original build machine layout) are NOT personal
+# paths and do not match; neither does a conventional tool location like
+# /Applications/Godot_mono.app.
+SOURCE_TREE_PATH_PATTERNS = (
+    re.compile(r"/Users/[^/\s\"'`]+/"),
+    re.compile(r"/home/[^/\s\"'`]+/"),
+    re.compile(r"[A-Za-z]:\\Users\\[^\\\s\"']+\\"),
+)
+
+# Cap for the source-tree path scan: every committed file is already bounded
+# by --max-bytes (5 MiB default); the scan reads at most this much so a huge
+# file can never stall the check.
+PATH_SCAN_BYTES = 2 * 1024 * 1024
+
+# Files that contain the path shapes by design and are not shipped code:
+# the rule and its self-check quote the patterns, and the running work log
+# records historical absolute paths (not an artifact). Everything else,
+# including docs, is scanned.
+PATH_SCAN_EXEMPT = (
+    "WORKLOG.md",
+    "tools/check_hygiene.py",
+    "tests/python/test_hygiene.py",
+)
 
 
 class Report:
@@ -234,6 +268,42 @@ def is_text_file(path: str) -> bool:
     return suffix_of(path) in TEXT_SUFFIXES
 
 
+def find_source_tree_paths(text: str) -> list[str]:
+    """Returns the personal/source-tree absolute path prefixes found in text.
+
+    Matches a POSIX home directory (``/Users/<name>/``, ``/home/<name>/``) and
+    a Windows profile (``C:\\Users\\<name>\\``). Deduplicated in first-seen
+    pattern order. Pure string logic: no filesystem access.
+    """
+    found: list[str] = []
+    for pattern in SOURCE_TREE_PATH_PATTERNS:
+        for match in pattern.finditer(text):
+            value = match.group(0)
+            if value not in found:
+                found.append(value)
+    return found
+
+
+def check_source_tree_paths(full: Path, rel: str, report: Report) -> None:
+    """Errors on hardcoded personal/source-tree paths inside one text file."""
+    if rel in PATH_SCAN_EXEMPT:
+        return
+    try:
+        with full.open("rb") as handle:
+            raw = handle.read(PATH_SCAN_BYTES)
+    except OSError:
+        report.warn(rel, "unreadable while checking source-tree paths")
+        return
+    text = raw.decode("utf-8", "replace")
+    for prefix in find_source_tree_paths(text):
+        line = text.count("\n", 0, text.find(prefix)) + 1
+        report.error(
+            rel,
+            f"hardcoded source-tree path {prefix!r} at line {line}; "
+            "use JC_GAME_ROOT, a relative path or a placeholder",
+        )
+
+
 def check_ignores(root: Path, report: Report) -> None:
     if not is_git_repo(root):
         report.warn(".gitignore", "skipped ignore probe: not a git work tree")
@@ -329,6 +399,7 @@ def check_file(root: Path, rel: str, max_bytes: int, report: Report) -> None:
         report.error(rel, "CRLF line endings; use LF (see .editorconfig)")
     if not sample.endswith(b"\n") and stat.st_size <= 64 * 1024:
         report.warn(rel, "no trailing newline")
+    check_source_tree_paths(full, rel, report)
 
 
 def main(argv: list[str]) -> int:

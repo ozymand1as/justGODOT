@@ -126,6 +126,14 @@ signal quit_requested
 ## is tools/frame4230_gate.py with the reference from
 ## $JC_FRAME4230_REFERENCE (the oracle PPM is external, never committed).
 
+## W13.4 diagnostics dump: `godot --path godot -- --diagnostics[=PATH]` writes
+## the W13.2 canonical text report (jc_diagnostics + the presentation-only
+## companion + the archive content census) to PATH (default
+## build/diagnostics.txt, ignored), every --diagnostics-interval=N fixed ticks
+## (default 120, 0 = boot and exit only) and once on exit. `--diagnostics=-`
+## prints to stdout. The dump is read-only over simulation state and is
+## refused inside the original installation. See docs/user-guide.md.
+
 ## Fixed simulation rate from implementation plan 6.1.
 const FIXED_TICKS_PER_SECOND: int = 120
 const FIXED_DT: float = 1.0 / float(FIXED_TICKS_PER_SECOND)
@@ -139,6 +147,19 @@ const FRAME4230_FLAG: String = "--frame4230"
 const FRAME4230_DEFAULT_OUTPUT: String = "res://../build/frame4230_capture.png"
 const FRAME4230_DEFAULT_WARMUP: int = 8
 const FRAME4230_DEFAULT_SIZE: Vector2i = Vector2i(640, 480)
+
+## --- W13.4 diagnostics dump ------------------------------------------------
+## `godot --path godot -- --diagnostics[=PATH]` writes the W13.2 canonical
+## diagnostics text (report + presentation report + content census) to PATH
+## (default build/, ignored) after boot, every --diagnostics-interval=N fixed
+## ticks (default 120 = once per simulated second, 0 = boot and exit only) and
+## once when the node leaves the tree. `--diagnostics=-` prints to stdout.
+## The dump never enters simulation state and is never written inside the
+## original installation (asset_manifest.is_inside_installation refuses it).
+const DIAGNOSTICS_FLAG: String = "--diagnostics"
+const DIAGNOSTICS_INTERVAL_FLAG: String = "--diagnostics-interval="
+const DIAGNOSTICS_DEFAULT_OUTPUT: String = "res://../build/diagnostics.txt"
+const DIAGNOSTICS_DEFAULT_INTERVAL: int = 120
 
 ## W4.4 parachute: the canopy RBMDL record id (DECODED: the A1M1 canopy mesh,
 ## 646 verts / 1368 indices, one DiffuseAlpha material; docs decoding census).
@@ -544,10 +565,27 @@ var frame4230_capture_active: bool = false
 var frame4230_capture_options: Dictionary = {}
 var _frame4230_warmup_left: int = 0
 
+## W13.4 diagnostics dump: enabled by the user-arg flag, the output path
+## (res://, user:// or absolute), the periodic interval in fixed ticks
+## (0 = boot + exit only) and how many dumps were written.
+var diagnostics_dump_enabled: bool = false
+var diagnostics_dump_path: String = DIAGNOSTICS_DEFAULT_OUTPUT
+var diagnostics_dump_interval: int = DIAGNOSTICS_DEFAULT_INTERVAL
+var diagnostics_dump_count: int = 0
+
 
 func _ready() -> void:
 	initialize()
 	_maybe_start_frame4230_capture()
+	_maybe_start_diagnostics()
+
+
+## W13.4: a final dump when the node leaves the tree (window close, quit, or a
+## test removing the node) so the last state is never lost. No-op unless the
+## --diagnostics flag enabled it.
+func _exit_tree() -> void:
+	if diagnostics_dump_enabled:
+		dump_diagnostics()
 
 
 func _physics_process(delta: float) -> void:
@@ -821,6 +859,11 @@ func step_once(dt: float) -> void:
 		_update_mouse_capture()
 	# W11.5: the mission outcome drives the complete/fail screen once.
 	_update_mission_result()
+	# W13.4: the periodic diagnostics dump (fixed-tick cadence, never wall
+	# clock). Off unless --diagnostics enabled it.
+	if (diagnostics_dump_enabled and diagnostics_dump_interval > 0
+			and tick % diagnostics_dump_interval == 0):
+		dump_diagnostics()
 
 
 ## Mouse capture policy (W0.4 frontend): CAPTURED while the session flow is
@@ -4368,3 +4411,146 @@ func _frame4230_instructions() -> String:
 		+ "(drop --frame4230-mission=A1M1 to capture whatever scene is loaded)\n"
 		+ "then run the gate:\n"
 		+ "  " + _frame4230_gate_command("build/frame4230_capture.png"))
+
+
+## --- W13.4 diagnostics dump ------------------------------------------------
+
+## Parses the `--` user args for the diagnostics dump: {enabled, output,
+## interval}. `--diagnostics[=PATH]` (or `--diagnostics PATH`) enables it;
+## `--diagnostics-interval=N` sets the fixed-tick cadence (negative -> 0,
+## malformed -> 0, both meaning "boot and exit only"). Unknown args are
+## ignored, like the frame-4230 parser.
+static func parse_diagnostics_args(args: PackedStringArray) -> Dictionary:
+	var options: Dictionary = {
+		"enabled": false,
+		"output": DIAGNOSTICS_DEFAULT_OUTPUT,
+		"interval": DIAGNOSTICS_DEFAULT_INTERVAL,
+	}
+	var index: int = 0
+	while index < args.size():
+		var arg: String = args[index]
+		if arg == DIAGNOSTICS_FLAG:
+			options["enabled"] = true
+			if index + 1 < args.size() and not args[index + 1].begins_with("--"):
+				options["output"] = args[index + 1]
+				index += 1
+		elif arg.begins_with(DIAGNOSTICS_FLAG + "="):
+			options["enabled"] = true
+			var value: String = arg.substr(DIAGNOSTICS_FLAG.length() + 1)
+			if not value.is_empty():
+				options["output"] = value
+		elif arg.begins_with(DIAGNOSTICS_INTERVAL_FLAG):
+			options["interval"] = maxi(
+				0, arg.substr(DIAGNOSTICS_INTERVAL_FLAG.length()).to_int())
+		index += 1
+	return options
+
+
+## Starts the dump from _ready when the flag is present: stores the parsed
+## options and writes the first dump immediately (so even a run that never
+## reaches a tick leaves a file). A refused/unwritable path prints a labelled
+## SKIP with the structured reason.
+func _maybe_start_diagnostics() -> void:
+	var options := parse_diagnostics_args(OS.get_cmdline_user_args())
+	if not bool(options.get("enabled", false)):
+		return
+	diagnostics_dump_enabled = true
+	diagnostics_dump_path = str(options.get("output", DIAGNOSTICS_DEFAULT_OUTPUT))
+	diagnostics_dump_interval = int(options.get("interval", DIAGNOSTICS_DEFAULT_INTERVAL))
+	var dumped := dump_diagnostics()
+	if str(dumped.get("disposition", "")) != "ok":
+		print("diagnostics dump: SKIP (%s)" % str(dumped.get("error", {})))
+
+
+## The canonical diagnostics text: a fixed header (no absolute paths), then
+## the W13.2 `jc_diagnostics` report, its presentation-only companion and the
+## archive content census. Without the native extension it is a labelled
+## unavailable block, never an empty file or a crash.
+func diagnostics_text() -> String:
+	var lines := PackedStringArray()
+	lines.append("jc_diagnostics_dump")
+	lines.append("tick=%d" % tick)
+	if game_bridge == null:
+		lines.append("disposition=unavailable")
+		lines.append("reason=the native extension is not loaded")
+		return "\n".join(lines) + "\n"
+	var report: Dictionary = game_bridge.diagnostics_report()
+	lines.append("disposition=%s" % str(report.get("disposition", "")))
+	lines.append("flow=%s" % game_bridge.flow_state())
+	lines.append("enabled=%d" % (1 if bool(report.get("enabled", false)) else 0))
+	lines.append("simulation_hash=%d" % int(report.get("simulation_hash", 0)))
+	lines.append("presentation_only=%d" % (
+		1 if bool(report.get("presentation_only", false)) else 0))
+	var content: Dictionary = report.get("content", {})
+	lines.append("content record_count=%d arc_count=%d cache_key=%s lookups=%d hits=%d misses=%d errors=%d bytes=%d" % [
+		int(content.get("record_count", 0)),
+		int(content.get("arc_count", 0)),
+		str(content.get("cache_key", "")),
+		int(content.get("lookups", 0)),
+		int(content.get("hits", 0)),
+		int(content.get("misses", 0)),
+		int(content.get("errors", 0)),
+		int(content.get("bytes", 0)),
+	])
+	for block: String in [str(report.get("report", "")), str(report.get("presentation_report", ""))]:
+		var trimmed: String = block.strip_edges()
+		if not trimmed.is_empty():
+			lines.append(trimmed)
+	return "\n".join(lines) + "\n"
+
+
+## W13.4: writes diagnostics_text() to `path` (default: the configured path;
+## "-" prints to stdout). res:// and user:// paths are globalized first. The
+## original installation is never written: a path inside asset_manifest's root
+## is refused with a structured error. Returns {disposition, path, tick,
+## simulation_hash, bytes, error}.
+func dump_diagnostics(path: String = "") -> Dictionary:
+	var report: Dictionary = {
+		"disposition": "error",
+		"path": "",
+		"tick": tick,
+		"simulation_hash": 0,
+		"bytes": 0,
+		"error": {"reason": "diagnostics dump unavailable"},
+	}
+	var configured: String = path if not path.is_empty() else diagnostics_dump_path
+	var text: String = diagnostics_text()
+	report["bytes"] = text.to_utf8_buffer().size()
+	if game_bridge != null:
+		report["simulation_hash"] = int(
+			game_bridge.diagnostics_report().get("simulation_hash", 0))
+	if configured == "-":
+		print(text)
+		report["disposition"] = "ok"
+		report["path"] = "-"
+		return report
+	# Godot resolves relative paths against the project directory (godot/),
+	# so globalize them here too: directory creation and the file write must
+	# agree, and the default res://../build path lands in the repo build tree.
+	var target: String = configured
+	if configured.begins_with("res://") or configured.begins_with("user://"):
+		target = ProjectSettings.globalize_path(configured).simplify_path()
+	elif not configured.is_absolute_path():
+		target = ProjectSettings.globalize_path("res://").path_join(configured).simplify_path()
+	if asset_manifest != null and asset_manifest.is_inside_installation(target):
+		report["error"] = {
+			"reason": "refusing to write diagnostics inside the installation: %s" % target,
+		}
+		if debug_log != null:
+			debug_log.error(str(report["error"]["reason"]))
+		return report
+	var directory: String = target.get_base_dir()
+	if not directory.is_empty():
+		DirAccess.make_dir_recursive_absolute(directory)
+	var file := FileAccess.open(target, FileAccess.WRITE)
+	if file == null:
+		report["error"] = {
+			"reason": "cannot open %s: %s" % [target, error_string(FileAccess.get_open_error())],
+		}
+		return report
+	file.store_string(text)
+	file.close()
+	diagnostics_dump_count += 1
+	report["disposition"] = "ok"
+	report["path"] = target
+	return report
