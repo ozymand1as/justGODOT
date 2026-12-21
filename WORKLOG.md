@@ -4128,3 +4128,31 @@ Legend for provenance of decisions:
 - Gate NOT closed: the rendered mask and frame metrics still need a desktop GPU
   capture (`--frame4230` with the mission, then `frame4230_gate.py --rendered`).
   `docs/known-gaps.txt` keeps `shadows.projected_mask`.
+
+### Wave C3 — ROI rects frozen from oracle row scans (W14.14)
+- `tools/frame4230_gate.py` DEFAULT_ROIS: terrain and water lost the APPROX
+  label and became `derived`, each provenance naming the scan: rows 0..159
+  mean Rec.709 luma 121.84 vs rows 160..479 mean 53.78, boundary y160 = decoded
+  m11 interior-band start (shore ramp y140..159 = 100.40, y160..179 = 67.89,
+  open water y180..479 = 52.84; steepest single-row drop 4.4, so no sharp luma
+  edge exists). The shadow bbox is now `diagnostic`: mask TEXTURE space
+  x15..836,y104..900, no decoded screen projection, not a gate input (owned by
+  the still-open `shadows.projected_mask`). hud/beach/interior/player stay
+  `decoded`, now with their oracle-scan cross-checks: hud bottom edge y112
+  (132.10 above vs 59.49 below), beach y20..139 (130.68 vs 90.30 above and
+  100.40 below), player top edge y170 (119.52 above vs 48.29 below).
+- Rect values unchanged (the scan re-derived the same bands): terrain
+  (0,0,640,160), water (0,160,640,320), hud (540,0,100,112), beach
+  (0,20,640,120), interior (0,160,640,320), player (240,170,165,310), shadow
+  (9,49,514,374) diagnostic-only.
+- `tests/python/test_frame4230_gate.py` pins the whole table (name, kind,
+  rect_norm, provenance): any rect or provenance change fails the suite
+  (mutation-checked: 53.78 -> 53.79 in the terrain provenance fails the pin);
+  33/33 frame-4230 tests, 48/48 Python tests.
+- `tests/cpp/test_release_gate.cpp`: `frontend.roi_rects` left the red set
+  (open 17 -> 16, closed 11 -> 12); the full registry stays 28.
+- Verification: `python3 tools/frame4230_gate.py --roi-stats <oracle-sw-4230.ppm>`
+  (bands above); `python3 -m unittest discover -s tests/python -v` 48/48;
+  `python3 tools/frame4230_gate.py --self-test` PASS; `cmake --build --preset
+  debug`; `ctest --preset debug` 1340/1340; `python3 tools/check_hygiene.py`
+  424 files 0/0; `git diff --check` clean.

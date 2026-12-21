@@ -285,6 +285,58 @@ class RoiAndMaskTest(unittest.TestCase):
         self.assertEqual(rois["terrain"][:2], (0, 0))
         self.assertEqual(rois["beach"][0], 0)
 
+    def test_default_roi_table_pinned(self):
+        # The frozen table: (name, kind, rect_norm, provenance) for every row,
+        # in declaration order. This pin FAILS on any rect, kind, name, order
+        # or provenance change: a re-derivation must update the table, its
+        # derivation comment and this pin in the same change.
+        expected = (
+            ("terrain", "derived", (0.0, 0.0, 1.0, 160.0 / 480.0),
+             "DERIVED (oracle row scan @640x480): rows 0..159 mean luma "
+             "121.84 vs 53.78 for rows 160..479; boundary y160 = decoded m11 "
+             "interior-band start (shore ramp y140..159 = 100.40)"),
+            ("water", "derived", (0.0, 160.0 / 480.0, 1.0, 320.0 / 480.0),
+             "DERIVED (oracle row scan @640x480): rows 160..479 mean luma "
+             "53.78 (ramp y160..179 67.89, open water y180..479 52.84) vs "
+             "121.84 above; boundary y160 = decoded m11 interior-band start"),
+            ("shadow", "diagnostic",
+             (15.0 / 1024.0, 104.0 / 1024.0, 822.0 / 1024.0,
+              797.0 / 1024.0),
+             "DIAGNOSTIC-ONLY (not a screen rect): decoded 1024^2 "
+             "shadow-mask bbox x15..836,y104..900 is in mask TEXTURE space; "
+             "no screen projection is decoded (C2 shadows.projected_mask "
+             "open), so no oracle row scan can derive it; not a gate input"),
+            ("hud", "decoded",
+             (540.0 / 640.0, 0.0, 100.0 / 640.0, 112.0 / 480.0),
+             "DECODED: minimap rect 540,0,100,112 @640x480 from the world "
+             "mask (m11 doc); oracle scan confirms the bottom edge y112 "
+             "(132.10 above vs 59.49 below); full HUD ROI extent needs "
+             "frontend confirmation"),
+            ("beach", "decoded", (0.0, 20.0 / 480.0, 1.0, 120.0 / 480.0),
+             "DECODED: m11 doc region table row 'beach y20..139' (rows "
+             "20..139 inclusive @640x480); oracle scan mean luma 130.68 vs "
+             "90.30 above and 100.40 below"),
+            ("interior", "decoded",
+             (0.0, 160.0 / 480.0, 1.0, 320.0 / 480.0),
+             "DECODED: m11 doc region table row 'interior y160..479' (rows "
+             "160..479 inclusive @640x480); oracle scan mean luma 53.78"),
+            ("player", "decoded",
+             (240.0 / 640.0, 170.0 / 480.0, 165.0 / 640.0, 310.0 / 480.0),
+             "DECODED: player rectangle 240,170,165,310 @640x480 from the "
+             "world mask (m11 doc); oracle scan confirms the top edge y170 "
+             "(119.52 above vs 48.29 below); the oracle's parachute/player "
+             "silhouette is inside it"),
+        )
+        table = tuple((roi["name"], roi["kind"], roi["rect_norm"],
+                       roi["provenance"]) for roi in gate.DEFAULT_ROIS)
+        self.assertEqual(table, expected)
+        # No screen rect is left approximate; the shadow row is diagnostic.
+        self.assertNotIn("approx", [roi["kind"] for roi in gate.DEFAULT_ROIS])
+        shadow = [roi for roi in gate.DEFAULT_ROIS
+                  if roi["name"] == "shadow"][0]
+        self.assertEqual(shadow["kind"], "diagnostic")
+        self.assertIn("not a gate input", shadow["provenance"])
+
     def test_roi_stats_band_means(self):
         # 64x48: the terrain band is the top 16 rows, the water band the
         # bottom 32 (160/480 and 320/480 fractions).
@@ -501,7 +553,9 @@ class CliTest(unittest.TestCase):
         for name in ("terrain", "water", "shadow", "hud", "beach",
                      "interior"):
             self.assertIn(name, proc.stdout)
-        self.assertIn("APPROX", proc.stdout)
+        self.assertNotIn("APPROX", proc.stdout)
+        self.assertIn("DERIVED", proc.stdout)
+        self.assertIn("DIAGNOSTIC-ONLY", proc.stdout)
         self.assertIn("DECODED", proc.stdout)
 
     def test_roi_stats_cli(self):

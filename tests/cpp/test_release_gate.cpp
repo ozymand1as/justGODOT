@@ -418,7 +418,6 @@ std::vector<std::string> current_red_gates() {
         "fmv.webm_codec",
         "frontend.frame4230_psnr",
         "frontend.menu_oracle_shots",
-        "frontend.roi_rects",
         "frontend.settings_values",
         "frontend.shader_pixels",
         "minimap.tile_bake",

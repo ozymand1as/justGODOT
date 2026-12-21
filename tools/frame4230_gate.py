@@ -34,12 +34,13 @@ mean_abs <= 19.6193 (mean_abs is an error, so "exceed" means lower).
 
 ROIs: the full frame and the world region (full frame minus the decoded world
 mask excludes) are always computed. Named ROIs (terrain, water, shadow, hud,
-plus the decoded beach/interior bands) use the table below. decoding-reference
-and the m11 doc contain NO screen-space metric rects for terrain/water/shadow,
-so those rects are labelled APPROX (native/frontend confirmation required);
-the hud rect and the beach/interior bands are DECODED (cited per row). All
-ROIs are stored as normalized fractions of the image, so they scale to any
-capture resolution; override with --roi / --roi-config.
+plus the decoded beach/interior bands and the player rect) use the table below.
+terrain and water are DERIVED from the oracle row scan (band means + the
+decoded interior-band boundary); the shadow ROI is DIAGNOSTIC-ONLY (its bbox
+is in mask TEXTURE space, no screen projection decoded); hud, beach, interior
+and player are DECODED (cited per row). All ROIs are stored as normalized
+fractions of the image, so they scale to any capture resolution; override with
+--roi / --roi-config.
 
 Language: Python 3, standard library ONLY (same contract as
 tools/check_hygiene.py). No PIL/numpy/skimage/cv2 is installed in this
@@ -98,7 +99,7 @@ Run procedure (how the user obtains the two images):
      (restrict analysis), --no-world-excludes, --baseline
      {composition-sun,stand-in,off}, --json PATH (strict JSON; psnr written
      as the string "inf" when infinite), --list-roi, --roi-stats PATH
-     (measure the default ROIs on one image: confirm/refine the APPROX rects),
+     (measure the default ROIs on one image: reprints the row-scan bands),
      --self-test.
 
 Exit status: 0 gate PASS (or --baseline off), 1 gate FAIL, 2 usage/IO error.
@@ -107,8 +108,8 @@ Determinism: identical inputs -> byte-identical output. Pure arithmetic in a
 fixed iteration order (same accumulation order as render_compare.py), no
 wall-clock, no map-iteration-order dependence, no randomness.
 
-Provenance labels appear on every decoded value and every approx rect (see
-BASELINES / DEFAULT_ROIS / WORLD_EXCLUDES below).
+Provenance labels appear on every decoded/derived value and every diagnostic
+rect (see BASELINES / DEFAULT_ROIS / WORLD_EXCLUDES below).
 
 DEFERRED (needs a rendered frame / GPU / frontend — this tool only computes
 their ROI metrics once a frame is supplied): the frame-4230 render itself;
@@ -159,93 +160,122 @@ ORACLE_SIZE = (640, 480)
 
 # --- default named ROIs ------------------------------------------------------
 # rect_norm = (x, y, w, h) as fractions of the image (640x480 oracle space,
-# scaled to any size). kind "decoded" = cited evidence; kind "approx" =
-# native/approximate rect, CONFIRMED OR REFINED against the frame-4230 oracle
-# (oracle-sw-4230.ppm) where noted. The oracle itself is external and never
-# committed; --roi-stats reprints these measurements for any image, so the
-# refinement is repeatable on the frontend.
+# scaled to any size). Every row carries a derivation comment naming its
+# source. kind semantics:
+#   "decoded"    rect comes from decoded game data (m11 region table / world
+#                mask), cited in the provenance; the oracle scan is a check.
+#   "derived"    rect comes from the oracle row scan itself (band means and a
+#                named boundary), re-measured with --roi-stats.
+#   "diagnostic" not a screen-space metric rect (reported, never a gate
+#                input); the shadow mask bbox is in mask TEXTURE space.
+# The oracle (oracle-sw-4230.ppm) is external and never committed;
+# --roi-stats reprints every measurement for any image, so each derivation is
+# repeatable.
 #
 # No sky ROI: the decoded pitch is -49.17 deg and the 65 deg FOV is vertical
 # (half-FOV 32.5 deg), so the horizon stays off-screen above the frame; the
 # oracle's top rows are shore terrain. A sky rectangle would select no pixels.
 #
 # Reference composition (oracle-sw-4230.ppm, 640x480, measured with
-# --roi-stats): rows 0..159 mean Rec.709 luma 121.8 (shore/beach terrain),
-# rows 160..479 mean 53.8 (water surface). The decoded m11 region rows split
-# at exactly y160 (the interior band starts there), which the scan confirms.
+# --roi-stats): rows 0..159 mean Rec.709 luma 121.84 (shore/beach terrain),
+# rows 160..479 mean 53.78 (water). The shore-to-water ramp is gradual
+# (rows 140..159 mean 100.40, rows 160..179 mean 67.89, rows 180..479 mean
+# 52.84; steepest single-row drop 4.4), so no sharp luma edge exists: the
+# band boundary y160 is the decoded m11 interior-band start, which the band
+# means confirm.
 DEFAULT_ROIS = (
     {
         "name": "terrain",
-        # REFINED against the oracle: terrain occupies the top band, not the
-        # full frame. y0..159 is every row above the decoded interior band.
+        # Oracle row scan (640x480): rows 0..159 mean Rec.709 luma 121.84
+        # (beach subset y20..139 130.68; shore ramp y140..159 100.40), rows
+        # 160..479 mean 53.78. Boundary y160 = first row of the decoded m11
+        # interior band; the scan has no sharper edge (max row drop 4.4).
         "rect_norm": (0.0, 0.0, 1.0, 160.0 / 480.0),
-        "kind": "approx",
-        "provenance": ("APPROX (native, refined against oracle-sw-4230.ppm): "
-                       "shore/terrain rows y0..159 (row-mean luma 121.8 vs "
-                       "53.8 below); the decoded m11 beach band y20..139 is "
-                       "the terrain-isolating subset"),
+        "kind": "derived",
+        "provenance": ("DERIVED (oracle row scan @640x480): rows 0..159 mean "
+                       "luma 121.84 vs 53.78 for rows 160..479; boundary "
+                       "y160 = decoded m11 interior-band start (shore ramp "
+                       "y140..159 = 100.40)"),
     },
     {
         "name": "water",
-        # REFINED: the old y140..159 band was the shore/water transition; the
-        # oracle's water surface is every row from the decoded interior band
-        # start (y160) down (mean luma 53.8).
+        # Oracle row scan: rows 160..479 mean luma 53.78 (ramp y160..179
+        # 67.89; open water y180..479 52.84), rows 0..159 mean 121.84.
+        # Boundary y160 = decoded m11 interior-band start; the ramp is
+        # gradual, so the decoded band edge is the boundary, not a luma edge.
         "rect_norm": (0.0, 160.0 / 480.0, 1.0, 320.0 / 480.0),
-        "kind": "approx",
-        "provenance": ("APPROX (native, refined against oracle-sw-4230.ppm): "
-                       "water surface rows y160..479 (mean luma 53.8); the "
-                       "decoded m11 interior band starts at y160"),
+        "kind": "derived",
+        "provenance": ("DERIVED (oracle row scan @640x480): rows 160..479 "
+                       "mean luma 53.78 (ramp y160..179 67.89, open water "
+                       "y180..479 52.84) vs 121.84 above; boundary y160 = "
+                       "decoded m11 interior-band start"),
     },
     {
         "name": "shadow",
-        # Bbox of the captured 1024^2 shadow mask: x15..836, y104..900
-        # (decoding-reference section 5.6, mask TEXTURE space, not screen).
+        # NOT derivable from the oracle: the decoded bbox is in 1024^2 mask
+        # TEXTURE space (x15..836, y104..900; decoding-reference section
+        # 5.6) and no screen projection is decoded yet (C2 open). Kept as a
+        # diagnostic report only, never a gate input.
         "rect_norm": (15.0 / 1024.0, 104.0 / 1024.0,
                       822.0 / 1024.0, 797.0 / 1024.0),
-        "kind": "approx",
-        "provenance": ("APPROX (native): placeholder only — the decoded "
-                       "1024^2 shadow-mask bbox x15..836,y104..900 is in mask "
-                       "TEXTURE space with no decoded screen projection; the "
-                       "composition baseline was measured with shadows off, "
-                       "so this ROI is diagnostic-only, not a gate input, "
-                       "until a screen projection is decoded"),
+        "kind": "diagnostic",
+        "provenance": ("DIAGNOSTIC-ONLY (not a screen rect): decoded 1024^2 "
+                       "shadow-mask bbox x15..836,y104..900 is in mask "
+                       "TEXTURE space; no screen projection is decoded "
+                       "(C2 shadows.projected_mask open), so no oracle row "
+                       "scan can derive it; not a gate input"),
     },
     {
         "name": "hud",
-        # The decoded minimap rect from the world mask (540,0,100,112 @
-        # 640x480). Full HUD extent (action/subtitle/combat/objective panel
-        # rects, decoding-reference section 6.6, are given only at
-        # 640x360/1280x720 element level) is NOT decoded as a metric ROI.
+        # Decoded minimap rect from the world mask (540,0,100,112 @640x480).
+        # Oracle scan confirms the bottom edge: rows 0..111 over x540..639
+        # mean luma 132.10 vs 59.49 for rows 112..479; the x540 left edge is
+        # from the mask, not luma (137.12 just left of it). Full HUD extent
+        # (action/subtitle/combat/objective panel rects, decoding-reference
+        # section 6.6, are given only at 640x360/1280x720 element level) is
+        # NOT decoded as a metric ROI.
         "rect_norm": (540.0 / 640.0, 0.0, 100.0 / 640.0, 112.0 / 480.0),
         "kind": "decoded",
         "provenance": ("DECODED: minimap rect 540,0,100,112 @640x480 from "
-                       "the world mask (m11 doc); full HUD ROI extent needs "
-                       "frontend confirmation"),
+                       "the world mask (m11 doc); oracle scan confirms the "
+                       "bottom edge y112 (132.10 above vs 59.49 below); full "
+                       "HUD ROI extent needs frontend confirmation"),
     },
     {
         "name": "beach",
+        # Decoded m11 region table row 'beach y20..139'. Oracle scan: rows
+        # 20..139 mean luma 130.68 vs 90.30 for rows 0..19 and 100.40 for
+        # rows 140..159, so both row boundaries are scan-visible.
         "rect_norm": (0.0, 20.0 / 480.0, 1.0, 120.0 / 480.0),
         "kind": "decoded",
         "provenance": ("DECODED: m11 doc region table row 'beach y20..139' "
-                       "(rows 20..139 inclusive @640x480)"),
+                       "(rows 20..139 inclusive @640x480); oracle scan mean "
+                       "luma 130.68 vs 90.30 above and 100.40 below"),
     },
     {
         "name": "interior",
+        # Decoded m11 region table row 'interior y160..479'. Oracle scan:
+        # rows 160..479 mean luma 53.78 (the same band as water).
         "rect_norm": (0.0, 160.0 / 480.0, 1.0, 320.0 / 480.0),
         "kind": "decoded",
         "provenance": ("DECODED: m11 doc region table row 'interior "
-                       "y160..479' (rows 160..479 inclusive @640x480)"),
+                       "y160..479' (rows 160..479 inclusive @640x480); "
+                       "oracle scan mean luma 53.78"),
     },
     {
         "name": "player",
-        # The decoded player rectangle from the world mask (m11 doc). The
-        # oracle's parachute-lines + body silhouette sits inside it.
+        # Decoded player rectangle from the world mask (m11 doc). Oracle
+        # scan confirms the top edge: rows 0..169 over x240..404 mean luma
+        # 119.52 vs 48.29 for rows 170..479; the horizontal extent is from
+        # the mask, not luma. The oracle's parachute-lines + body silhouette
+        # sits inside it.
         "rect_norm": (240.0 / 640.0, 170.0 / 480.0,
                       165.0 / 640.0, 310.0 / 480.0),
         "kind": "decoded",
         "provenance": ("DECODED: player rectangle 240,170,165,310 @640x480 "
-                       "from the world mask (m11 doc); the oracle's "
-                       "parachute/player silhouette is inside it"),
+                       "from the world mask (m11 doc); oracle scan confirms "
+                       "the top edge y170 (119.52 above vs 48.29 below); the "
+                       "oracle's parachute/player silhouette is inside it"),
     },
 )
 
@@ -526,7 +556,8 @@ def roi_stats(image: tuple) -> list:
     Returns one dict per DEFAULT_ROIS entry: name, kind, rect (pixels),
     pixels (selected count), mean_rgb (0..255 floats) and mean_luma
     (Rec.709). Deterministic and stdlib-only; used by --roi-stats to
-    confirm/refine the APPROX rects against the oracle or a capture.
+    re-measure the row-scan bands and the decoded rects on the oracle or a
+    capture.
     """
     width, height, data = image
     rows = []
@@ -868,8 +899,8 @@ def main(argv=None) -> int:
     parser.add_argument("--roi-stats", metavar="PATH",
                         help="measure the default ROIs on one image (pixel "
                              "counts, mean RGB/luma) and exit; use it to "
-                             "confirm/refine the APPROX rects against the "
-                             "oracle or a Godot capture")
+                             "re-measure the row-scan bands on the oracle or "
+                             "a Godot capture")
     parser.add_argument("--self-test", action="store_true",
                         help="run the built-in synthetic self-test and exit")
     args = parser.parse_args(argv)
