@@ -370,6 +370,7 @@ namespace {
 using just_godot::JCGameEvent;
 using just_godot::JCGameFlowState;
 using just_godot::JCGameSnapshot;
+using just_godot::JCResult;
 
 String string_from_view(std::string_view view) {
     return String(std::string(view).c_str());
@@ -1361,21 +1362,47 @@ Dictionary JCGameBridge::register_mission(const String &mission_id,
     return result;
 }
 
+JCResult<const std::vector<std::uint8_t> *>
+JCGameBridge::mission_payload_for(const std::string &id) {
+    const auto registered = missions_.find(id);
+    if (registered != missions_.end()) {
+        return JCResult<const std::vector<std::uint8_t> *>::ok(&registered->second);
+    }
+    const just_godot::MissionCatalogEntry *entry = shipped_catalog_.find(id);
+    if (entry == nullptr) {
+        return JCResult<const std::vector<std::uint8_t> *>::err(just_godot::JCError{
+            just_godot::JCErrorCode::out_of_range, "game_bridge", 0,
+            "unknown mission id '" + id + "' (not in the shipped catalog and not registered)"});
+    }
+    if (content_ == nullptr) {
+        return JCResult<const std::vector<std::uint8_t> *>::err(just_godot::JCError{
+            just_godot::JCErrorCode::invalid_argument, "game_bridge", 0,
+            "mission '" + id + "' (" + entry->archive_name +
+                ") needs the content service (boot with an install root or call content_open)"});
+    }
+    auto resolved = shipped_catalog_.resolve_mission(id, *content_->archive_reader());
+    if (!resolved.has_value()) {
+        return JCResult<const std::vector<std::uint8_t> *>::err(resolved.error());
+    }
+    // Cache exactly like a registration: the same id can start again and
+    // build_mission_world finds the bytes without a second archive read.
+    const auto stored = missions_.emplace(id, std::move(resolved.value()));
+    return JCResult<const std::vector<std::uint8_t> *>::ok(&stored.first->second);
+}
+
 Dictionary JCGameBridge::start_mission(const String &mission_id) {
     Dictionary result = flow_result(session_.get());
     if (session_ == nullptr) {
         return with_error(result, bridge_error("start_mission: boot() has not run"));
     }
     const std::string id = string_to_view(mission_id);
-    const auto entry = missions_.find(id);
-    if (entry == missions_.end()) {
+    const auto payload = mission_payload_for(id);
+    if (!payload.has_value()) {
         // A miss is a structured error naming the id — never fabricated.
-        just_godot::JCError error{just_godot::JCErrorCode::out_of_range, "game_bridge", 0,
-                                  "unknown mission id '" + id + "' (register_mission first)"};
-        return with_error(result, error);
+        return with_error(result, payload.error());
     }
     auto parsed = just_godot::jc_parse_mission(
-        std::span<const std::uint8_t>(entry->second.data(), entry->second.size()), "mission");
+        std::span<const std::uint8_t>(payload.value()->data(), payload.value()->size()), "mission");
     if (!parsed.has_value()) {
         // Unreachable for registered bytes (registration parsed them), but
         // total per the contract.
@@ -2423,12 +2450,10 @@ Dictionary JCGameBridge::build_mission_world(const String &mission_id) {
     if (id.empty()) {
         return with_error(result, bridge_error("build_mission_world: the mission id is empty"));
     }
-    const auto entry = missions_.find(id);
-    if (entry == missions_.end()) {
+    const auto payload = mission_payload_for(id);
+    if (!payload.has_value()) {
         // A miss is a structured error naming the id — never fabricated.
-        just_godot::JCError error{just_godot::JCErrorCode::out_of_range, "game_bridge", 0,
-                                  "unknown mission id '" + id + "' (register_mission first)"};
-        return with_error(result, error);
+        return with_error(result, payload.error());
     }
     if (content_ == nullptr) {
         return with_error(
@@ -2442,7 +2467,7 @@ Dictionary JCGameBridge::build_mission_world(const String &mission_id) {
     // parse feeds the mapping + the spawn-point census and is deterministic
     // over the same bytes.
     auto parsed = just_godot::jc_parse_mission(
-        std::span<const std::uint8_t>(entry->second.data(), entry->second.size()), "mission");
+        std::span<const std::uint8_t>(payload.value()->data(), payload.value()->size()), "mission");
     if (!parsed.has_value()) {
         return with_error(result, parsed.error());
     }
@@ -4062,14 +4087,63 @@ Dictionary JCGameBridge::frontend_navigate(const Dictionary &state, const String
 }
 
 PackedStringArray JCGameBridge::list_missions() {
-    // W11.5: the registered mission ids in the bridge's deterministic map
-    // order; the front end orders them naturally for the next-mission flow.
+    // W12.1: the full shipped catalog in table order (sorted by id), then the
+    // explicitly registered ids the table does not carry (bridge map order,
+    // deterministic).
     PackedStringArray ids;
+    for (const just_godot::ShippedMissionRecord &record : just_godot::jc_shipped_missions()) {
+        ids.push_back(String(record.id.c_str()));
+    }
     for (const auto &[mission_id, payload] : missions_) {
         (void)payload;
-        ids.push_back(String(mission_id.c_str()));
+        if (shipped_catalog_.find(mission_id) == nullptr) {
+            ids.push_back(String(mission_id.c_str()));
+        }
     }
     return ids;
+}
+
+Array JCGameBridge::mission_catalog() {
+    // W12.1: one row per catalog entry, in list_missions() order. The attach
+    // fields are the W1.2 mission-scoped attach table (cheap table lookup;
+    // the full world mapping stays in build_mission_world).
+    Array rows;
+    for (const just_godot::ShippedMissionRecord &record : just_godot::jc_shipped_missions()) {
+        Dictionary row;
+        row["id"] = string_from_view(record.id);
+        row["display_name"] = string_from_view(record.display_name);
+        row["archive_name"] = string_from_view(record.archive_name);
+        row["category"] = String(just_godot::jc_mission_category_name(record.category));
+        row["registered"] = missions_.contains(record.id);
+        const std::optional<just_godot::MissionWorldAttach> attach =
+            just_godot::jc_mission_attach_plan(record.id);
+        row["attach_scoped"] = attach.has_value();
+        Array extras;
+        if (attach.has_value()) {
+            for (const std::string &extra : attach->extra_world_specs) {
+                extras.push_back(string_from_view(extra));
+            }
+        }
+        row["extra_world_specs"] = extras;
+        rows.push_back(row);
+    }
+    for (const auto &[mission_id, payload] : missions_) {
+        (void)payload;
+        if (shipped_catalog_.find(mission_id) != nullptr) {
+            continue;
+        }
+        Dictionary row;
+        row["id"] = String(mission_id.c_str());
+        row["display_name"] = String(mission_id.c_str());
+        row["archive_name"] = String();
+        row["category"] = String("registered");
+        row["registered"] = true;
+        row["attach_scoped"] = false;
+        Array extras;
+        row["extra_world_specs"] = extras;
+        rows.push_back(row);
+    }
+    return rows;
 }
 
 String JCGameBridge::frontend_next_mission(const PackedStringArray &mission_ids,
@@ -5100,6 +5174,7 @@ void JCGameBridge::_bind_methods() {
     ClassDB::bind_method(D_METHOD("frontend_navigate", "state", "event", "dynamic_rows"),
                          &JCGameBridge::frontend_navigate, DEFVAL(0));
     ClassDB::bind_method(D_METHOD("list_missions"), &JCGameBridge::list_missions);
+    ClassDB::bind_method(D_METHOD("mission_catalog"), &JCGameBridge::mission_catalog);
     ClassDB::bind_static_method("JCGameBridge",
                                 D_METHOD("frontend_next_mission", "mission_ids", "current"),
                                 &JCGameBridge::frontend_next_mission);

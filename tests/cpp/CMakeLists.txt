@@ -54,6 +54,12 @@ catch_discover_tests(jc_archive_tests)
 # mission catalog (id -> decoded MissionDefinition, structured miss,
 # catalog->mission->VM smoke). Synthetic definitions only; the A1M1 corpus
 # case is an opt-in TEST_CASE that skips itself when JC_GAME_ROOT is unset.
+# test_mission_catalog.cpp covers W12.1: the single shipped mission table
+# (201 `.bl` entries: 21 story missions, 123 activities, 6 areas, 22
+# briefings, 29 global tables), archive resolution with labelled misses, the
+# deterministic resolution census and the unchanged W1.2 attach table;
+# synthetic archive fixtures plus one opt-in corpus case (JC_GAME_ROOT) that
+# resolves and parses every shipped mission.
 # test_mission_world_map.cpp covers the mission -> world mapping seam
 # (playability plan W1.2 + W1.4b): the derived cover-blo-instances rule,
 # terrain rect, mission-scoped attach table and sibling-.cgd fallback over
@@ -65,6 +71,7 @@ add_executable(jc_mission_tests
     test_mission_csv.cpp
     test_mission_runtime.cpp
     test_mission_support.cpp
+    test_mission_catalog.cpp
     test_mission_vm_handlers.cpp
     test_mission_world_map.cpp
     test_sequencer.cpp

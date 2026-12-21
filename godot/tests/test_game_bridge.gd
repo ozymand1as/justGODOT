@@ -683,14 +683,89 @@ func test_frontend_next_mission_and_registered_list() -> void:
 	expect_eq(str(bridge.frontend_next_mission(ids, "A1M10")), "A1M1", "the last wraps")
 	expect_eq(str(bridge.frontend_next_mission(PackedStringArray(), "A1M1")), "",
 			"empty list has no next")
-	# Registered missions list in the bridge's deterministic map order.
-	expect_eq(bridge.list_missions().size(), 0, "nothing registered yet")
+	# W12.1: the full shipped catalog lists first (single table source, 201
+	# `.bl` entries), then registered ids the table does not carry in map order.
+	var catalog_ids: PackedStringArray = bridge.list_missions()
+	expect_eq(catalog_ids.size(), 201, "the full shipped catalog is listed")
+	expect_eq(str(catalog_ids[0]), "A1M1", "catalog order starts at A1M1")
 	bridge.register_mission("b_mission", _synthetic_mission_bytes())
 	bridge.register_mission("a_mission", _synthetic_mission_bytes())
 	var listed: PackedStringArray = bridge.list_missions()
-	expect_eq(listed.size(), 2, "both registered missions listed")
-	expect_eq(str(listed[0]), "a_mission", "map order is deterministic (a first)")
-	expect_eq(str(listed[1]), "b_mission", "map order is deterministic (b second)")
+	expect_eq(listed.size(), 203, "catalog + both registered extras")
+	expect_eq(str(listed[201]), "a_mission", "map order is deterministic (a first)")
+	expect_eq(str(listed[202]), "b_mission", "map order is deterministic (b second)")
+
+
+func test_mission_catalog_full_shape() -> void:
+	var bridge := _bridge_or_skip()
+	if bridge == null:
+		return
+	bridge.boot("")
+	var rows: Array = bridge.mission_catalog()
+	expect_eq(rows.size(), 201, "one row per shipped `.bl` entry")
+	var counts := {"mission": 0, "activity": 0, "area": 0, "briefing": 0, "global": 0}
+	var by_id := {}
+	for value: Variant in rows:
+		var row: Dictionary = value
+		for key in ["id", "display_name", "archive_name", "category", "registered",
+				"attach_scoped", "extra_world_specs"]:
+			expect_true(row.has(key), "catalog row carries " + key)
+		var entry_id := str(row.get("id", ""))
+		by_id[entry_id] = row
+		var category := str(row.get("category", ""))
+		counts[category] = int(counts.get(category, 0)) + 1
+	expect_eq(by_id.size(), 201, "catalog ids are unique")
+	expect_eq(counts["mission"], 21, "21 story missions")
+	expect_eq(counts["activity"], 123, "123 activities")
+	expect_eq(counts["area"], 6, "6 employer-location areas")
+	expect_eq(counts["briefing"], 22, "22 briefings")
+	expect_eq(counts["global"], 29, "29 global tables")
+	var a1m1: Dictionary = by_id["A1M1"]
+	expect_eq(str(a1m1.get("display_name", "")), "A1M01", "story display name from missions.bl")
+	expect_eq(str(a1m1.get("archive_name", "")), "a1m1_mission.bl", "archive name")
+	expect_false(bool(a1m1.get("attach_scoped", true)), "A1M1 has no mission-scoped attach")
+	var a1m2: Dictionary = by_id["A1M2"]
+	expect_true(bool(a1m2.get("attach_scoped", false)), "A1M2 is attach-scoped")
+	expect_eq((a1m2.get("extra_world_specs", []) as Array).size(), 2, "two extra worlds")
+	var a2m10: Dictionary = by_id["A2M10"]
+	expect_eq(str(a2m10.get("display_name", "")), "A1M10",
+			"the shipped missions.bl label is kept verbatim")
+	expect_eq(bridge.mission_catalog(), rows, "the catalog listing is deterministic")
+
+
+func test_start_catalog_mission_without_content_is_labelled() -> void:
+	var bridge := _bridge_or_skip()
+	if bridge == null:
+		return
+	bridge.boot("")
+	bridge.menu_action("boot_complete")
+	var result: Dictionary = bridge.start_mission("A2M10")
+	expect_eq(str(result.get("disposition", "")), "error",
+			"no content service: a shipped mission cannot resolve")
+	var error: Dictionary = result.get("error", {})
+	expect_true(str(error.get("reason", "")).contains("A2M10"), "the miss names the id")
+	var unknown: Dictionary = bridge.start_mission("NOPE")
+	expect_eq(str(unknown.get("disposition", "")), "error", "unknown id is a labelled miss")
+	expect_true(str((unknown.get("error", {}) as Dictionary).get("reason", "")).contains("NOPE"),
+			"the unknown id is named")
+
+
+func test_start_non_a1m1_mission_is_data_driven() -> void:
+	# The corpus path: JC_GAME_ROOT must be set (the runner reports it). Every
+	# shipped mission starts from the one catalog table + archive resolution;
+	# A2M10 proves no per-mission code exists for a mission other than A1M1.
+	var root := OS.get_environment("JC_GAME_ROOT")
+	if root.is_empty():
+		return # no installation: the corpus path self-skips
+	var bridge := _bridge_or_skip()
+	if bridge == null:
+		return
+	var booted: Dictionary = bridge.boot(root)
+	expect_eq(str(booted.get("disposition", "")), "ok", "boot with JC_GAME_ROOT succeeds")
+	bridge.menu_action("boot_complete")
+	var started: Dictionary = bridge.start_mission("A2M10")
+	expect_eq(str(started.get("disposition", "")), "ok", "A2M10 starts from the catalog")
+	expect_eq(str(started.get("flow", "")), "loading", "the session moved to loading")
 
 
 func test_frontend_art_class_helpers() -> void:

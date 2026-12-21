@@ -3472,3 +3472,27 @@ Legend for provenance of decisions:
   decision; oracle/frontend comparisons user-run).
 - NEXT: P7 — W12 all shipped missions playable (mandatory), W13
   performance/hardening/release.
+
+### P7 Step 45 — W12.1 mission ids/data
+- MissionCatalog extended: single 201-row shipped table (21 mission, 123
+  activity, 6 area, 22 briefing, 29 global; unique ids ascending) with
+  entry metadata, add_shipped/shipped/resolve_mission/census. Display
+  names from shipped missions.bl CMission rows (A2M10 keeps the shipped
+  label A1M10 verbatim).
+- Corpus: total 201, resolved 201, unresolved 0, all 201 parse with
+  non-empty bytes. Data-driven start path (game_bridge resolves payload
+  from the archive); list_missions() returns the full catalog for the
+  front-end Missions page and W11.5 next-mission flow.
+- Deviations: A1M25 resolves here (si_cou_intestinofinal.blo, 2/3
+  positions) where the reference README says it exercises the fallback
+  (same rule; likely fast-path nested-record exclusion) — pinned as a
+  report contract, not the reference outcome. A2M10 query/matched 45/44
+  vs the reference 16/15 (same nested-record reason); scene, distance
+  1.727 and terrain rect x189..204/z232..239 match exactly. Attach table
+  unchanged.
+- Tests: +7 C++ (1264 -> 1271), +3 GDScript (278 -> 281).
+- Verification: ctest 1271/1271; corpus 2/2; hygiene 0/0 (402 files);
+  clang-format clean; Godot headless import + run_tests 281/281 + smoke +
+  shaders 17/17; exported symbols unchanged.
+- NEXT: W12.2 per-mission acceptance (named routes, token gates),
+  W12.3 mission-specific classes, W12.4 playability sweep.

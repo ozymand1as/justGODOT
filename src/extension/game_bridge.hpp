@@ -2,6 +2,7 @@
 
 #include "core/jc_error.hpp"
 #include "extension/streaming_bridge.hpp"
+#include "mission/mission_catalog.hpp"
 #include "runtime/game_session.hpp"
 #include "runtime/player_controller.hpp"
 #include "runtime/spawn_sink.hpp"
@@ -58,13 +59,16 @@
 //
 // Registered missions (W0.2 start_mission by id): the bridge stores the raw
 // `.bl`-format payloads in a std::map keyed by mission id (fixed lookup
-// order, no hash-container iteration) and re-parses on start. It does NOT
-// reuse MissionCatalog: a catalog entry stores a MissionDefinition by value,
-// and MissionDefinition is move-only (its retained raw tree carries
-// unique_ptr children), so a catalog lookup could never hand the definition
-// to session->start_mission without re-parsing anyway. Registration parses
-// once (fail fast, structured error) and keeps the original bytes, so the
-// same id can start again after a full mission round trip.
+// order, no hash-container iteration) and re-parses on start. W12.1 adds the
+// shipped MissionCatalog table beside it: list_missions() reports the full
+// catalog, and start_mission/build_mission_world resolve an unregistered
+// shipped id from the opened archive (mission_catalog.hpp resolve_mission),
+// caching the bytes in the same map. The catalog stores metadata only (no
+// MissionDefinition by value), so a catalog lookup still never hands a
+// move-only definition to session->start_mission: the bytes are parsed at
+// start, exactly like a registration. Registration parses once (fail fast,
+// structured error) and keeps the original bytes, so the same id can start
+// again after a full mission round trip.
 //
 // Terrain (W1.3): load_terrain_global()/load_terrain_for_rect() turn the
 // opened content service's GlobalHeights record (672811098) into the
@@ -388,12 +392,14 @@ public:
     // unchanged). Nothing partial is stored on failure.
     Dictionary register_mission(const String &mission_id, const PackedByteArray &payload);
 
-    // Starts the registered mission with this id (W0.2). Requires the booted
-    // session in the "front_end" flow state. Misses are structured errors
-    // (out_of_range, the id named in the reason) — never fabricated. Returns
-    // {disposition, flow, error}; on success flow is "loading" (the session's
-    // start_mission moves FrontEnd -> Loading; menu_action("loading_complete")
-    // then moves Loading -> Playing).
+    // Starts the registered mission with this id (W0.2), or a shipped
+    // catalog mission resolved from the opened archive (W12.1: the catalog
+    // table names every shipped `.bl`; no per-mission code). Requires the
+    // booted session in the "front_end" flow state. Misses are structured
+    // errors (out_of_range, the id named in the reason) — never fabricated.
+    // Returns {disposition, flow, error}; on success flow is "loading" (the
+    // session's start_mission moves FrontEnd -> Loading; menu_action
+    // ("loading_complete") then moves Loading -> Playing).
     Dictionary start_mission(const String &mission_id);
 
     // Starts one mission from raw payload bytes without registering an id
@@ -1082,9 +1088,18 @@ public:
     Dictionary frontend_navigate(const Dictionary &state, const String &event,
                                  int64_t dynamic_rows = 0);
 
-    // The ids of the missions registered in this bridge, in the bridge's
-    // deterministic map order. Empty when none is registered.
+    // The full shipped mission catalog ids (W12.1): every row of the single
+    // table source in ascending id order, followed by explicitly registered
+    // ids that the table does not carry (bridge map order, deterministic).
+    // The front-end Missions page and the W11.5 next-mission flow consume it.
     PackedStringArray list_missions();
+
+    // The full catalog as rows: Array[Dictionary] with {id, display_name,
+    // archive_name, category, registered, attach_scoped, extra_world_specs}.
+    // `attach_scoped`/`extra_world_specs` come from the W1.2 attach table
+    // (mission_world_map.hpp); the rest from the shipped table. Deterministic
+    // order: list_missions() order.
+    Array mission_catalog();
 
     // W11.5 next-mission order: the id after `current` in natural campaign
     // order (A1M2 before A1M10; wraps), or "" when the list is empty.
@@ -1315,6 +1330,17 @@ private:
     // Registered mission payloads: id -> original `.bl`-format bytes.
     // std::map: fixed ordered lookup, no hash-container iteration.
     std::map<std::string, std::vector<std::uint8_t>> missions_;
+
+    // W12.1 shipped mission table (the single source in mission_catalog.cpp):
+    // id -> archive name/category/display. Built once per bridge; resolution
+    // goes through the opened content service and caches into missions_.
+    just_godot::MissionCatalog shipped_catalog_ = just_godot::MissionCatalog::shipped();
+
+    // W12.1: bytes for `id` - an explicit registration first, else the
+    // shipped catalog resolved from the archive (cached into missions_ on
+    // success). Errors name the id and the reason.
+    just_godot::JCResult<const std::vector<std::uint8_t> *>
+    mission_payload_for(const std::string &id);
 
     // W11.6 save slots: the slot home configured by the Godot caller (the
     // globalized user:// directory) and the id of the mission started last
