@@ -211,11 +211,12 @@ entry is stale, so a new gap cannot appear silently.
 
 - **Frontend parity is user-run.** Headless CI cannot present a frame, so the
   frame-4230 gate and menu screenshots need a desktop GPU run.
-- **Shadows** stay A/B. The projected mask pass now feeds real world-assembly
+- **Shadows** stay A/B. The projected mask pass feeds real world-assembly
   instances, agent and vehicle actors through the decoded 64 m follow cell, and
-  the frame-4230 capture enables it. The rendered mask and the frame comparison
-  still need a desktop GPU run, and the gate's shadow ROI is diagnostic-only
-  until a screen projection is decoded.
+  the frame-4230 capture enables it. The rendered mask is verified on a desktop
+  GPU (`--frame4230-mask` writes the mask and its statistics); the frame
+  comparison stays user-run, and the gate's shadow ROI is diagnostic-only until
+  a screen projection is decoded.
 - **78 missions blocked** by mission-VM tokens (see above).
 - **Minimap** is a labelled equivalent (ramp + raster + roads); the guest 8x8
   tile bake is not implemented.

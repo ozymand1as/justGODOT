@@ -16,6 +16,9 @@ extends SceneTree
 ##   --frame4230-size=WxH      window size (default 640x480, the oracle size)
 ##   --frame4230-keep-hud      keep the HUD (the baseline rendered it off)
 ##   --frame4230-keep-player   keep the player visuals (baseline: no player)
+##   --frame4230-mask[=PATH]   also save the projected shadow-mask target and
+##                            print its contract statistics (default
+##                            build/frame4230_mask.png)
 ##
 ## The script forces capture mode on even without an explicit --frame4230
 ## flag, loads the project main scene and lets game_root.gd own the capture:

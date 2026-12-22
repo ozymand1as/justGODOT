@@ -127,11 +127,13 @@ signal quit_requested
 ## baseline rendered off (the m11 re-measure used --hud off --no-player).
 ## --frame4230-minimap[-bake] composes one minimap frame around the decoded
 ## camera eye and shows the HUD minimap (the bake variant draws the C5
-## world-data bake as the raster) for an oracle-crop compare. The
-## mode is headless-safe: without a display server it prints a labelled SKIP
-## with the frontend instructions and writes nothing. On a presented frame the
-## capture also enables the projected shadow mask (C2) with the real casters of
-## the followed 64 m cell. The printed gate command
+## world-data bake as the raster) for an oracle-crop compare.
+## --frame4230-mask[=PATH] also saves the projected shadow-mask target and
+## prints its contract statistics plus the receiver UV rows (C2 evidence).
+## The mode is headless-safe: without a display server it prints a labelled
+## SKIP with the frontend instructions and writes nothing. On a presented
+## frame the capture also enables the projected shadow mask (C2) with the real
+## casters of the followed 64 m cell. The printed gate command
 ## is tools/frame4230_gate.py with the reference from
 ## $JC_FRAME4230_REFERENCE (the oracle PPM is external, never committed).
 ##
@@ -166,6 +168,12 @@ const FRAME4230_FLAG: String = "--frame4230"
 const FRAME4230_DEFAULT_OUTPUT: String = "res://../build/frame4230_capture.png"
 const FRAME4230_DEFAULT_WARMUP: int = 8
 const FRAME4230_DEFAULT_SIZE: Vector2i = Vector2i(640, 480)
+## C2 mask evidence capture: `--frame4230-mask[=PATH]` also saves the
+## projected shadow-mask target (the 1024^2 SubViewport) and prints its
+## contract statistics (white clear fraction, non-white caster coverage,
+## bbox, RGBA FNV hash) plus the receiver UV rows. Empty = not requested.
+const FRAME4230_MASK_FLAG: String = "--frame4230-mask"
+const FRAME4230_MASK_DEFAULT_OUTPUT: String = "res://../build/frame4230_mask.png"
 
 ## --- C6 shader pixel probe -------------------------------------------------
 ## `--shader-pixels[=DIR]` renders the 17 shaders offscreen (256x256 each) into
@@ -4658,6 +4666,7 @@ static func parse_frame4230_capture_args(args: PackedStringArray) -> Dictionary:
 		"size": FRAME4230_DEFAULT_SIZE,
 		"hide_hud": true,
 		"hide_player": true,
+		"mask_output": "",
 	}
 	var index: int = 0
 	while index < args.size():
@@ -4691,6 +4700,12 @@ static func parse_frame4230_capture_args(args: PackedStringArray) -> Dictionary:
 			options["hide_hud"] = false
 		elif arg == "--frame4230-keep-player":
 			options["hide_player"] = false
+		elif arg == FRAME4230_MASK_FLAG:
+			options["mask_output"] = FRAME4230_MASK_DEFAULT_OUTPUT
+		elif arg.begins_with(FRAME4230_MASK_FLAG + "="):
+			var mask_value: String = arg.substr(FRAME4230_MASK_FLAG.length() + 1)
+			if not mask_value.is_empty():
+				options["mask_output"] = mask_value
 		index += 1
 	return options
 
@@ -4990,7 +5005,117 @@ func finish_frame4230_capture() -> Dictionary:
 	if camera != null:
 		print("frame4230 camera: eye %s forward %s fov %s" % [
 			str(camera.global_position), str(-camera.global_basis.z), str(camera.fov)])
+	if shadow_enabled and not str(frame4230_capture_options.get("mask_output", "")).is_empty():
+		report["mask"] = _save_shadow_mask_capture(
+			str(frame4230_capture_options.get("mask_output", "")))
 	print("frame4230 gate: %s" % report["gate_command"])
+	return report
+
+
+## C2 evidence capture: saves the projected shadow-mask target (the 1024^2
+## SubViewport the capture already renders with the mask enabled) and prints
+## its contract statistics: the decoded white clear, the non-white caster
+## coverage (count, fraction, bbox), the RGBA FNV-1a hash (the shader probe
+## convention: evidence for one host, never a pinned golden) and the receiver
+## UV rows that the gate's exact matrix pins. Returns
+## {disposition, path, width, height, white_pixels, white_fraction,
+## black_pixels, other_pixels, non_white_pixels, bbox, rgba_fnv_hash,
+## receiver_rows, cell, simulation_hash_before/after}. Never fabricates: a
+## missing mask pass or an empty image is a labelled skip.
+func _save_shadow_mask_capture(configured: String) -> Dictionary:
+	var report: Dictionary = {
+		"disposition": "skipped",
+		"reason": "",
+		"path": "",
+	}
+	if shadow_viewport == null or not is_instance_valid(shadow_viewport):
+		report["reason"] = "no shadow mask pass"
+		return report
+	var texture: Texture2D = shadow_viewport.get_texture()
+	if texture == null:
+		report["reason"] = "no mask texture"
+		return report
+	var image: Image = texture.get_image()
+	if image == null or image.get_width() == 0 or image.get_height() == 0:
+		report["reason"] = "mask image is empty"
+		return report
+	if image.get_format() != Image.FORMAT_RGBA8:
+		image.convert(Image.FORMAT_RGBA8)
+	var path: String = configured
+	if configured.begins_with("res://") or configured.begins_with("user://"):
+		path = ProjectSettings.globalize_path(configured).simplify_path()
+	var directory := path.get_base_dir()
+	if not directory.is_empty():
+		DirAccess.make_dir_recursive_absolute(directory)
+	var error: Error = image.save_png(path)
+	if error != OK:
+		report["reason"] = error_string(error)
+		return report
+	var width := image.get_width()
+	var height := image.get_height()
+	var data: PackedByteArray = image.get_data()
+	var white := 0
+	var black := 0
+	var other := 0
+	var min_x := width
+	var min_y := height
+	var max_x := -1
+	var max_y := -1
+	for y: int in range(height):
+		for x: int in range(width):
+			var offset: int = (y * width + x) * 4
+			var red: int = data[offset]
+			var green: int = data[offset + 1]
+			var blue: int = data[offset + 2]
+			if red == 255 and green == 255 and blue == 255:
+				white += 1
+			else:
+				if red == 0 and green == 0 and blue == 0:
+					black += 1
+				else:
+					other += 1
+				min_x = mini(min_x, x)
+				min_y = mini(min_y, y)
+				max_x = maxi(max_x, x)
+				max_y = maxi(max_y, y)
+	var hash_value: int = JCShaderPixelProbe.hash_bytes(data)
+	var receiver: Dictionary = shadow_report.get("receiver", {})
+	report["disposition"] = "ok"
+	report["path"] = path
+	report["width"] = width
+	report["height"] = height
+	report["white_pixels"] = white
+	report["white_fraction"] = float(white) / float(width * height)
+	report["black_pixels"] = black
+	report["other_pixels"] = other
+	report["non_white_pixels"] = black + other
+	report["bbox"] = [min_x, min_y, max_x, max_y] if max_x >= 0 else []
+	report["rgba_fnv_hash"] = hash_value
+	report["rgba_fnv_hash_hex"] = JCShaderPixelProbe.format_hash(hash_value)
+	report["receiver_rows"] = receiver.get("rows", [])
+	report["receiver_row_lengths"] = receiver.get("row_lengths", [])
+	report["cell"] = shadow_caster_report.get("cell", [])
+	report["simulation_hash_before"] = int(
+		shadow_caster_report.get("simulation_hash_before", -1))
+	report["simulation_hash_after"] = int(
+		shadow_caster_report.get("simulation_hash_after", -1))
+	print("frame4230 shadow mask: %s (%dx%d, white %d = %.6f, non-white %d [black %d, other %d], bbox %s, rgba-fnv %s)" % [
+		path, width, height, white, float(white) / float(width * height),
+		black + other, black, other, str(report["bbox"]),
+		str(report["rgba_fnv_hash_hex"])])
+	print("frame4230 shadow mask receiver rows: %s (lengths %s)" % [
+		str(report["receiver_rows"]), str(report["receiver_row_lengths"])])
+	print("frame4230 shadow mask casters: total %d counts %s considered %d culled %d plan %d centre %s" % [
+		int(shadow_caster_report.get("total", 0)),
+		str(shadow_caster_report.get("counts", {})),
+		int(shadow_caster_report.get("considered", 0)),
+		int(shadow_caster_report.get("culled", 0)),
+		int(shadow_caster_report.get("plan_hash", 0)),
+		str(shadow_caster_report.get("cell_centre", []))])
+	print("frame4230 shadow mask cell: %s simulation hash %d -> %d (%s)" % [
+		str(report["cell"]), int(report["simulation_hash_before"]),
+		int(report["simulation_hash_after"]),
+		"unchanged" if int(report["simulation_hash_before"]) == int(report["simulation_hash_after"]) else "MOVED"])
 	return report
 
 

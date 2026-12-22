@@ -415,7 +415,7 @@ std::vector<std::string> current_red_gates() {
         "ci.cross_platform_unverified", "frontend.frame4230_psnr",
         "frontend.menu_oracle_shots",   "minimap.tile_bake",
         "mission_vm.blocked_missions",  "mission_vm.unhandled_tokens",
-        "navigation.interior_ceiling",  "shadows.projected_mask",
+        "navigation.interior_ceiling",
     };
 }
 
@@ -527,23 +527,23 @@ TEST_CASE("release gate: closing a gap needs evidence and a green gate", "[relea
     // The same gate in both lists fails, and the union check stays satisfied
     // only because the duplicate is caught by the disjointness rule.
     const std::vector<ClosedGap> closed_open = {
-        ClosedGap{"shadows.projected_mask", "W99.1",
+        ClosedGap{"minimap.tile_bake", "W99.1",
                   "proved by docs/known-gaps-plan.md [release][known-gaps]"}};
     const std::vector<std::string> both =
         check_gap_registry(open, closed_open, current_red_gates());
     REQUIRE(std::find(both.begin(), both.end(),
-                      "gate is both open and closed: shadows.projected_mask") != both.end());
+                      "gate is both open and closed: minimap.tile_bake") != both.end());
 
     // A gate missing from both lists fails (silent deletion).
     std::vector<KnownGap> short_open = open;
     short_open.erase(std::find_if(short_open.begin(), short_open.end(), [](const KnownGap &gap) {
-        return gap.gate == "shadows.projected_mask";
+        return gap.gate == "minimap.tile_bake";
     }));
     std::vector<std::string> reds = current_red_gates();
-    reds.erase(std::find(reds.begin(), reds.end(), "shadows.projected_mask"));
+    reds.erase(std::find(reds.begin(), reds.end(), "minimap.tile_bake"));
     const std::vector<std::string> missing = check_gap_registry(short_open, {}, reds);
     REQUIRE(std::find(missing.begin(), missing.end(),
-                      "registry gate is in neither list: shadows.projected_mask") != missing.end());
+                      "registry gate is in neither list: minimap.tile_bake") != missing.end());
 }
 
 TEST_CASE("release gate: a new red fails until documented and a stale entry fails",

@@ -45,6 +45,7 @@ func test_parse_frame4230_args() -> void:
 			"--frame4230-keep-hud",
 			"--frame4230-keep-player",
 			"--frame4230-minimap-bake",
+			"--frame4230-mask=build/c_mask.png",
 			"--unrelated=1",
 		]))
 	expect_eq(String(tuned["mission"]), "A1M1", "mission id")
@@ -54,6 +55,12 @@ func test_parse_frame4230_args() -> void:
 	expect_false(bool(tuned["hide_player"]), "keep player")
 	expect_true(bool(tuned["minimap"]), "minimap capture implied")
 	expect_true(bool(tuned["minimap_bake"]), "bake raster requested")
+	expect_eq(String(tuned["mask_output"]), "build/c_mask.png", "mask capture path")
+	var mask_default: Dictionary = JCGameRoot.parse_frame4230_capture_args(
+		PackedStringArray(["--frame4230-mask"]))
+	expect_eq(String(mask_default["mask_output"]), "res://../build/frame4230_mask.png",
+		"bare mask flag keeps the default path")
+	expect_eq(String(defaults["mask_output"]), "", "mask capture is off by default")
 
 	# Malformed values keep the defaults; negative warm-up clamps to zero.
 	var malformed: Dictionary = JCGameRoot.parse_frame4230_capture_args(

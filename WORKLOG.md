@@ -4707,3 +4707,45 @@ Legend for provenance of decisions:
 - Open gap registry 9 -> 8, closed registry 19 -> 20. Gate closed:
   `fmv.webm_codec` moved to `docs/known-gaps-closed.txt` with the desktop
   frame-backend playback and its pinned tests as evidence.
+
+### Wave C2 follow-up — GPU mask capture and closure (W14.13, gate closed)
+- `--frame4230-mask[=PATH]` (default `build/frame4230_mask.png`) saves the
+  projected shadow-mask SubViewport and prints its contract statistics: size,
+  white-clear fraction, the non-white coverage split (black/other), the bbox,
+  the RGBA FNV-1a hash, the receiver UV rows and the caster census. The capture
+  keeps enabling the mask (A/B) as before.
+- GPU capture on this host (Apple M1 Pro, Godot 4.4 Vulkan/MoltenVK):
+  `Godot --path godot --rendering-driver vulkan -- --frame4230=res://../build/progress_shots/c2_shadow_w1413/frame4230_shadow.png --frame4230-mask=res://../build/progress_shots/c2_shadow_w1413/frame4230_shadow_mask.png`
+- Mask numbers: 1024x1024, white 1,048,155 px = 0.999599, non-white 421 px (all
+  black, 0 other), bbox x477..550 y473..544, RGBA FNV-1a `f0ef29a6ea04c3d4`.
+  The coverage spans u -8.17..+9.10 m and v -10.92..+9.24 m around the box
+  centre, inside the decoded 64 m follow cell (cell `[230, -216]`). An
+  independent decode of the saved PNG with the `tools/frame4230_gate.py`
+  reader sees exactly two colours (white and black), every non-white pixel
+  inside the bbox and every pixel outside it white: the X8R8G8B8 -> RGBA8
+  contract. The casters in this no-mission capture are the labelled fallback
+  proxies; the real-caster collection is covered headlessly by
+  `godot/tests/test_shadow_mask.gd`.
+- Receiver UV rows are the pinned §5.6 matrix: u `[0.00361076, 0.0,
+  -0.00211607, -81.819]`, v `[0.00148176, -0.00189144, 0.0025284, 13.6147]`,
+  d `[-0.000693778, -0.002126, -0.00118383, -5.28847]`; row lengths
+  `0.008369007/0.006975948/0.002529949`.
+- A/B simulation hash: mask off/on over 10 fixed ticks both
+  `-5099009995652363594` (equal); a mid-run off -> on toggle keeps the same
+  hash. Pinned by `godot/tests/test_shadow_mask.gd`.
+- The shadow ROI stays diagnostic-only: its bbox is in mask TEXTURE space and
+  no screen projection is decoded (`tools/frame4230_gate.py`,
+  `tests/python/test_frame4230_gate.py`).
+- `--frame4230-mission=A1M1` was not used for this evidence: on this host the
+  mission start spends minutes in archive resolution and then spins in spawn
+  realization (pre-existing, outside this step). The mask contract above is
+  the rendered proof; the mission-caster path stays headless-tested.
+- Files: `godot/scripts/game_root.gd`, `godot/tests/test_frame4230_capture.gd`,
+  `tools/capture_frame4230.gd`, `tests/cpp/test_release_gate.cpp`,
+  `docs/known-gaps.txt`, `docs/known-gaps-closed.txt`, `docs/user-guide.md`,
+  `WORKLOG.md`.
+- Verification: `cmake --build --preset debug`; `ctest --preset debug`
+  1359/1359; Godot headless `run_tests.gd` 336/336; hygiene 437 files 0/0;
+  `git diff --check` clean.
+- Open gap registry 8 -> 7, closed registry 20 -> 21. Gate closed:
+  `shadows.projected_mask` moved to `docs/known-gaps-closed.txt`.
