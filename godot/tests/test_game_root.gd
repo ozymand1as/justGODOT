@@ -258,11 +258,16 @@ func test_movie_layer_observes_snapshot_and_forwards_the_report() -> void:
 	var registered: Dictionary = game_root.register_movie_from_manifest("M01Intro",
 			_movie_manifest_text())
 	expect_eq(registered.get("disposition", ""), "ok", "synthetic movie registers")
+	# wall_start is the mission tick time, never a clock read: tick 1500 at the
+	# fixed 120 Hz rate is 12.5 s handed to the movie layer.
+	game_root.tick = 1500
 	game_root.last_snapshot = {
 		"command_state": {"movie_playing": true, "movie_subject": "M01Intro"},
 	}
 	game_root._drive_movie_layer()
 	expect_true(game_root.movie_control.playing, "the play request starts the movie")
+	expect_true(absf(game_root.movie_control.wall_start - 12.5) < 0.0001,
+			"wall_start is the tick-derived mission time")
 	for _tick: int in range(120):
 		game_root._drive_movie_layer()
 	expect_eq(game_root.movie_control.frames_decoded, 30,
@@ -301,6 +306,59 @@ func test_movie_layer_observes_snapshot_and_forwards_the_report() -> void:
 	game_root.shutdown()
 	game_root.free()
 	set_game_root(previous)
+
+
+## W14.24: the production subject index (written by
+## tools/convert_mission_fmv.py) is the only owner of the mission subject ->
+## converted manifest mapping; the root registers exactly what it lists and
+## treats a missing index or mission as a normal "missing", never a crash.
+func test_mission_movie_index_registers_subjects() -> void:
+	var directory: String = create_temp_dir("mission_movies")
+	if directory.is_empty():
+		return
+	var video_root: String = directory.path_join("video")
+	var manifest_dir: String = video_root.path_join("0123456789abcdef")
+	DirAccess.make_dir_recursive_absolute(manifest_dir)
+	write_fixture_text(manifest_dir, "metadata.json", _movie_manifest_text())
+	write_fixture_text(video_root, "mission_movies.json", JSON.stringify({
+		"schema_version": 1,
+		"missions": {
+			"A1M1": [
+				{"subject": "a1m1_intro_sequence", "movie": "M01Intro",
+					"manifest": "0123456789abcdef/metadata.json"},
+				{"subject": "A1M1_fmvoutro_relayed_play", "movie": "M01Outro",
+					"manifest": "0123456789abcdef/metadata.json"},
+			],
+		},
+	}) + "\n")
+	var game_root := JCGameRoot.new()
+	var production_root: String = JCGameRoot.video_import_root()
+	expect_true(production_root.ends_with("build/import/video"),
+			"the production video root is the build import dir: %s" % production_root)
+	expect_false(production_root.contains(".."), "the production video root is simplified")
+	var report: Dictionary = game_root.register_mission_movies("A1M1", video_root)
+	expect_eq(String(report.get("disposition", "")), "ok", "the index rows register")
+	expect_eq((report.get("registered", []) as Array).size(), 2, "two subjects registered")
+	if game_root.movie_control != null:
+		expect_true(game_root.movie_control.movies.has("a1m1_intro_sequence"),
+				"the intro subject resolves")
+		expect_true(game_root.movie_control.movies.has("A1M1_fmvoutro_relayed_play"),
+				"the outro subject resolves")
+		var entry: Dictionary = game_root.movie_control.movies.get("a1m1_intro_sequence", {})
+		expect_eq(int((entry.get("manifest", {}) as Dictionary).get("frame_count", 0)), 247,
+				"the registered manifest is the converted one")
+	# A mission the index does not list, and a missing index, are "missing".
+	expect_eq(String(game_root.register_mission_movies("ZZZ", video_root).get(
+			"disposition", "")), "missing", "an unlisted mission is missing")
+	expect_eq(String(game_root.register_mission_movies("A1M1",
+			directory.path_join("absent")).get("disposition", "")), "missing",
+			"a missing index is missing")
+	# A malformed index is a structured error, not a crash.
+	write_fixture_text(video_root, "mission_movies.json", "[]\n")
+	expect_eq(String(game_root.register_mission_movies("A1M1", video_root).get(
+			"disposition", "")), "error", "a malformed index is an error")
+	game_root.free()
+	remove_tree(directory)
 
 
 ## W5.6: the command-state HUD consumes the snapshot block (HUD flag, FMV

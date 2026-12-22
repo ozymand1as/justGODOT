@@ -217,6 +217,12 @@ const FRONTEND_MENU_NODE_NAME: String = "FrontendMenu"
 ## W11.6 slot home: a user:// directory, NEVER inside the installation. The
 ## bridge receives its globalized absolute path.
 const SAVE_DIRECTORY: String = "user://saves"
+## W14.24 FMV: the untracked video import root and the subject index
+## tools/convert_mission_fmv.py writes there (mission subject -> converted
+## metadata.json). The index is the single owner of the native subject
+## mapping; this root only registers what it lists.
+const VIDEO_IMPORT_DIR: String = "res://../build/import/video"
+const MISSION_MOVIE_INDEX_NAME: String = "mission_movies.json"
 ## W11.6 autosave slot written when the mission VM services a checkpoint.
 const AUTOSAVE_SLOT: int = 0
 ## W11.3: the pause action bit (kJCInputActionPause; mirrors input_bridge.gd
@@ -3283,6 +3289,74 @@ func register_movie_from_manifest(subject: String, manifest_text: String,
 			audio_dir, audio_bus)
 
 
+## The globalized untracked video import root (build/import/video).
+static func video_import_root() -> String:
+	return ProjectSettings.globalize_path(VIDEO_IMPORT_DIR).simplify_path()
+
+
+## W14.24: registers the converted movies the subject index lists for
+## `mission_id`, so a mission's CGuiFMVObject play tokens resolve to real
+## content. tools/convert_mission_fmv.py owns the native subject mapping and
+## writes `<video root>/mission_movies.json`; this root never guesses a
+## subject. `video_root` overrides the production import root in tests.
+## Missing index or mission rows are a normal "missing" (the mission then
+## reports labelled missing content), never a crash. Returns
+## {disposition, mission, registered, skipped, error}.
+func register_mission_movies(mission_id: String, video_root: String = "") -> Dictionary:
+	var report: Dictionary = {
+		"disposition": "missing",
+		"mission": mission_id,
+		"registered": [],
+		"skipped": [],
+		"error": {},
+	}
+	if mission_id.is_empty():
+		report["disposition"] = "error"
+		report["error"] = {"reason": "empty mission id"}
+		return report
+	if video_root.is_empty():
+		video_root = video_import_root()
+	var index_path: String = video_root.path_join(MISSION_MOVIE_INDEX_NAME)
+	if not FileAccess.file_exists(index_path):
+		return report
+	var text: String = FileAccess.get_file_as_string(index_path)
+	var parsed: Variant = JSON.parse_string(text)
+	if not (parsed is Dictionary):
+		report["disposition"] = "error"
+		report["error"] = {"reason": "movie index is not a JSON object: %s" % index_path}
+		return report
+	var missions: Variant = (parsed as Dictionary).get("missions", {})
+	if not (missions is Dictionary):
+		report["disposition"] = "error"
+		report["error"] = {"reason": "movie index has no missions object: %s" % index_path}
+		return report
+	var rows: Variant = (missions as Dictionary).get(mission_id, [])
+	if not (rows is Array):
+		report["disposition"] = "error"
+		report["error"] = {"reason": "movie index rows are not an array: %s" % mission_id}
+		return report
+	for row: Variant in rows:
+		if not (row is Dictionary):
+			report["skipped"].append({"subject": "", "reason": "row is not an object"})
+			continue
+		var subject: String = String((row as Dictionary).get("subject", ""))
+		var manifest: String = String((row as Dictionary).get("manifest", ""))
+		if subject.is_empty() or manifest.is_empty():
+			report["skipped"].append({"subject": subject,
+					"reason": "row misses subject or manifest"})
+			continue
+		var registered: Dictionary = register_movie(subject, video_root.path_join(manifest))
+		if String(registered.get("disposition", "")) == "ok":
+			report["registered"].append(subject)
+		else:
+			report["skipped"].append({"subject": subject,
+					"reason": str((registered.get("error", {}) as Dictionary).get(
+							"reason", "registration rejected"))})
+	if not (report["registered"] as Array).is_empty():
+		report["disposition"] = "ok"
+	return report
+
+
 ## W11.1 driver: hands the snapshot command-state to the FMV layer and advances
 ## it one fixed tick while it plays. wall_start is the mission tick time (a
 ## parameter; the layer never reads a clock). Guarded no-op without a snapshot
@@ -4131,6 +4205,11 @@ func begin_mission(mission_id: String) -> Dictionary:
 			debug_log.warn("mission start rejected: %s" % str(started.get("error", {})))
 		finish_loading()
 		return started
+	# W14.24: register the mission's converted movies under their VM subjects
+	# before the first command-state drive can request one.
+	var movies: Dictionary = register_mission_movies(mission_id)
+	if String(movies.get("disposition", "")) == "error" and debug_log != null:
+		debug_log.warn("mission movies not registered: %s" % str(movies.get("error", {})))
 	set_loading_progress(2, 4)
 	var entered: Dictionary = game_bridge.menu_action("loading_complete")
 	if entered.get("disposition", "") != "ok":

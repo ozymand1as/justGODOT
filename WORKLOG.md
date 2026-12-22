@@ -4651,3 +4651,53 @@ Legend for provenance of decisions:
 - Open gap registry 10 -> 9, closed registry 18 -> 19. Gate closed:
   `frontend.shader_pixels` moved to `docs/known-gaps-closed.txt` with the
   pixel probe as evidence.
+
+### Wave E1 follow-up — desktop frame-backend playback (W14.24, gate closed)
+- Production registration: `tools/convert_mission_fmv.py` owns the native
+  mission subject table (`a1m1_intro_sequence` -> M01Intro;
+  `A1M1_fmvoutro_relayed_play` and the safehouse relay `A1M1_fmvoutro_play` ->
+  M01Outro) and writes `build/import/video/mission_movies.json` after a
+  conversion (or with `--index-only`, from conversions already present).
+  `JCGameRoot.register_mission_movies` reads that index in `begin_mission`;
+  the subject mapping is never copied into GDScript. A missing index or
+  mission is a normal `missing`, a malformed index a structured error.
+- Desktop playback on this host (Apple M1 Pro, Godot 4.4 Vulkan/MoltenVK):
+  `Godot --path godot --rendering-driver vulkan --script ../tools/play_movie_desktop.gd -- --mission=A1M1 --subject=a1m1_intro_sequence --ticks=600`
+  (exit 0). The probe loads the real main scene, registers through the
+  production index, drives the snapshot command-state path, and presents
+  frames in the window:
+  `[PROBE] display=macOS adapter=Apple M1 Pro`
+  `[PROBE] registration mission=A1M1 disposition=ok registered=["a1m1_intro_sequence", "A1M1_fmvoutro_play", "A1M1_fmvoutro_relayed_play"] skipped=[]`
+  `[PROBE] ticks=600 frames_decoded=150 frame_current=150 texture=true window={ "first": 144, "size": 8, "loaded": 8, "current": 150 } video_state=frames: 8/8 textures in window [0, 8) audio_tracks=5`
+  `[PROBE] skip consumed=true playing=false reported=[["a1m1_intro_sequence", true]] movie_finish_calls=[true]`
+  `[PROBE] PASS`
+  The `video_state` string is the start-time label; `window` is the live
+  bounded report (144..151 resident, 8 textures).
+- Codec-warning check: both desktop logs contain zero matches for
+  `unsupported video stream|theora|video decoder|VideoStreamPlayer|codec`.
+  The frame backend never creates a `VideoStreamPlayer`.
+- M01Outro probe (`--subject=A1M1_fmvoutro_relayed_play --ticks=300`): exit 0,
+  75 frames decoded/presented, window [72, 80) with 8 textures, skip reported
+  and forwarded, `[PROBE] PASS`.
+- `wall_start` is still tick-derived: `_drive_movie_layer` passes
+  `float(tick) * FIXED_DT`; the probe set tick 1500 and asserted 12.5 s, and
+  `godot/tests/test_game_root.gd` pins the same. `SpyTiming` in
+  `godot/tests/test_movie_layer.gd` now records the due-time arguments and
+  asserts `wall_start` reaches `fmv_frame_due_wall_time` unchanged; the frame
+  skip test also asserts the layer makes no mission-mutating call.
+- Skip ends the movie through the existing path: `movie_finished` ->
+  `JCGameRoot._on_movie_finished` -> `JCGameBridge.movie_finish(skipped)`,
+  observed in the desktop probe (`movie_finish_calls=[true]`) and in the
+  headless tests.
+- Files: `tools/convert_mission_fmv.py`, `tools/play_movie_desktop.gd`,
+  `tests/python/test_convert_mission_fmv.py`, `godot/scripts/game_root.gd`,
+  `godot/tests/test_game_root.gd`, `godot/tests/test_movie_layer.gd`,
+  `docs/known-gaps.txt`, `docs/known-gaps-closed.txt`, `docs/user-guide.md`.
+- No simulation code changed: no hash-pin updates.
+- Verification: `cmake --build --preset debug`; `ctest --preset debug`
+  1359/1359; Godot headless `run_tests.gd` 336/336 (was 335/335); Python
+  `test_convert_mission_fmv.py` 9 tests and `test_convert_fmv.py` 14 tests;
+  hygiene 437 files 0/0; `git diff --check` clean.
+- Open gap registry 9 -> 8, closed registry 19 -> 20. Gate closed:
+  `fmv.webm_codec` moved to `docs/known-gaps-closed.txt` with the desktop
+  frame-backend playback and its pinned tests as evidence.

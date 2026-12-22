@@ -26,6 +26,9 @@ class SpyTiming extends RefCounted:
 	var summary: Dictionary = {}
 	var pure_calls: Array[String] = []
 	var mutating_calls: Array[String] = []
+	## Arguments of the last fmv_frame_due_wall_time call, so a test can pin
+	## that wall_start reaches the native timing helper unchanged.
+	var frame_due_args: Array = []
 
 	func fmv_manifest_summary(_text: String) -> Dictionary:
 		pure_calls.append("fmv_manifest_summary")
@@ -38,6 +41,7 @@ class SpyTiming extends RefCounted:
 	func fmv_frame_due_wall_time(frame: int, fps_num: int, fps_den: int,
 			wall_start: float) -> float:
 		pure_calls.append("fmv_frame_due_wall_time")
+		frame_due_args = [frame, fps_num, fps_den, wall_start]
 		return wall_start + float(frame) * float(fps_den) / float(fps_num)
 
 	func fmv_decode_next(frames_decoded: int, frame_count: int) -> Dictionary:
@@ -526,6 +530,18 @@ func test_frames_backend_skip_reports_through_movie_finished() -> void:
 	layer.start("M01Intro", 12.5)
 	expect_true(absf(layer.wall_start - 12.5) < 0.0001,
 			"wall_start is still the passed mission tick time")
+	# The native timing helpers receive that parameter unchanged: the layer
+	# never reads a clock, and the pure cursor still drives the decode.
+	var spy := SpyTiming.new()
+	layer.set_timing_source(spy)
+	layer.frame_due_wall_time(7)
+	expect_eq(spy.frame_due_args.size(), 4, "the due-time helper was called")
+	if spy.frame_due_args.size() == 4:
+		expect_eq(int(spy.frame_due_args[0]), 7, "frame reaches the helper")
+		expect_eq(int(spy.frame_due_args[1]), FPS_NUM, "fps numerator reaches the helper")
+		expect_eq(int(spy.frame_due_args[2]), FPS_DEN, "fps denominator reaches the helper")
+		expect_true(absf(float(spy.frame_due_args[3]) - 12.5) < 0.0001,
+				"wall_start reaches the helper as the tick-derived parameter")
 	layer.advance(0.1)
 	expect_true(layer.handle_input_action("jc_use", true), "skip input is consumed")
 	expect_false(layer.playing, "skip ends the frame movie")
@@ -535,6 +551,8 @@ func test_frames_backend_skip_reports_through_movie_finished() -> void:
 		expect_true(finished[0][1], "the report is a skip")
 	expect_eq(layer.frame_window_report().get("loaded", -1), 0,
 			"the window is released on skip")
+	expect_true(spy.mutating_calls.is_empty(),
+			"the layer never calls movie_finish itself: %s" % str(spy.mutating_calls))
 	layer.free()
 	remove_tree(directory)
 

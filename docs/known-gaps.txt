@@ -17,7 +17,6 @@
 # cannot silently vanish from both.
 
 ci.cross_platform_unverified|plan W13.3|The Linux version script, the Windows .def and the CI matrix were added but never executed here (no runner): only the macOS extension is built and smoke-tested on this host.
-fmv.webm_codec|plan W11.1|The shipped converter writes VP8 .webm and Godot 4.4's VideoStreamPlayer decodes Theora .ogv only, so playback reports a labelled unsupported video stream (audio still loads). Re-encode with a Theora-capable FFmpeg.
 frontend.frame4230_psnr|decision §7.4|The frame-4230 comparison does not reach the oracle target (16.3561 dB PSNR / 0.604380 SSIM / 19.6193 composition+sun); captures are user-run on a desktop GPU, never in headless CI.
 frontend.menu_oracle_shots|decision §7.6 / §7.8|Menu screenshots compared against the jcause SW renderer are user-run; no headless frame exists, so front-end parity is not machine-verified.
 minimap.tile_bake|decision §7.7|The guest 8x8 render-target tile bake is undecoded (M79, behind [0xd4d3d8]); the minimap is the labelled decoded equivalent (height ramp + road raster + mask + PDA icons).

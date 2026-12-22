@@ -94,6 +94,11 @@ export JC_GAME_ROOT="/path/to/JustCause"
 python3 tools/convert_mission_fmv.py --mission A1M1
 ```
 
+The same command writes `build/import/video/mission_movies.json`: the mission
+subject -> converted manifest index the game reads at mission start. Use
+`--index-only` to refresh it from conversions that already exist without
+re-encoding anything.
+
 On an FFmpeg without a Theora encoder, pass `--frames` to
 `tools/convert_fmv.py` to write the codec-free JPEG sequence instead (the
 movie layer plays it without a video decoder):
@@ -206,10 +211,6 @@ entry is stale, so a new gap cannot appear silently.
 
 - **Frontend parity is user-run.** Headless CI cannot present a frame, so the
   frame-4230 gate and menu screenshots need a desktop GPU run.
-- **FMV codec.** Godot 4.4's video player decodes Theora `.ogv` only. The
-  shipped converter writes VP8 `.webm`, so playback reports a labelled
-  unsupported video stream (audio still loads). Re-encode to `.ogv` with a
-  Theora-capable FFmpeg for in-engine playback.
 - **Shadows** stay A/B. The projected mask pass now feeds real world-assembly
   instances, agent and vehicle actors through the decoded 64 m follow cell, and
   the frame-4230 capture enables it. The rendered mask and the frame comparison

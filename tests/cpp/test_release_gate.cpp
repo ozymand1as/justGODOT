@@ -412,11 +412,10 @@ std::vector<std::string> check_gap_registry(const std::vector<KnownGap> &open,
 // this list requires the gate to become green first.
 std::vector<std::string> current_red_gates() {
     return {
-        "ci.cross_platform_unverified", "fmv.webm_codec",
-        "frontend.frame4230_psnr",      "frontend.menu_oracle_shots",
-        "minimap.tile_bake",            "mission_vm.blocked_missions",
-        "mission_vm.unhandled_tokens",  "navigation.interior_ceiling",
-        "shadows.projected_mask",
+        "ci.cross_platform_unverified", "frontend.frame4230_psnr",
+        "frontend.menu_oracle_shots",   "minimap.tile_bake",
+        "mission_vm.blocked_missions",  "mission_vm.unhandled_tokens",
+        "navigation.interior_ceiling",  "shadows.projected_mask",
     };
 }
 
