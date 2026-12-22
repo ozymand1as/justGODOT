@@ -497,14 +497,43 @@ The `.spg` census agrees on multi-level interiors: of 179 graphs, three carry
 more than one Y level (3 m gap, 5-node minimum): `SE_BR_Gorge.spg` 5 levels
 y=199.1..333.5 (A2M07), `SE_VIL_PuebloMechanoLibra_part01.spg` 2 levels
 y=178.0..218.1 and `me_urb_paradisomelledino.spg` 2 levels y=76.8..81.8.
+Bundle-aware recount (W14.22 follow-up): `si_prisonfortress.spg` concatenates
+three whole AI-GRAPH blobs, and the single-blob decoder rejected the payload,
+so the first census never saw the prison's stacked floors. Decoding every
+bundled blob gives 3,072 graphs in 765 files and four multi-level graphs; the
+fourth is the prison main blob (523 nodes, y=71.1..84.9) whose floors sit at
+the same XZ.
 
-**What multi-level nav needs.** A per-level `.spg` partition; cross-level
-links for stairs/ramps/ladders/elevators or decoded `CTeleport` portals; a
-capsule controller that supports floors and ceilings per level instead of one
-ground plane; and a route planner that is not single-Y-band. The distance
-trigger itself is already a 3D OBB and works on any level. A1M2 (fortress) and
-A2M07 (5-level gorge graph) are the best candidates for a route test per
-level. The gate stays open until one interior mission routes end to end.
+**Closing the ceiling (W14.22 follow-up).** Implemented in
+`src/assets/ai_graph_reader.cpp`:
+- `jc_parse_ai_graph_bundle` splits a bundled `.spg` payload at the AI-GRAPH
+  magic and decodes every blob (the shipped prison file is 523 + 13 + 15
+  nodes).
+- `JcAiGraph::nearest_3d` snaps with a horizontal AND a vertical bound; the
+  old XZ-only query returned an upper-floor node for 50 of A1M2's positions
+  (floors are stacked within 1 m horizontally and up to 13 m vertically).
+- `jc_partition_ai_graph_levels` splits the graph into walkable islands
+  (edges within the 0.6 m capsule step) and keeps the steeper edges as
+  cross-level stair/ramp links. It can also inject `CTeleport` portals
+  (`JcAiPortal`): a teleport position links the levels near it because the
+  mission payload carries a position only, no decoded source/destination
+  pair (labelled native).
+- `jc_plan_ai_graph_route` is the multi-level planner: deterministic
+  Dijkstra over graph edges plus level links with 3D lengths, a (cost, node)
+  priority order, and per-level legs. The distance trigger itself is already
+  a 3D OBB and works on any level. The vehicle route planner stays a
+  separate terrain-grid subsystem; the `.spg` is the shipped interior walk
+  graph.
+
+Route proof (`tests/cpp/test_interior_nav.cpp`, gate
+`navigation.interior_ceiling`): A1M2's prison graph
+(`si_prisonfortress.spg` blob 0, 523 nodes, 21 levels, 65 cross-level links)
+routes a real `CAgentSpawnPoint` at (9793.4, 84.1, -13600.7) to a real keyed
+`CObjective` `OBJECTIVE_M02_01_b` at (9796.6, 72.0, -13622.1): 34 nodes,
+8 level legs, 7 links, 121.6 m, y=72.8..84.9. The plan hash
+`0xca0f6aa3e2d8caf3` is identical on two runs, and the partition hash is
+`0x7286541126fb805b`. The capsule's stacked-slab floor/ceiling case is pinned
+in `tests/cpp/test_capsule_controller.cpp`. The gate is CLOSED.
 
 #### D6. `terrain.regrounding_unproven`
 Decide the rule from data: compare authored static-placement Y against terrain

@@ -4839,3 +4839,48 @@ Legend for provenance of decisions:
   `git diff --check` clean.
 - Open gap registry 7 -> 6, closed registry 21 -> 22. Gate closed:
   `frontend.menu_oracle_shots` moved to `docs/known-gaps-closed.txt`.
+
+### Wave D5 follow-up — multi-level interior route (W14.22, gate closed)
+- `src/assets/ai_graph_reader.hpp/.cpp`: `jc_parse_ai_graph_bundle` decodes
+  every AI-GRAPH blob in a bundled `.spg` payload; `JcAiGraph::nearest_3d`
+  snaps with a vertical bound (the XZ query returned another floor for 50 of
+  A1M2's positions); `jc_partition_ai_graph_levels` splits the graph into
+  walkable islands (edges within the 0.6 m capsule step) and keeps the
+  steeper edges as cross-level stair/ramp links, with optional `CTeleport`
+  portals (`JcAiPortal`; a teleport payload is a position only, so the
+  level pairing is labelled native); `jc_plan_ai_graph_route` is the
+  deterministic multi-level Dijkstra over graph edges plus level links with
+  per-level legs and a canonical plan hash.
+- Corpus: 765 `.spg` files, 3,072 bundled blobs (the single-blob census saw
+  179 graphs and rejected bundled payloads). The prison payload is 523 + 13 +
+  15 nodes; the main blob spans y=71.1..84.9 with floors stacked at the same
+  XZ. Four multi-level graphs in total.
+- Route proof (`tests/cpp/test_interior_nav.cpp`): A1M2
+  `si_prisonfortress.spg` blob 0 (523 nodes, 21 levels, 65 cross-level links)
+  from the real `CAgentSpawnPoint` (9793.4, 84.1, -13600.7) -> node 325 level
+  20 to the real keyed `CObjective OBJECTIVE_M02_01_b` (9796.6, 72.0,
+  -13622.1) -> node 194 level 4: 34 nodes, 8 legs, 7 links used, 121.6 m,
+  y=72.8..84.9, plan hash `0xca0f6aa3e2d8caf3` (identical on two runs),
+  partition hash `0x7286541126fb805b`. The A1M2 `CTeleport` is 2.4 km from
+  the prison graph, so the prison route uses the graph's stair links; the
+  portal link path is pinned by the synthetic unit case.
+- Capsule (`tests/cpp/test_capsule_controller.cpp`): stacked floor slabs -
+  the upper floor supports, its underside clips the jump (no tunnelling) and
+  the capsule lands back on the lower floor.
+- Unit tests (`tests/cpp/test_ai_graph_reader.cpp`): bundle decode, 3D snap,
+  level partition, multi-level route determinism, teleport portal link.
+- Files: `src/assets/ai_graph_reader.hpp`, `src/assets/ai_graph_reader.cpp`,
+  `tests/cpp/test_ai_graph_reader.cpp`, `tests/cpp/test_interior_nav.cpp`,
+  `tests/cpp/test_capsule_controller.cpp`, `tests/cpp/test_release_gate.cpp`,
+  `docs/known-gaps.txt`, `docs/known-gaps-closed.txt`,
+  `docs/known-gaps-plan.md`, `docs/playability-plan.md`, `WORKLOG.md`.
+- Verification: `cmake --build --preset debug`; `ctest --preset debug`
+  1366/1366; `[spg]` 4942 assertions in 14 cases (the corpus cases self-skip
+  without JC_GAME_ROOT); `[spg][corpus]` with JC_GAME_ROOT 10974 assertions
+  in 2 cases; `[interior]` with JC_GAME_ROOT 437 assertions in 2 cases;
+  `[release][known-gaps]` with JC_GAME_ROOT 90 assertions in 4 cases;
+  hygiene 438 files 0/0; clang-format 18.1.8 `-i` then `--dry-run --Werror`
+  clean; `git diff --check` clean. No GDScript changed, so the Godot headless
+  suite was not re-run.
+- Open gap registry 6 -> 5, closed registry 22 -> 23. Gate closed:
+  `navigation.interior_ceiling` moved to `docs/known-gaps-closed.txt`.

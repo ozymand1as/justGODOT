@@ -412,9 +412,8 @@ std::vector<std::string> check_gap_registry(const std::vector<KnownGap> &open,
 // this list requires the gate to become green first.
 std::vector<std::string> current_red_gates() {
     return {
-        "ci.cross_platform_unverified", "frontend.frame4230_psnr",
-        "minimap.tile_bake",            "mission_vm.blocked_missions",
-        "mission_vm.unhandled_tokens",  "navigation.interior_ceiling",
+        "ci.cross_platform_unverified", "frontend.frame4230_psnr",     "minimap.tile_bake",
+        "mission_vm.blocked_missions",  "mission_vm.unhandled_tokens",
     };
 }
 
@@ -525,9 +524,8 @@ TEST_CASE("release gate: closing a gap needs evidence and a green gate", "[relea
 
     // The same gate in both lists fails, and the union check stays satisfied
     // only because the duplicate is caught by the disjointness rule.
-    const std::vector<ClosedGap> closed_open = {
-        ClosedGap{"minimap.tile_bake", "W99.1",
-                  "proved by docs/known-gaps-plan.md [release][known-gaps]"}};
+    const std::vector<ClosedGap> closed_open = {ClosedGap{
+        "minimap.tile_bake", "W99.1", "proved by docs/known-gaps-plan.md [release][known-gaps]"}};
     const std::vector<std::string> both =
         check_gap_registry(open, closed_open, current_red_gates());
     REQUIRE(std::find(both.begin(), both.end(),

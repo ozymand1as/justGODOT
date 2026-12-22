@@ -3,8 +3,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <map>
+#include <numeric>
+#include <queue>
 #include <utility>
 
 namespace just_godot {
@@ -308,6 +311,27 @@ std::size_t JcAiGraph::nearest_cover(const JcVec3f &position, float max_distance
     return best;
 }
 
+std::size_t JcAiGraph::nearest_3d(const JcVec3f &position, float max_horizontal,
+                                  float max_vertical) const noexcept {
+    std::size_t best = nodes.size();
+    float best_distance = 0.0f;
+    for (std::size_t i = 0; i < nodes.size(); ++i) {
+        const float dx = nodes[i].position.x - position.x;
+        const float dy = nodes[i].position.y - position.y;
+        const float dz = nodes[i].position.z - position.z;
+        const float horizontal_squared = dx * dx + dz * dz;
+        if (horizontal_squared > max_horizontal * max_horizontal || std::abs(dy) > max_vertical) {
+            continue;
+        }
+        const float distance = horizontal_squared + dy * dy;
+        if (best == nodes.size() || distance < best_distance) {
+            best = i;
+            best_distance = distance;
+        }
+    }
+    return best;
+}
+
 std::size_t JcAiGraph::next_edge(std::size_t node, std::uint32_t salt) const noexcept {
     if (node >= nodes.size() || nodes[node].edge_count == 0) {
         return node;
@@ -575,6 +599,473 @@ JCResult<JcAiGraph> jc_parse_ai_graph(std::span<const std::uint8_t> bytes,
     // The opaque KDTREE bytes above are neither read nor reinterpreted here.
     out.rebuild_spatial_index();
     return JCResult<JcAiGraph>::ok(std::move(out));
+}
+
+// --- Bundled payloads, multi-level partition and route planning ---------------
+// (gate navigation.interior_ceiling, W14.22; docs/known-gaps-plan.md D5)
+
+JCResult<std::vector<JcAiGraph>> jc_parse_ai_graph_bundle(std::span<const std::uint8_t> bytes,
+                                                          std::string_view source) {
+    constexpr std::string_view kMagicPrefix = "AI-GRAPH-";
+    std::vector<std::size_t> starts;
+    for (std::size_t i = 0; i + kMagicPrefix.size() <= bytes.size(); ++i) {
+        if (std::memcmp(bytes.data() + i, kMagicPrefix.data(), kMagicPrefix.size()) == 0) {
+            starts.push_back(i);
+        }
+    }
+    if (starts.empty() || starts.front() != 0) {
+        return JCResult<std::vector<JcAiGraph>>::err(
+            make_error(source, 0, "AI graph bundle has no AI-GRAPH magic at offset 0"));
+    }
+    std::vector<JcAiGraph> graphs;
+    graphs.reserve(starts.size());
+    for (std::size_t i = 0; i < starts.size(); ++i) {
+        const std::size_t begin = starts[i];
+        const std::size_t end = i + 1 < starts.size() ? starts[i + 1] : bytes.size();
+        JCResult<JcAiGraph> parsed = jc_parse_ai_graph(bytes.subspan(begin, end - begin), source);
+        if (!parsed.has_value()) {
+            return JCResult<std::vector<JcAiGraph>>::err(parsed.error());
+        }
+        graphs.push_back(std::move(parsed.value()));
+    }
+    return JCResult<std::vector<JcAiGraph>>::ok(std::move(graphs));
+}
+
+namespace {
+
+float node_distance_3d(const JcAiGraphNode &a, const JcAiGraphNode &b) noexcept {
+    const float dx = b.position.x - a.position.x;
+    const float dy = b.position.y - a.position.y;
+    const float dz = b.position.z - a.position.z;
+    return std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+struct DisjointSet {
+    std::vector<std::uint32_t> parent;
+
+    explicit DisjointSet(std::size_t count) : parent(count) {
+        std::iota(parent.begin(), parent.end(), 0u);
+    }
+
+    std::uint32_t find(std::uint32_t value) noexcept {
+        while (parent[value] != value) {
+            parent[value] = parent[parent[value]];
+            value = parent[value];
+        }
+        return value;
+    }
+
+    // The root is always the smallest member, so component ids are stable.
+    void unite(std::uint32_t a, std::uint32_t b) noexcept {
+        a = find(a);
+        b = find(b);
+        if (a == b) {
+            return;
+        }
+        if (b < a) {
+            std::swap(a, b);
+        }
+        parent[b] = a;
+    }
+};
+
+} // namespace
+
+JCResult<JcAiGraphLevels> jc_partition_ai_graph_levels(const JcAiGraph &graph,
+                                                       const std::vector<JcAiPortal> &portals,
+                                                       const JcAiGraphLevelConfig &config) {
+    if (!std::isfinite(config.max_level_step) || !(config.max_level_step > 0.0f)) {
+        return JCResult<JcAiGraphLevels>::err(
+            JCError{JCErrorCode::invalid_argument, "ai_graph_levels", 0,
+                    "max_level_step must be finite and positive"});
+    }
+    for (std::size_t i = 0; i < portals.size(); ++i) {
+        for (const float value : portals[i].position) {
+            if (!std::isfinite(value)) {
+                return JCResult<JcAiGraphLevels>::err(JCError{JCErrorCode::invalid_argument,
+                                                              "ai_graph_levels", i,
+                                                              "portal position must be finite"});
+            }
+        }
+        if (!std::isfinite(portals[i].radius) || !(portals[i].radius > 0.0f)) {
+            return JCResult<JcAiGraphLevels>::err(
+                JCError{JCErrorCode::invalid_argument, "ai_graph_levels", i,
+                        "portal radius must be finite and positive"});
+        }
+    }
+
+    JcAiGraphLevels out;
+    const std::size_t count = graph.nodes.size();
+    out.node_level.assign(count, 0);
+    if (count == 0) {
+        out.canonical_hash = kFnvOffsetBasis;
+        return JCResult<JcAiGraphLevels>::ok(std::move(out));
+    }
+
+    // 1. Same-level islands: union over edges within the vertical step.
+    DisjointSet sets(count);
+    for (std::size_t node = 0; node < count; ++node) {
+        for (std::uint32_t e = 0; e < graph.nodes[node].edge_count; ++e) {
+            const std::uint16_t to = graph.edges[graph.nodes[node].edge_begin + e];
+            if (std::abs(graph.nodes[to].position.y - graph.nodes[node].position.y) <=
+                config.max_level_step) {
+                sets.unite(static_cast<std::uint32_t>(node), to);
+            }
+        }
+    }
+    std::vector<std::vector<std::uint32_t>> groups;
+    std::vector<std::int32_t> group_of_root(count, -1);
+    for (std::size_t node = 0; node < count; ++node) {
+        const std::uint32_t root = sets.find(static_cast<std::uint32_t>(node));
+        if (group_of_root[root] < 0) {
+            group_of_root[root] = static_cast<std::int32_t>(groups.size());
+            groups.emplace_back();
+        }
+        groups[static_cast<std::size_t>(group_of_root[root])].push_back(
+            static_cast<std::uint32_t>(node));
+    }
+
+    // 2. Level records, sorted by (min_y, max_y, first node) for stable ids.
+    struct LevelDraft {
+        std::vector<std::uint32_t> nodes;
+        float min_y = 0.0f;
+        float max_y = 0.0f;
+        float mean_y = 0.0f;
+        std::uint32_t first = 0;
+    };
+    std::vector<LevelDraft> drafts;
+    drafts.reserve(groups.size());
+    for (std::vector<std::uint32_t> &nodes : groups) {
+        LevelDraft draft;
+        draft.nodes = std::move(nodes);
+        draft.first = draft.nodes.front();
+        draft.min_y = graph.nodes[draft.first].position.y;
+        draft.max_y = draft.min_y;
+        double sum = 0.0;
+        for (const std::uint32_t node : draft.nodes) {
+            draft.min_y = std::min(draft.min_y, graph.nodes[node].position.y);
+            draft.max_y = std::max(draft.max_y, graph.nodes[node].position.y);
+            sum += static_cast<double>(graph.nodes[node].position.y);
+        }
+        draft.mean_y = static_cast<float>(sum / static_cast<double>(draft.nodes.size()));
+        drafts.push_back(std::move(draft));
+    }
+    std::sort(drafts.begin(), drafts.end(), [](const LevelDraft &a, const LevelDraft &b) {
+        if (a.min_y != b.min_y) {
+            return a.min_y < b.min_y;
+        }
+        if (a.max_y != b.max_y) {
+            return a.max_y < b.max_y;
+        }
+        return a.first < b.first;
+    });
+    out.levels.reserve(drafts.size());
+    for (std::size_t level = 0; level < drafts.size(); ++level) {
+        JcAiGraphLevel record;
+        record.nodes = std::move(drafts[level].nodes);
+        record.min_y = drafts[level].min_y;
+        record.max_y = drafts[level].max_y;
+        record.mean_y = drafts[level].mean_y;
+        for (const std::uint32_t node : record.nodes) {
+            out.node_level[node] = static_cast<std::uint16_t>(level);
+        }
+        out.levels.push_back(std::move(record));
+    }
+
+    // 3. Cross-level graph edges, in authored (node, edge) order.
+    for (std::size_t node = 0; node < count; ++node) {
+        for (std::uint32_t e = 0; e < graph.nodes[node].edge_count; ++e) {
+            const std::uint16_t to = graph.edges[graph.nodes[node].edge_begin + e];
+            const std::uint16_t from_level = out.node_level[node];
+            const std::uint16_t to_level = out.node_level[to];
+            if (from_level == to_level) {
+                continue;
+            }
+            JcAiGraphLevelLink link;
+            link.from_node = static_cast<std::uint32_t>(node);
+            link.to_node = to;
+            link.from_level = from_level;
+            link.to_level = to_level;
+            link.kind = JcAiGraphLinkKind::graph_edge;
+            link.length = node_distance_3d(graph.nodes[node], graph.nodes[to]);
+            out.links.push_back(link);
+        }
+    }
+    out.graph_link_count = out.links.size();
+
+    // 4. Portal links: per portal, the nearest node of every level inside the
+    // radius is linked bidirectionally with the other levels' nodes.
+    for (std::size_t portal_index = 0; portal_index < portals.size(); ++portal_index) {
+        const JcAiPortal &portal = portals[portal_index];
+        const float radius_squared = portal.radius * portal.radius;
+        std::map<std::uint16_t, std::pair<float, std::uint32_t>> representatives;
+        for (std::size_t node = 0; node < count; ++node) {
+            const float dx = graph.nodes[node].position.x - portal.position[0];
+            const float dy = graph.nodes[node].position.y - portal.position[1];
+            const float dz = graph.nodes[node].position.z - portal.position[2];
+            const float distance_squared = dx * dx + dy * dy + dz * dz;
+            if (distance_squared > radius_squared) {
+                continue;
+            }
+            const std::uint16_t level = out.node_level[node];
+            const auto found = representatives.find(level);
+            if (found == representatives.end() ||
+                std::make_pair(distance_squared, static_cast<std::uint32_t>(node)) <
+                    found->second) {
+                representatives[level] = {distance_squared, static_cast<std::uint32_t>(node)};
+            }
+        }
+        std::vector<std::pair<std::uint16_t, std::uint32_t>> ordered;
+        ordered.reserve(representatives.size());
+        for (const auto &[level, info] : representatives) {
+            ordered.emplace_back(level, info.second);
+        }
+        for (std::size_t a = 0; a < ordered.size(); ++a) {
+            for (std::size_t b = a + 1; b < ordered.size(); ++b) {
+                for (int direction = 0; direction < 2; ++direction) {
+                    const auto &from = direction == 0 ? ordered[a] : ordered[b];
+                    const auto &to = direction == 0 ? ordered[b] : ordered[a];
+                    JcAiGraphLevelLink link;
+                    link.from_node = from.second;
+                    link.to_node = to.second;
+                    link.from_level = from.first;
+                    link.to_level = to.first;
+                    link.kind = JcAiGraphLinkKind::portal;
+                    link.portal = static_cast<std::uint32_t>(portal_index);
+                    link.length =
+                        node_distance_3d(graph.nodes[from.second], graph.nodes[to.second]);
+                    out.links.push_back(link);
+                }
+            }
+        }
+    }
+    out.portal_link_count = out.links.size() - out.graph_link_count;
+
+    // 5. Canonical hash: level geometry and membership, then every link.
+    std::uint64_t hash = kFnvOffsetBasis;
+    hash_u64(hash, static_cast<std::uint64_t>(out.levels.size()));
+    for (const JcAiGraphLevel &level : out.levels) {
+        hash_f32(hash, level.min_y);
+        hash_f32(hash, level.max_y);
+        hash_f32(hash, level.mean_y);
+        hash_u64(hash, static_cast<std::uint64_t>(level.nodes.size()));
+        for (const std::uint32_t node : level.nodes) {
+            hash_u32(hash, node);
+        }
+    }
+    for (const std::uint16_t level : out.node_level) {
+        hash_u32(hash, level);
+    }
+    hash_u64(hash, static_cast<std::uint64_t>(out.links.size()));
+    for (const JcAiGraphLevelLink &link : out.links) {
+        hash_u32(hash, link.from_node);
+        hash_u32(hash, link.to_node);
+        hash_u32(hash, link.from_level);
+        hash_u32(hash, link.to_level);
+        hash_u32(hash, static_cast<std::uint32_t>(link.kind));
+        hash_u32(hash, link.portal);
+        hash_f32(hash, link.length);
+    }
+    out.canonical_hash = hash;
+    return JCResult<JcAiGraphLevels>::ok(std::move(out));
+}
+
+const char *jc_ai_route_status_name(JcAiRouteStatus status) noexcept {
+    switch (status) {
+    case JcAiRouteStatus::ok:
+        return "ok";
+    case JcAiRouteStatus::empty_graph:
+        return "empty_graph";
+    case JcAiRouteStatus::start_unreachable:
+        return "start_unreachable";
+    case JcAiRouteStatus::goal_unreachable:
+        return "goal_unreachable";
+    case JcAiRouteStatus::no_route:
+        return "no_route";
+    }
+    return "unknown";
+}
+
+JCResult<JcAiRoute> jc_plan_ai_graph_route(const JcAiGraph &graph, const JcAiGraphLevels &levels,
+                                           const std::array<float, 3> &start,
+                                           const std::array<float, 3> &goal,
+                                           const JcAiRouteConfig &config) {
+    for (const float value : start) {
+        if (!std::isfinite(value)) {
+            return JCResult<JcAiRoute>::err(JCError{JCErrorCode::invalid_argument, "ai_graph_route",
+                                                    0, "start position must be finite"});
+        }
+    }
+    for (const float value : goal) {
+        if (!std::isfinite(value)) {
+            return JCResult<JcAiRoute>::err(JCError{JCErrorCode::invalid_argument, "ai_graph_route",
+                                                    0, "goal position must be finite"});
+        }
+    }
+    if (levels.node_level.size() != graph.nodes.size()) {
+        return JCResult<JcAiRoute>::err(
+            JCError{JCErrorCode::invalid_argument, "ai_graph_route", 0,
+                    "level partition does not cover the graph's nodes"});
+    }
+    for (const JcAiGraphLevelLink &link : levels.links) {
+        if (link.from_node >= graph.nodes.size() || link.to_node >= graph.nodes.size() ||
+            link.from_level >= levels.levels.size() || link.to_level >= levels.levels.size()) {
+            return JCResult<JcAiRoute>::err(
+                JCError{JCErrorCode::invalid_argument, "ai_graph_route", 0,
+                        "level link references an out-of-range node or level"});
+        }
+    }
+
+    JcAiRoute route;
+    const std::size_t count = graph.nodes.size();
+    if (count == 0) {
+        route.status = JcAiRouteStatus::empty_graph;
+        route.hash = kFnvOffsetBasis;
+        return JCResult<JcAiRoute>::ok(std::move(route));
+    }
+
+    const JcVec3f start_position{start[0], start[1], start[2]};
+    const JcVec3f goal_position{goal[0], goal[1], goal[2]};
+    const std::size_t start_node =
+        graph.nearest_3d(start_position, config.max_snap_horizontal, config.max_snap_vertical);
+    if (start_node == count) {
+        route.status = JcAiRouteStatus::start_unreachable;
+    } else {
+        const std::size_t goal_node =
+            graph.nearest_3d(goal_position, config.max_snap_horizontal, config.max_snap_vertical);
+        if (goal_node == count) {
+            route.status = JcAiRouteStatus::goal_unreachable;
+        } else {
+            route.start_node = static_cast<std::uint32_t>(start_node);
+            route.goal_node = static_cast<std::uint32_t>(goal_node);
+            const float sx = graph.nodes[start_node].position.x - start[0];
+            const float sy = graph.nodes[start_node].position.y - start[1];
+            const float sz = graph.nodes[start_node].position.z - start[2];
+            route.start_snap = std::sqrt(sx * sx + sy * sy + sz * sz);
+            const float gx = graph.nodes[goal_node].position.x - goal[0];
+            const float gy = graph.nodes[goal_node].position.y - goal[1];
+            const float gz = graph.nodes[goal_node].position.z - goal[2];
+            route.goal_snap = std::sqrt(gx * gx + gy * gy + gz * gz);
+
+            // Dijkstra over directed graph edges plus cross-level links.
+            std::vector<std::vector<std::uint32_t>> node_links(count);
+            for (std::size_t i = 0; i < levels.links.size(); ++i) {
+                node_links[levels.links[i].from_node].push_back(static_cast<std::uint32_t>(i));
+            }
+            const float infinity = std::numeric_limits<float>::infinity();
+            std::vector<float> distance(count, infinity);
+            std::vector<std::uint32_t> previous(count, 0xffffffffu);
+            using QueueItem = std::pair<float, std::uint32_t>;
+            std::priority_queue<QueueItem, std::vector<QueueItem>, std::greater<QueueItem>> queue;
+            distance[start_node] = 0.0f;
+            queue.push({0.0f, static_cast<std::uint32_t>(start_node)});
+            while (!queue.empty()) {
+                const auto [cost, at] = queue.top();
+                queue.pop();
+                if (cost > distance[at]) {
+                    continue;
+                }
+                if (at == goal_node) {
+                    break;
+                }
+                for (std::uint32_t e = 0; e < graph.nodes[at].edge_count; ++e) {
+                    const std::uint16_t to = graph.edges[graph.nodes[at].edge_begin + e];
+                    const float weight = node_distance_3d(graph.nodes[at], graph.nodes[to]) +
+                                         (levels.node_level[at] != levels.node_level[to]
+                                              ? config.level_change_penalty
+                                              : 0.0f);
+                    const float next = cost + weight;
+                    if (next < distance[to]) {
+                        distance[to] = next;
+                        previous[to] = at;
+                        queue.push({next, to});
+                    }
+                }
+                for (const std::uint32_t link_index : node_links[at]) {
+                    const JcAiGraphLevelLink &link = levels.links[link_index];
+                    const float weight =
+                        link.length +
+                        (link.from_level != link.to_level ? config.level_change_penalty : 0.0f);
+                    const float next = cost + weight;
+                    if (next < distance[link.to_node]) {
+                        distance[link.to_node] = next;
+                        previous[link.to_node] = at;
+                        queue.push({next, link.to_node});
+                    }
+                }
+            }
+
+            if (!(distance[goal_node] < infinity)) {
+                route.status = JcAiRouteStatus::no_route;
+            } else {
+                route.status = JcAiRouteStatus::ok;
+                route.length = distance[goal_node];
+                for (std::uint32_t at = static_cast<std::uint32_t>(goal_node); at != 0xffffffffu;
+                     at = previous[at]) {
+                    route.nodes.push_back(at);
+                    if (at == start_node) {
+                        break;
+                    }
+                }
+                std::reverse(route.nodes.begin(), route.nodes.end());
+
+                // Legs: maximal same-level runs. Transitions record the link.
+                JcAiRouteLeg leg;
+                leg.level = levels.node_level[route.nodes.front()];
+                leg.begin = 0;
+                for (std::size_t i = 1; i < route.nodes.size(); ++i) {
+                    const std::uint16_t level = levels.node_level[route.nodes[i]];
+                    if (level == leg.level) {
+                        leg.length += node_distance_3d(graph.nodes[route.nodes[i - 1]],
+                                                       graph.nodes[route.nodes[i]]);
+                        continue;
+                    }
+                    leg.end = static_cast<std::uint32_t>(i - 1);
+                    route.legs.push_back(leg);
+                    // Find the link that carried the transition (graph edge or
+                    // portal); node_links preserves the stored order.
+                    std::uint32_t used = 0xffffffffu;
+                    for (const std::uint32_t link_index : node_links[route.nodes[i - 1]]) {
+                        if (levels.links[link_index].to_node == route.nodes[i]) {
+                            used = link_index;
+                            break;
+                        }
+                    }
+                    route.links_used.push_back(used);
+                    leg = JcAiRouteLeg{};
+                    leg.level = level;
+                    leg.begin = static_cast<std::uint32_t>(i);
+                }
+                leg.end = static_cast<std::uint32_t>(route.nodes.size() - 1);
+                route.legs.push_back(leg);
+            }
+        }
+    }
+
+    std::uint64_t hash = kFnvOffsetBasis;
+    hash_u32(hash, static_cast<std::uint32_t>(route.status));
+    hash_u32(hash, route.start_node);
+    hash_u32(hash, route.goal_node);
+    hash_f32(hash, route.start_snap);
+    hash_f32(hash, route.goal_snap);
+    hash_u64(hash, static_cast<std::uint64_t>(route.nodes.size()));
+    for (const std::uint32_t node : route.nodes) {
+        hash_u32(hash, node);
+    }
+    hash_u64(hash, static_cast<std::uint64_t>(route.legs.size()));
+    for (const JcAiRouteLeg &leg : route.legs) {
+        hash_u32(hash, leg.level);
+        hash_u32(hash, leg.begin);
+        hash_u32(hash, leg.end);
+        hash_f32(hash, leg.length);
+    }
+    hash_u64(hash, static_cast<std::uint64_t>(route.links_used.size()));
+    for (const std::uint32_t link : route.links_used) {
+        hash_u32(hash, link);
+    }
+    hash_f32(hash, route.length);
+    route.hash = hash;
+    return JCResult<JcAiRoute>::ok(std::move(route));
 }
 
 } // namespace just_godot

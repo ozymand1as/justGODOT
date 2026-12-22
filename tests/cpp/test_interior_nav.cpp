@@ -763,3 +763,246 @@ TEST_CASE("corpus: shipped mission positions inside building footprints when JC_
     CHECK(missions_with_horizontal == 35);
     CHECK(evidence_hash == 0x4cdccbab9a99cd9bULL);
 }
+
+// W14.22 route proof (gate navigation.interior_ceiling): the A1M2 prison
+// interior routes end to end over the shipped `.spg` walk graph. The graph
+// bundles three AI-GRAPH blobs (si_prisonfortress.spg: 523 + 13 + 15 nodes)
+// that the single-blob decoder used to reject; the main blob stacks the
+// prison's floors at the same XZ (y=71.1..84.9) with stair edges between
+// them. Start and goal are REAL mission positions: a CAgentSpawnPoint
+// transform and a keyed CObjective marker. The planner snaps in 3D (an
+// XZ-only snap picks another floor), partitions the graph into walkable
+// islands (edges within the 0.6 m capsule step), and routes over the graph
+// edges plus the level links. Two runs must agree bit for bit.
+TEST_CASE("corpus: A1M2 prison interior routes end to end across levels when JC_GAME_ROOT is set",
+          "[mission][interior][route][corpus][W14]") {
+    const char *root = std::getenv("JC_GAME_ROOT");
+    if (root == nullptr) {
+        INFO("skipped: set JC_GAME_ROOT to an original installation to run this test");
+        return;
+    }
+    std::filesystem::path directory(root);
+    if (std::filesystem::exists(directory / "Archives" / "pc.tab")) {
+        directory /= "Archives";
+    }
+    const JCResult<ArchiveReader> reader = ArchiveReader::open_directory(directory);
+    REQUIRE(reader.has_value());
+    const std::span<const PcTabRecord> records = reader.value().table().records();
+
+    // The mission's own positions: agent spawn points and keyed objectives.
+    const MissionCatalog catalog = MissionCatalog::shipped();
+    std::string archive_name;
+    for (const ShippedMissionRecord &record : jc_shipped_missions()) {
+        if (record.id == "A1M2") {
+            archive_name = record.archive_name;
+            break;
+        }
+    }
+    REQUIRE_FALSE(archive_name.empty());
+    const JCResult<std::vector<std::uint8_t>> mission_bytes =
+        catalog.resolve_mission("A1M2", reader.value());
+    REQUIRE(mission_bytes.has_value());
+    const JCResult<MissionDefinition> mission =
+        jc_parse_mission(mission_bytes.value(), archive_name);
+    REQUIRE(mission.has_value());
+
+    struct Query {
+        std::string label;
+        std::array<float, 3> position{};
+    };
+    std::vector<Query> spawns;
+    std::vector<Query> objectives;
+    std::vector<JcAiPortal> portals;
+    for (const MissionObject &object : mission.value().objects) {
+        if (!object.class_name.has_value()) {
+            continue;
+        }
+        const std::string &class_name = *object.class_name;
+        if (class_name == "CAgentSpawnPoint" && object.transform.has_value()) {
+            spawns.push_back({"spawn" + std::to_string(spawns.size()),
+                              {object.transform->position.x, object.transform->position.y,
+                               object.transform->position.z}});
+        } else if (class_name == "CObjective" && object.objective.has_value() &&
+                   object.objective->objective_key.has_value() &&
+                   !object.objective->objective_key->empty() && object.marker.has_value()) {
+            objectives.push_back({*object.objective->objective_key,
+                                  {object.marker->x, object.marker->y, object.marker->z}});
+        } else if (class_name == "CTeleport" && object.teleport.has_value() &&
+                   object.teleport->has_transform) {
+            portals.push_back({{object.teleport->position.x, object.teleport->position.y,
+                                object.teleport->position.z},
+                               3.0f});
+        }
+    }
+    REQUIRE_FALSE(spawns.empty());
+    REQUIRE_FALSE(objectives.empty());
+
+    // Every bundled `.spg` blob that has a node near a mission position is a
+    // candidate; deterministic order (largest first, then canonical hash).
+    struct Candidate {
+        std::string name;
+        std::size_t blob = 0;
+        JcAiGraph graph;
+    };
+    std::vector<Candidate> candidates;
+    std::size_t spg_files = 0;
+    std::size_t spg_blobs = 0;
+    for (std::size_t record_index = 0; record_index < records.size(); ++record_index) {
+        const JCResult<std::vector<SarcEntry>> entries =
+            reader.value().list_sarc(records[record_index]);
+        if (!entries.has_value()) {
+            continue;
+        }
+        for (const SarcEntry &entry : entries.value()) {
+            if (!ends_with_ci(entry.name, ".spg")) {
+                continue;
+            }
+            const JCResult<std::vector<std::uint8_t>> bytes =
+                reader.value().read_entry_bounded(records[record_index], entry.name);
+            if (!bytes.has_value()) {
+                continue;
+            }
+            ++spg_files;
+            const JCResult<std::vector<JcAiGraph>> bundle =
+                jc_parse_ai_graph_bundle(bytes.value(), entry.name);
+            if (!bundle.has_value()) {
+                continue; // one malformed blob rejects the payload (documented)
+            }
+            for (std::size_t blob = 0; blob < bundle.value().size(); ++blob) {
+                const JcAiGraph &graph = bundle.value()[blob];
+                ++spg_blobs;
+                bool near = false;
+                for (const JcAiGraphNode &node : graph.nodes) {
+                    const auto near_any = [&node](const std::vector<Query> &queries) {
+                        for (const Query &query : queries) {
+                            const float dx = node.position.x - query.position[0];
+                            const float dz = node.position.z - query.position[2];
+                            if (dx * dx + dz * dz <= 50.0f * 50.0f) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    };
+                    if (near_any(spawns) || near_any(objectives)) {
+                        near = true;
+                        break;
+                    }
+                }
+                if (near) {
+                    candidates.push_back({path_base(entry.name), blob, graph});
+                }
+            }
+        }
+    }
+    REQUIRE(spg_files > 0);
+    REQUIRE_FALSE(candidates.empty());
+    std::sort(candidates.begin(), candidates.end(), [](const Candidate &a, const Candidate &b) {
+        if (a.graph.nodes.size() != b.graph.nodes.size()) {
+            return a.graph.nodes.size() > b.graph.nodes.size();
+        }
+        if (a.graph.canonical_hash() != b.graph.canonical_hash()) {
+            return a.graph.canonical_hash() < b.graph.canonical_hash();
+        }
+        return a.name < b.name;
+    });
+
+    struct Routed {
+        bool found = false;
+        std::string graph_name;
+        std::size_t blob = 0;
+        JcAiGraph graph;
+        JcAiGraphLevels levels;
+        JcAiRoute route;
+        std::size_t spawn = 0;
+        std::size_t objective = 0;
+        float path_min_y = 0.0f;
+        float path_max_y = 0.0f;
+    };
+    Routed best;
+    for (const Candidate &candidate : candidates) {
+        const JCResult<JcAiGraphLevels> levels =
+            jc_partition_ai_graph_levels(candidate.graph, portals);
+        if (!levels.has_value()) {
+            continue;
+        }
+        for (std::size_t spawn = 0; spawn < spawns.size(); ++spawn) {
+            for (std::size_t objective = 0; objective < objectives.size(); ++objective) {
+                const JCResult<JcAiRoute> route =
+                    jc_plan_ai_graph_route(candidate.graph, levels.value(), spawns[spawn].position,
+                                           objectives[objective].position);
+                if (!route.has_value() || route.value().status != JcAiRouteStatus::ok) {
+                    continue;
+                }
+                float min_y = candidate.graph.nodes[route.value().nodes.front()].position.y;
+                float max_y = min_y;
+                for (const std::uint32_t node : route.value().nodes) {
+                    min_y = std::min(min_y, candidate.graph.nodes[node].position.y);
+                    max_y = std::max(max_y, candidate.graph.nodes[node].position.y);
+                }
+                const auto key = std::make_tuple(route.value().legs.size(), max_y - min_y);
+                const auto best_key =
+                    std::make_tuple(best.route.legs.size(), best.path_max_y - best.path_min_y);
+                if (!best.found || key > best_key) {
+                    best.found = true;
+                    best.graph_name = candidate.name;
+                    best.blob = candidate.blob;
+                    best.graph = candidate.graph;
+                    best.levels = levels.value();
+                    best.route = route.value();
+                    best.spawn = spawn;
+                    best.objective = objective;
+                    best.path_min_y = min_y;
+                    best.path_max_y = max_y;
+                }
+            }
+        }
+        if (best.found && best.route.legs.size() >= 2) {
+            break;
+        }
+    }
+    REQUIRE(best.found);
+    REQUIRE(best.route.legs.size() >= 2);
+    REQUIRE(best.path_max_y - best.path_min_y > 5.0f);
+    REQUIRE(best.levels.levels.size() >= 2);
+    REQUIRE_FALSE(best.levels.links.empty());
+
+    // Determinism: the same partition and plan produce the identical hash.
+    const JCResult<JcAiGraphLevels> levels_again =
+        jc_partition_ai_graph_levels(best.graph, portals);
+    REQUIRE(levels_again.has_value());
+    REQUIRE(levels_again.value().canonical_hash == best.levels.canonical_hash);
+    const JCResult<JcAiRoute> route_again = jc_plan_ai_graph_route(
+        best.graph, best.levels, spawns[best.spawn].position, objectives[best.objective].position);
+    REQUIRE(route_again.has_value());
+    REQUIRE(route_again.value().hash == best.route.hash);
+    REQUIRE(route_again.value().nodes == best.route.nodes);
+
+    std::printf("interior route: spg_files=%zu blobs=%zu candidates=%zu graph=%s blob=%zu "
+                "nodes=%zu levels=%zu links=%zu (graph=%zu portal=%zu) partition_hash=%016llx\n",
+                spg_files, spg_blobs, candidates.size(), best.graph_name.c_str(), best.blob,
+                best.graph.nodes.size(), best.levels.levels.size(), best.levels.links.size(),
+                best.levels.graph_link_count, best.levels.portal_link_count,
+                static_cast<unsigned long long>(best.levels.canonical_hash));
+    std::printf(
+        "interior route: %s (%.1f %.1f %.1f) -> node %u level %u snap %.2f; "
+        "%s (%.1f %.1f %.1f) -> node %u level %u snap %.2f\n",
+        spawns[best.spawn].label.c_str(), static_cast<double>(spawns[best.spawn].position[0]),
+        static_cast<double>(spawns[best.spawn].position[1]),
+        static_cast<double>(spawns[best.spawn].position[2]), best.route.start_node,
+        best.levels.node_level[best.route.start_node], static_cast<double>(best.route.start_snap),
+        objectives[best.objective].label.c_str(),
+        static_cast<double>(objectives[best.objective].position[0]),
+        static_cast<double>(objectives[best.objective].position[1]),
+        static_cast<double>(objectives[best.objective].position[2]), best.route.goal_node,
+        best.levels.node_level[best.route.goal_node], static_cast<double>(best.route.goal_snap));
+    std::printf("interior route: nodes=%zu legs=%zu links_used=%zu length=%.1f y=%.1f..%.1f "
+                "hash=%016llx\n",
+                best.route.nodes.size(), best.route.legs.size(), best.route.links_used.size(),
+                static_cast<double>(best.route.length), static_cast<double>(best.path_min_y),
+                static_cast<double>(best.path_max_y),
+                static_cast<unsigned long long>(best.route.hash));
+    for (const JcAiRouteLeg &leg : best.route.legs) {
+        std::printf("interior route leg: level=%u path=%u..%u length=%.1f\n", leg.level, leg.begin,
+                    leg.end, static_cast<double>(leg.length));
+    }
+}

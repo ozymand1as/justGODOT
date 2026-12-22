@@ -688,7 +688,8 @@ emits tokens; VM emits commands; commands drive world/HUD/audio/movie/checkpoint
   per-mission gate.
 - **W12.3 Mission-specific classes/mechanics:** whatever new classes the
   other missions use (decode as needed); interiors / multi-level navigation
-  ceiling from next-steps step 13; keep A1M1 green throughout.
+  (the `.spg` bundle + level partition + route planner landed in W14.22);
+  keep A1M1 green throughout.
 - **W12.4 Playability sweep:** every mission loads its world (W1.2 mapping,
   fallback labelled when unresolved), runs its VM to completion under the
   route bot or scripted input, and renders; blocked missions are reported
@@ -961,10 +962,9 @@ User answers + jcause investigation. Each resolution names its evidence.
     `tests/cpp/test_mission_reader.cpp`); never use it for scene selection or
     spawn tiering; no runtime consumer is decoded.
 
-**Remaining unknowns (non-blocking, tracked in code/docs):** interior /
-multi-level navigation ceiling (next-steps step 13); `.spg` kdtree bytes
-(opaque, retained and hashed; a labelled native grid answers spatial queries,
-B5 closed); guest static-
+**Remaining unknowns (non-blocking, tracked in code/docs):** `.spg` kdtree
+bytes (opaque, retained and hashed; a labelled native grid answers spatial
+queries, B5 closed); guest static-
 placement re-grounding (moot under rule §7.2); ROI screen rects (APPROX,
 frontend-confirmable).
 

@@ -626,3 +626,47 @@ TEST_CASE("capsule: out-of-terrain-span positions lose terrain support only") {
         REQUIRE(controller.state().position[1] == Approx(0.9f).epsilon(1e-4f));
     }
 }
+
+// --- Multi-level interiors (gate navigation.interior_ceiling, W14.22) --------
+// Two stacked floor slabs: the upper slab supports a capsule standing on it and
+// its underside is a ceiling for the floor below. The per-level ground rule
+// (ground = max terrain and walkable top under the footprint, tops above the
+// step height excluded) and the vertical push-out are what make this work.
+
+TEST_CASE("capsule: a stacked upper floor supports and ceilings the floor below") {
+    JCCapsuleCollisionWorld world;
+    // Lower slab: bottom 0.0, top 1.0.
+    REQUIRE(world.add_static_box(make_box({0.0f, 0.5f, 0.0f}, {8.0f, 0.5f, 8.0f})).has_value());
+    // Upper slab: bottom 4.0, top 5.0 (3 m of headroom above the lower floor).
+    REQUIRE(world.add_static_box(make_box({0.0f, 4.5f, 0.0f}, {8.0f, 0.5f, 8.0f})).has_value());
+
+    JCCapsuleController lower = make_controller(&world, 0.0f, 0.0f, 1.0f);
+    const auto standing = lower.step(walk_x(1));
+    REQUIRE(standing.has_value());
+    REQUIRE(standing.value().state.grounded);
+    REQUIRE(standing.value().state.position[1] == Approx(1.0f + lower.feet_offset()).margin(1e-3f));
+
+    // Jump under the ceiling: the head is pushed out at the slab underside,
+    // never tunnels through, and the capsule lands back on the lower floor.
+    JCCapsuleInput jump;
+    jump.jump = true;
+    const auto jumped = lower.step(jump);
+    REQUIRE(jumped.has_value());
+    float max_top = -1.0e9f;
+    for (int tick = 0; tick < 180; ++tick) {
+        const auto stepped = lower.step(walk_x(0.0f));
+        REQUIRE(stepped.has_value());
+        max_top = std::max(max_top, stepped.value().state.position[1] + lower.height() * 0.5f);
+    }
+    REQUIRE(max_top <= 4.0f + 1e-3f);
+    REQUIRE(lower.state().grounded);
+    REQUIRE(lower.state().position[1] == Approx(1.0f + lower.feet_offset()).margin(1e-3f));
+
+    // The upper floor is its own support level: no fall through to the slab
+    // below, and the walk continues on top of it.
+    JCCapsuleController upper = make_controller(&world, 0.0f, 0.0f, 5.0f);
+    const auto walked = upper.step(walk_x(1));
+    REQUIRE(walked.has_value());
+    REQUIRE(walked.value().state.grounded);
+    REQUIRE(walked.value().state.position[1] == Approx(5.0f + upper.feet_offset()).margin(1e-3f));
+}

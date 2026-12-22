@@ -8,10 +8,12 @@
 #include "assets/ai_graph_reader.hpp"
 #include "core/jc_error.hpp"
 
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -744,4 +746,190 @@ TEST_CASE("corpus: every shipped .spg grid query equals the linear scan", "[spg]
     REQUIRE(files > 0);
     REQUIRE(graphs > 0);
     REQUIRE(mismatches == 0);
+}
+
+// --- Multi-level navigation (gate navigation.interior_ceiling, W14.22) -------
+
+namespace {
+
+// Builds a graph from node positions and (from, to) edges. Edges are grouped
+// by source node in node order; within a node the input order is kept.
+JcAiGraph nav_graph(const std::vector<std::array<float, 3>> &positions,
+                    const std::vector<std::pair<std::uint16_t, std::uint16_t>> &edges) {
+    JcAiGraph graph;
+    graph.nodes.resize(positions.size());
+    for (std::size_t i = 0; i < positions.size(); ++i) {
+        graph.nodes[i].position = {positions[i][0], positions[i][1], positions[i][2]};
+    }
+    for (std::size_t node = 0; node < positions.size(); ++node) {
+        graph.nodes[node].edge_begin = static_cast<std::uint32_t>(graph.edges.size());
+        for (const auto &[from, to] : edges) {
+            if (from == node) {
+                graph.edges.push_back(to);
+                ++graph.nodes[node].edge_count;
+            }
+        }
+    }
+    graph.rebuild_spatial_index();
+    return graph;
+}
+
+// Two floors (y=0, y=5), each a pair of nodes, joined by one stair edge 1 -> 2.
+JcAiGraph two_floor_graph() {
+    return nav_graph(
+        {{0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {0.0f, 5.0f, 0.0f}, {1.0f, 5.0f, 0.0f}},
+        {{0, 1}, {1, 2}, {2, 3}});
+}
+
+} // namespace
+
+TEST_CASE("spg: a bundled payload decodes every AI-GRAPH blob", "[spg]") {
+    Bytes bundle = synthetic_spg(false);
+    const Bytes second = synthetic_spg(true);
+    bundle.insert(bundle.end(), second.begin(), second.end());
+
+    const auto parsed = jc_parse_ai_graph_bundle(bundle, "bundle");
+    REQUIRE(parsed.has_value());
+    REQUIRE(parsed.value().size() == 2);
+    const auto first = jc_parse_ai_graph(
+        std::span<const std::uint8_t>(bundle.data(),
+                                      second.size() == 0 ? 0 : bundle.size() - second.size()),
+        "first");
+    const auto last = jc_parse_ai_graph(second, "last");
+    REQUIRE(first.has_value());
+    REQUIRE(last.has_value());
+    REQUIRE(parsed.value()[0].canonical_hash() == first.value().canonical_hash());
+    REQUIRE(parsed.value()[1].canonical_hash() == last.value().canonical_hash());
+
+    const std::vector<std::uint8_t> no_magic{1, 2, 3, 4};
+    const auto rejected = jc_parse_ai_graph_bundle(no_magic, "bundle");
+    REQUIRE_FALSE(rejected.has_value());
+    REQUIRE(rejected.error().code == JCErrorCode::malformed);
+}
+
+TEST_CASE("spg: 3D snapping picks the node on the queried floor", "[spg]") {
+    // Same XZ, 10 m apart: an XZ-only query cannot tell the floors apart.
+    const JcAiGraph graph = nav_graph({{0.0f, 0.0f, 0.0f}, {0.0f, 10.0f, 0.0f}}, {});
+    REQUIRE(graph.nearest({0.4f, 0.0f, 0.4f}) == 0); // XZ-only: always the lower index
+    REQUIRE(graph.nearest_3d({0.4f, 0.2f, 0.4f}, 5.0f, 8.0f) == 0);
+    REQUIRE(graph.nearest_3d({0.4f, 9.8f, 0.4f}, 5.0f, 8.0f) == 1);
+    REQUIRE(graph.nearest_3d({0.0f, 5.0f, 0.0f}, 5.0f, 2.0f) == graph.nodes.size());
+}
+
+TEST_CASE("spg: the level partition splits stacked floors and keeps stair links", "[spg]") {
+    const JcAiGraph graph = two_floor_graph();
+    const auto partitioned = jc_partition_ai_graph_levels(graph);
+    REQUIRE(partitioned.has_value());
+    const JcAiGraphLevels &levels = partitioned.value();
+    REQUIRE(levels.levels.size() == 2);
+    REQUIRE(levels.node_level == std::vector<std::uint16_t>{0, 0, 1, 1});
+    REQUIRE(levels.levels[0].nodes == std::vector<std::uint32_t>{0, 1});
+    REQUIRE(levels.levels[1].nodes == std::vector<std::uint32_t>{2, 3});
+    REQUIRE(levels.levels[0].mean_y == 0.0f);
+    REQUIRE(levels.levels[1].mean_y == 5.0f);
+    REQUIRE(levels.graph_link_count == 1);
+    REQUIRE(levels.portal_link_count == 0);
+    REQUIRE(levels.links.size() == 1);
+    REQUIRE(levels.links[0].from_node == 1);
+    REQUIRE(levels.links[0].to_node == 2);
+    REQUIRE(levels.links[0].kind == JcAiGraphLinkKind::graph_edge);
+    REQUIRE(levels.links[0].length == Catch::Approx(std::sqrt(1.0f + 25.0f)));
+
+    const auto again = jc_partition_ai_graph_levels(graph);
+    REQUIRE(again.has_value());
+    REQUIRE(again.value().canonical_hash == levels.canonical_hash);
+
+    JcAiGraphLevelConfig wide;
+    wide.max_level_step = 6.0f;
+    const auto merged = jc_partition_ai_graph_levels(graph, {}, wide);
+    REQUIRE(merged.has_value());
+    REQUIRE(merged.value().levels.size() == 1);
+    REQUIRE(merged.value().links.empty());
+}
+
+TEST_CASE("spg: the route planner crosses levels deterministically", "[spg]") {
+    const JcAiGraph graph = two_floor_graph();
+    const auto levels = jc_partition_ai_graph_levels(graph);
+    REQUIRE(levels.has_value());
+
+    const auto planned =
+        jc_plan_ai_graph_route(graph, levels.value(), {0.1f, 0.1f, 0.1f}, {1.1f, 5.1f, 0.1f});
+    REQUIRE(planned.has_value());
+    const JcAiRoute &route = planned.value();
+    REQUIRE(route.status == JcAiRouteStatus::ok);
+    REQUIRE(route.start_node == 0);
+    REQUIRE(route.goal_node == 3);
+    REQUIRE(route.nodes == std::vector<std::uint32_t>{0, 1, 2, 3});
+    REQUIRE(route.legs.size() == 2);
+    REQUIRE(route.legs[0].level == 0);
+    REQUIRE(route.legs[0].begin == 0);
+    REQUIRE(route.legs[0].end == 1);
+    REQUIRE(route.legs[1].level == 1);
+    REQUIRE(route.legs[1].begin == 2);
+    REQUIRE(route.legs[1].end == 3);
+    REQUIRE(route.links_used.size() == 1);
+    REQUIRE(route.links_used[0] == 0);
+    REQUIRE(route.length == Catch::Approx(2.0f + std::sqrt(1.0f + 25.0f)));
+
+    const auto repeat =
+        jc_plan_ai_graph_route(graph, levels.value(), {0.1f, 0.1f, 0.1f}, {1.1f, 5.1f, 0.1f});
+    REQUIRE(repeat.has_value());
+    REQUIRE(repeat.value().hash == route.hash);
+    REQUIRE(repeat.value().nodes == route.nodes);
+
+    // A level change is charged the configured penalty exactly once here.
+    JcAiRouteConfig penalized;
+    penalized.level_change_penalty = 10.0f;
+    const auto with_penalty = jc_plan_ai_graph_route(graph, levels.value(), {0.1f, 0.1f, 0.1f},
+                                                     {1.1f, 5.1f, 0.1f}, penalized);
+    REQUIRE(with_penalty.has_value());
+    REQUIRE(with_penalty.value().length == Catch::Approx(route.length + 10.0f));
+
+    const auto snapped_wrong =
+        jc_plan_ai_graph_route(graph, levels.value(), {50.0f, 0.0f, 0.0f}, {1.1f, 5.1f, 0.1f});
+    REQUIRE(snapped_wrong.has_value());
+    REQUIRE(snapped_wrong.value().status == JcAiRouteStatus::start_unreachable);
+
+    // An island with no edge: snapped, but unreachable.
+    const JcAiGraph island = nav_graph({{0.0f, 0.0f, 0.0f}, {100.0f, 0.0f, 0.0f}}, {});
+    const auto island_levels = jc_partition_ai_graph_levels(island);
+    REQUIRE(island_levels.has_value());
+    const auto unreachable = jc_plan_ai_graph_route(island, island_levels.value(),
+                                                    {0.1f, 0.0f, 0.1f}, {100.1f, 0.0f, 0.1f});
+    REQUIRE(unreachable.has_value());
+    REQUIRE(unreachable.value().status == JcAiRouteStatus::no_route);
+}
+
+TEST_CASE("spg: a teleport portal links levels the edges do not join", "[spg]") {
+    // Two floors, each its own pair, no stair edge between them.
+    const JcAiGraph graph = nav_graph(
+        {{0.0f, 0.0f, 0.0f}, {10.0f, 0.0f, 0.0f}, {0.0f, 5.0f, 0.0f}, {10.0f, 5.0f, 0.0f}},
+        {{0, 1}, {2, 3}});
+    const auto no_portal = jc_partition_ai_graph_levels(graph);
+    REQUIRE(no_portal.has_value());
+    REQUIRE(no_portal.value().links.empty());
+    const auto blocked =
+        jc_plan_ai_graph_route(graph, no_portal.value(), {0.1f, 0.0f, 0.1f}, {0.1f, 5.0f, 0.1f});
+    REQUIRE(blocked.has_value());
+    REQUIRE(blocked.value().status == JcAiRouteStatus::no_route);
+
+    const std::vector<JcAiPortal> portals = {{{5.0f, 2.5f, 0.0f}, 6.0f}};
+    const auto with_portal = jc_partition_ai_graph_levels(graph, portals);
+    REQUIRE(with_portal.has_value());
+    REQUIRE(with_portal.value().portal_link_count == 2);
+    REQUIRE(with_portal.value().graph_link_count == 0);
+    REQUIRE(with_portal.value().links[0].kind == JcAiGraphLinkKind::portal);
+    REQUIRE(with_portal.value().links[0].portal == 0);
+    REQUIRE(with_portal.value().links[0].from_level == 0);
+    REQUIRE(with_portal.value().links[0].to_level == 1);
+    REQUIRE(with_portal.value().links[1].from_level == 1);
+    REQUIRE(with_portal.value().links[1].to_level == 0);
+
+    const auto planned =
+        jc_plan_ai_graph_route(graph, with_portal.value(), {0.1f, 0.0f, 0.1f}, {0.1f, 5.0f, 0.1f});
+    REQUIRE(planned.has_value());
+    REQUIRE(planned.value().status == JcAiRouteStatus::ok);
+    REQUIRE(planned.value().legs.size() == 2);
+    REQUIRE(planned.value().links_used.size() == 1);
+    REQUIRE(planned.value().links_used[0] == 0);
 }
