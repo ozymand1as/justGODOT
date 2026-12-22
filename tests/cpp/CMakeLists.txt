@@ -919,6 +919,8 @@ catch_discover_tests(jc_game_content_tests)
 # extension smoke test and godot/tests/test_mission_world.gd.
 add_executable(jc_mission_assembly_tests
     test_mission_world_assembly.cpp
+    # W14.22: the interior evidence sweep (gate navigation.interior_ceiling).
+    test_interior_nav.cpp
     ${CMAKE_SOURCE_DIR}/src/extension/game_bridge.cpp
     # W6.4: JCGameBridge::load_*/decode_* build the AI Resources (ai_bridge).
     ${CMAKE_SOURCE_DIR}/src/extension/ai_bridge.cpp

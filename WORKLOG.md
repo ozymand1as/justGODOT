@@ -4360,3 +4360,38 @@ Legend for provenance of decisions:
   12 cases; `[known-gaps]` 108 assertions in 4 cases; hygiene 431 files 0/0;
   clang-format 18.1.8 `-i` then `--dry-run --Werror` clean; `git diff --check`
   clean.
+
+### Wave D5 — interior evidence sweep (W14.22)
+- New opt-in corpus case `tests/cpp/test_interior_nav.cpp` (in
+  `jc_mission_assembly_tests`): every mission objective/trigger position
+  (keyed `CObjective` markers, `CTrigger`/`CDistanceTrigger`/`CTeleport`
+  positions) tested against every top-level `.blo`/`.cgd` instance whose
+  `.lod` chain resolves to a parsed `.rbm`. Horizontal containment in the
+  instance-local bounds; Y split into inside / 2 m band / below / above.
+  Flat records (<1.5 m) and boxes above 1000 m are rejected. `.spg` graphs
+  are censused by Y level (3 m gap, 5-node minimum).
+- Corpus: 871 parsed `.blo` scenes, 75,672 top-level records -> 42,027
+  footprints from 414 models, plus 36,285 `.cgd` placements; 6,104 `.rbm`
+  parsed (67 failed), 2,763 `.lod` parsed (0 failed).
+- Result: 1,130 objective/trigger positions, 150 inside a footprint, 9 in
+  the 2 m band, 4 below, 18 above (roof/air): 181 horizontal hits in 35 of
+  201 missions. Not empty, so the decision branch is unavailable.
+- Multi-level `.spg` evidence: 179 graphs, 3 with more than one Y level,
+  max 5 levels (`SE_BR_Gorge.spg`, y=199.1..333.5, A2M07) and max span
+  134.4 m. Named interior hits include A1M2 17/30 (fortress prison,
+  safehouse garage), A2M12 6/14 (train hangar), A2M16 3/17 (lab),
+  A3M18 4/9 (presidential cliff), A2M07 2/39 and A3M20 1/12.
+- What multi-level nav still needs: per-level `.spg` partition, cross-level
+  links (stairs/ramps/ladders/elevators) or `CTeleport` portals, per-level
+  floor/ceiling capsule collision, and a non-single-Y-band route planner.
+  The distance trigger is already a 3D OBB and works on any level.
+- Files: `tests/cpp/test_interior_nav.cpp`,
+  `tests/cpp/CMakeLists.txt`, `docs/known-gaps-plan.md`.
+- Verification: `cmake --build --preset debug`; `ctest --preset debug`
+  1356/1356; mission-assembly corpus with `JC_GAME_ROOT` `[corpus]`
+  578 assertions in 2 cases (interior case 419 assertions, summary hash
+  `0x4cdccbab9a99cd9b`); hygiene 432 files 0/0; clang-format 18.1.8
+  `-i` then `--dry-run --Werror` clean; `git diff --check` clean.
+- Gate NOT closed: `navigation.interior_ceiling` stays in
+  `docs/known-gaps.txt`. The accept needs one interior mission routing end
+  to end; no route exists over the single-level collision/planner yet.

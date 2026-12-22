@@ -457,6 +457,46 @@ mechanics, with a route test per level.
 Accept: either the evidence list is empty (decision) or one interior mission
 routes end-to-end.
 
+**Evidence (W14.22, `tests/cpp/test_interior_nav.cpp`).** The opt-in corpus
+case sweeps all 201 missions against every shipped instance. Positions are the
+keyed `CObjective` markers and the `CTrigger`/`CDistanceTrigger`/`CTeleport`
+positions. Each top-level `.blo` record and `.cgd` placement resolves its
+`.lod` chain to a parsed `.rbm`; the RBMDL header bounds become an oriented box
+under the instance transform. A position is `inside` when it falls in the
+box's local X/Z/Y bounds, and is classified as `band` (within 2 m), `below` or
+`above` otherwise. Records flatter than 1.5 m and boxes above 1000 m are
+rejected. Corpus coverage: 871 parsed `.blo` scenes and 75,672 top-level
+records give 42,027 footprints from 414 models, plus 36,285 `.cgd`
+placements; 6,104 `.rbm` parse (67 fail) and 2,763 `.lod` parse (0 fail).
+
+The list is **not empty**: of 1,130 objective/trigger positions, 150 are
+inside a footprint, 9 are in the 2 m band, 4 are below and 18 are above
+(roof/air) - 181 horizontal hits in 35 of 201 missions. The strongest named
+hits are A1M2 17/30 (`kbui_002_fortress_prison_lod1.rbm`, safehouse garage),
+A2M12 6/14 (`trainhangar_lod2.rbm`), A2M16 3/17 (`kbui_025_026_lab_lod1.rbm`),
+A3M18 4/9 (`kbui_038_prsdntl_cliff_lod1.rbm`), A2M07 2/39 (`slu_b_house_c`),
+A3M20 1/12 and A3M19 1/7. A3M15's 20/21 hits are aggregate `city_*` boxes and
+are weaker evidence. Remaining missions with inside hits: A1M1 8, A1M3 2,
+A1M4 4, A1M5 2, A2M06 1, A2M08 2, A2M09 4, A2M10 8, A2M11 6, A2M13 3,
+A2M14 17, A3M17 4, EXTRACTION 3, MISSIONS 1, RMTR11 4, SAFEHOUSES 12, plus
+the briefing variants A1M2BRIEFING 2, A1M3BRIEFING 2, A2M06BRIEFING 1,
+A2M07BRIEFING 1, A2M08BRIEFING 1, A2M10BRIEFING 1, A2M11BRIEFING 2,
+A2M13BRIEFING 1, A2M14BRIEFING 2, A3M15BRIEFING 1, A3M17BRIEFING 1.
+The other 166 missions have no horizontal hit.
+
+The `.spg` census agrees on multi-level interiors: of 179 graphs, three carry
+more than one Y level (3 m gap, 5-node minimum): `SE_BR_Gorge.spg` 5 levels
+y=199.1..333.5 (A2M07), `SE_VIL_PuebloMechanoLibra_part01.spg` 2 levels
+y=178.0..218.1 and `me_urb_paradisomelledino.spg` 2 levels y=76.8..81.8.
+
+**What multi-level nav needs.** A per-level `.spg` partition; cross-level
+links for stairs/ramps/ladders/elevators or decoded `CTeleport` portals; a
+capsule controller that supports floors and ceilings per level instead of one
+ground plane; and a route planner that is not single-Y-band. The distance
+trigger itself is already a 3D OBB and works on any level. A1M2 (fortress) and
+A2M07 (5-level gorge graph) are the best candidates for a route test per
+level. The gate stays open until one interior mission routes end to end.
+
 #### D6. `terrain.regrounding_unproven`
 Decide the rule from data: compare authored static-placement Y against terrain
 height at building/road positions across several scenes; if authored Y is
