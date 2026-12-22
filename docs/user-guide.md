@@ -209,8 +209,12 @@ machine-readable list is [`known-gaps.txt`](known-gaps.txt): the release gate
 (`ctest -R "release gate:"`) fails when a red item is missing from it or an
 entry is stale, so a new gap cannot appear silently.
 
-- **Frontend parity is user-run.** Headless CI cannot present a frame, so the
-  frame-4230 gate and menu screenshots need a desktop GPU run.
+- **Frontend parity is machine-verified on a desktop GPU host.** Headless CI
+  cannot present a frame, so the frame-4230 gate and the menu captures need a
+  desktop GPU run. The nine menu pages are captured by
+  `tools/capture_frontend.gd` and compared against the external jcause
+  SW-viewer oracle by `tools/frontend_oracle_compare.py`: all nine pass the
+  recorded thresholds (MAE <= 24, p95 <= 48) on this host.
 - **Shadows** stay A/B. The projected mask pass feeds real world-assembly
   instances, agent and vehicle actors through the decoded 64 m follow cell, and
   the frame-4230 capture enables it. The rendered mask is verified on a desktop

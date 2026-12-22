@@ -112,11 +112,11 @@ std::vector<std::uint8_t> dxt1_block(std::uint32_t c0, std::uint32_t c1, std::ui
 
 std::vector<std::uint8_t> dxt3_block(std::uint32_t c0, std::uint32_t c1, std::uint32_t indices,
                                      const std::uint8_t alpha[8]) {
-    std::vector<std::uint8_t> block;
+    // Standard BC2 layout: 8 bytes explicit alpha, then the DXT1 colour block.
+    std::vector<std::uint8_t> block(alpha, alpha + 8);
     put_u16(block, c0);
     put_u16(block, c1);
     put_u32(block, indices);
-    block.insert(block.end(), alpha, alpha + 8);
     return block;
 }
 

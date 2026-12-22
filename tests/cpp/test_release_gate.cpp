@@ -413,9 +413,8 @@ std::vector<std::string> check_gap_registry(const std::vector<KnownGap> &open,
 std::vector<std::string> current_red_gates() {
     return {
         "ci.cross_platform_unverified", "frontend.frame4230_psnr",
-        "frontend.menu_oracle_shots",   "minimap.tile_bake",
-        "mission_vm.blocked_missions",  "mission_vm.unhandled_tokens",
-        "navigation.interior_ceiling",
+        "minimap.tile_bake",            "mission_vm.blocked_missions",
+        "mission_vm.unhandled_tokens",  "navigation.interior_ceiling",
     };
 }
 

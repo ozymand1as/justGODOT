@@ -389,6 +389,15 @@ visual parity (background/font/layout) until the pages pass the recorded
 thresholds; thresholds are re-pinned only from measured parity, never to force
 a pass.
 
+**Closed (W14.17 follow-up).** The parity work is done: the static background is
+contained and dimmed like the reference, the DXT3 font atlases decode in the
+standard block order, glyphs are tinted from their alpha mask only, and Mission
+Select is the reference native composition fed by the reference mission
+catalog. All nine pages now pass the unchanged thresholds (MAE 4.2783-12.3064,
+p95 16): main 9.3360, options 8.7720, saveload 8.8379, missions 4.2783,
+general 9.5670, hud 10.3398, video 11.3280, audio 9.5471, controls 12.3064.
+`frontend.menu_oracle_shots` moved to `docs/known-gaps-closed.txt`.
+
 ---
 
 ### Wave D — content coverage

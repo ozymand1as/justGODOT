@@ -237,6 +237,25 @@ func test_missions_page_rows() -> void:
 	menu.free()
 
 
+func test_missions_page_accepts_labelled_catalog_rows() -> void:
+	var menu := _make_menu()
+	menu.configure(_sample_plan(), {})
+	menu.set_missions([
+		{"id": "A1M1", "label": "A1M1  5 OBJ  117 TRG  st_sea_puertoprimobeach.blo"},
+		{"id": "A1M2", "label": "A1M2  4 OBJ  24 TRG  a1m2_mission.blo"},
+	])
+	menu.show_page("missions")
+	expect_eq(menu.row_buttons["missions"].size(), 3, "two labelled missions + back")
+	expect_eq((menu.row_buttons["missions"][0] as Button).text,
+		"A1M1  5 OBJ  117 TRG  st_sea_puertoprimobeach.blo", "the label is the row text")
+	var requested: Array = []
+	menu.mission_requested.connect(func(mission_id: String) -> void: requested.append(mission_id))
+	menu.selected = 1
+	menu.handle_event("accept")
+	expect_eq(requested, ["A1M2"], "the dictionary row still emits its id")
+	menu.free()
+
+
 ## --- W11.5 mission result ------------------------------------------------------------
 
 

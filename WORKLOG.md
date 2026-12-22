@@ -4749,3 +4749,64 @@ Legend for provenance of decisions:
   `git diff --check` clean.
 - Open gap registry 8 -> 7, closed registry 20 -> 21. Gate closed:
   `shadows.projected_mask` moved to `docs/known-gaps-closed.txt`.
+
+### Wave C7 closure - front-end oracle parity (W14.17 follow-up)
+
+- Gate `frontend.menu_oracle_shots`: the nine desktop captures now pass the
+  recorded thresholds against the unchanged jcause SW-viewer oracle
+  (external `$TMPDIR/justgodot_frontend_oracle`, 640x360 PPM; the generation
+  command in `tools/frontend_oracle_compare.py` is unchanged). Captures:
+  `build/progress_shots/c7_20261222_154050/1`..`5` (one numbered folder per
+  iteration, never overwriting an earlier one) with the passing set and its
+  text/JSON report in `5/`; `5_repeat/main.png` is byte-identical to
+  `5/main.png`; `6/missions.png` reproduces `5/missions.png` byte-identically with the final extension build. The oracle set was regenerated with the docstring command
+  into a fresh external directory: all nine PPMs are byte-identical to the
+  set used (the viewer `--root` is the Archives directory holding `pc.tab`;
+  pointing it at the install root silently yields art-less frames).
+- Before -> after MAE/p95 per page (thresholds unchanged, MAE <= 24 and
+  p95 <= 48): main 65.5564/247 -> 9.3360/16; options 65.9096/247 ->
+  8.7720/16; saveload 65.5213/247 -> 8.8379/16; missions 78.2912/246 ->
+  4.2783/16; general 64.8531/247 -> 9.5670/16; hud 65.0068/247 ->
+  10.3398/16; video 63.9632/246 -> 11.3280/16; audio 64.4936/247 ->
+  9.5471/16; controls 67.3498/247 -> 12.3064/16.
+- Causes fixed (real rendering-path defects, no blur or scale tricks):
+  - `src/assets/texture_decoder.cpp`: the DXT3 block was decoded
+    colour-first. The standard BC2 layout (and the jcause reference,
+    `remaster/assets/texture.cpp` decode_dxt3_block) is 8 bytes of explicit
+    alpha followed by the DXT1 colour block. The font atlases are DXT3, so
+    every glyph sampled the wrong pixels (the visible "garbled glyphs"). The
+    synthetic fixture in `tests/cpp/test_texture_decoder.cpp` mirrored the
+    wrong order and now writes the standard layout.
+  - `src/extension/frontend_art_bridge.cpp`: the asset index kept only the
+    first copy of a basename, so the documented largest-decoded-area copy rule
+    never saw the other shipped copies. The index is a multimap now and the
+    rule applies (archive order on ties).
+  - `src/extension/hud_art_bridge.cpp`: glyph atlases were consumed with
+    their RGB. The original renderer samples the alpha mask only, so the
+    atlas RGB is forced white and Godot modulates the glyph to the requested
+    text colour.
+  - `godot/scripts/frontend_menu.gd`: the static front-end art is contained
+    (aspect fit, centred) and dimmed with the reference 120-alpha overlay
+    instead of cover-stretched to the window; Mission Select is the
+    reference native composition (centred title, 606x246 panel, 30 px rows,
+    selection frame + arrow, 5x7 footer/provenance lines) drawn with an exact
+    glyph blitter (reference pen rule: ink height + 1, cell top aligned).
+  - `src/extension/game_bridge.cpp`: new `frontend_mission_rows()` returns
+    the reference Mission Select catalog (129 rows: id, OBJ/TRG counts,
+    resolved scene; category then id order) and `tools/capture_frontend.gd`
+    feeds it to the Missions page as `{id, label}` rows.
+- Files: `src/assets/texture_decoder.cpp`,
+  `src/extension/frontend_art_bridge.cpp`,
+  `src/extension/hud_art_bridge.cpp`, `src/extension/game_bridge.cpp`,
+  `src/extension/game_bridge.hpp`, `godot/scripts/frontend_menu.gd`,
+  `tools/capture_frontend.gd`, `tools/frontend_oracle_compare.py`,
+  `tests/cpp/test_texture_decoder.cpp`, `tests/cpp/test_release_gate.cpp`,
+  `godot/tests/test_frontend_menu.gd`, `godot/tests/test_game_bridge.gd`,
+  `docs/decoding-reference.md`, `docs/known-gaps.txt`,
+  `docs/known-gaps-closed.txt`, `docs/known-gaps-plan.md`,
+  `docs/user-guide.md`, `WORKLOG.md`.
+- Verification: `cmake --build --preset debug`; `ctest --preset debug`
+  1359/1359; Godot headless `run_tests.gd` 339/339; hygiene 437 files 0/0;
+  `git diff --check` clean.
+- Open gap registry 7 -> 6, closed registry 21 -> 22. Gate closed:
+  `frontend.menu_oracle_shots` moved to `docs/known-gaps-closed.txt`.

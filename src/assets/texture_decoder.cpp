@@ -164,7 +164,7 @@ std::uint32_t format_pixel_bytes(TextureFormat format) noexcept {
 // ---------------------------------------------------------------------------
 // DXT block decode. Block layouts (docs/decoding-reference.md section 4.1):
 // DXT1  8 bytes: c0, c1, 32-bit colour indices.
-// DXT3 16 bytes: c0, c1, 32-bit colour indices, 8 bytes explicit alpha.
+// DXT3 16 bytes: 8 bytes explicit alpha, then c0, c1, 32-bit colour indices.
 // DXT5 16 bytes: alpha0, alpha1, 6 bytes 3-bit selectors, c0, c1, indices.
 // Texels outside a level smaller than 4x4 are padding and are not written.
 // ---------------------------------------------------------------------------
@@ -187,11 +187,12 @@ void decode_dxt1_block(TextureLevel &level, std::uint32_t block_x, std::uint32_t
 
 void decode_dxt3_block(TextureLevel &level, std::uint32_t block_x, std::uint32_t block_y,
                        const std::uint8_t *block) noexcept {
-    // DXT3 colour is always the four-colour palette (c0 <= c1 does not mean
-    // transparent); alpha is the explicit 4-bit nibble * 17. The even pixel
-    // of each alpha byte is its low nibble, the odd pixel its high nibble.
-    const DxtColorPalette palette = jc_dxt_color_palette(le16(block), le16(block + 2), true);
-    const std::uint32_t indices = le32(block + 4);
+    // DXT3 is 8 bytes of explicit 4-bit alpha followed by a DXT1 colour block.
+    // The colour is always the four-colour palette (c0 <= c1 does not mean
+    // transparent); alpha is the explicit nibble * 17. The even pixel of each
+    // alpha byte is its low nibble, the odd pixel its high nibble.
+    const DxtColorPalette palette = jc_dxt_color_palette(le16(block + 8), le16(block + 10), true);
+    const std::uint32_t indices = le32(block + 12);
     for (std::uint32_t py = 0; py < 4; ++py) {
         for (std::uint32_t px = 0; px < 4; ++px) {
             const std::uint32_t x = block_x * 4u + px;
@@ -199,7 +200,7 @@ void decode_dxt3_block(TextureLevel &level, std::uint32_t block_x, std::uint32_t
             if (x >= level.width || y >= level.height)
                 continue;
             const std::uint32_t pixel = py * 4u + px;
-            const std::uint8_t alpha_byte = block[8u + pixel / 2u];
+            const std::uint8_t alpha_byte = block[pixel / 2u];
             const std::uint32_t nibble = (alpha_byte >> ((pixel & 1u) * 4u)) & 0x0fu;
             Rgba8 color = palette.colors[(indices >> (pixel * 2u)) & 0x3u];
             color.a = jc_dxt3_alpha_texel(static_cast<std::uint8_t>(nibble));

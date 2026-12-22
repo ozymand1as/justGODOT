@@ -21,7 +21,10 @@ extends SceneTree
 ## when it is available (JC_GAME_ROOT selects the installation; otherwise the
 ## labelled native fallback table is used), opens the requested page with
 ## show_page() and selection 0, waits a fixed number of frames and saves one
-## PNG. No wall clock, no random input, no mission or save state.
+## PNG. No wall clock, no random input, no running mission or save state. The
+## Missions page lists the shipped mission catalog rows (id, OBJ/TRG counts,
+## resolved scene), the same deterministic archive-derived list the reference
+## front end shows.
 ##
 ## Capture-or-skip: with the dummy renderer (the headless display server or an
 ## empty adapter name) no frame can be presented, so the driver prints
@@ -60,6 +63,9 @@ var _size: Vector2i = DEFAULT_SIZE
 var _started: bool = false
 var _frames_left: int = WARMUP_FRAMES
 var _viewport: SubViewport = null
+## The bridge instance used for the plan/art read (kept for the Missions page
+## catalog rows); null when the extension or installation is unavailable.
+var _bridge: RefCounted = null
 
 
 ## Parses the user args (after `--`). Pure: identical input -> identical
@@ -181,9 +187,15 @@ func _setup() -> void:
 	menu.ensure_built()
 	var plan_art: Dictionary = frontend_plan_art()
 	menu.configure(plan_art.get("plan", {}), plan_art.get("art", {}))
-	# Empty runtime data keeps the rows deterministic (no saves, no missions).
+	# Empty save slots keep the rows deterministic (no save state). The
+	# Missions page carries the shipped catalog rows (the same reference list
+	# the original front end shows: id, OBJ/TRG counts, scene), which are
+	# archive-derived and deterministic.
 	menu.set_slots([])
-	menu.set_missions([])
+	var mission_rows: Array = []
+	if _page == "missions" and _bridge != null and _bridge.has_method("frontend_mission_rows"):
+		mission_rows = _bridge.frontend_mission_rows()
+	menu.set_missions(mission_rows)
 	menu.open()
 	menu.show_page(_page)
 	menu.selected = 0
@@ -206,6 +218,7 @@ func frontend_plan_art() -> Dictionary:
 	var bridge := ClassDB.instantiate("JCGameBridge") as RefCounted
 	if bridge == null or not bridge.has_method("boot"):
 		return result
+	_bridge = bridge
 	var booted: Dictionary = bridge.boot(OS.get_environment("JC_GAME_ROOT"))
 	if str(booted.get("disposition", "")) != "ok":
 		return result

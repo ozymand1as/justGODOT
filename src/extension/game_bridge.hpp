@@ -1197,6 +1197,14 @@ public:
     // order: list_missions() order.
     Array mission_catalog();
 
+    // The Mission Select rows exactly as the reference front end lists them
+    // (menu.cpp menu_missions): Array[Dictionary] {id, label}, where label is
+    // "<id>  <n> OBJ  <n> TRG  <scene>" (or the labelled "SCENE UNRESOLVED"
+    // fallback). Only shipped missions whose definition parses with at least
+    // one objective, category Mission/Activity/Area, sorted by (category, id).
+    // Requires boot() with an opened installation; empty otherwise.
+    Array frontend_mission_rows();
+
     // W11.5 next-mission order: the id after `current` in natural campaign
     // order (A1M2 before A1M10; wraps), or "" when the list is empty.
     static String frontend_next_mission(const PackedStringArray &mission_ids,

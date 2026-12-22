@@ -25,7 +25,9 @@ images are never committed)::
     done
 
 ``$JC_GAME_ROOT`` is the directory holding ``pc.tab`` and ``pc*.arc`` (the
-same convention as every other corpus tool). Repeated runs of one page are
+same convention as every other corpus tool; the jcause viewer needs that
+directory itself, while justGODOT's archive reader also accepts the install
+root that contains ``Archives/``). Repeated runs of one page are
 byte-identical (checked with ``cmp``).
 
 Capture side (needs a desktop GPU; the headless dummy renderer only skips)::
@@ -48,9 +50,12 @@ Metrics per page (RGB, 0..255):
 Thresholds are per page in ``PAGE_THRESHOLDS``: ``mae_max``, ``p95_max``,
 ``min_nonblank``, ``min_distinct``. They keep the tolerance shape of the
 desktop-capture cards (MAE <= 24/255, p95 <= 48/255). The W14.17 desktop run
-(decoded plan + shipped art) measured MAE 64.0-78.3 and p95 246-247 on all
-nine pages, so the gate stays open: do not raise these numbers to force a
-pass, re-pin them only from measured front-end parity.
+(decoded plan + shipped art) first measured MAE 64.0-78.3 and p95 246-247;
+after the front-end parity fixes (contained + dimmed static background,
+standard DXT3 block order, alpha-only glyph tint, native Mission Select
+composition) all nine pages pass at MAE 4.3-12.3 and p95 16. Do not raise
+these numbers to force a pass: re-pin them only from measured front-end
+parity.
 
 A missing capture or oracle is reported as SKIP with the reason, never
 counted as a pass. Exit status: 0 every page compared and passed, 1 a
@@ -92,10 +97,9 @@ PAGES: tuple = (
 
 # Per-page acceptance thresholds in 0..255 RGB units. min_nonblank and
 # min_distinct mirror the viewer's ppm_check sanity floor (1000 pixels,
-# 16 colors) so an empty/black capture can never pass. The W14.17 desktop run
-# (decoded plan + shipped art) measured MAE 64.0-78.3 and p95 246-247: the gate
-# is open, and these numbers must not be raised to force a pass (see the
-# module docstring).
+# 16 colors) so an empty/black capture can never pass. After the W14.17
+# parity fixes the desktop run measures MAE 4.3-12.3 and p95 16: these
+# numbers must not be raised to force a pass (see the module docstring).
 DEFAULT_THRESHOLD: dict = {
     "mae_max": 24.0,
     "p95_max": 48.0,

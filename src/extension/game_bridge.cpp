@@ -4536,6 +4536,107 @@ Array JCGameBridge::mission_catalog() {
     return rows;
 }
 
+Array JCGameBridge::frontend_mission_rows() {
+    // The reference Mission Select catalog (menu.cpp menu_missions): every
+    // shipped mission that parses with at least one objective, category
+    // Mission/Activity/Area, sorted by (category, id). The label is the
+    // reference row text: id, objective and trigger counts and the resolved
+    // scene entry (or the labelled SCENE UNRESOLVED fallback).
+    Array rows;
+    if (content_ == nullptr) {
+        return rows;
+    }
+    const std::shared_ptr<just_godot::ArchiveReader> &reader = content_->archive_reader();
+    if (reader == nullptr) {
+        return rows;
+    }
+    auto indexed = just_godot::jc_build_world_archive_index(*reader);
+    if (!indexed.has_value()) {
+        return rows;
+    }
+    std::vector<just_godot::MissionBloPayload> payloads;
+    payloads.reserve(indexed.value().blobs.size());
+    for (const BlobEntry &blob : indexed.value().blobs) {
+        payloads.push_back(
+            just_godot::MissionBloPayload{blob.first, std::span<const std::uint8_t>(blob.second)});
+    }
+    // The reference parses the scene inventory once (build_scene_index) and
+    // scores every mission against it; index once here too.
+    const just_godot::MissionSceneIndex scene_index =
+        just_godot::jc_build_mission_scene_index(payloads);
+    struct PlayableRow {
+        int category = 0;
+        std::string id;
+        std::string label;
+    };
+    std::vector<PlayableRow> playable;
+    for (const just_godot::ShippedMissionRecord &record : just_godot::jc_shipped_missions()) {
+        if (record.category != just_godot::MissionCategory::mission &&
+            record.category != just_godot::MissionCategory::activity &&
+            record.category != just_godot::MissionCategory::area) {
+            continue;
+        }
+        // Read through the shipped catalog directly (no session registration),
+        // so this report never mutates the bridge's mission map.
+        auto resolved = shipped_catalog_.resolve_mission(record.id, *reader);
+        if (!resolved.has_value()) {
+            continue;
+        }
+        auto parsed = just_godot::jc_parse_mission(
+            std::span<const std::uint8_t>(resolved.value().data(), resolved.value().size()),
+            "mission");
+        if (!parsed.has_value()) {
+            continue;
+        }
+        const just_godot::MissionDefinition &mission = parsed.value();
+        // The reference counts only typable objectives: a CObjective root
+        // with a non-empty objective key (mission.cpp skips the rest).
+        std::size_t objectives = 0;
+        for (const std::size_t object_index : mission.objects_of_class("CObjective")) {
+            const just_godot::MissionObject &object = mission.objects[object_index];
+            if (!object.objective.has_value()) {
+                continue;
+            }
+            const std::optional<std::string> &key = object.objective->objective_key;
+            if (key.has_value() && !key->empty()) {
+                ++objectives;
+            }
+        }
+        if (objectives == 0) {
+            continue;
+        }
+        const std::size_t triggers = mission.objects_of_class("CTrigger").size();
+        std::string scene("SCENE UNRESOLVED");
+        const std::vector<just_godot::MissionVec3> positions =
+            just_godot::jc_collect_mission_positions(mission);
+        const just_godot::MissionSceneMatch match =
+            just_godot::jc_nearest_scene(scene_index, positions);
+        if (match.resolved) {
+            scene = match.entry;
+        }
+        PlayableRow row;
+        row.category = static_cast<int>(record.category);
+        row.id = record.id;
+        row.label = record.id + "  " + std::to_string(objectives) + " OBJ  " +
+                    std::to_string(triggers) + " TRG  " + scene;
+        playable.push_back(std::move(row));
+    }
+    std::stable_sort(playable.begin(), playable.end(),
+                     [](const PlayableRow &left, const PlayableRow &right) {
+                         if (left.category != right.category) {
+                             return left.category < right.category;
+                         }
+                         return left.id < right.id;
+                     });
+    for (const PlayableRow &row : playable) {
+        Dictionary entry;
+        entry["id"] = String(row.id.c_str());
+        entry["label"] = String(row.label.c_str());
+        rows.push_back(entry);
+    }
+    return rows;
+}
+
 String JCGameBridge::frontend_next_mission(const PackedStringArray &mission_ids,
                                            const String &current) {
     // W11.5: natural campaign order (A1M2 before A1M10), wrapping.
@@ -5582,6 +5683,7 @@ void JCGameBridge::_bind_methods() {
                          &JCGameBridge::frontend_navigate, DEFVAL(0));
     ClassDB::bind_method(D_METHOD("list_missions"), &JCGameBridge::list_missions);
     ClassDB::bind_method(D_METHOD("mission_catalog"), &JCGameBridge::mission_catalog);
+    ClassDB::bind_method(D_METHOD("frontend_mission_rows"), &JCGameBridge::frontend_mission_rows);
     ClassDB::bind_static_method("JCGameBridge",
                                 D_METHOD("frontend_next_mission", "mission_ids", "current"),
                                 &JCGameBridge::frontend_next_mission);

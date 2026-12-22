@@ -85,10 +85,12 @@ dds_dimensions(std::span<const std::uint8_t> bytes) {
 }
 
 // One opened installation indexed by lowercase SARC basename (the content
-// resolver's first-match rule in one pass over the entry tables).
+// resolver's first-match rule in one pass over the entry tables). A multimap
+// keeps every shipped copy of a name, in archive order: the front-end art copy
+// selection needs all of them (largest decoded area wins).
 struct AssetIndex {
     std::shared_ptr<ArchiveReader> reader;
-    std::map<std::string, SarcMatch> entries;
+    std::multimap<std::string, SarcMatch> entries;
     bool ready = false;
 };
 
@@ -504,7 +506,7 @@ Dictionary jc_frontend_art_report(just_godot::JCGameContent *content) {
     Dictionary fonts;
     Dictionary font_metrics;
     int font_count = 0;
-    const char *const kFontFamilies[] = {"font_pda", "font_pda_small"};
+    const char *const kFontFamilies[] = {"font_pda", "font_pda_small", "font_hud_medium"};
     for (const char *family : kFontFamilies) {
         const std::string atlas_name = std::string(family) + ".dds";
         const std::string metrics_name = std::string(family) + ".abc";

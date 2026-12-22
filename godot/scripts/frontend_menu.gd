@@ -185,6 +185,93 @@ const RESULT_DIM_COLOR := Color(0.0, 0.0, 0.0, 0.7)
 const NATIVE_SELECTED_COLOR := Color(0.97, 0.84, 0.46, 1.0)
 const NATIVE_UNSELECTED_COLOR := Color(0.85, 0.89, 0.91, 0.6)
 const DESIGN_SIZE := Vector2(1280.0, 720.0)
+## Native-composition colours (jcause remaster/frontend/menu.cpp HudColor).
+const NATIVE_TITLE_COLOR := Color8(236, 198, 92, 255)
+const NATIVE_ROW_SELECTED_COLOR := Color8(248, 214, 118, 255)
+const NATIVE_ROW_NORMAL_COLOR := Color8(218, 226, 232, 255)
+const NATIVE_ROW_DISABLED_COLOR := Color8(118, 126, 136, 255)
+const NATIVE_FOOTER_COLOR := Color8(150, 160, 170, 220)
+const NATIVE_PROVENANCE_COLOR := Color8(126, 140, 152, 210)
+const NATIVE_PANEL_COLOR := Color8(6, 10, 14, 235)
+const NATIVE_PANEL_EDGE_COLOR := Color8(190, 156, 92, 90)
+const NATIVE_SELECTION_TINT := Color8(48, 38, 12, 120)
+## The reference's built-in 5x7 fallback face (jcause gameplay/hud.cpp
+## glyph_5x7), used for the native footer/provenance lines.
+const GLYPH_5X7: Dictionary = {
+	" ": [0, 0, 0, 0, 0, 0, 0],
+	"A": [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+	"B": [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+	"C": [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+	"D": [0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E],
+	"E": [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+	"F": [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+	"G": [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+	"H": [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+	"I": [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x1F],
+	"J": [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C],
+	"K": [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+	"L": [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+	"M": [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+	"N": [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+	"O": [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+	"P": [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+	"Q": [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+	"R": [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+	"S": [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+	"T": [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+	"U": [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+	"V": [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+	"W": [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+	"X": [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+	"Y": [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+	"Z": [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+	"0": [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+	"1": [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+	"2": [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
+	"3": [0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E],
+	"4": [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+	"5": [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+	"6": [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+	"7": [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+	"8": [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+	"9": [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+	".": [0, 0, 0, 0, 0, 0x0C, 0x0C],
+	",": [0, 0, 0, 0, 0x0C, 0x0C, 0x08],
+	":": [0, 0x0C, 0x0C, 0, 0x0C, 0x0C, 0],
+	";": [0, 0x0C, 0x0C, 0, 0x0C, 0x0C, 0x08],
+	"-": [0, 0, 0, 0x1F, 0, 0, 0],
+	"_": [0, 0, 0, 0, 0, 0, 0x1F],
+	"/": [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+	"\\": [0x10, 0x08, 0x08, 0x04, 0x02, 0x02, 0x01],
+	"(": [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+	")": [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+	"[": [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
+	"]": [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
+	"!": [0x04, 0x04, 0x04, 0x04, 0x04, 0, 0x04],
+	"?": [0x0E, 0x11, 0x01, 0x02, 0x04, 0, 0x04],
+	"'": [0x04, 0x04, 0x08, 0, 0, 0, 0],
+	"\"": [0x0A, 0x0A, 0x14, 0, 0, 0, 0],
+	"+": [0, 0x04, 0x04, 0x1F, 0x04, 0x04, 0],
+	"=": [0, 0, 0x1F, 0, 0x1F, 0, 0],
+	"%": [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03],
+	"#": [0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A],
+	"*": [0, 0x04, 0x15, 0x0E, 0x15, 0x04, 0],
+	"<": [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
+	">": [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
+	"|": [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+	"&": [0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D],
+	"@": [0x0E, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0E],
+}
+
+
+## Native-composition painter: the page owns no layout of its own, the menu
+## computes the reference geometry and this control draws it.
+class NativePageCanvas extends Control:
+	var painter: Callable = Callable()
+
+	func _draw() -> void:
+		if painter.is_valid():
+			painter.call(self)
 
 ## The plan report (JCGameBridge.frontend_plan).
 var plan: Dictionary = {}
@@ -192,7 +279,7 @@ var plan: Dictionary = {}
 ## constants above are the no-plan fallback).
 var result_labels: Dictionary = {}
 ## Art resources: textures (authored basename -> Texture2D) and fonts
-## (font_pda / font_pda_small -> Font).
+## (font_pda / font_pda_small / font_hud_medium -> Font).
 var art_textures: Dictionary = {}
 var fonts: Dictionary = {}
 ## Current page name and selected row.
@@ -221,6 +308,10 @@ var built: bool = false
 var page_nodes: Dictionary = {}
 var row_buttons: Dictionary = {}
 var row_data: Dictionary = {}
+## Page -> NativePageCanvas for pages the shipped layout does not cover.
+var native_canvases: Dictionary = {}
+## "family@size" -> ImageTexture of the font atlas (glyph blit source).
+var _font_atlas_cache: Dictionary = {}
 var result_overlay: Control = null
 var result_banner: Label = null
 var result_detail: Label = null
@@ -260,9 +351,20 @@ func ensure_built() -> void:
 	background.name = "Background"
 	background.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	background.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
-	background.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_COVERED
+	# The reference contains the static front-end art (aspect fit, centred),
+	# never covers the screen with it (menu.cpp draw_static_background).
+	background.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
 	background.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	add_child(background)
+
+	# The reference dims the static art with a 120-alpha dark overlay after
+	# drawing it (2, 6, 8, 120 in menu.cpp).
+	var photo_dim := ColorRect.new()
+	photo_dim.name = "PhotoDim"
+	photo_dim.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	photo_dim.color = Color(2.0 / 255.0, 6.0 / 255.0, 8.0 / 255.0, 120.0 / 255.0)
+	photo_dim.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	add_child(photo_dim)
 
 	var pages := Control.new()
 	pages.name = "Pages"
@@ -300,6 +402,18 @@ func ensure_built() -> void:
 		hint.name = "Hint"
 		hint.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		page_root.add_child(hint)
+
+		if page_name == "missions":
+			# Mission Select has no shipped page: the reference draws a native
+			# composition (panel, rows, footer) that the canvas reproduces.
+			var canvas := NativePageCanvas.new()
+			canvas.name = "NativeCanvas"
+			canvas.mouse_filter = Control.MOUSE_FILTER_IGNORE
+			canvas.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+			canvas.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+			canvas.painter = _paint_missions_native
+			page_root.add_child(canvas)
+			native_canvases[page_name] = canvas
 
 		row_buttons[page_name] = []
 		row_data[page_name] = []
@@ -389,6 +503,7 @@ func configure(new_plan: Dictionary, art: Dictionary = {}) -> void:
 	result_labels = plan.get("result", {}) if plan.get("result", {}) is Dictionary else {}
 	art_textures = {}
 	fonts = {}
+	_font_atlas_cache = {}
 	if not art.is_empty():
 		var textures: Variant = art.get("textures", {})
 		if textures is Dictionary:
@@ -568,10 +683,11 @@ func set_slots(entries: Array) -> void:
 		_update_selection("saveload")
 
 
-## Replaces the mission rows (mission ids, caller order preserved).
+## Replaces the mission rows (mission ids, or Dictionary rows with {id, label},
+## caller order preserved) and rebuilds the Missions page.
 func set_missions(ids: Array) -> void:
 	ensure_built()
-	missions = ids.duplicate()
+	missions = ids.duplicate(true)
 	if current_page == "missions":
 		_rebuild_page("missions")
 		_layout_page("missions")
@@ -697,8 +813,13 @@ func _runtime_rows(page_name: String) -> Array:
 				if missions.is_empty():
 					rows.append({"id": "missions.empty", "label": "NO MISSIONS REGISTERED", "action": "none", "enabled": false})
 				else:
-					for mission_id: Variant in missions:
-						rows.append({"id": "missions." + str(mission_id), "label": str(mission_id), "action": "play_mission", "mission_id": str(mission_id), "enabled": true, "dynamic": true})
+					for mission_entry: Variant in missions:
+						var mission_id: String = str(mission_entry)
+						var mission_label: String = mission_id
+						if mission_entry is Dictionary:
+							mission_id = str((mission_entry as Dictionary).get("id", ""))
+							mission_label = str((mission_entry as Dictionary).get("label", mission_id))
+						rows.append({"id": "missions." + mission_id, "label": mission_label, "action": "play_mission", "mission_id": mission_id, "enabled": true, "dynamic": true})
 			elif page_name == "saveload":
 				if slots.is_empty():
 					rows.append({"id": "saveload.empty", "label": "NO SAVES", "action": "none", "enabled": false})
@@ -812,6 +933,23 @@ func _update_selection(page_name: String) -> void:
 	if buttons.is_empty():
 		return
 	selected = clampi(selected, 0, buttons.size() - 1)
+	if page_name == "missions":
+		# The native canvas paints the rows; the buttons stay hit-testable and
+		# their text stays in the node (transparent), so navigation and tests
+		# keep the same row contract.
+		for index: int in range(buttons.size()):
+			var native_button: Button = buttons[index]
+			if native_button == null:
+				continue
+			for color_name: String in ["font_color", "font_hover_color", "font_focus_color", "font_pressed_color", "font_disabled_color"]:
+				native_button.add_theme_color_override(color_name, Color(0.0, 0.0, 0.0, 0.0))
+		var native_arrow: Label = (page_nodes[page_name] as Control).get_node_or_null("Rows/Arrow")
+		if native_arrow != null:
+			native_arrow.visible = false
+		var native_canvas: NativePageCanvas = native_canvases.get(page_name, null)
+		if native_canvas != null:
+			native_canvas.queue_redraw()
+		return
 	var entry := _page_entry(page_name)
 	var selected_color: Color = _color_from(entry.get("selected_color", null), NATIVE_SELECTED_COLOR)
 	var unselected_color: Color = _color_from(entry.get("unselected_color", null), NATIVE_UNSELECTED_COLOR)
@@ -902,6 +1040,10 @@ func _layout_page(page_name: String) -> void:
 		return
 	var entry := _page_entry(page_name)
 	var content := _content_rect()
+	if page_name == "missions":
+		_layout_missions_native(page_root)
+		_update_selection(page_name)
+		return
 	var title: Label = page_root.get_node_or_null("Title")
 	if title != null:
 		title.text = str(entry.get("title", FALLBACK_TITLES.get(page_name, page_name.to_upper())))
@@ -951,6 +1093,277 @@ func _layout_page(page_name: String) -> void:
 				value.add_theme_color_override("font_color", NATIVE_SELECTED_COLOR)
 				_apply_font(value, str(entry.get("font", "")))
 	_update_selection(page_name)
+
+
+## --- native Mission Select composition ---------------------------------------
+##
+## Mission Select has no shipped page in frontend_pc.bl, so the reference
+## draws a native composition (jcause remaster/frontend/menu.cpp, the native
+## branch of menu_layout and render_menu_rgba). These functions reproduce its
+## geometry and drawing at the capture extent; every number is the reference
+## formula, not a tuned constant.
+
+
+## The reference geometry of the missions page for the current content rect.
+func _missions_native_geometry() -> Dictionary:
+	var content := _content_rect()
+	var width: float = content.size.x
+	var height: float = content.size.y
+	if width <= 0.0 or height <= 0.0:
+		return {}
+	var origin := content.position
+	var rows: Array = row_data.get("missions", [])
+	var count: int = rows.size()
+	var font_height := 24.0
+	if fonts.has("font_hud_medium"):
+		var font_file: FontFile = fonts["font_hud_medium"]
+		font_height = maxf(1.0, font_file.get_height(_font_size_key(font_file).x))
+	var margin := maxf(4.0, height / 60.0)
+	var title_scale := clampi(int(height / 360.0), 1, 2)
+	var title_h := font_height * float(title_scale)
+	var title_y := maxf(4.0, height / 30.0)
+	var content_top := title_y + title_h + maxf(6.0, height / 40.0)
+	var footer_h := maxf(28.0, minf(56.0, height / 8.0))
+	var available_bottom := height - footer_h
+	if available_bottom < content_top + 24.0:
+		available_bottom = height - 8.0
+	var row_scale := clampi(int(height / 360.0), 1, 2)
+	var row_height := font_height * float(row_scale) + 6.0
+	var window := 8
+	var visible := Vector2i(0, mini(window, count))
+	if count > window:
+		var first := clampi(selected - window / 2, 0, count - window)
+		visible = Vector2i(first, first + window)
+	var rows_total := float(visible.y - visible.x) * row_height
+	var available := available_bottom - content_top
+	var list_top := content_top + maxf(0.0, (available - rows_total) / 2.0)
+	var pad := maxf(6.0, height / 60.0)
+	var arrow_h := maxf(8.0, row_height * 0.75)
+	var arrow_w := arrow_h if art_textures.has("frontend_arrow.dds") else 0.0
+	var max_text := 0.0
+	for index: int in range(visible.x, visible.y):
+		max_text = maxf(max_text, _native_text_width(str((rows[index] as Dictionary).get("label", "")), "font_hud_medium", float(row_scale)))
+	var min_w := maxf(1.0, width * 9.0 / 20.0)
+	var max_w := maxf(min_w, width - 2.0 * margin)
+	var list_w := clampf(max_text + 2.0 * pad + arrow_w + 8.0, min_w, max_w)
+	var list_x := (width - list_w) / 2.0
+	var row_rects: Array = []
+	for index: int in range(visible.x, visible.y):
+		row_rects.append(Rect2(origin + Vector2(list_x, list_top + float(index - visible.x) * row_height), Vector2(list_w, row_height)))
+	return {
+		"content": content,
+		"panel": Rect2(origin + Vector2(list_x - 3.0, list_top - 3.0), Vector2(list_w + 6.0, rows_total + 6.0)),
+		"title_y": title_y,
+		"title_scale": title_scale,
+		"row_height": row_height,
+		"row_scale": row_scale,
+		"row_pad": maxf(6.0, row_height / 6.0),
+		"rows": row_rects,
+		"visible": visible,
+		"footer_y": height - footer_h,
+		"footer_scale": 2 if height >= 600.0 else 1,
+		"font_height": font_height,
+	}
+
+
+## Positions the Mission Select buttons on the native grid and hides the
+## generic title/hint/arrow (the canvas draws them).
+func _layout_missions_native(page_root: Control) -> void:
+	var title: Label = page_root.get_node_or_null("Title")
+	if title != null:
+		title.visible = false
+	var hint: Label = page_root.get_node_or_null("Hint")
+	if hint != null:
+		hint.visible = false
+	var arrow: Label = page_root.get_node_or_null("Rows/Arrow")
+	if arrow != null:
+		arrow.visible = false
+	var geometry := _missions_native_geometry()
+	if geometry.is_empty():
+		return
+	var visible: Vector2i = geometry["visible"]
+	var rects: Array = geometry["rows"]
+	var buttons: Array = row_buttons.get("missions", [])
+	var style := StyleBoxEmpty.new()
+	for index: int in range(buttons.size()):
+		var button: Button = buttons[index]
+		if button == null:
+			continue
+		if index < visible.x or index >= visible.y:
+			button.visible = false
+			continue
+		button.visible = true
+		button.position = (rects[index - visible.x] as Rect2).position
+		button.size = (rects[index - visible.x] as Rect2).size
+		for state_name: String in ["normal", "hover", "pressed", "focus", "disabled"]:
+			button.add_theme_stylebox_override(state_name, style)
+		for color_name: String in ["font_color", "font_hover_color", "font_focus_color", "font_pressed_color", "font_disabled_color"]:
+			button.add_theme_color_override(color_name, Color(0.0, 0.0, 0.0, 0.0))
+	var canvas: NativePageCanvas = native_canvases.get("missions", null)
+	if canvas != null:
+		canvas.queue_redraw()
+
+
+## Draws the Mission Select native composition.
+func _paint_missions_native(canvas: CanvasItem) -> void:
+	var geometry := _missions_native_geometry()
+	if geometry.is_empty():
+		return
+	var content: Rect2 = geometry["content"]
+	var panel: Rect2 = geometry["panel"]
+	canvas.draw_rect(panel, NATIVE_PANEL_COLOR)
+	canvas.draw_rect(Rect2(panel.position, Vector2(panel.size.x, 1.0)), NATIVE_PANEL_EDGE_COLOR)
+	canvas.draw_rect(Rect2(panel.position + Vector2(0.0, panel.size.y - 1.0), Vector2(panel.size.x, 1.0)), NATIVE_PANEL_EDGE_COLOR)
+	_native_center_line(canvas, "SELECT MISSION", float(geometry["title_y"]), NATIVE_TITLE_COLOR, "font_hud_medium", float(geometry["title_scale"]))
+	var rows: Array = row_data.get("missions", [])
+	var rects: Array = geometry["rows"]
+	var visible: Vector2i = geometry["visible"]
+	var row_scale: float = float(geometry["row_scale"])
+	var row_height: float = geometry["row_height"]
+	var font_height: float = geometry["font_height"]
+	var row_pad: float = geometry["row_pad"]
+	var frame: Texture2D = art_textures.get("frontend_sel_bg_1.dds", null)
+	var arrow: Texture2D = art_textures.get("frontend_arrow.dds", null)
+	for offset: int in range(rects.size()):
+		var index: int = visible.x + offset
+		if index >= rows.size():
+			break
+		var rect: Rect2 = rects[offset]
+		var row: Dictionary = rows[index]
+		var is_selected: bool = index == selected
+		var enabled: bool = bool(row.get("enabled", true))
+		var color: Color = NATIVE_ROW_DISABLED_COLOR
+		if enabled:
+			color = NATIVE_ROW_SELECTED_COLOR if is_selected else NATIVE_ROW_NORMAL_COLOR
+		var text_x: float = rect.position.x + row_pad
+		if is_selected:
+			canvas.draw_rect(rect, NATIVE_SELECTION_TINT)
+			if frame != null:
+				canvas.draw_texture_rect(frame, rect, false, color)
+			if arrow != null:
+				var arrow_h := maxf(8.0, rect.size.y * 0.75)
+				var arrow_w := roundf(arrow_h * float(arrow.get_width()) / float(arrow.get_height()))
+				var arrow_rect := Rect2(Vector2(rect.position.x + row_pad / 2.0, rect.position.y + (rect.size.y - arrow_h) / 2.0), Vector2(arrow_w, arrow_h))
+				canvas.draw_texture_rect(arrow, arrow_rect, false, color)
+				text_x = arrow_rect.position.x + arrow_w + 4.0
+		var text_y: float = rect.position.y + (rect.size.y - font_height * row_scale) / 2.0
+		_native_draw_text(canvas, str(row.get("label", "")), Vector2(text_x, text_y), color, "font_hud_medium", row_scale)
+	var footer_scale: int = geometry["footer_scale"]
+	var footer_y: float = geometry["footer_y"]
+	_native_center_hud_line(canvas, "UP/DOWN SELECT  RETURN PLAY  ESC BACK", footer_y + 8.0, NATIVE_FOOTER_COLOR, footer_scale)
+	_native_center_hud_line(canvas, "NATIVE COMPOSITION - ORIGINAL FRONT-END LAYOUT NOT DECODED", footer_y + 30.0, NATIVE_PROVENANCE_COLOR, footer_scale)
+	var notice: String = notice_label.text if notice_label != null and notice_label.visible else ""
+	if not notice.is_empty():
+		_native_center_hud_line(canvas, notice, footer_y + 2.0, Color8(236, 150, 110, 255), footer_scale)
+
+
+## Centres one reference-font line horizontally in the content rect.
+func _native_center_line(canvas: CanvasItem, text: String, y: float, color: Color, font_key: String, scale: float) -> void:
+	var content := _content_rect()
+	var text_pixels := _native_text_width(text, font_key, scale)
+	var x := 0.0 if text_pixels >= content.size.x else (content.size.x - text_pixels) / 2.0
+	_native_draw_text(canvas, text, content.position + Vector2(x, y), color, font_key, scale)
+
+
+## The reference advance rule for the shipped .abc fonts: pen step is the ink
+## height + 1 (jcause menu_art.cpp glyph.advance), space 4, unknown 6.
+func _native_text_width(text: String, font_key: String, scale: float) -> float:
+	if not fonts.has(font_key):
+		return 6.0 * scale * text.length()
+	var font_file: FontFile = fonts[font_key]
+	var size_key := _font_size_key(font_file)
+	var pen := 0.0
+	for index: int in text.length():
+		var code: int = text.unicode_at(index)
+		var glyph_size: Vector2 = font_file.get_glyph_size(0, size_key, code)
+		if glyph_size.x > 0.0 and glyph_size.y > 0.0:
+			pen += (glyph_size.y + 1.0) * scale
+		elif code == 32:
+			pen += 4.0 * scale
+		else:
+			pen += 6.0 * scale
+	return pen
+
+
+## Blits one line with the reference rule: glyph cell top at `position.y`,
+## nearest-neighbour atlas region, pen = ink height + 1.
+func _native_draw_text(canvas: CanvasItem, text: String, position: Vector2, color: Color, font_key: String, scale: float) -> void:
+	if not fonts.has(font_key):
+		_native_draw_hud_text(canvas, position, text, color, int(round(scale)))
+		return
+	var font_file: FontFile = fonts[font_key]
+	var atlas := _font_atlas_texture(font_key)
+	if atlas == null:
+		return
+	var size_key := _font_size_key(font_file)
+	var pen: float = position.x
+	for index: int in text.length():
+		var code: int = text.unicode_at(index)
+		var region: Rect2 = font_file.get_glyph_uv_rect(0, size_key, code)
+		var glyph_size: Vector2 = font_file.get_glyph_size(0, size_key, code)
+		if region.size.x > 0.0 and region.size.y > 0.0:
+			var sx0: float = round(region.position.x)
+			var sy0: float = round(region.position.y)
+			var sx1: float = round(region.position.x + region.size.x)
+			var sy1: float = round(region.position.y + region.size.y)
+			var gw := maxi(1, int(round((sx1 - sx0) * scale)))
+			var gh := maxi(1, int(round((sy1 - sy0) * scale)))
+			canvas.draw_texture_rect_region(atlas, Rect2(round(pen), position.y, float(gw), float(gh)), Rect2(sx0, sy0, sx1 - sx0, sy1 - sy0), color)
+			pen += (glyph_size.y + 1.0) * scale
+		elif code == 32:
+			pen += 4.0 * scale
+		else:
+			pen += 6.0 * scale
+
+
+## The atlas texture behind a FontFile (built once per font/size).
+func _font_atlas_texture(font_key: String) -> Texture2D:
+	var font_file: FontFile = fonts.get(font_key, null)
+	if font_file == null:
+		return null
+	var size_key := _font_size_key(font_file)
+	var cache_key := "%s@%d" % [font_key, size_key.x]
+	if _font_atlas_cache.has(cache_key):
+		return _font_atlas_cache[cache_key]
+	var image: Image = font_file.get_texture_image(0, size_key, 0)
+	if image == null or image.is_empty():
+		return null
+	var texture := ImageTexture.create_from_image(image)
+	_font_atlas_cache[cache_key] = texture
+	return texture
+
+
+## The largest size cache of a FontFile (the fixed bitmap size).
+func _font_size_key(font_file: FontFile) -> Vector2i:
+	var sizes: Array = font_file.get_size_cache_list(0)
+	var best := Vector2i.ZERO
+	for size_key: Vector2i in sizes:
+		if size_key.x > best.x:
+			best = size_key
+	return best
+
+
+## Centres one 5x7 line horizontally in the content rect.
+func _native_center_hud_line(canvas: CanvasItem, text: String, y: float, color: Color, scale: int) -> void:
+	var content := _content_rect()
+	var text_pixels := 6.0 * float(scale) * float(text.length())
+	var x := 0.0 if text_pixels >= content.size.x else (content.size.x - text_pixels) / 2.0
+	_native_draw_hud_text(canvas, content.position + Vector2(x, y), text, color, scale)
+
+
+## Draws one line with the reference's built-in 5x7 face (hud.cpp draw_text).
+func _native_draw_hud_text(canvas: CanvasItem, position: Vector2, text: String, color: Color, scale: int) -> void:
+	var cell: int = maxi(1, scale)
+	var pen: float = position.x
+	for index: int in text.length():
+		var key: String = text.substr(index, 1).to_upper()
+		var rows: Array = GLYPH_5X7.get(key, GLYPH_5X7["?"])
+		for row: int in range(7):
+			var bits: int = int(rows[row])
+			for col: int in range(5):
+				if bits & (1 << (4 - col)):
+					canvas.draw_rect(Rect2(round(pen) + col * cell, position.y + row * cell, cell, cell), color)
+		pen += 6.0 * float(scale)
 
 
 func _layout_notice() -> void:

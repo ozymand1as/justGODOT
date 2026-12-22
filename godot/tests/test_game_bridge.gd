@@ -790,3 +790,33 @@ func test_frontend_art_skips_without_content() -> void:
 	expect_eq(str(art.get("disposition", "")), "skipped", "no content service: art is skipped")
 	expect_eq(int(art.get("texture_count", -1)), 0, "no textures without content")
 	expect_eq(int(art.get("font_count", -1)), 0, "no fonts without content")
+
+
+func test_frontend_mission_rows_without_content() -> void:
+	var bridge := _bridge_or_skip()
+	if bridge == null:
+		return
+	bridge.boot("")
+	var rows: Array = bridge.frontend_mission_rows()
+	expect_eq(rows.size(), 0, "no content service: no mission rows")
+
+
+func test_frontend_mission_rows_match_the_reference_catalog() -> void:
+	# The corpus path: JC_GAME_ROOT must be set (the runner reports it). The
+	# reference viewer's Mission Select lists 129 playable missions; the first
+	# row carries the objective/trigger counts and the resolved scene entry.
+	var root := OS.get_environment("JC_GAME_ROOT")
+	if root.is_empty():
+		return # no installation: the corpus path self-skips
+	var bridge := _bridge_or_skip()
+	if bridge == null:
+		return
+	var booted: Dictionary = bridge.boot(root)
+	expect_eq(str(booted.get("disposition", "")), "ok", "boot with JC_GAME_ROOT succeeds")
+	var rows: Array = bridge.frontend_mission_rows()
+	expect_eq(rows.size(), 129, "129 playable missions, like the reference")
+	var first: Dictionary = rows[0]
+	expect_eq(str(first.get("id", "")), "A1M1", "the catalog starts at A1M1")
+	expect_eq(str(first.get("label", "")),
+		"A1M1  5 OBJ  117 TRG  st_sea_puertoprimobeach.blo",
+		"the first label matches the reference row text")

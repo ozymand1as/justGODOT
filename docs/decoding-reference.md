@@ -526,7 +526,7 @@ vertex        = Σ normalized_weight_i * skin(bone_i) * bind_vertex
 - 5:6:5 expansion: `(v<<3)|(v>>2)`, `(v<<2)|(v>>4)`.
 - DXT1 `c0>c1`: four colours, nearest `(2a+b+1)/3` and `(a+2b+1)/3`.
 - DXT1 `c0<=c1`: three colours, nearest `(a+b+1)/2`, selector 3 transparent black.
-- DXT3 alpha nibble ×17; always four-colour palette.
+- DXT3 block is 8 bytes of explicit alpha (nibble ×17, low nibble = even pixel) followed by the DXT1 colour block; the palette is always four-colour.
 - DXT5 alpha nearest `/7` with +3 or `/5` with +2; selectors 6/7 become 0/255 in the short palette.
 - Uncompressed: A8R8G8B8, X8R8G8B8, L8, A8L8, R5G6B5, A/X1R5G5B5, A4R4G4B4, BGR24, BGRA32, palette8 BGRA.
 - Legacy uncompressed rows are tight; `dwPitchOrLinearSize` padding is absent.

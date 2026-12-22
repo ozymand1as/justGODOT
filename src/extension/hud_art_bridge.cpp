@@ -598,6 +598,27 @@ Dictionary JCHudArt::font_from_metrics(const Ref<Texture2D> &atlas, const Packed
         result["error"] = String("atlas texture has no image");
         return result;
     }
+    image = image->duplicate();
+    if (image->get_format() != Image::FORMAT_RGBA8) {
+        image->convert(Image::FORMAT_RGBA8);
+    }
+    // The original renderer samples the glyph atlas ALPHA only: the pen colour
+    // is the text colour, never the atlas RGB (jcause hud.cpp draw_text /
+    // menu.cpp draw_text_art: `a = atlas.rgba[index + 3]`). Some shipped atlases
+    // carry black RGB under non-zero alpha, so keep the mask and force white
+    // RGB; Godot then modulates the glyph to the requested colour.
+    {
+        PackedByteArray pixels = image->get_data();
+        std::uint8_t *bytes = pixels.ptrw();
+        const int64_t count = pixels.size();
+        for (int64_t at = 0; at + 3 < count; at += 4) {
+            bytes[at + 0] = 255;
+            bytes[at + 1] = 255;
+            bytes[at + 2] = 255;
+        }
+        image->set_data(image->get_width(), image->get_height(), image->has_mipmaps(),
+                        image->get_format(), pixels);
+    }
     const int32_t atlas_width = image->get_width();
     const int32_t atlas_height = image->get_height();
     JcHudFont font = std::move(parsed).value();
