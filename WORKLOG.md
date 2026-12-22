@@ -4147,6 +4147,12 @@ Legend for provenance of decisions:
 - Gate NOT closed: a desktop capture of the minimap rect must be compared with
   the oracle crop (recorded tolerance: per-channel MAE <= 24/255, p95 <= 48/255).
   `docs/known-gaps.txt` keeps `minimap.tile_bake`.
+- Follow-up: `--frame4230-minimap[-bake]` composes one minimap frame around the
+  decoded frame-4230 eye (HUD raster, or the world-data bake as raster) for the
+  oracle-crop compare, pinned in `godot/tests/test_frame4230_capture.gd`.
+  Measured against the oracle crop (72x77): HUD MAE 92.45 / p95 188; bake
+  MAE 55.22 / p95 134. Both stay above the recorded tolerance, so the gate
+  stays open.
 
 ### Wave C6 headless part — shader pixel harness (W14.16, gate stays open)
 - New `godot/scripts/shader_pixel_probe.gd` renders each of the 17 shaders on a

@@ -124,7 +124,10 @@ signal quit_requested
 ## the oracle size; the decoded FOV 65 is the VERTICAL FOV and reproduces the
 ## oracle projection matrix 1.17726/1.56969 exactly at 4:3), and
 ## --frame4230-keep-hud / --frame4230-keep-player keep what the composition
-## baseline rendered off (the m11 re-measure used --hud off --no-player). The
+## baseline rendered off (the m11 re-measure used --hud off --no-player).
+## --frame4230-minimap[-bake] composes one minimap frame around the decoded
+## camera eye and shows the HUD minimap (the bake variant draws the C5
+## world-data bake as the raster) for an oracle-crop compare. The
 ## mode is headless-safe: without a display server it prints a labelled SKIP
 ## with the frontend instructions and writes nothing. On a presented frame the
 ## capture also enables the projected shadow mask (C2) with the real casters of
@@ -4650,6 +4653,8 @@ static func parse_frame4230_capture_args(args: PackedStringArray) -> Dictionary:
 		"output": FRAME4230_DEFAULT_OUTPUT,
 		"mission": "",
 		"warmup": FRAME4230_DEFAULT_WARMUP,
+		"minimap": false,
+		"minimap_bake": false,
 		"size": FRAME4230_DEFAULT_SIZE,
 		"hide_hud": true,
 		"hide_player": true,
@@ -4676,6 +4681,13 @@ static func parse_frame4230_capture_args(args: PackedStringArray) -> Dictionary:
 			if size.x > 0 and size.y > 0:
 				options["size"] = size
 		elif arg == "--frame4230-keep-hud":
+			options["hide_hud"] = false
+		elif arg == "--frame4230-minimap":
+			options["minimap"] = true
+			options["hide_hud"] = false
+		elif arg == "--frame4230-minimap-bake":
+			options["minimap"] = true
+			options["minimap_bake"] = true
 			options["hide_hud"] = false
 		elif arg == "--frame4230-keep-player":
 			options["hide_player"] = false
@@ -4774,6 +4786,13 @@ func prepare_frame4230_capture(options: Dictionary) -> Dictionary:
 	# to the oracle eye explicitly (the _process recentre path is skipped in
 	# capture mode).
 	_update_water_clipmap(true)
+	# C5 minimap capture: apply one minimap frame around the decoded frame-4230
+	# eye so the crop is comparable with the oracle's minimap (no mission
+	# needed; the bridge plan + world-data bake are content-driven).
+	if bool(options.get("minimap", false)):
+		report["minimap"] = apply_capture_minimap(
+			Vector2i(options.get("size", FRAME4230_DEFAULT_SIZE)),
+			bool(options.get("minimap_bake", false)))
 	# C2: the capture enables the projected shadow mask (A/B) so the frame
 	# carries the real casters of the followed 64 m cell. Presentation only:
 	# the simulation hash is captured in the report and never moves.
@@ -4816,6 +4835,104 @@ func apply_frame4230_camera() -> Dictionary:
 	report["disposition"] = "ok"
 	report["params"] = params
 	report["transform"] = camera.global_transform
+	return report
+
+
+## C5 minimap capture: composes one minimap frame centred on the frame-4230
+## camera (decoded eye + heading) and applies it to the HUD. The bridge builds
+## the decoded minimap plan and the world-data bake from content; a mission is
+## not needed (the bake reads the installation, not session state). Returns a
+## report with the frame, the bake summary and a labelled disposition.
+func apply_capture_minimap(size: Vector2i = FRAME4230_DEFAULT_SIZE,
+		show_bake: bool = false) -> Dictionary:
+	var report: Dictionary = {
+		"disposition": "skipped",
+		"reason": "",
+		"frame": Dictionary(),
+		"bake": Dictionary(),
+	}
+	if camera == null:
+		report["reason"] = "no Camera3D node"
+		return report
+	if game_bridge == null or not game_bridge.has_method("minimap_state"):
+		report["reason"] = "bridge minimap_state unavailable"
+		return report
+	var hud := _ensure_hud()
+	if hud == null:
+		report["reason"] = "no HudLayer"
+		return report
+	hud.apply_layout(size)
+	hud.set_hud_visible(true)
+	# The standalone background/raster elements overlap the minimap content
+	# (same decoded rect); keep only the composed minimap subtree for the crop.
+	for duplicate in ["minimap_background", "minimap_raster"]:
+		if hud.elements.has(duplicate):
+			(hud.elements[duplicate] as Control).visible = false
+	if hud_layer != null:
+		hud_layer.visible = true
+	# The boot front end is open over the HUD; close it for the capture.
+	if frontend_menu != null and is_instance_valid(frontend_menu):
+		frontend_menu.close()
+	var eye := camera.global_position
+	var forward := -camera.global_basis.z
+	var snapshot: Dictionary = {
+		"viewport": [size.x, size.y],
+		"player": {
+			"position": [eye.x, eye.y, eye.z],
+			"velocity": [forward.x * 25.0, 0.0, forward.z * 25.0],
+		},
+		"heading": atan2(forward.x, forward.z),
+		"hspeed": 25.0,
+		"dt": FIXED_DT,
+		"zoom_z": minimap_zoom_z,
+		"markers": [],
+		"bake": true,
+		"bake_pixels": show_bake,
+		"tiles_x": 8,
+		"tiles_y": 8,
+	}
+	var state: Dictionary = game_bridge.minimap_state(snapshot)
+	var frame: Dictionary = state.get("frame", {})
+	if frame.is_empty():
+		report["reason"] = "bridge returned no minimap frame"
+		return report
+	update_minimap(frame)
+	report["disposition"] = "ok"
+	report["frame"] = frame
+	report["bake"] = state.get("bake", {})
+	var bake: Dictionary = report["bake"]
+	var raster_info: Dictionary = state.get("raster", {})
+	var baked_rgba: PackedByteArray = bake.get("rgba", PackedByteArray())
+	if show_bake and baked_rgba.size() == 512 * 512 * 4:
+		var image := Image.create_from_data(
+			512, 512, false, Image.FORMAT_RGBA8, baked_rgba)
+		var texture := ImageTexture.create_from_image(image)
+		var raster := hud._minimap_raster as TextureRect
+		if raster != null:
+			var origin_x := float(raster_info.get("origin_x", -16384.0))
+			var origin_z := float(raster_info.get("origin_z", -16384.0))
+			var span := float(raster_info.get("span", 32768.0))
+			var texels := float(raster_info.get("texels", 512))
+			var cell := span / maxf(texels, 1.0)
+			var u := (eye.x - origin_x) / span * texels
+			var v := (eye.z - origin_z) / span * texels
+			var half := maxf(float(frame.get("radius_m", 0.0)) / cell, 1.0)
+			var atlas := AtlasTexture.new()
+			atlas.atlas = texture
+			atlas.region = Rect2(u - half, v - half, half * 2.0, half * 2.0)
+			raster.texture = atlas
+			report["region"] = {
+				"u": u, "v": v, "half_texels": half, "cell_m": cell,
+			}
+			print("minimap capture: bake region u %.1f v %.1f half %.2f texels (%.1f m/texel)" % [
+				u, v, half, cell])
+	print("minimap capture: rect %s zoom %.4f radius %.1f m rotation %.4f" % [
+		str(frame.get("minimap", {})), float(frame.get("zoom_z", 0.0)),
+		float(frame.get("radius_m", 0.0)), float(frame.get("rotation_rad", 0.0))])
+	print("minimap capture: bake hash %s layers %d window %s heightfield %s roads %s water %s" % [
+		str(bake.get("hash", "")), (bake.get("layers", []) as Array).size(),
+		str(bake.get("window", {})), str(bake.get("heightfield", "")),
+		str(bake.get("roads", "")), str(bake.get("water", ""))])
 	return report
 
 

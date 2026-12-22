@@ -44,6 +44,7 @@ func test_parse_frame4230_args() -> void:
 			"--frame4230-size=1280x720",
 			"--frame4230-keep-hud",
 			"--frame4230-keep-player",
+			"--frame4230-minimap-bake",
 			"--unrelated=1",
 		]))
 	expect_eq(String(tuned["mission"]), "A1M1", "mission id")
@@ -51,6 +52,8 @@ func test_parse_frame4230_args() -> void:
 	expect_eq(tuned["size"], Vector2i(1280, 720), "size override")
 	expect_false(bool(tuned["hide_hud"]), "keep HUD")
 	expect_false(bool(tuned["hide_player"]), "keep player")
+	expect_true(bool(tuned["minimap"]), "minimap capture implied")
+	expect_true(bool(tuned["minimap_bake"]), "bake raster requested")
 
 	# Malformed values keep the defaults; negative warm-up clamps to zero.
 	var malformed: Dictionary = JCGameRoot.parse_frame4230_capture_args(
