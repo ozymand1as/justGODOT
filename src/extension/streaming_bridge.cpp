@@ -675,7 +675,7 @@ PackedByteArray packed_from_rgba(const std::vector<std::uint8_t> &bytes) {
 // documented increment, never guessed here). The node is unparented: the
 // caller adds it to the scene.
 MeshInstance3D *make_terrain_chunk_node(std::uint32_t col, std::uint32_t row,
-                                        const Ref<BaseMaterial3D> &material,
+                                        const Ref<Material> &material,
                                         const String &material_provenance,
                                         const String &material_kind,
                                         const String &material_reason) {
@@ -1064,7 +1064,10 @@ void JCStreamingBridge::attach_terrain_chunk(const JcChunkKey &key) {
     Dictionary built = JCMaterialBuilder::build_terrain_ps11_material(
         base_texture, weight_texture, detail_texture, false, weight_missing,
         !detail_texture.is_valid());
-    Ref<BaseMaterial3D> material;
+    // Material (not BaseMaterial3D): the decoded jc_terrain_ps11 material is a
+    // ShaderMaterial, which is not a BaseMaterial3D subclass; typing the Ref as
+    // BaseMaterial3D silently dropped it to null.
+    Ref<Material> material;
     String material_provenance = String("native");
     String material_kind = String("standard");
     String material_reason;

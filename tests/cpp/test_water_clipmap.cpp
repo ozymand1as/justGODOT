@@ -158,10 +158,10 @@ TEST_CASE("water clipmap plan and mesh are deterministic", "[water][clipmap]") {
 
 TEST_CASE("water clipmap strip reproduces the decoded primitive formula", "[water][clipmap]") {
     // One tile alone: serpentine quad bands joined by degenerates.
-    //   N=17 -> 574 indices, 572 primitives, 512 real, 60 degenerate;
-    //   N=5  -> 46 indices, 44 primitives, 32 real, 12 degenerate.
+    //   N=17 -> 574 indices, 572 primitives, 512 visible, 60 degenerate/collinear;
+    //   N=5  -> 46 indices, 44 primitives, 32 visible, 12 degenerate/collinear.
     // The reference captured census (13x572 + 15x44 = 8,096 primitives,
-    // 7,136 real) is arithmetic over the same formula.
+    // 7,136 visible) is arithmetic over the same formula.
     for (const std::int32_t n : {17, 5}) {
         JcWaterClipmapPlan plan;
         JcWaterClipmapTile tile;
@@ -178,17 +178,52 @@ TEST_CASE("water clipmap strip reproduces the decoded primitive formula", "[wate
         REQUIRE(mesh.indices.size() == static_cast<std::size_t>(2 * n * n - 4));
         REQUIRE(static_cast<std::int32_t>(mesh.indices.size()) - 2 == 2 * n * n - 6);
         REQUIRE(mesh.real_triangles == 2 * (n - 1) * (n - 1));
-        // Count the real triangles of the emitted strip directly.
-        std::int32_t real = 0;
+        // Count the emitted strip's triangles directly: visible (nonzero area),
+        // index-degenerate, and collinear (distinct indices, zero area). A
+        // strip that emits whole rows in sequence, or a serpentine band that
+        // reverses direction without alternating its row order, has the right
+        // primitive count but fewer visible triangles.
+        std::int32_t visible = 0;
         std::int32_t degenerate = 0;
+        std::int32_t zero_area = 0;
+        std::int32_t wrong_orientation = 0;
         for (std::size_t i = 0; i + 2 < mesh.indices.size(); ++i) {
-            const std::uint32_t a = mesh.indices[i];
-            const std::uint32_t b = mesh.indices[i + 1];
+            std::uint32_t a = mesh.indices[i];
+            std::uint32_t b = mesh.indices[i + 1];
             const std::uint32_t c = mesh.indices[i + 2];
-            (a == b || b == c || a == c ? degenerate : real) += 1;
+            // Triangle strips alternate the winding of every other primitive;
+            // the rasterizer applies this, so the test must too.
+            if (i % 2 == 1) {
+                std::swap(a, b);
+            }
+            if (a == b || b == c || a == c) {
+                ++degenerate;
+                continue;
+            }
+            const JcWaterClipmapVertex &va = mesh.vertices[a];
+            const JcWaterClipmapVertex &vb = mesh.vertices[b];
+            const JcWaterClipmapVertex &vc = mesh.vertices[c];
+            const float abx = vb.x - va.x;
+            const float aby = vb.y - va.y;
+            const float abz = vb.z - va.z;
+            const float acx = vc.x - va.x;
+            const float acy = vc.y - va.y;
+            const float acz = vc.z - va.z;
+            const float cx = aby * acz - abz * acy;
+            const float cy = abz * acx - abx * acz;
+            const float cz = abx * acy - aby * acx;
+            if (cx * cx + cy * cy + cz * cz <= 0.0f) {
+                ++zero_area;
+                continue;
+            }
+            if (cy <= 0.0f) {
+                ++wrong_orientation;
+            }
+            ++visible;
         }
-        REQUIRE(real == 2 * (n - 1) * (n - 1));
-        REQUIRE(degenerate == 4 * (n - 2));
+        REQUIRE(visible == 2 * (n - 1) * (n - 1));
+        REQUIRE(degenerate + zero_area == 4 * (n - 2));
+        REQUIRE(wrong_orientation == 0);
         // The captured 28-strip census is the same formula: 13x572 + 15x44
         // primitives, of which 13x512 + 15x32 = 7,136 are real.
         if (n == 17) {

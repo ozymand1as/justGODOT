@@ -715,6 +715,10 @@ func _streaming_frame() -> void:
 		return
 	var snapshot_player: Dictionary = last_snapshot.get("player", {})
 	var position: Variant = snapshot_player.get("position", null)
+	# C4 capture: the still frame is composed around the frame-4230 camera, so
+	# the streamer follows the camera instead of the untouched spawn player.
+	if frame4230_capture_active and camera != null:
+		position = [camera.global_position.x, camera.global_position.y, camera.global_position.z]
 	if position is Array and position.size() == 3:
 		streaming_bridge.set_player_cell(float(position[0]), float(position[2]))
 	streaming_bridge.drain_pending()
@@ -1420,9 +1424,33 @@ func _build_water_clipmap_mesh(bridge: RefCounted) -> Dictionary:
 	var arrays := []
 	arrays.resize(Mesh.ARRAY_MAX)
 	arrays[Mesh.ARRAY_VERTEX] = vertices
-	arrays[Mesh.ARRAY_INDEX] = indices
+	# Godot does not rasterize the indexed serpentine strip as a filled grid,
+	# so expand the decoded strip to the equivalent triangle list here. Strip
+	# parity keeps one winding (odd triangles swap their first two vertices);
+	# the decoded strip is counter-clockwise seen from above in Godot's
+	# right-handed Y-up space, so no extra flip is applied. Degenerate stitch
+	# triangles are dropped. The decoded plan (tile set, vertices, triangle
+	# count) is unchanged.
+	var triangles := PackedInt32Array()
+	for i in range(indices.size() - 2):
+		var a: int = indices[i]
+		var b: int = indices[i + 1]
+		var c: int = indices[i + 2]
+		if i % 2 == 1:
+			var swap: int = a
+			a = b
+			b = swap
+		if a == b or b == c or a == c:
+			continue
+		# Godot's front face is clockwise for triangle lists, the decoded
+		# strip is counter-clockwise seen from above (the C++ census asserts
+		# the +Y orientation), so emit each triangle reversed.
+		triangles.push_back(a)
+		triangles.push_back(c)
+		triangles.push_back(b)
+	arrays[Mesh.ARRAY_INDEX] = triangles
 	var mesh := ArrayMesh.new()
-	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLE_STRIP, arrays)
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
 	if mesh.get_surface_count() != 1:
 		return {}
 	return {"mesh": mesh, "report": plan}
@@ -4782,9 +4810,21 @@ func prepare_frame4230_capture(options: Dictionary) -> Dictionary:
 		get_window().size = size
 	var mission: String = str(options.get("mission", ""))
 	if not mission.is_empty():
+		# The capture can start from the boot flow (no front-end menu pass):
+		# leave it for the front-end state first, as the menu path does.
+		_frontend_prepare_flow()
 		report["mission"] = begin_mission(mission)
+		# Capture mode freezes step_once, so the loading overlay's tick-driven
+		# fade never runs and the still frame would show the overlay, not the
+		# world. Complete the fade deterministically before the warm-up.
+		if loading_layer != null and is_instance_valid(loading_layer) and loading_layer.loading:
+			loading_layer.advance(JCLoadingLayer.FADE_TICKS)
 	if bool(options.get("hide_hud", true)) and hud_layer != null:
 		hud_layer.visible = false
+	# The boot front end is open over the world; the capture composes the game
+	# frame, so close it (the minimap capture path does the same).
+	if frontend_menu != null and is_instance_valid(frontend_menu):
+		frontend_menu.close()
 	if bool(options.get("hide_player", true)):
 		if player_character != null:
 			player_character.visible = false
@@ -4801,6 +4841,36 @@ func prepare_frame4230_capture(options: Dictionary) -> Dictionary:
 	# to the oracle eye explicitly (the _process recentre path is skipped in
 	# capture mode).
 	_update_water_clipmap(true)
+	# C4: without a mission the streaming stack is not attached, but the
+	# chunk textures/material the terrain needs come from it. Start it under
+	# World3D for the capture and let the capture camera drive its cell.
+	if mission.is_empty() and streaming_bridge == null and game_bridge != null \
+			and game_bridge.has_method("start_streaming"):
+		var started: Dictionary = game_bridge.start_streaming(world_3d)
+		streaming_report = started
+		if started.get("disposition", "") == "ok":
+			streaming_bridge = started.get("bridge")
+	# The capture freezes the simulation, so the streamer never advances and
+	# generates no attach events. Inject the chunks around the camera through
+	# the documented observer seam and drain them: this materializes the
+	# decoded per-chunk terrain materials the patch split needs.
+	if streaming_bridge != null and camera != null:
+		var eye_chunk := Vector2i(
+			floori((camera.global_position.x + 16384.0) / 512.0),
+			floori((camera.global_position.z + 16384.0) / 512.0))
+		for dx in range(-4, 5):
+			for dz in range(-4, 5):
+				var col := eye_chunk.x + dx
+				var row := eye_chunk.y + dz
+				if col < 0 or col > 63 or row < 0 or row > 63:
+					continue
+				streaming_bridge.push_observer_event(
+					col * 8 - 256 + 4, row * 8 - 256 + 4, true, true, 0)
+		while true:
+			var drained: Dictionary = streaming_bridge.drain_pending()
+			if int(drained.get("pending", 0)) == 0:
+				break
+		_apply_streamed_terrain_material()
 	# C5 minimap capture: apply one minimap frame around the decoded frame-4230
 	# eye so the crop is comparable with the oracle's minimap (no mission
 	# needed; the bridge plan + world-data bake are content-driven).
@@ -5010,6 +5080,9 @@ func finish_frame4230_capture() -> Dictionary:
 	report["path"] = path
 	report["gate_command"] = _frame4230_gate_command(path)
 	print("frame4230 capture: %s (%dx%d)" % [path, image.get_width(), image.get_height()])
+	# The capture-only streaming stack (started under World3D when no mission
+	# owns one) must be torn down before the tree frees its parent nodes.
+	_stop_streaming()
 	if camera != null:
 		print("frame4230 camera: eye %s forward %s fov %s" % [
 			str(camera.global_position), str(-camera.global_basis.z), str(camera.fov)])
@@ -5018,6 +5091,109 @@ func finish_frame4230_capture() -> Dictionary:
 			str(frame4230_capture_options.get("mask_output", "")))
 	print("frame4230 gate: %s" % report["gate_command"])
 	return report
+
+
+## C4: rebuilds the whole-island patch as one surface per 512 m
+## GlobalTerrainData chunk and assigns each surface the chunk's decoded
+## jc_terrain_ps11 material, materialized by the streamer at capture start.
+## The patch UVs are chunk-relative (terrain_bridge: UV = (world -
+## chunk_origin) / 512), so each surface samples its own chunk's t0 base and
+## t3 weight tiles with the shared t1 detail texture. Chunks without a
+## materialized chunk node keep the eye chunk's material. No-op when no chunk
+## material exists (no content). The streamed chunk quads themselves stay the
+## flat W2.2 skeleton and are never touched.
+func _apply_streamed_terrain_material() -> void:
+	if terrain_mesh_instance == null or terrain_mesh_instance.mesh == null:
+		return
+	var materials: Dictionary = {}
+	var parents: Array[Node] = []
+	if mission_world_root != null:
+		parents.append(mission_world_root)
+	if world_3d != null:
+		parents.append(world_3d)
+	for parent in parents:
+		for node in parent.find_children("TerrainChunk_*", "MeshInstance3D", true, false):
+			var chunk := node as MeshInstance3D
+			if chunk.mesh == null or chunk.mesh.get_surface_count() == 0:
+				continue
+			var material: Material = chunk.mesh.surface_get_material(0)
+			if material == null:
+				continue
+			materials[Vector2i(int(chunk.get_meta("chunk_col", 0)),
+					int(chunk.get_meta("chunk_row", 0)))] = material
+	if materials.is_empty():
+		return
+	var eye: Vector3 = camera.global_position if camera != null else Vector3.ZERO
+	var eye_chunk := Vector2i(floori((eye.x + 16384.0) / 512.0),
+			floori((eye.z + 16384.0) / 512.0))
+	var fallback: Material = materials.get(eye_chunk, materials.values()[0])
+	var arrays: Array = terrain_mesh_instance.mesh.surface_get_arrays(0)
+	var vertices: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+	var normals: PackedVector3Array = arrays[Mesh.ARRAY_NORMAL]
+	var uvs: PackedVector2Array = arrays[Mesh.ARRAY_TEX_UV]
+	var indices: PackedInt32Array = arrays[Mesh.ARRAY_INDEX]
+	# One triangle list per chunk (the 512 m grid anchored at -16384 m, the
+	# same mapping as jc_stream_cell_to_terrain_chunk).
+	var groups: Dictionary = {}
+	for triangle in range(0, indices.size(), 3):
+		var a := indices[triangle]
+		var b := indices[triangle + 1]
+		var c := indices[triangle + 2]
+		var x := (vertices[a].x + vertices[b].x + vertices[c].x) / 3.0
+		var z := (vertices[a].z + vertices[b].z + vertices[c].z) / 3.0
+		var key := Vector2i(floori((x + 16384.0) / 512.0), floori((z + 16384.0) / 512.0))
+		# Only materialized chunks get their own surface; everything else goes
+		# into one fallback surface (Godot caps surfaces per mesh).
+		if not materials.has(key):
+			key = Vector2i(-1, -1)
+		if not groups.has(key):
+			groups[key] = PackedInt32Array()
+		var group: PackedInt32Array = groups[key]
+		group.push_back(a)
+		group.push_back(b)
+		group.push_back(c)
+		groups[key] = group
+	# One surface per chunk: only the chunk's vertices, remapped to local
+	# indices, so the mesh stays compact and each surface is independent.
+	var split := ArrayMesh.new()
+	for key in groups:
+		var group: PackedInt32Array = groups[key]
+		var chunk_origin := Vector2(float(key.x) * 512.0 - 16384.0,
+				float(key.y) * 512.0 - 16384.0)
+		var remap: Dictionary = {}
+		var out_vertices := PackedVector3Array()
+		var out_normals := PackedVector3Array()
+		var out_uvs := PackedVector2Array()
+		var out_indices := PackedInt32Array()
+		for index in group:
+			if not remap.has(index):
+				remap[index] = out_vertices.size()
+				out_vertices.push_back(vertices[index])
+				if index < normals.size():
+					out_normals.push_back(normals[index])
+				if key != Vector2i(-1, -1):
+					# The documented terrain mapper UV: chunk-relative
+					# ((world - chunk_origin) / 512), recomputed per surface so
+					# a boundary vertex duplicated into the neighbour samples
+					# its own chunk instead of inheriting the shared UV.
+					out_uvs.push_back(Vector2(
+						(vertices[index].x - chunk_origin.x) / 512.0,
+						(vertices[index].z - chunk_origin.y) / 512.0))
+				elif index < uvs.size():
+					out_uvs.push_back(uvs[index])
+			out_indices.push_back(int(remap[index]))
+		var surface: Array = []
+		surface.resize(Mesh.ARRAY_MAX)
+		surface[Mesh.ARRAY_VERTEX] = out_vertices
+		surface[Mesh.ARRAY_NORMAL] = out_normals
+		surface[Mesh.ARRAY_TEX_UV] = out_uvs
+		surface[Mesh.ARRAY_INDEX] = out_indices
+		split.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, surface)
+		split.surface_set_material(split.get_surface_count() - 1,
+				materials.get(key, fallback))
+	terrain_mesh_instance.mesh = split
+	print("frame4230 terrain material: %d chunk surfaces (%d materials)" % [
+		split.get_surface_count(), materials.size()])
 
 
 ## C2 evidence capture: saves the projected shadow-mask target (the 1024^2

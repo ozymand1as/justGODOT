@@ -225,21 +225,28 @@ JcWaterClipmapMesh jc_water_clipmap_mesh(const JcWaterClipmapPlan &plan) {
             mesh.indices.push_back(first_vertex);
             mesh.indices.push_back(first_vertex);
         }
-        // Serpentine quad bands: band r traverses rows r and r+1 in the same
-        // direction, the direction alternating per band; two degenerate
-        // indices join consecutive bands. Indices per tile = 2N^2-4.
+        // Serpentine quad bands: one interleaved strip per band, alternating
+        // between the two rows (a strip must alternate rows per column; two
+        // whole rows in sequence would emit only collinear/connector
+        // slivers). The direction alternates per band; two degenerate indices
+        // join consecutive bands. Indices per tile = 2N^2-4.
         for (std::int32_t band = 0; band + 1 < side; ++band) {
             if (band > 0) {
                 const std::uint32_t last = mesh.indices.back();
                 mesh.indices.push_back(last);
                 mesh.indices.push_back(last);
             }
-            for (std::int32_t row = band; row <= band + 1; ++row) {
-                for (std::int32_t k = 0; k < side; ++k) {
-                    const std::int32_t column = (band % 2 == 0) ? k : side - 1 - k;
-                    mesh.indices.push_back(first_vertex +
-                                           static_cast<std::uint32_t>(row * side + column));
-                }
+            for (std::int32_t k = 0; k < side; ++k) {
+                const std::int32_t column = (band % 2 == 0) ? k : side - 1 - k;
+                // Alternate the two rows per band: the serpentine direction
+                // reversal would otherwise flip the winding of every other
+                // band (half the quads would be back-facing and culled).
+                const std::int32_t near_row = (band % 2 == 0) ? band : band + 1;
+                const std::int32_t far_row = (band % 2 == 0) ? band + 1 : band;
+                mesh.indices.push_back(first_vertex +
+                                       static_cast<std::uint32_t>(near_row * side + column));
+                mesh.indices.push_back(first_vertex +
+                                       static_cast<std::uint32_t>(far_row * side + column));
             }
         }
         mesh.real_triangles += real_triangles_for(side);

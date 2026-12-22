@@ -4202,6 +4202,26 @@ Legend for provenance of decisions:
   `frontend.menu_oracle_shots` stays in `docs/known-gaps.txt` until the pages
   pass the recorded thresholds.
 
+### Wave C4 follow-up — frame-4230 PSNR iteration (W14.14, gate stays open)
+- Captures in `build/progress_shots/c4_20261222_175411/1..42b` (final `42a`,
+  repeat `42b` byte-identical). World metrics 9.95 -> **16.1017 dB PSNR /
+  0.5786 SSIM / 20.5306 mean_abs** vs target 16.3561 / 0.604380 / 19.6193.
+- Real fixes: the water clipmap strip emitted collinear slivers and flipped
+  band winding (now interleaved rows, per-band alternation; the test checks
+  nonzero area and +Y orientation); the streaming chunk material was typed
+  `Ref<BaseMaterial3D>`, silently nulling the ShaderMaterial; the capture
+  drives the streamer and splits terrain surfaces per chunk with chunk-
+  relative UVs; water/terrain shaders convert native display-space output to
+  Godot's linear albedo.
+- Remaining causes: native water surf/foam and horizon haze (undecoded policy),
+  missing near-shore vegetation/player/canopy, the native close-detail unsharp
+  branch. Forcing the water plane 3 m lower would pass but has no decoded
+  basis and was reverted. A1M1 mission capture is unusable on this host
+  (mission start spins in spawn realization, pre-existing).
+- Verification: `ctest --preset debug` 1359/1359; Godot headless 339/339;
+  hygiene 0/0; clang-format clean; `git diff --check` clean.
+- Gate NOT closed: `frontend.frame4230_psnr` stays in `docs/known-gaps.txt`.
+
 ### Wave D2 partial — mission VM class decodes (W14.19, gate stays open)
 - Unhandled overall 811 -> 763; A1M1 acceptance stays 63; A1M1 token-surface
   ceiling 49 -> 44. Target (<= 300 overall, <= 20 A1M1) is not met.

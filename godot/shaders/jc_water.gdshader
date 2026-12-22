@@ -66,6 +66,15 @@ uniform float reflection_enabled = 0.0;
 varying vec3 v_world_pos;
 varying vec3 v_eye;
 
+// The decoded native program writes 8-bit display-space colour. Godot treats
+// ALBEDO as linear and encodes it to sRGB on present, so the display-space
+// value must be decoded first or every output is gamma-brightened.
+vec3 jc_srgb_to_linear(vec3 c) {
+	vec3 low = c / 12.92;
+	vec3 high = pow((c + 0.055) / 1.055, vec3(2.4));
+	return mix(low, high, step(vec3(0.04045), c));
+}
+
 void vertex() {
 	v_world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 	v_eye = INV_VIEW_MATRIX[3].xyz;
@@ -95,7 +104,7 @@ void fragment() {
 	// out.rgb = t1*t3 + 2*v0 (§5.5).
 	vec3 color = reflection * detail + 2.0 * v0;
 
-	ALBEDO = color;
+	ALBEDO = jc_srgb_to_linear(color);
 	// out.a = nz^3*v0.a (§5.5); nz source not decoded → native fallback
 	// keeps v0.a only (labelled; see header). v0.a = clipz*0.0015+0.95
 	// with clipz = view distance in metres (§5.5 oD0.a).

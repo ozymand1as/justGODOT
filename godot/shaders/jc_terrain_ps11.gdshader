@@ -77,6 +77,15 @@ vec3 jc_clamp11(vec3 x) {
 	return clamp(x, vec3(-1.0), vec3(1.0));
 }
 
+// The decoded native program writes 8-bit display-space colour. Godot treats
+// ALBEDO as linear and encodes it to sRGB on present, so the display-space
+// value must be decoded first or every output is gamma-brightened.
+vec3 jc_srgb_to_linear(vec3 c) {
+	vec3 low = c / 12.92;
+	vec3 high = pow((c + 0.055) / 1.055, vec3(2.4));
+	return mix(low, high, step(vec3(0.04045), c));
+}
+
 void vertex() {
 	// Uniform-scale assumption for the normal basis (native approximation;
 	// non-uniform scale would need the inverse-transpose basis).
@@ -111,7 +120,7 @@ void fragment() {
 	// mul_x2 r0.rgb, t0, light; final r0 clamped [0,1] before blending.
 	vec3 color = clamp(jc_clamp11(2.0 * blended * light), vec3(0.0), vec3(1.0));
 
-	ALBEDO = color;
+	ALBEDO = jc_srgb_to_linear(color);
 	// r0.a is the road mask; the draw is opaque, so alpha does not blend
 	// (§5.2). No ALPHA write: keeps the opaque pipeline (depth-writing).
 }
