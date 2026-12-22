@@ -4275,3 +4275,50 @@ Legend for provenance of decisions:
   3/3 (census sweep 1045 assertions); `python3 tools/check_hygiene.py` 431
   files 0/0; clang-format 18.1.8 `-i` then `--dry-run --Werror` clean;
   `git diff --check` clean.
+### Wave D3 — per-category sweep and terminal-token walk mode (W14.20)
+- Cause 1 (the 11 `vm_failed`): the exhaustive token walk fed authored
+  `gameover` tokens straight from producer lists. A static walk is not the
+  mission's state machine asking for a failure. The new
+  `MissionAcceptanceOptions::feed_terminal_tokens` (default false) skips them
+  and counts them in `MissionAcceptanceRun::terminal_tokens_skipped`; the
+  post-route unhandled `gameover` scan now runs only in the legacy mode.
+  22 authored gameover feeds were skipped across the corpus: complete
+  123 -> 132, failed 11 -> 0, playing 67 -> 69, walk_tokens 17250 -> 17228.
+  MissionFlow interprets only `gameover` as terminal, so no other fail-named
+  token is hidden: they are still fed and retained with their exact text.
+- Cause 2 (per-category completion): the sweep record carries the catalog
+  category and a verdict. `mission`/`activity` entries are
+  `playable`/`blocked` on the VM completion definition; `area`, `briefing`
+  and `global` entries are `not_applicable` (the reference lists objectives=0
+  for all 57 and its playable counter is objectives>0). An objective-less
+  activity is blocked with `activity_mechanic`, not `vm_no_objectives`: the
+  reference has no objective VM for it either, and its completion is a
+  world/session mechanic (safehouse capture, race finish, item pickup,
+  checkpoint, airstrike/dropoff manager) that this VM does not fake.
+- Per-category table (entries/playable/blocked/not_applicable): mission
+  21/21/0/0, activity 123/108/15/0, area 6/0/0/6, briefing 22/0/0/22,
+  global 29/0/0/29. Total playable 123 -> 129, blocked 78 -> 15,
+  not_applicable 57.
+- The 129 playable entries are exactly the reference
+  `--mission-list=verbose` "has objectives" set (the reference prints
+  playable=129: 21 missions + 108 activities). The 15 remaining blocked
+  activities are the reference's 15 objective-less activities.
+- Deliberate pin updates (`tests/cpp/test_mission_census.cpp`): census
+  complete 123 -> 132, playing 67 -> 69, failed 11 -> 0, walk_tokens
+  17250 -> 17228; sweep playable 123 -> 129, blocked 78 -> 15, vm_complete
+  123 -> 132, report hash 0xdbcc70347e6bc372 -> 0x66d9b40857884f3e; new
+  per-category pins. Unchanged: unhandled 763, commands 2658, objectives
+  338/349, no_objectives 66, world mapped/resolved/fallback/renderable
+  201/42/159/201. A1M1 still completes 5/5 with 302 commands and 63
+  unhandled; its stage hashes moved with the walk (token 5d441e7d4605c407,
+  state 4e8750797c852149, stages a010b899899a6f32).
+- Files: `tests/cpp/mission_acceptance_harness.hpp`,
+  `tests/cpp/mission_acceptance_harness.cpp`,
+  `tests/cpp/test_mission_census.cpp`.
+- Verification: `cmake --build --preset debug`; `ctest --preset debug`
+  1355/1355; corpus `[corpus]` 1660 assertions in 12 cases, two seeded runs
+  byte-identical; `[known-gaps]` 110 assertions in 4 cases; hygiene 431
+  files 0/0; clang-format clean; `git diff --check` clean.
+- Gate NOT closed: `mission_vm.blocked_missions` stays in
+  `docs/known-gaps.txt`. Remaining blockers are the 15 objective-less
+  activities (airstrike/dropoff world mechanics), not the mission VM.

@@ -53,6 +53,14 @@ std::string lowercase(std::string_view text) {
     return result;
 }
 
+// Tokens the mission flow treats as terminal failure inputs. The authored walk
+// feeds producer lists statically, so a terminal token in a list is not a
+// request from the mission's own state machine: the default walk mode skips
+// it (MissionAcceptanceOptions::feed_terminal_tokens keeps the legacy feed).
+bool is_terminal_failure_token(std::string_view text) {
+    return text == "gameover";
+}
+
 // The player position the route walks to for one object, if any: an
 // objective marker, a trigger volume centre, or a distance-trigger range
 // script (target position, outside the range, back inside). Root order.
@@ -162,6 +170,11 @@ MissionAcceptanceRun run_mission_acceptance(std::string_view id,
         }
     };
     auto feed = [&](const std::string &text, std::string_view origin) {
+        if (!options.feed_terminal_tokens && is_terminal_failure_token(text)) {
+            // Authored but not a request: count the skip, feed nothing.
+            ++result.terminal_tokens_skipped;
+            return;
+        }
         MissionToken token;
         token.text = text;
         token.origin = std::string(origin);
@@ -399,8 +412,9 @@ MissionAcceptanceRun run_mission_acceptance(std::string_view id,
     // A shipped gameover token can be chained from a trigger/timer/relay and
     // never pass through observe_token; the unhandled report retains it, so
     // scan it before reading the outcome (a terminal complete is preserved by
-    // MissionFlow::fail).
-    if (flow.outcome() != MissionOutcome::failed) {
+    // MissionFlow::fail). Only the legacy exhaustive feed can have fed one; the
+    // default walk mode skipped every terminal token instead.
+    if (options.feed_terminal_tokens && flow.outcome() != MissionOutcome::failed) {
         bool gameover = false;
         for (const MissionUnhandledToken &record : runtime.unhandled_report().tokens) {
             if (record.token.text == "gameover") {
@@ -534,18 +548,46 @@ MissionAcceptanceCensus jc_mission_acceptance_census(std::span<const MissionAcce
 
 // --- W12.4 playability sweep -------------------------------------------------
 
+const char *jc_mission_sweep_verdict_name(MissionSweepVerdict verdict) noexcept {
+    switch (verdict) {
+    case MissionSweepVerdict::playable:
+        return "playable";
+    case MissionSweepVerdict::blocked:
+        return "blocked";
+    case MissionSweepVerdict::not_applicable:
+        return "not_applicable";
+    }
+    return "unknown";
+}
+
 MissionSweepRecord jc_mission_sweep_record(const MissionAcceptanceRun &run,
-                                           const MissionSweepWorld &world) {
+                                           const MissionSweepWorld &world,
+                                           MissionCategory category) {
     MissionSweepRecord record;
     record.id = run.id;
+    record.category = category;
     record.status = run.status;
     record.stop = run.completion;
     record.vm_complete = run.status == MissionAcceptanceStatus::complete;
     record.world = world;
-    record.playable = record.vm_complete && world.assembled;
     record.missing_tokens = run.unhandled_tokens;
     record.missing_by_class = run.unhandled_by_class;
-    if (!record.vm_complete) {
+
+    const bool applicable =
+        category == MissionCategory::mission || category == MissionCategory::activity;
+    if (!applicable) {
+        // Location logic, briefing screens and global tables are not missions:
+        // the reference lists objectives=0 for every one of them and its
+        // "playable" counter never includes them. Report the VM outcome and
+        // tokens, but never call the entry blocked.
+        record.verdict = MissionSweepVerdict::not_applicable;
+        record.reasons.emplace_back("not_a_mission");
+        return record;
+    }
+
+    const bool complete = run.status == MissionAcceptanceStatus::complete && world.assembled;
+    record.verdict = complete ? MissionSweepVerdict::playable : MissionSweepVerdict::blocked;
+    if (!complete) {
         switch (run.status) {
         case MissionAcceptanceStatus::failed:
             record.reasons.emplace_back("vm_failed");
@@ -554,8 +596,16 @@ MissionSweepRecord jc_mission_sweep_record(const MissionAcceptanceRun &run,
             record.reasons.emplace_back("vm_outro");
             break;
         case MissionAcceptanceStatus::playing:
-            record.reasons.emplace_back(run.objectives.empty() ? "vm_no_objectives"
-                                                               : "vm_objectives_active");
+            if (run.objectives.empty()) {
+                // An objective-less activity is not an objective mission: the
+                // reference has no objectives for it either and its completion
+                // is a world/session mechanic. Never fake an objective.
+                record.reasons.emplace_back(category == MissionCategory::activity
+                                                ? "activity_mechanic"
+                                                : "vm_no_objectives");
+            } else {
+                record.reasons.emplace_back("vm_objectives_active");
+            }
             break;
         case MissionAcceptanceStatus::complete:
             break;
@@ -563,11 +613,11 @@ MissionSweepRecord jc_mission_sweep_record(const MissionAcceptanceRun &run,
         if (!run.unhandled_tokens.empty()) {
             record.reasons.emplace_back("vm_missing_tokens");
         }
-    }
-    if (!world.mapped) {
-        record.reasons.emplace_back("world_unmapped");
-    } else if (!world.assembled) {
-        record.reasons.emplace_back("world_not_assembled");
+        if (!world.mapped) {
+            record.reasons.emplace_back("world_unmapped");
+        } else if (!world.assembled) {
+            record.reasons.emplace_back("world_not_assembled");
+        }
     }
     return record;
 }
@@ -577,10 +627,16 @@ MissionSweepCensus jc_mission_sweep_census(std::span<const MissionSweepRecord> r
     std::uint64_t hash = kFnvOffsetBasis;
     for (const MissionSweepRecord &record : records) {
         ++census.missions;
-        if (record.playable) {
+        const std::string category = jc_mission_category_name(record.category);
+        ++census.entries_by_category[category];
+        switch (record.verdict) {
+        case MissionSweepVerdict::playable:
             ++census.playable;
-        } else {
+            ++census.playable_by_category[category];
+            break;
+        case MissionSweepVerdict::blocked:
             ++census.blocked;
+            ++census.blocked_by_category[category];
             for (const auto &[token_class, count] : record.missing_by_class) {
                 census.blocked_by_class[token_class] += count;
             }
@@ -590,6 +646,11 @@ MissionSweepCensus jc_mission_sweep_census(std::span<const MissionSweepRecord> r
             for (const std::string &token : record.missing_tokens) {
                 ++census.missing_token_counts[token];
             }
+            break;
+        case MissionSweepVerdict::not_applicable:
+            ++census.not_applicable;
+            ++census.not_applicable_by_category[category];
+            break;
         }
         if (record.vm_complete) {
             ++census.vm_complete;
@@ -607,9 +668,10 @@ MissionSweepCensus jc_mission_sweep_census(std::span<const MissionSweepRecord> r
             ++census.renderable;
         }
         mix_string(hash, record.id);
+        mix_string(hash, category);
         mix_u64(hash, static_cast<std::uint64_t>(record.status));
         mix_string(hash, record.stop);
-        mix_u64(hash, record.playable ? 1 : 0);
+        mix_u64(hash, static_cast<std::uint64_t>(record.verdict));
         mix_u64(hash, record.world.mapped ? 1 : 0);
         mix_u64(hash, record.world.resolved ? 1 : 0);
         mix_u64(hash, record.world.fallback ? 1 : 0);
@@ -631,7 +693,10 @@ MissionSweepCensus jc_mission_sweep_census(std::span<const MissionSweepRecord> r
 
 std::string jc_mission_sweep_line(const MissionSweepRecord &record) {
     std::string line = record.id;
-    line += record.playable ? " playable" : " blocked";
+    line += " ";
+    line += jc_mission_category_name(record.category);
+    line += " ";
+    line += jc_mission_sweep_verdict_name(record.verdict);
     line += " vm=";
     line += jc_mission_acceptance_status_name(record.status);
     line += " world=";
