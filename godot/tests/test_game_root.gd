@@ -499,6 +499,71 @@ func test_frontend_menu_created_at_boot() -> void:
 	root.free()
 
 
+func test_frontend_settings_apply_and_persist_to_user() -> void:
+	var root := JCGameRoot.new()
+	root.initialize()
+	var menu := root.frontend_menu
+	expect_true(menu != null, "front end exists for settings")
+	if menu == null:
+		root.free()
+		return
+	# Isolate the profile under user:// so the developer's real settings.cfg
+	# is never read or written by this test.
+	var dir := "user://tests/game_root_frontend_settings"
+	remove_tree(dir)
+	DirAccess.make_dir_recursive_absolute(dir)
+	var path := dir.path_join("settings.cfg")
+	var model = menu.settings_model()
+	# Synthetic plan rows so the model carries the three settings this test
+	# moves (a bare run's native plan has no authored radio/spinner rows).
+	menu.configure({"pages": [
+		{"page": "video", "items": [
+			{"id": "video.row0", "label": "Post Effects", "action": "adjust_setting",
+				"setting_id": 20, "options": ["Off", "On"]},
+			{"id": "video.row7", "label": "Scene Complexity", "action": "adjust_setting",
+				"setting_id": 17, "options": ["Low", "Medium", "High"]},
+		]},
+		{"page": "audio", "items": [
+			{"id": "audio.row0", "label": "Music volume", "action": "adjust_setting",
+				"setting_id": 1, "value_step": 0.05},
+		]},
+	]}, {})
+	model.path = path
+	model.reset_all()
+	# Pin the two toggles this test moves to their defaults first.
+	model.set_value("20", 0)
+	model.set_value("17", 0)
+	root._apply_frontend_setting("20")
+	root._apply_frontend_setting("17")
+	menu.set_hud_on(true)
+	menu._toggle_hud()
+	expect_false(root.frontend_hud_enabled, "the HUD master reaches the root")
+	expect_true(FileAccess.file_exists(path), "the toggle persisted under user://")
+	model.set_value("20", 1)
+	root._on_frontend_setting_adjusted(20, 1)
+	expect_true(root.shadow_enabled, "post effects on enables the projected-shadow A/B")
+	model.set_value("20", 0)
+	root._on_frontend_setting_adjusted(20, -1)
+	expect_false(root.shadow_enabled, "post effects off disables it")
+	model.set_value("17", 1)
+	root._on_frontend_setting_adjusted(17, 1)
+	expect_true(absf(root.frontend_lod_scale - 1.0) < 1e-6, "medium keeps the LOD bands")
+	model.set_value("17", 2)
+	root._on_frontend_setting_adjusted(17, 1)
+	expect_true(absf(root.frontend_lod_scale - 1.5) < 1e-6, "high extends the LOD bands")
+	# The bare headless run has no W10 buses; the bus write is guarded.
+	var music_index := AudioServer.get_bus_index("Music")
+	model.set_value("1", 0.5)
+	root._on_frontend_setting_adjusted(1, -1)
+	if music_index >= 0:
+		expect_true(AudioServer.get_bus_volume_db(music_index) < 0.0,
+			"the music volume reaches its bus")
+		AudioServer.set_bus_volume_db(music_index, 0.0)
+	remove_tree(dir)
+	root.shutdown()
+	root.free()
+
+
 func test_frontend_mission_result_flow() -> void:
 	var root := JCGameRoot.new()
 	root.initialize()

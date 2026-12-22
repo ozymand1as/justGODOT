@@ -62,6 +62,16 @@ const FNV_PRIME := 1099511628211
 var batch_nodes: Array[MultiMeshInstance3D] = []
 ## The last build report (deterministic; no wall clock).
 var last_report: Dictionary = {}
+## Native LOD distance scale (1.0 = the documented bands). The front-end
+## Scene Complexity setting drives it through set_lod_distance_scale(); a
+## larger value keeps the finer mesh visible farther away. The scale is a
+## native policy, not a decoded threshold.
+var lod_distance_scale: float = 1.0
+
+
+## Sets the native LOD distance scale (clamped to a usable band).
+func set_lod_distance_scale(scale: float) -> void:
+	lod_distance_scale = clampf(scale, 0.1, 10.0)
 
 
 ## Removes every batch node this layer created and resets the report.
@@ -122,6 +132,10 @@ func build_from_nodes(nodes: Array, camera_position: Vector3, options: Dictionar
 		if family.begins_with("unique:"):
 			unique += 1
 		var distance := _world_position(instance).distance_to(camera_position)
+		# Apply the native LOD distance scale before both the worker decode and
+		# the plan see the distance, so they stay identical by construction.
+		if lod_distance_scale > 0.0:
+			distance /= lod_distance_scale
 		prepared.append({
 			"node": instance,
 			"family": family,
@@ -217,7 +231,10 @@ func build_from_nodes(nodes: Array, camera_position: Vector3, options: Dictionar
 	var families_report: Array = plan.get("families", [])
 	if families_report.is_empty():
 		families_report = _family_rows(groups)
-	var lod_bands: Array = [NATIVE_LOD_NEAR_METERS, NATIVE_LOD_FAR_METERS]
+	var lod_bands: Array = [
+		NATIVE_LOD_NEAR_METERS * lod_distance_scale,
+		NATIVE_LOD_FAR_METERS * lod_distance_scale,
+	]
 	var budget_report := {
 		"max_instances_per_batch": max_instances,
 		"max_batches": max_batches,

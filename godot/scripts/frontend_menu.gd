@@ -1,5 +1,7 @@
 extends Control
 
+const JCFrontendSettings = preload("res://scripts/frontend_settings.gd")
+
 ## W11.2 front-end menu layer (playability plan W11.2) + W11.5 mission
 ## complete/fail screens.
 ##
@@ -23,9 +25,13 @@ extends Control
 ##   font; missing art leaves the plain backdrop.
 ##   Provenance: anchors/titles/rows come from the decoded frontend_pc.bl plan
 ##   when available; the Missions page, BACK rows and controls bindings are
-##   native and labelled in the plan report. Settings VALUES are UI-only
-##   (W11.4 deferred): left/right cycles the authored option list without
-##   persisting anything.
+##   native and labelled in the plan report. Settings values follow
+##   frontend_settings.gd (W14.27): the authored CGuiRadioBtnGrp option lists
+##   and CGuiSpinner steps are decoded, the default and the value semantics are
+##   native (the shipped layout carries no selected value and the original's
+##   effect per option is undecoded). The menu cycles values and emits
+##   setting_adjusted/hud_toggled; persistence and application stay in
+##   game_root.gd.
 ##   Headless-safe: plain Control/ColorRect/TextureRect/Label/Button nodes, no
 ##   DisplayServer calls; grab_focus is guarded to the tree.
 ##   Determinism: rows follow the plan order and the caller's slot/mission
@@ -43,8 +49,10 @@ signal mission_requested(mission_id: String)
 signal slot_save_requested(slot: int)
 ## Emitted when a slot row is chosen in LOAD mode.
 signal slot_load_requested(slot: int)
-## Emitted when a setting row changes (W11.4 owns persistence).
+## Emitted when a setting row changes (the value already moved in the model).
 signal setting_adjusted(setting_id: int, delta: int)
+## Emitted when the Options GAME HUD row toggles the HUD master switch.
+signal hud_toggled(enabled: bool)
 ## Emitted when a page's default-settings row is chosen.
 signal settings_reset(page: String)
 ## Emitted after a page switch.
@@ -197,10 +205,12 @@ var slots: Array = []
 var missions: Array = []
 var can_continue: bool = false
 var hud_on: bool = true
-## UI-only setting values (W11.4 deferred): setting id -> option index.
+## UI setting values: setting id -> option index (mirror of the model).
 var setting_indices: Dictionary = {}
-## UI-only spinner values (W11.4 deferred): setting id -> fraction.
+## UI spinner values: setting id -> fraction (mirror of the model).
 var setting_fractions: Dictionary = {}
+## The W14.27 settings model (page -> item -> type/range/default/provenance).
+var _settings: JCFrontendSettings = JCFrontendSettings.new()
 ## Mission result overlay state.
 var result_visible: bool = false
 var result_outcome: String = ""
@@ -364,6 +374,7 @@ func ensure_built() -> void:
 	result_continue.pressed.connect(func() -> void: result_action("continue"))
 	buttons.add_child(result_continue)
 
+	_rebuild_settings_model()
 	_rebuild_all_pages()
 	_apply_art()
 	_layout_all()
@@ -385,6 +396,7 @@ func configure(new_plan: Dictionary, art: Dictionary = {}) -> void:
 		var font_map: Variant = art.get("fonts", {})
 		if font_map is Dictionary:
 			fonts = font_map
+	_rebuild_settings_model()
 	_rebuild_all_pages()
 	_apply_art()
 	_layout_all()
@@ -448,7 +460,7 @@ func handle_event(event_name: String) -> Dictionary:
 				result.action = "adjust_setting"
 				result.handled = true
 			elif action == "toggle_hud":
-				hud_on = not hud_on
+				_toggle_hud()
 				result.action = "toggle_hud"
 				result.handled = true
 			elif current_page == "saveload" and ["toggle_slot_mode", "save_slot", "load_slot"].has(action):
@@ -513,8 +525,7 @@ func activate_selected() -> String:
 		show_page("saveload")
 		return "saveload"
 	if action == "toggle_hud":
-		hud_on = not hud_on
-		_rebuild_page(current_page)
+		_toggle_hud()
 		return "toggle_hud"
 	if action == "toggle_slot_mode":
 		slot_mode = 1 - slot_mode
@@ -573,9 +584,11 @@ func set_can_continue(value: bool) -> void:
 	_rebuild_page("main")
 
 
-## Mirrors the in-game HUD flag on the Options GAME HUD row.
+## Mirrors the in-game HUD flag on the Options GAME HUD row (no signal: this is
+## the state push, not a player action).
 func set_hud_on(value: bool) -> void:
 	hud_on = value
+	_settings.set_value(JCFrontendSettings.HUD_MASTER_KEY, 1 if value else 0)
 	if current_page == "options":
 		_rebuild_page("options")
 
@@ -930,7 +943,10 @@ func _layout_page(page_name: String) -> void:
 			var value: Label = rows_holder.get_node_or_null("Value%d" % index)
 			if value != null:
 				value.position = Vector2(_anchor_point(float(row.get("value_x", 0.368)), 0.0).x, row_y)
-				value.size = Vector2(content.size.x * 0.3, row_height)
+				var value_width := float(row.get("value_width", 0.0))
+				if value_width <= 0.0:
+					value_width = 0.3
+				value.size = Vector2(content.size.x * value_width, row_height)
 				value.add_theme_font_size_override("font_size", _font_size(page_name))
 				value.add_theme_color_override("font_color", NATIVE_SELECTED_COLOR)
 				_apply_font(value, str(entry.get("font", "")))
@@ -986,54 +1002,86 @@ func _apply_font(control: Control, reference: String) -> void:
 		control.add_theme_font_override("font", font)
 
 
-## --- settings (UI-only until W11.4) -----------------------------------------
+## --- settings (W14.27: model, persistence in game_root) ---------------------
 
 
-func _setting_options(row: Dictionary) -> Array:
-	var options: Variant = row.get("options", [])
-	return options if options is Array else []
+## The settings model (page -> item -> type/range/default/provenance).
+func settings_model() -> JCFrontendSettings:
+	return _settings
+
+
+## Saves the model to user://settings.cfg (or `path`). game_root owns the call.
+func save_settings(path: String = "") -> bool:
+	return _settings.save(path)
+
+
+## Loads the model from user://settings.cfg (or `path`), mirrors the values into
+## the legacy dictionaries and refreshes every page. Missing file: defaults.
+func load_settings(path: String = "") -> bool:
+	var loaded := _settings.load(path)
+	_sync_setting_mirrors()
+	hud_on = int(_settings.value_of(JCFrontendSettings.HUD_MASTER_KEY)) >= 1
+	for page_name: String in PAGE_ORDER:
+		_rebuild_page(page_name)
+		_layout_page(page_name)
+	return loaded
+
+
+func _rebuild_settings_model() -> void:
+	var rows_by_page: Dictionary = {}
+	for page_name: String in PAGE_ORDER:
+		rows_by_page[page_name] = _page_items(page_name)
+	_settings.build(rows_by_page)
+	_sync_setting_mirrors()
+
+
+## Keeps the W11.2 dictionaries readable for callers that used them directly.
+func _sync_setting_mirrors() -> void:
+	setting_indices.clear()
+	setting_fractions.clear()
+	for key: String in _settings.items:
+		var item: Dictionary = _settings.items[key]
+		var setting_id := int(item.get("setting_id", -1))
+		if setting_id < 0:
+			continue
+		if str(item.get("type", "")) == "range":
+			setting_fractions[setting_id] = float(_settings.value_of(key))
+		else:
+			setting_indices[setting_id] = int(_settings.value_of(key))
+
+
+## Flips the HUD master switch, updates the model and announces the change.
+func _toggle_hud() -> void:
+	hud_on = not hud_on
+	_settings.set_value(JCFrontendSettings.HUD_MASTER_KEY, 1 if hud_on else 0)
+	_rebuild_page(current_page)
+	_layout_page(current_page)
+	hud_toggled.emit(hud_on)
 
 
 func _setting_value_text(row: Dictionary) -> String:
-	var setting_id: int = int(row.get("setting_id", -1))
-	var options := _setting_options(row)
-	if not options.is_empty():
-		var index: int = int(setting_indices.get(setting_id, 0)) % options.size()
-		return str(options[index])
-	var step: float = float(row.get("value_step", 0.05))
-	if step > 0.0:
-		var fraction: float = float(setting_fractions.get(setting_id, 0.0))
-		return "%d%%" % int(round(fraction * 100.0))
-	return ""
+	var item := _settings.item_for_setting(int(row.get("setting_id", -1)))
+	if item.is_empty():
+		return ""
+	return _settings.value_text(str(item.get("key", "")))
 
 
 func _adjust_setting(row: Dictionary, delta: int) -> void:
-	var setting_id: int = int(row.get("setting_id", -1))
-	if setting_id < 0:
+	var setting_id := int(row.get("setting_id", -1))
+	var item := _settings.item_for_setting(setting_id)
+	if item.is_empty():
 		return
-	var options := _setting_options(row)
-	if not options.is_empty():
-		var index: int = int(setting_indices.get(setting_id, 0))
-		index = (index + delta + options.size()) % options.size()
-		setting_indices[setting_id] = index
-	else:
-		var step: float = float(row.get("value_step", 0.05))
-		if step <= 0.0:
-			step = 0.05
-		var fraction: float = clampf(float(setting_fractions.get(setting_id, 0.0)) + step * float(delta), 0.0, 1.0)
-		setting_fractions[setting_id] = fraction
+	_settings.adjust(str(item.get("key", "")), delta)
+	_sync_setting_mirrors()
 	setting_adjusted.emit(setting_id, delta)
 	_rebuild_page(current_page)
 	_layout_page(current_page)
 
 
 func _reset_page_settings(page_name: String) -> void:
-	for row: Dictionary in row_data.get(page_name, []):
-		var setting_id: int = int(row.get("setting_id", -1))
-		if setting_id < 0:
-			continue
-		setting_indices[setting_id] = 0
-		setting_fractions[setting_id] = 0.0
+	_settings.reset_page(page_name)
+	_sync_setting_mirrors()
+	hud_on = int(_settings.value_of(JCFrontendSettings.HUD_MASTER_KEY)) >= 1
 	_rebuild_page(page_name)
 	_layout_page(page_name)
 

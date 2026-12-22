@@ -13,6 +13,7 @@ extends "res://tests/test_case.gd"
 ## files, so it runs on a bare checkout.
 
 const JCFrontendMenu = preload("res://scripts/frontend_menu.gd")
+const JCFrontendSettings = preload("res://scripts/frontend_settings.gd")
 
 
 func _make_menu() -> Control:
@@ -307,10 +308,10 @@ func test_mission_result_next_flow_uses_natural_order() -> void:
 	menu.free()
 
 
-## --- settings (UI-only, W11.4 deferred) ----------------------------------------------
+## --- settings (W14.27 model) ---------------------------------------------------------
 
 
-func test_settings_cycle_without_persistence() -> void:
+func test_settings_cycle_with_the_model() -> void:
 	var menu := _make_menu()
 	menu.configure(_sample_plan(), {})
 	menu.show_page("video")
@@ -320,6 +321,53 @@ func test_settings_cycle_without_persistence() -> void:
 	menu.handle_event("right")
 	expect_eq(adjusted, [[20, 1]], "right adjusts the paired setting id")
 	expect_eq(int(menu.setting_indices.get(20, 0)), 1, "option index cycles")
+	expect_eq(int(menu.settings_model().value_of("20")), 1, "the model holds the value")
 	menu.handle_event("right")
 	expect_eq(int(menu.setting_indices.get(20, 0)), 0, "option index wraps")
+	menu.free()
+
+
+func test_settings_model_carries_authored_provenance() -> void:
+	var menu := _make_menu()
+	menu.configure(_sample_plan(), {})
+	var model = menu.settings_model()
+	var item: Dictionary = model.item_for_setting(20)
+	expect_eq(str(item.get("type", "")), "enum", "a radio row is an enum")
+	expect_eq((item.get("options", []) as Array).size(), 2, "the authored option list")
+	expect_eq((item.get("range", {}) as Dictionary).get("max", -1), 1, "range from the options")
+	var provenance: Dictionary = item.get("provenance", {})
+	expect_eq(str(provenance.get("options", "")), "decoded", "options are decoded")
+	expect_eq(str(provenance.get("default", "")), "native", "the default is native")
+	expect_eq(str(provenance.get("semantics", "")), "native", "semantics stay native")
+	for key: String in model.items:
+		expect_eq(str((model.item(key).get("provenance", {}) as Dictionary).get("semantics", "")),
+			"native", "no value semantics are promoted: " + key)
+	menu.free()
+
+
+func test_hud_toggle_updates_the_model_and_emits() -> void:
+	var menu := _make_menu()
+	menu.configure(_sample_plan(), {})
+	var toggles: Array = []
+	menu.hud_toggled.connect(func(enabled: bool) -> void: toggles.append(enabled))
+	menu.set_hud_on(true)
+	menu._toggle_hud()
+	expect_eq(toggles, [false], "the toggle is announced once")
+	expect_eq(int(menu.settings_model().value_of(JCFrontendSettings.HUD_MASTER_KEY)), 0,
+		"the model follows the HUD switch")
+	menu._toggle_hud()
+	expect_eq(toggles, [false, true], "the second toggle restores it")
+	menu.free()
+
+
+func test_reset_page_restores_defaults() -> void:
+	var menu := _make_menu()
+	menu.configure(_sample_plan(), {})
+	var model = menu.settings_model()
+	menu.show_page("video")
+	menu.handle_event("right")
+	expect_eq(int(model.value_of("20")), 1, "value moved")
+	menu._reset_page_settings("video")
+	expect_eq(int(model.value_of("20")), 0, "the page default is restored")
+	expect_eq(int(menu.setting_indices.get(20, -1)), 0, "the mirror follows the reset")
 	menu.free()

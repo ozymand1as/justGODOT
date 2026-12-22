@@ -149,6 +149,27 @@ func test_lod_threshold_selection() -> void:
 	_free_nodes(nodes)
 
 
+func test_lod_distance_scale_moves_the_bands() -> void:
+	begin_test("test_lod_distance_scale_moves_the_bands")
+	var base := BoxMesh.new()
+	var chain: Array = [BoxMesh.new(), BoxMesh.new(), BoxMesh.new()]
+	var nodes: Array = [_prop(base, 130.0, "palm", 3, chain)]
+	var layer := _layer()
+	var normal: Dictionary = layer.build_from_nodes(nodes, Vector3.ZERO)
+	expect_eq(int(((normal.get("groups", []) as Array)[0] as Dictionary).get("lod_level", -1)), 0,
+		"130 m stays in the near band at scale 1")
+	expect_eq(int(normal.get("lod_bands", [])[0]), 256, "the default near band")
+	layer.set_lod_distance_scale(0.5)
+	var scaled: Dictionary = layer.build_from_nodes(nodes, Vector3.ZERO)
+	expect_eq(int(scaled.get("lod_bands", [])[0]), 128, "the near band follows the scale")
+	expect_eq(int(scaled.get("lod_bands", [])[1]), 512, "the far band follows the scale")
+	expect_eq(int(((scaled.get("groups", []) as Array)[0] as Dictionary).get("lod_level", -1)), 1,
+		"130 m is 260 m at half scale -> the middle band")
+	layer.set_lod_distance_scale(1.0)
+	layer.free()
+	_free_nodes(nodes)
+
+
 func test_attach_order_is_pinned() -> void:
 	begin_test("test_attach_order_is_pinned")
 	var mesh := BoxMesh.new()

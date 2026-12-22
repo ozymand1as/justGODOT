@@ -4559,3 +4559,49 @@ Legend for provenance of decisions:
   `git diff --check` clean.
 - Gate closed: `audio.frontend_unverified` moved to
   `docs/known-gaps-closed.txt` with the probe as evidence.
+
+### Wave E4 headless part — front-end settings model and user:// persistence (W14.27, gate closed)
+- `godot/scripts/frontend_settings.gd` (new) is the settings model:
+  page -> item -> `{type, range, default, provenance}` built from the W11.2
+  plan rows. `CGuiRadioBtnGrp` option lists make an enum item, `CGuiSpinner`
+  step and value-column width make a range item (0..1, authored step), a row
+  with neither is a labelled native item, and the native Options GAME HUD row
+  is added as a toggle. Provenance is per aspect: type/range/options
+  `decoded`, `default` `native`, `semantics` `native` for every value (the
+  shipped layout carries no selected value and the original's effect per
+  option is undecoded, so no test can promote one).
+- Persistence is one `ConfigFile` at `user://settings.cfg` (never the
+  install): `save()`/`load()` clamp to the model range, a missing profile
+  keeps the defaults, and every opened path is recorded so the test asserts
+  nothing outside `user://` is touched.
+- Application targets (native mapping, documented per item): HUD master ->
+  HUD visibility, ids 0/1/2 -> SFX/Music/Dialogue bus gains, id 17 Scene
+  Complexity -> prop LOD distance scale (`prop_batch_layer.gd`
+  `set_lod_distance_scale`), id 20 Post Effects -> the existing shadow A/B
+  switch (no authored shadow option exists). `frontend_menu.gd` cycles the
+  model and emits the existing `setting_adjusted`/`settings_reset` plus a new
+  `hud_toggled`; `game_root.gd` loads the profile once, applies it, and saves
+  after every change or reset.
+- Tests: `godot/tests/test_frontend_settings.gd` (new, 9 cases: model shape
+  and provenance, fresh profile defaults, round trip, user://-only opened
+  paths, range clamping, apply dispatch, page/all resets, authored value text,
+  LOD/shadow helpers), three new `test_frontend_menu.gd` cases (the cycling
+  test now reads the model), one `test_game_root.gd` case (apply + persist to
+  an isolated user:// profile), one `test_prop_batching.gd` case (scaled LOD
+  bands move the band of a 130 m prop).
+- Files: `godot/scripts/frontend_settings.gd`,
+  `godot/scripts/frontend_menu.gd`, `godot/scripts/game_root.gd`,
+  `godot/scripts/prop_batch_layer.gd`, `godot/tests/run_tests.gd`,
+  `godot/tests/test_frontend_settings.gd`,
+  `godot/tests/test_frontend_menu.gd`, `godot/tests/test_game_root.gd`,
+  `godot/tests/test_prop_batching.gd`, `tests/cpp/test_release_gate.cpp`,
+  `docs/known-gaps.txt`, `docs/known-gaps-closed.txt`.
+- No simulation code changed: no hash-pin updates (settings drive
+  presentation only).
+- Verification: `cmake --build --preset debug`; `ctest --preset debug`
+  1359/1359; Godot headless `run_tests.gd` 335/335 (was 321/321); hygiene
+  435 files 0/0; clang-format 18.1.8 `-i` then `--dry-run --Werror` clean;
+  `git diff --check` clean.
+- Open gap registry 11 -> 10, closed registry 17 -> 18. Gate closed:
+  `frontend.settings_values` moved to `docs/known-gaps-closed.txt` with the
+  settings model and its persistence tests as evidence.

@@ -331,6 +331,12 @@ var save_load_modal_open: bool = false
 ## W11.2 front-end menu (frontend_menu.gd) under MenuLayer. Lazily created by
 ## _ensure_frontend_menu() and shown at boot / after a mission.
 var frontend_menu: JCFrontendMenu = null
+## W14.27: the user:// settings profile was loaded into the menu model.
+var frontend_settings_loaded: bool = false
+## W14.27: HUD master switch from the front-end settings (gates the HUD).
+var frontend_hud_enabled: bool = true
+## W14.27: native prop LOD distance scale from Scene Complexity.
+var frontend_lod_scale: float = 1.0
 ## The mission started last from the front end (Retry/next-mission flow).
 var active_mission_id: String = ""
 ## W11.5: true once the complete/fail screen was shown for the current mission
@@ -1669,7 +1675,8 @@ func _create_shadow_mask() -> void:
 	# channel has no D3D meaning; Godot maps it to alpha = 1) - keep the
 	# non-HDR 8-bit path explicit.
 	shadow_viewport.use_hdr_2d = false
-	shadow_viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	shadow_viewport.render_target_update_mode = (
+		SubViewport.UPDATE_ALWAYS if shadow_enabled else SubViewport.UPDATE_DISABLED)
 	add_child(shadow_viewport)
 
 	# White clear (§5.6): a BG_COLOR Environment over the mask world. No
@@ -1745,6 +1752,10 @@ func _create_shadow_mask() -> void:
 			int(shadow_report.get("casters", {}).get("captured_writers", {}).get("total", 0)),
 			int(follow.get("cell_size_m", 0)), "on" if shadow_enabled else "off"
 		])
+	# A settings profile can enable the A/B switch before the nodes exist;
+	# re-apply it now that they do.
+	if shadow_enabled:
+		set_shadow_enabled(true)
 
 
 ## The native u-axis squeeze basis: light rotation * scale(half_width/
@@ -2608,11 +2619,13 @@ func update_command_hud(command_state: Dictionary) -> void:
 
 
 ## Applies the HUD visibility flag to the presentation labels only (never the
-## fade overlay: a fade is a screen effect, not HUD content).
+## fade overlay: a fade is a screen effect, not HUD content). The front-end HUD
+## master switch gates it: a hidden master keeps the HUD hidden.
 func _apply_hud_visibility(visible: bool) -> void:
 	if hud_control == null:
 		return
-	if visible:
+	var effective := visible and frontend_hud_enabled
+	if effective:
 		hud_control.show_hud()
 	else:
 		hud_control.hide_hud()
@@ -3778,6 +3791,7 @@ func _ensure_frontend_menu() -> JCFrontendMenu:
 	menu.slot_load_requested.connect(_on_frontend_slot_load_requested)
 	menu.setting_adjusted.connect(_on_frontend_setting_adjusted)
 	menu.settings_reset.connect(_on_frontend_settings_reset)
+	menu.hud_toggled.connect(_on_frontend_hud_toggled)
 	menu.retry_requested.connect(_on_frontend_retry_requested)
 	menu.next_mission_requested.connect(_on_frontend_next_mission_requested)
 	menu.result_continue_requested.connect(_on_frontend_result_continue_requested)
@@ -3790,6 +3804,7 @@ func _free_frontend_menu() -> void:
 	if frontend_menu != null and is_instance_valid(frontend_menu):
 		frontend_menu.free()
 	frontend_menu = null
+	frontend_settings_loaded = false
 	active_mission_id = ""
 	_mission_result_shown = false
 
@@ -3817,6 +3832,7 @@ func refresh_frontend_data() -> void:
 			art = game_bridge.frontend_art()
 	menu.configure(plan, art)
 	_refresh_frontend_runtime_data()
+	_ensure_frontend_settings_loaded()
 
 
 ## Reloads the mission and slot rows (the bridge's deterministic lists).
@@ -3927,15 +3943,118 @@ func _on_frontend_quit_requested() -> void:
 
 
 func _on_frontend_setting_adjusted(setting_id: int, delta: int) -> void:
-	# W11.4 (deferred): the menu only cycles the authored option list; nothing
-	# is persisted. Keep the hook so the wiring is complete.
+	var menu := _ensure_frontend_menu()
+	if menu == null:
+		return
+	var model := menu.settings_model()
+	var item: Dictionary = model.item_for_setting(setting_id)
+	if item.is_empty():
+		return
+	_apply_frontend_setting(str(item.get("key", "")))
+	_save_frontend_settings()
 	if debug_log != null:
-		debug_log.info("frontend setting %d adjusted by %d (not persisted, W11.4)" % [setting_id, delta])
+		debug_log.info("frontend setting %d adjusted by %d -> %s" % [
+			setting_id, delta, str(model.value_text(str(item.get("key", "")))),
+		])
 
 
 func _on_frontend_settings_reset(page: String) -> void:
+	var menu := _ensure_frontend_menu()
+	if menu == null:
+		return
+	var model := menu.settings_model()
+	for entry: Variant in model.page_items(page):
+		_apply_frontend_setting(str((entry as Dictionary).get("key", "")))
+	_apply_frontend_hud_master()
+	_save_frontend_settings()
 	if debug_log != null:
-		debug_log.info("frontend settings page '%s' reset in the UI (not persisted, W11.4)" % page)
+		debug_log.info("frontend settings page '%s' reset to defaults" % page)
+
+
+func _on_frontend_hud_toggled(enabled: bool) -> void:
+	frontend_hud_enabled = enabled
+	_apply_frontend_hud_master()
+	_save_frontend_settings()
+	if debug_log != null:
+		debug_log.info("frontend HUD master %s" % ("on" if enabled else "off"))
+
+
+## Loads the user:// settings profile once per front-end lifetime and applies
+## every mapped value. A missing profile keeps the model defaults.
+func _ensure_frontend_settings_loaded() -> void:
+	if frontend_settings_loaded:
+		return
+	var menu := _ensure_frontend_menu()
+	if menu == null:
+		return
+	frontend_settings_loaded = true
+	menu.load_settings()
+	for key: String in menu.settings_model().items:
+		_apply_frontend_setting(key)
+	frontend_hud_enabled = menu.hud_on
+	_apply_frontend_hud_master()
+
+
+## Applies the HUD master switch to the HUD layer directly (the command-state
+## flag is re-applied separately and is ANDed with the master switch).
+func _apply_frontend_hud_master() -> void:
+	if hud_control == null:
+		return
+	if frontend_hud_enabled:
+		hud_control.show_hud()
+	else:
+		hud_control.hide_hud()
+
+
+## Persists the model to user://settings.cfg (never the installation).
+func _save_frontend_settings() -> void:
+	var menu := _ensure_frontend_menu()
+	if menu == null:
+		return
+	if not menu.save_settings() and debug_log != null:
+		debug_log.info("frontend settings not saved: %s" % menu.settings_model().last_error)
+
+
+## Applies one model item to its native consumer (the mapping is native, see
+## frontend_settings.gd APPLY_TARGETS).
+func _apply_frontend_setting(key: String) -> void:
+	var menu := _ensure_frontend_menu()
+	if menu == null:
+		return
+	var model := menu.settings_model()
+	var item: Dictionary = model.item(key)
+	if item.is_empty():
+		return
+	var value: Variant = model.value_of(key)
+	var target := str(item.get("apply", {}).get("target", ""))
+	match target:
+		"hud":
+			frontend_hud_enabled = int(value) >= 1
+			menu.set_hud_on(frontend_hud_enabled)
+		"audio_sfx":
+			_set_audio_bus_fraction("SFX", float(value))
+		"audio_music":
+			_set_audio_bus_fraction("Music", float(value))
+		"audio_dialogue":
+			_set_audio_bus_fraction("Dialogue", float(value))
+		"lod_scale":
+			frontend_lod_scale = model.lod_distance_scale(int(value))
+			if prop_batch_layer != null:
+				prop_batch_layer.set_lod_distance_scale(frontend_lod_scale)
+		"shadow":
+			set_shadow_enabled(model.shadow_enabled(int(value)))
+
+
+## Sets one audio bus gain from a 0..1 fraction (guarded: the buses exist only
+## after the W10 audio bridge attaches).
+func _set_audio_bus_fraction(bus_name: String, fraction: float) -> bool:
+	var index := AudioServer.get_bus_index(bus_name)
+	if index < 0:
+		return false
+	var clamped := clampf(fraction, 0.0, 1.0)
+	AudioServer.set_bus_mute(index, clamped <= 0.0)
+	AudioServer.set_bus_volume_db(index, linear_to_db(maxf(clamped, 0.001)))
+	return true
 
 
 func _on_frontend_retry_requested() -> void:
@@ -4148,6 +4267,7 @@ func _build_prop_batching(root: Node3D) -> void:
 	var layer: Node3D = JCPropBatchLayer.new()
 	layer.name = PROP_BATCH_LAYER_NODE_NAME
 	root.add_child(layer)
+	layer.set_lod_distance_scale(frontend_lod_scale)
 	prop_batch_layer = layer
 	prop_batching_report = layer.build_from_nodes(candidates, anchor, {
 		"game_bridge": game_bridge,
