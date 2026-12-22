@@ -443,10 +443,10 @@ const JcJsonValue *find_member(const JcJsonValue &object, std::string_view key,
 
 bool is_expected_top_level_key(std::string_view key) noexcept {
     static constexpr std::string_view kKeys[] = {
-        "schema_version",   "source_path",       "source_hash", "frame_width",
-        "frame_height",     "frame_count",       "fps_num",     "fps_den",
-        "duration_seconds", "video_output_name", "video_size",  "video_content_hash",
-        "ffmpeg_version",   "audio_tracks",
+        "schema_version",   "source_path",       "source_hash",  "frame_width",
+        "frame_height",     "frame_count",       "fps_num",      "fps_den",
+        "duration_seconds", "video_output_name", "video_size",   "video_content_hash",
+        "ffmpeg_version",   "backend",           "frame_hashes", "audio_tracks",
     };
     for (const std::string_view known : kKeys) {
         if (known == key) {
@@ -580,6 +580,19 @@ JCResult<std::uint64_t> json_require_hash(const JcJsonValue &object, std::string
     return JCResult<std::uint64_t>::ok(hash.value());
 }
 
+// Optional member (W14.24 frames backend): absent is not an error, a
+// duplicate is still a schema error. Returns nullptr when absent.
+JCResult<const JcJsonValue *> json_optional_member(const JcJsonValue &object, std::string_view key,
+                                                   std::string_view context) {
+    std::size_t matches = 0;
+    const JcJsonValue *member = find_member(object, key, matches);
+    if (matches > 1) {
+        return JCResult<const JcJsonValue *>::err(json_schema_error(
+            std::string(context) + ": duplicate key \"" + std::string(key) + "\""));
+    }
+    return JCResult<const JcJsonValue *>::ok(member);
+}
+
 // --- JSON serialization helpers ----------------------------------------------
 
 void append_json_string(std::string &out, std::string_view text) {
@@ -690,6 +703,32 @@ JCResult<JCFmvManifest> jc_validate_fmv_manifest(const JCFmvManifest &manifest) 
     if (manifest.ffmpeg_version.empty()) {
         return fail_with("ffmpeg_version must not be empty");
     }
+    // W14.24 frames backend: "" is the video-container backend, "frames" the
+    // codec-free JPEG sequence. The frame hashes are the per-frame integrity
+    // record, so there must be exactly one non-zero hash per frame.
+    if (!manifest.backend.empty() && manifest.backend != "frames") {
+        return fail_with("backend must be empty or \"frames\", got \"" + manifest.backend + "\"");
+    }
+    if (manifest.backend == "frames") {
+        if (manifest.video_output_name.find("%05d") == std::string::npos ||
+            manifest.video_output_name.size() < 4 ||
+            manifest.video_output_name.substr(manifest.video_output_name.size() - 4) != ".jpg") {
+            return fail_with("frames backend needs video_output_name "
+                             "\"frames/%05d.jpg\" (zero-based JPEG pattern)");
+        }
+        if (manifest.frame_hashes.size() != manifest.frame_count) {
+            return fail_with("frame_hashes must hold one entry per frame (" +
+                             std::to_string(manifest.frame_count) + "), got " +
+                             std::to_string(manifest.frame_hashes.size()));
+        }
+        for (std::size_t index = 0; index < manifest.frame_hashes.size(); ++index) {
+            if (manifest.frame_hashes[index] == 0) {
+                return fail_with("frame_hashes[" + std::to_string(index) + "] must be non-zero");
+            }
+        }
+    } else if (!manifest.frame_hashes.empty()) {
+        return fail_with("frame_hashes requires backend \"frames\"");
+    }
     for (std::size_t index = 0; index < manifest.audio_tracks.size(); ++index) {
         const JCFmvAudioTrack &track = manifest.audio_tracks[index];
         const std::string where = "audio_tracks[" + std::to_string(index) + "]";
@@ -738,6 +777,11 @@ std::uint64_t jc_fmv_manifest_canonical_hash(const JCFmvManifest &manifest) noex
     mix_u64(hash, manifest.video_size);
     mix_u64(hash, manifest.video_content_hash);
     mix_string(hash, manifest.ffmpeg_version);
+    mix_string(hash, manifest.backend);
+    mix_u64(hash, manifest.frame_hashes.size());
+    for (const std::uint64_t frame_hash : manifest.frame_hashes) {
+        mix_u64(hash, frame_hash);
+    }
     mix_u64(hash, manifest.audio_tracks.size());
     for (const JCFmvAudioTrack &track : manifest.audio_tracks) {
         mix_u64(hash, track.source_index);
@@ -802,6 +846,22 @@ std::string jc_serialize_fmv_manifest_json(const JCFmvManifest &manifest) {
     append_json_string(out, jc_format_fmv_manifest_hash(manifest.video_content_hash));
     out += ",\n  \"ffmpeg_version\": ";
     append_json_string(out, manifest.ffmpeg_version);
+    if (!manifest.backend.empty() || !manifest.frame_hashes.empty()) {
+        out += ",\n  \"backend\": ";
+        append_json_string(out, manifest.backend);
+        out += ",\n  \"frame_hashes\": [";
+        if (manifest.frame_hashes.empty()) {
+            out += "]";
+        } else {
+            out += "\n";
+            for (std::size_t index = 0; index < manifest.frame_hashes.size(); ++index) {
+                out += "    ";
+                append_json_string(out, jc_format_fmv_manifest_hash(manifest.frame_hashes[index]));
+                out += (index + 1 < manifest.frame_hashes.size()) ? ",\n" : "\n";
+            }
+            out += "  ]";
+        }
+    }
     out += ",\n  \"audio_tracks\": [";
     if (manifest.audio_tracks.empty()) {
         out += "]\n";
@@ -930,6 +990,46 @@ JCResult<JCFmvManifest> jc_parse_fmv_manifest_json(std::string_view text) {
         return JCResult<JCFmvManifest>::err(std::move(ffmpeg_version).error());
     }
     manifest.ffmpeg_version = std::move(ffmpeg_version).value();
+
+    // W14.24: optional frames-backend keys. A video-container manifest omits
+    // both; a frames manifest carries backend "frames" and one hash per frame.
+    auto backend_member = json_optional_member(document, "backend", "$");
+    if (!backend_member) {
+        return JCResult<JCFmvManifest>::err(std::move(backend_member).error());
+    }
+    if (backend_member.value() != nullptr) {
+        if (backend_member.value()->kind != JcJsonValue::Kind::String) {
+            return JCResult<JCFmvManifest>::err(
+                json_schema_error("key \"backend\" must be a string"));
+        }
+        manifest.backend = backend_member.value()->string_value;
+    }
+    auto frame_hashes_member = json_optional_member(document, "frame_hashes", "$");
+    if (!frame_hashes_member) {
+        return JCResult<JCFmvManifest>::err(std::move(frame_hashes_member).error());
+    }
+    if (frame_hashes_member.value() != nullptr) {
+        if (frame_hashes_member.value()->kind != JcJsonValue::Kind::Array) {
+            return JCResult<JCFmvManifest>::err(
+                json_schema_error("key \"frame_hashes\" must be an array"));
+        }
+        const JcJsonValue &items = *frame_hashes_member.value();
+        for (std::size_t index = 0; index < items.array_items.size(); ++index) {
+            const JcJsonValue &item = items.array_items[index];
+            const std::string context = "frame_hashes[" + std::to_string(index) + "]";
+            if (item.kind != JcJsonValue::Kind::String) {
+                return JCResult<JCFmvManifest>::err(
+                    json_schema_error(context + ": must be a canonical hash string"));
+            }
+            auto hash = jc_parse_fmv_manifest_hash(item.string_value);
+            if (!hash) {
+                return JCResult<JCFmvManifest>::err(
+                    make_error(JCErrorCode::invalid_argument, "fmv_manifest_json", 0,
+                               context + ": not a canonical hash: " + hash.error().reason));
+            }
+            manifest.frame_hashes.push_back(hash.value());
+        }
+    }
 
     auto tracks_member = json_require_member(document, "audio_tracks", "$");
     if (!tracks_member) {

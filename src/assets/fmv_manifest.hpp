@@ -78,18 +78,26 @@ struct JCFmvAudioTrack {
 // from ffprobe/FFmpeg results over the source bytes.
 struct JCFmvManifest {
     std::uint32_t schema_version = kJcFmvManifestSchemaVersion;
-    std::string source_path;                   // Source .bik path label (decoded).
-    std::uint64_t source_hash = 0;             // Canonical hash of the source bytes.
-    std::uint32_t frame_width = 0;             // Decoded frame width in pixels.
-    std::uint32_t frame_height = 0;            // Decoded frame height in pixels.
-    std::uint32_t frame_count = 0;             // Decoded frame count (2470/1563 for M01).
-    std::uint32_t fps_num = 0;                 // Authored fps numerator (2997 for M01).
-    std::uint32_t fps_den = 0;                 // Authored fps denominator (100 for M01).
-    double duration_seconds = 0.0;             // Derived: frame_count * fps_den / fps_num.
-    std::string video_output_name;             // Converted video file ("video.webm").
-    std::uint64_t video_size = 0;              // Converted video byte size.
-    std::uint64_t video_content_hash = 0;      // Canonical hash of the video bytes.
-    std::string ffmpeg_version;                // Toolchain provenance (native).
+    std::string source_path;              // Source .bik path label (decoded).
+    std::uint64_t source_hash = 0;        // Canonical hash of the source bytes.
+    std::uint32_t frame_width = 0;        // Decoded frame width in pixels.
+    std::uint32_t frame_height = 0;       // Decoded frame height in pixels.
+    std::uint32_t frame_count = 0;        // Decoded frame count (2470/1563 for M01).
+    std::uint32_t fps_num = 0;            // Authored fps numerator (2997 for M01).
+    std::uint32_t fps_den = 0;            // Authored fps denominator (100 for M01).
+    double duration_seconds = 0.0;        // Derived: frame_count * fps_den / fps_num.
+    std::string video_output_name;        // Converted video file ("video.webm").
+    std::uint64_t video_size = 0;         // Converted video (or frame set) byte size.
+    std::uint64_t video_content_hash = 0; // Canonical hash of the video (or frame bytes in order).
+    std::string ffmpeg_version;           // Toolchain provenance (native).
+    // Playback backend the converted outputs target (W14.24): empty for the
+    // original video-container backend (video.webm / video.ogv, decoded by
+    // VideoStreamPlayer), "frames" for the codec-free JPEG frame sequence.
+    // In frames mode video_output_name is the frame path pattern
+    // ("frames/%05d.jpg", zero-based) and frame_hashes carries one canonical
+    // hash per frame, in frame order.
+    std::string backend;                       // "" (video container) or "frames".
+    std::vector<std::uint64_t> frame_hashes;   // Frames backend: per-frame hashes, in order.
     std::vector<JCFmvAudioTrack> audio_tracks; // List order is significant.
 };
 
@@ -117,7 +125,8 @@ JCResult<JCFmvManifest> jc_validate_fmv_manifest(const JCFmvManifest &manifest);
 
 // Canonical FNV-1a hash over the fixed field order: schema version, source
 // path, source hash, frame width/height/count, fps num/den, duration_seconds
-// bit pattern, video output name/size/hash, ffmpeg version, track count, then
+// bit pattern, video output name/size/hash, ffmpeg version, backend string,
+// frame-hash count and each frame hash in order, track count, then
 // each track (source index, output name, sample rate, channels, size, content
 // hash) in list order. Identical manifests -> identical hash; a changed fps,
 // frame count, track mapping (name, order, indices), output hash or toolchain

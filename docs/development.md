@@ -184,10 +184,14 @@ local manifests, absolute personal paths or captured original bytes.
 Converted-content caches use the same discipline: FMV output is
 `build/import/video/<source-hash>/` (untracked) and its `metadata.json`
 records the schema and FFmpeg toolchain versions, so the invalidation key is
-source content hash + schema version + tool version. The package cache key
-formula is above; the runtime content service pins it with the importer
-schema and the engine version. [user-guide.md](user-guide.md) documents both
-keys and where each cache lives.
+source content hash + schema version + tool version. One output directory
+holds one FMV backend: a video container (`video.ogv` Theora when FFmpeg can
+encode it, else `video.webm`) or, with `--frames`, the codec-free
+`frames/%05d.jpg` sequence with per-frame hashes in the manifest. The package
+cache key formula is above; the runtime content service pins it with the
+importer schema and the engine version.
+[user-guide.md](user-guide.md) documents both keys and where each cache
+lives.
 
 ## Fixture and corpus policy
 

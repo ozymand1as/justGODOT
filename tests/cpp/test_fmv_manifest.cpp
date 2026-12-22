@@ -68,6 +68,19 @@ JCFmvManifest make_built_synthetic_manifest() {
     return std::move(built).value();
 }
 
+// W14.24 frames backend: the same decoded facts, but the outputs are the
+// codec-free JPEG sequence ("frames/%05d.jpg") with one hash per frame.
+JCFmvManifest make_frames_manifest() {
+    JCFmvManifest manifest = make_built_synthetic_manifest();
+    manifest.backend = "frames";
+    manifest.video_output_name = "frames/%05d.jpg";
+    manifest.frame_hashes.clear();
+    for (std::uint32_t index = 0; index < manifest.frame_count; ++index) {
+        manifest.frame_hashes.push_back(0x1000000000000000ULL + index);
+    }
+    return manifest;
+}
+
 } // namespace
 
 // --- build + validate ----------------------------------------------------------
@@ -304,6 +317,77 @@ TEST_CASE("fmv manifest: JSON round-trips exactly", "[fmv]") {
     // The canonical hash survives the round-trip.
     REQUIRE(jc_fmv_manifest_canonical_hash(round_tripped) ==
             jc_fmv_manifest_canonical_hash(manifest));
+}
+
+// --- W14.24 frames backend --------------------------------------------------------
+
+TEST_CASE("fmv manifest: frames backend round-trips its per-frame hashes", "[fmv]") {
+    const JCFmvManifest manifest = make_frames_manifest();
+    REQUIRE(jc_validate_fmv_manifest(manifest));
+    const std::string text = jc_serialize_fmv_manifest_json(manifest);
+    REQUIRE(text.find("\"backend\": \"frames\"") != std::string::npos);
+    REQUIRE(text.find("\"frame_hashes\": [") != std::string::npos);
+    auto parsed = jc_parse_fmv_manifest_json(text);
+    INFO((parsed.has_value() ? std::string() : parsed.error().format()));
+    REQUIRE(parsed);
+    auto validated = jc_validate_fmv_manifest(parsed.value());
+    REQUIRE(validated);
+    const JCFmvManifest &round_tripped = validated.value();
+    REQUIRE(round_tripped.backend == "frames");
+    REQUIRE(round_tripped.video_output_name == "frames/%05d.jpg");
+    REQUIRE(round_tripped.frame_hashes.size() == manifest.frame_count);
+    REQUIRE(round_tripped.frame_hashes.front() == manifest.frame_hashes.front());
+    REQUIRE(round_tripped.frame_hashes.back() == manifest.frame_hashes.back());
+    // Canonical re-serialization and the hash survive the round-trip.
+    REQUIRE(jc_serialize_fmv_manifest_json(round_tripped) == text);
+    REQUIRE(jc_fmv_manifest_canonical_hash(round_tripped) ==
+            jc_fmv_manifest_canonical_hash(manifest));
+    // The frame hashes enter the canonical hash: flipping one changes it.
+    JCFmvManifest flipped = manifest;
+    flipped.frame_hashes[123] += 1U;
+    REQUIRE(jc_fmv_manifest_canonical_hash(flipped) != jc_fmv_manifest_canonical_hash(manifest));
+}
+
+TEST_CASE("fmv manifest: frames backend rejects inconsistent hashes", "[fmv]") {
+    SECTION("one hash per frame is required") {
+        JCFmvManifest manifest = make_frames_manifest();
+        manifest.frame_hashes.pop_back();
+        auto validated = jc_validate_fmv_manifest(manifest);
+        REQUIRE_FALSE(validated);
+        REQUIRE(validated.error().reason.find("one entry per frame") != std::string::npos);
+    }
+    SECTION("zero frame hash is rejected") {
+        JCFmvManifest manifest = make_frames_manifest();
+        manifest.frame_hashes[7] = 0;
+        REQUIRE_FALSE(jc_validate_fmv_manifest(manifest));
+    }
+    SECTION("hashes without the frames backend are rejected") {
+        JCFmvManifest manifest = make_built_synthetic_manifest();
+        manifest.frame_hashes = make_frames_manifest().frame_hashes;
+        auto validated = jc_validate_fmv_manifest(manifest);
+        REQUIRE_FALSE(validated);
+        REQUIRE(validated.error().reason.find("requires backend") != std::string::npos);
+    }
+    SECTION("unknown backend is rejected") {
+        JCFmvManifest manifest = make_frames_manifest();
+        manifest.backend = "webm";
+        REQUIRE_FALSE(jc_validate_fmv_manifest(manifest));
+    }
+    SECTION("frames backend needs the JPEG pattern") {
+        JCFmvManifest manifest = make_frames_manifest();
+        manifest.video_output_name = "video.webm";
+        REQUIRE_FALSE(jc_validate_fmv_manifest(manifest));
+    }
+    SECTION("parser rejects a non-string backend") {
+        std::string text = jc_serialize_fmv_manifest_json(make_frames_manifest());
+        const std::string good = "\"backend\": \"frames\"";
+        const std::size_t at = text.find(good);
+        REQUIRE(at != std::string::npos);
+        text.replace(at, good.size(), "\"backend\": 7");
+        auto parsed = jc_parse_fmv_manifest_json(text);
+        REQUIRE_FALSE(parsed);
+        REQUIRE(parsed.error().source == "fmv_manifest_json");
+    }
 }
 
 TEST_CASE("fmv manifest: empty audio_tracks round-trips as []", "[fmv]") {

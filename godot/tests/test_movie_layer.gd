@@ -98,6 +98,30 @@ func _manifest_text(frame_count: int = 247) -> String:
 	return JSON.stringify(_manifest(frame_count)) + "\n"
 
 
+## Manifest for the codec-free frame backend (W14.24): the video entry is the
+## zero-based frame pattern, backend "frames" and one hash per frame.
+func _frames_manifest(frame_count: int = 12) -> Dictionary:
+	var manifest: Dictionary = _manifest(frame_count)
+	manifest["video_output_name"] = "frames/%05d.jpg"
+	manifest["backend"] = "frames"
+	var hashes: Array = []
+	for index: int in range(frame_count):
+		hashes.append("0x%016x" % (0x1000000000000000 + index))
+	manifest["frame_hashes"] = hashes
+	return manifest
+
+
+func _frames_manifest_text(frame_count: int = 12) -> String:
+	return JSON.stringify(_frames_manifest(frame_count)) + "\n"
+
+
+## Writes one tiny real JPEG so Image.load_from_file exercises the frame path.
+func _write_frame(frames_dir: String, index: int) -> void:
+	var image := Image.create(4, 4, false, Image.FORMAT_RGB8)
+	image.fill(Color(0.1 * float(index % 7), 0.2, 0.3))
+	image.save_jpg(frames_dir.path_join("%05d.jpg" % index))
+
+
 func _bridge_or_skip() -> RefCounted:
 	if not ClassDB.class_exists("JCGameBridge"):
 		return null
@@ -370,3 +394,127 @@ func test_decode_never_advances_mission_state() -> void:
 	expect_false(layer.has_method("process_token"), "the layer exposes no mission token path")
 	expect_false(layer.has_method("movie_finish"), "the layer exposes no finish-token path")
 	layer.free()
+
+
+## W14.24: the codec-free frame backend maps the tick clock to a frame index,
+## presents ImageTextures from a bounded window and never exceeds N resident
+## frames.
+func test_frame_backend_maps_the_tick_clock_and_bounds_the_window() -> void:
+	var directory: String = create_temp_dir("movie_frames")
+	if directory.is_empty():
+		return
+	var frames_dir: String = directory.path_join("frames")
+	DirAccess.make_dir_recursive_absolute(frames_dir)
+	for index: int in range(60):
+		_write_frame(frames_dir, index)
+	var layer := _layer()
+	layer.frame_window_size = 4
+	var pattern: String = frames_dir.path_join("%05d.jpg")
+	var registered: Dictionary = layer.register_movie_from_manifest("M01Intro",
+			_frames_manifest_text(60), pattern, directory)
+	expect_eq(registered.get("disposition", ""), "ok", "frames manifest registers")
+	expect_eq(String((registered.get("manifest", {}) as Dictionary).get("backend", "")),
+			"frames", "the backend is carried into the entry")
+	layer.start("M01Intro", 0.0)
+	expect_true(layer.video_state.begins_with("frames:"), "the frame backend starts: %s"
+			% layer.video_state)
+	expect_eq(int(layer.frame_window_report().get("loaded", -1)), 4,
+			"the preloaded window holds N frames")
+	expect_true(layer._frame_view.texture is ImageTexture, "frame 0 is presented")
+	var previous: int = -1
+	for tick: int in range(1, 240):
+		layer.advance(1.0 / 120.0)
+		var index: int = layer.frame_index_for_elapsed(float(tick) / 120.0)
+		expect_true(index >= previous, "tick -> frame mapping is monotonic")
+		previous = index
+		var window: Dictionary = layer.frame_window_report()
+		expect_true(int(window.get("loaded", 99)) <= 4, "the window never exceeds N frames")
+		var first: int = int(window.get("first", -1))
+		var current: int = int(window.get("current", -1))
+		expect_true(current >= first and current < first + 4,
+				"the presented frame stays inside the window")
+	expect_eq(layer.frame_index_for_elapsed(1.0e9), 59, "the mapping clamps to the last frame")
+	expect_eq(layer.frame_index_for_elapsed(-5.0), 0, "negative time clamps to frame 0")
+	expect_eq(layer.frame_index_for_elapsed(NAN), 0, "a non-finite time maps to frame 0")
+	layer.free()
+	remove_tree(directory)
+
+
+## W14.24: a frames manifest carries exactly one hash per frame; the mirror and
+## the native seam agree on the count.
+func test_frames_manifest_hashes_match_the_frame_count() -> void:
+	var layer := _layer()
+	var bad: Dictionary = _frames_manifest(12)
+	(bad["frame_hashes"] as Array).pop_back()
+	var rejected: Dictionary = layer.register_movie_from_manifest("bad",
+			JSON.stringify(bad) + "\n")
+	expect_eq(rejected.get("disposition", ""), "error", "one hash per frame is required")
+	var registered: Dictionary = layer.register_movie_from_manifest("M01Intro",
+			_frames_manifest_text(12))
+	var manifest: Dictionary = registered.get("manifest", {})
+	expect_eq((manifest.get("frame_hashes", []) as Array).size(), 12,
+			"the mirror keeps every per-frame hash")
+	var bridge := _bridge_or_skip()
+	if bridge != null:
+		layer.set_timing_source(bridge)
+		var native: Dictionary = layer.register_movie_from_manifest("M01Native",
+				_frames_manifest_text(12))
+		expect_eq(native.get("disposition", ""), "ok", "the native seam accepts a frames manifest")
+		var native_manifest: Dictionary = native.get("manifest", {})
+		expect_eq(String(native_manifest.get("backend", "")), "frames",
+				"the native summary carries the backend")
+		expect_eq((native_manifest.get("frame_hashes", []) as Array).size(), 12,
+				"the native summary carries every frame hash")
+		expect_ne(int(native_manifest.get("canonical_hash", 0)), 0,
+				"frame hashes enter the canonical manifest hash")
+	layer.free()
+
+
+## W14.24: skip input on the frame backend ends the movie through the existing
+## movie_finished report; wall_start stays the tick-derived parameter.
+func test_frames_backend_skip_reports_through_movie_finished() -> void:
+	var directory: String = create_temp_dir("movie_frames_skip")
+	if directory.is_empty():
+		return
+	var frames_dir: String = directory.path_join("frames")
+	DirAccess.make_dir_recursive_absolute(frames_dir)
+	for index: int in range(8):
+		_write_frame(frames_dir, index)
+	var layer := _layer()
+	layer.frame_window_size = 3
+	layer.register_movie_from_manifest("M01Intro", _frames_manifest_text(8),
+			frames_dir.path_join("%05d.jpg"), directory)
+	var finished: Array = []
+	layer.movie_finished.connect(func(subject: String, skipped: bool) -> void:
+		finished.append([subject, skipped]))
+	layer.start("M01Intro", 12.5)
+	expect_true(absf(layer.wall_start - 12.5) < 0.0001,
+			"wall_start is still the passed mission tick time")
+	layer.advance(0.1)
+	expect_true(layer.handle_input_action("jc_use", true), "skip input is consumed")
+	expect_false(layer.playing, "skip ends the frame movie")
+	expect_eq(finished.size(), 1, "skip reports once")
+	if finished.size() == 1:
+		expect_eq(finished[0][0], "M01Intro", "the report names the movie")
+		expect_true(finished[0][1], "the report is a skip")
+	expect_eq(layer.frame_window_report().get("loaded", -1), 0,
+			"the window is released on skip")
+	layer.free()
+	remove_tree(directory)
+
+
+## W14.24: a missing frame file is a labelled state; timing keeps running.
+func test_frames_backend_missing_frame_is_labelled() -> void:
+	var directory: String = create_temp_dir("movie_frames_missing")
+	if directory.is_empty():
+		return
+	var layer := _layer()
+	layer.register_movie_from_manifest("M01Intro", _frames_manifest_text(60),
+			directory.path_join("frames").path_join("%05d.jpg"), directory)
+	layer.start("M01Intro", 0.0)
+	expect_true(layer.video_state.contains("missing"),
+			"a missing JPEG is reported, never fabricated: %s" % layer.video_state)
+	layer.advance(1.0) # never crashes without frame files
+	expect_true(layer.playing, "timing keeps running without frame files")
+	layer.free()
+	remove_tree(directory)

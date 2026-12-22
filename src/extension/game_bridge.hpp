@@ -1006,6 +1006,8 @@ public:
     // frame_width, frame_height, frame_count, fps_num, fps_den,
     // duration_seconds, mission_steps (jc_mission_steps_for_duration),
     // video_output_name, video_size, video_content_hash, ffmpeg_version,
+    // backend ("" = video container, "frames" = codec-free JPEG sequence),
+    // frame_hashes (frames backend: one u64 per frame, in order),
     // audio_tracks (source_index, output_name, sample_rate, channels, size,
     // content_hash) and canonical_hash. u64 hashes cross as int64 bit
     // patterns (equality is what matters). Malformed JSON attaches the

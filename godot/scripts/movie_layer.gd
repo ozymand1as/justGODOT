@@ -23,8 +23,12 @@ extends Node
 ##   Provenance: frame size/count, fps and audio tracks are decoded facts from
 ##   the converted manifest (fmv_manifest.hpp); the container/codec choice is
 ##   native tooling policy. The Godot 4.4 player decodes Theora (.ogv) only:
-##   the conversion driver's VP8 webm is reported as an unsupported video
-##   stream (labelled, never fabricated as played). Audio tracks are the
+##   the conversion driver prefers Theora when FFmpeg can encode it and
+##   otherwise writes VP8 webm, which is reported as an unsupported video
+##   stream (labelled, never fabricated as played). The codec-free frame
+##   backend (W14.24: manifest backend "frames", video_output_name
+##   "frames/%05d.jpg") bypasses video decoding entirely: a bounded window of
+##   JPEG ImageTextures is swapped on the mission clock. Audio tracks are the
 ##   converted per-track wavs loaded as AudioStreamWAV (the W10 stream type).
 ##   Determinism: every timing read-out comes from the mission clock helpers
 ##   (jc_mission_steps_for_duration, jc_fmv_frame_due_wall_time,
@@ -75,6 +79,16 @@ const MANIFEST_KEYS: Array[String] = [
 ## The Godot 4.4 video decoders: VideoStreamTheora is the only shipped stream.
 const VIDEO_EXTENSIONS: Array[String] = [".ogv", ".theora"]
 
+## Codec-free frame backend (W14.24): backend "frames" in the manifest with
+## video_output_name "frames/%05d.jpg" (zero-based). Godot needs no video
+## codec: the layer loads a bounded window of JPEGs as ImageTextures and swaps
+## one TextureRect's texture on the mission clock.
+const FRAME_BACKEND: String = "frames"
+
+## Default frame window size N: at most N JPEG textures are resident, so a
+## 2,470-frame movie never holds the whole sequence in memory.
+const DEFAULT_FRAME_WINDOW: int = 8
+
 ## Optional pure-helper host: the native JCGameBridge. Only its documented
 ## pure methods are called (fmv_manifest_summary, fmv_mission_steps,
 ## fmv_frame_due_wall_time, fmv_decode_next) — never a mutating method.
@@ -111,6 +125,18 @@ var _cursor_finished: bool = false
 var _reported_subject: String = ""
 var _video_player: VideoStreamPlayer = null
 var _audio_players: Array[AudioStreamPlayer] = []
+## Frames backend state: current backend, the presenting TextureRect, the
+## bounded texture window (index -> ImageTexture), its first index and the
+## frame currently shown.
+var _backend: String = "video"
+var _frame_view: TextureRect = null
+var _frame_cache: Dictionary = {}
+var _frame_window_first: int = 0
+var _frame_current: int = -1
+var _frame_directory: String = ""
+var _frame_pattern: String = ""
+## Frame window size N (tests may lower it; see DEFAULT_FRAME_WINDOW).
+var frame_window_size: int = DEFAULT_FRAME_WINDOW
 
 
 func _ready() -> void:
@@ -179,8 +205,12 @@ func _store_movie(subject_name: String, loaded: Dictionary, video_path: String,
 			var output_name: String = String((track as Dictionary).get("output_name", ""))
 			if not output_name.is_empty() and not audio_dir.is_empty():
 				audio_paths[output_name] = audio_dir.path_join(output_name)
+	var backend: String = String(loaded.get("backend", ""))
+	if backend.is_empty():
+		backend = "video"
 	movies[subject_name] = {
 		"manifest": loaded,
+		"backend": backend,
 		"video_path": video_path,
 		"audio_paths": audio_paths,
 		"audio_bus": audio_bus,
@@ -236,6 +266,21 @@ func _parse_manifest_text(text: String) -> Dictionary:
 		seen[output_name] = true
 		if int(row.get("sample_rate", 0)) <= 0 or int(row.get("channels", 0)) <= 0:
 			return _manifest_error("", "audio track sample_rate/channels must be positive")
+	# W14.24 frames backend: optional keys, validated when present exactly as
+	# the C++ seam validates them (empty backend = video container).
+	var backend: String = String(source.get("backend", ""))
+	if not backend.is_empty() and backend != FRAME_BACKEND:
+		return _manifest_error("", "backend must be empty or \"frames\"")
+	var frame_hashes: Variant = source.get("frame_hashes", [])
+	if not (frame_hashes is Array):
+		return _manifest_error("", "frame_hashes must be an array")
+	if backend == FRAME_BACKEND:
+		if not video_name.contains("%05d"):
+			return _manifest_error("", "frames backend needs the %05d.jpg pattern")
+		if (frame_hashes as Array).size() != int(source.get("frame_count", 0)):
+			return _manifest_error("", "frame_hashes must hold one entry per frame")
+	elif not (frame_hashes as Array).is_empty():
+		return _manifest_error("", "frame_hashes requires backend \"frames\"")
 	var mirrored: Dictionary = source.duplicate(true)
 	mirrored["mission_steps"] = mission_steps_for_duration(duration)
 	mirrored["canonical_hash"] = 0 # the native seam owns the canonical hash
@@ -299,6 +344,7 @@ func start(subject_name: String, wall_start_seconds: float = 0.0) -> Dictionary:
 	var entry: Dictionary = movies[subject_name]
 	subject = subject_name
 	manifest = entry.get("manifest", {})
+	_backend = String(entry.get("backend", "video"))
 	frame_count = int(manifest.get("frame_count", 0))
 	fps_num = int(manifest.get("fps_num", 0))
 	fps_den = int(manifest.get("fps_den", 0))
@@ -310,6 +356,8 @@ func start(subject_name: String, wall_start_seconds: float = 0.0) -> Dictionary:
 	content_state = "ok"
 	_start_video(entry)
 	_start_audio(entry)
+	if _backend == FRAME_BACKEND:
+		_sync_frame_texture()
 	movie_started.emit(subject, manifest)
 	return {"disposition": "ok", "subject": subject, "frame_count": frame_count,
 			"mission_steps": mission_steps()}
@@ -334,6 +382,9 @@ func advance(delta_seconds: float) -> void:
 		_cursor_finished = bool(cursor.get("finished", false))
 	if _cursor_finished:
 		_end(true, false)
+		return
+	if _backend == FRAME_BACKEND:
+		_sync_frame_texture() # swap the ImageTexture on the same tick clock
 		return
 	if _video_player != null and _video_player.stream != null:
 		_video_player.stream_position = minf(elapsed, float(manifest.get("duration_seconds", 0.0)))
@@ -417,10 +468,33 @@ func state_report() -> Dictionary:
 		"fps_num": fps_num,
 		"fps_den": fps_den,
 		"mission_steps": mission_steps(),
+		"backend": _backend,
+		"frame_window": frame_window_report(),
 		"video_state": video_state,
 		"audio": audio_state.duplicate(true),
 		"movie_drops": movie_drops,
 	}
+
+
+## The bounded frame window (frames backend): first resident index, the
+## window size N, how many textures are loaded and the frame on screen.
+func frame_window_report() -> Dictionary:
+	return {
+		"first": _frame_window_first,
+		"size": frame_window_size,
+		"loaded": _frame_cache.size(),
+		"current": _frame_current,
+	}
+
+
+## The frame a movie time maps to: floor(seconds * fps), clamped to
+## [0, frame_count - 1]. Monotonic in `seconds`; a malformed manifest or a
+## non-finite time maps to frame 0 (never a fabricated index).
+func frame_index_for_elapsed(seconds: float) -> int:
+	if frame_count <= 0 or fps_num <= 0 or fps_den <= 0 or not is_finite(seconds):
+		return 0
+	var raw: int = int(floor(maxf(seconds, 0.0) * float(fps_num) / float(fps_den)))
+	return clampi(raw, 0, frame_count - 1)
 
 
 ## Counts one queued movie that ended before presenting a frame. Passive
@@ -454,6 +528,16 @@ func _stop_playback() -> void:
 	if _video_player != null:
 		_video_player.stop()
 		_video_player.stream = null
+	if _frame_view != null:
+		_frame_view.texture = null
+		if _frame_view.is_inside_tree():
+			_frame_view.queue_free()
+		else:
+			_frame_view.free()
+		_frame_view = null
+	_frame_cache.clear()
+	_frame_window_first = 0
+	_frame_current = -1
 	var players: Array[AudioStreamPlayer] = _audio_players
 	_audio_players = []
 	for player: AudioStreamPlayer in players:
@@ -471,6 +555,9 @@ func _start_video(entry: Dictionary) -> void:
 	var path: String = String(entry.get("video_path", ""))
 	if path.is_empty():
 		video_state = "skipped: no video path"
+		return
+	if _backend == FRAME_BACKEND:
+		_start_frame_view(path)
 		return
 	var extension: String = "." + path.get_extension().to_lower()
 	if not VIDEO_EXTENSIONS.has(extension):
@@ -493,6 +580,99 @@ func _start_video(entry: Dictionary) -> void:
 		video_state = "playing"
 	else:
 		video_state = "loaded (headless: not played)"
+
+
+## Starts the codec-free frame backend: derives the directory + %05d pattern
+## from the manifest layout, creates the presenting TextureRect and preloads
+## the first bounded window. No video codec, no display dependency: loading a
+## JPEG and creating an ImageTexture work headless too.
+func _start_frame_view(pattern_path: String) -> void:
+	_frame_directory = pattern_path.get_base_dir()
+	_frame_pattern = pattern_path.get_file()
+	if not _frame_pattern.contains("%05d"):
+		video_state = "skipped: frames backend needs a %05d.jpg pattern: %s" % pattern_path
+		return
+	if _frame_view == null:
+		_frame_view = TextureRect.new()
+		_frame_view.name = "MovieFrames"
+		_frame_view.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+		_frame_view.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+		_frame_view.anchor_right = 1.0
+		_frame_view.anchor_bottom = 1.0
+		_frame_view.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		add_child(_frame_view) # owned even outside the tree (tests)
+	_frame_cache.clear()
+	_frame_window_first = 0
+	_frame_current = -1
+	_frame_view.texture = null
+	_ensure_frame_window(0)
+	video_state = "frames: %d/%d textures in window [%d, %d)" % [
+		_frame_cache.size(), frame_window_size, _frame_window_first,
+		_frame_window_first + frame_window_size]
+
+
+## One frame file path from the manifest pattern ("frames/%05d.jpg").
+func _frame_path(index: int) -> String:
+	return _frame_directory.path_join(_frame_pattern % index)
+
+
+## Loads one frame as an ImageTexture into the window cache. A missing or
+## unreadable JPEG becomes a labelled video state, never a fabricated frame.
+func _load_frame(index: int) -> bool:
+	if _frame_cache.has(index):
+		return true
+	var path: String = _frame_path(index)
+	if not FileAccess.file_exists(path):
+		video_state = "frames: missing %s" % path
+		return false
+	var image: Image = Image.load_from_file(path)
+	if image == null or image.is_empty():
+		video_state = "frames: unreadable %s" % path
+		return false
+	_frame_cache[index] = ImageTexture.create_from_image(image)
+	return true
+
+
+## Slides and fills the window so `index` is resident, evicting everything
+## outside it: the resident texture count never exceeds frame_window_size.
+## Returns true when `index` is available.
+func _ensure_frame_window(index: int) -> bool:
+	if frame_count <= 0:
+		return false
+	var window: int = maxi(frame_window_size, 1)
+	var clamped: int = clampi(index, 0, frame_count - 1)
+	if _frame_cache.is_empty() or clamped < _frame_window_first \
+			or clamped >= _frame_window_first + window:
+		_frame_window_first = clampi(clamped, 0, maxi(frame_count - window, 0))
+	var evicted: Array = []
+	for cached: Variant in _frame_cache.keys():
+		var cached_index: int = int(cached)
+		if cached_index < _frame_window_first or cached_index >= _frame_window_first + window:
+			evicted.append(cached_index)
+	for cached_index: int in evicted:
+		_frame_cache.erase(cached_index)
+	for offset: int in range(window):
+		var frame_index: int = _frame_window_first + offset
+		if frame_index >= frame_count:
+			break
+		_load_frame(frame_index)
+	return _frame_cache.has(clamped)
+
+
+## Swaps the presenting texture to the frame the mission clock maps to and
+## keeps the window bounded around it.
+func _sync_frame_texture() -> void:
+	if _frame_view == null or frame_count <= 0:
+		return
+	var index: int = frame_index_for_elapsed(elapsed)
+	if index == _frame_current and _frame_view.texture != null:
+		return
+	if not _ensure_frame_window(index):
+		return
+	var texture: Texture2D = _frame_cache.get(index, null)
+	if texture != null:
+		_frame_view.texture = texture
+		_frame_current = index
 
 
 func _start_audio(entry: Dictionary) -> void:
@@ -535,6 +715,8 @@ func _exit_tree() -> void:
 	# the tree frees the nodes. (Regular _stop_playback still reclaims them.)
 	if _video_player != null:
 		_video_player.stop()
+	if _frame_view != null:
+		_frame_view.texture = null
 	for player: AudioStreamPlayer in _audio_players:
 		if is_instance_valid(player):
 			player.stop()

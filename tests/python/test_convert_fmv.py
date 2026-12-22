@@ -99,6 +99,85 @@ class OutputsIntactTest(unittest.TestCase):
             self.assertFalse(convert_fmv.outputs_intact(out_dir, recorded))
 
 
+class FramesBackendTest(unittest.TestCase):
+    def test_streaming_hash_equals_whole_bytes_hash(self) -> None:
+        part_a = b"first frame bytes"
+        part_b = b"second frame bytes"
+        state = convert_fmv.fnv1a64_update(convert_fmv.FNV_OFFSET_BASIS, part_a)
+        state = convert_fmv.fnv1a64_update(state, part_b)
+        self.assertEqual(state, convert_fmv.fnv1a64(part_a + part_b))
+
+    def test_theora_encoder_preference_is_a_text_check(self) -> None:
+        with_theora = (
+            "Encoders:\n"
+            " V..... libtheora            libtheora (codec theora)\n"
+            " V..... libvpx               libvpx VP8\n"
+        )
+        without_theora = (
+            "Encoders:\n"
+            " V..... libvpx               libvpx VP8\n"
+            " V..... libvpx-vp9           libvpx VP9\n"
+        )
+        self.assertTrue(convert_fmv.has_theora_encoder(with_theora))
+        self.assertFalse(convert_fmv.has_theora_encoder(without_theora))
+
+    def test_verify_frame_sequence_requires_contiguous_zero_based_names(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            frames = Path(directory)
+            for index in range(3):
+                (frames / ("%05d.jpg" % index)).write_bytes(b"jpg-%d" % index)
+            files = convert_fmv.verify_frame_sequence(frames, 3)
+            self.assertEqual([path.name for path in files],
+                             ["00000.jpg", "00001.jpg", "00002.jpg"])
+            with self.assertRaises(RuntimeError):
+                convert_fmv.verify_frame_sequence(frames, 4)
+            (frames / "00001.jpg").unlink()
+            with self.assertRaises(RuntimeError):
+                convert_fmv.verify_frame_sequence(frames, 3)
+
+    def test_frames_recording_is_checked_frame_by_frame(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            out_dir = Path(directory)
+            frames_dir = out_dir / "frames"
+            frames_dir.mkdir()
+            frame_bytes = [b"frame zero", b"frame one"]
+            for index, data in enumerate(frame_bytes):
+                (frames_dir / ("%05d.jpg" % index)).write_bytes(data)
+            aggregate = convert_fmv.FNV_OFFSET_BASIS
+            for data in frame_bytes:
+                aggregate = convert_fmv.fnv1a64_update(aggregate, data)
+            recorded = {
+                "backend": "frames",
+                "video_output_name": convert_fmv.FRAME_PATTERN,
+                "frame_count": 2,
+                "frame_hashes": [convert_fmv.format_hash(convert_fmv.fnv1a64(data))
+                                 for data in frame_bytes],
+                "video_size": sum(len(data) for data in frame_bytes),
+                "video_content_hash": convert_fmv.format_hash(aggregate),
+                "audio_tracks": [],
+            }
+            self.assertTrue(convert_fmv.outputs_intact(out_dir, recorded))
+            (frames_dir / "00001.jpg").write_bytes(b"frame two")
+            self.assertFalse(convert_fmv.outputs_intact(out_dir, recorded))
+
+    def test_frames_and_video_recordings_do_not_match_each_other(self) -> None:
+        facts = _facts()
+        facts["backend"] = "frames"
+        facts["video_output_name"] = convert_fmv.FRAME_PATTERN
+        recorded = _recorded()
+        self.assertFalse(convert_fmv.recorded_matches_source(
+            recorded, facts, "ffmpeg version test"))
+        recorded["backend"] = "frames"
+        recorded["video_output_name"] = convert_fmv.FRAME_PATTERN
+        self.assertTrue(convert_fmv.recorded_matches_source(
+            recorded, facts, "ffmpeg version test"))
+        # A pre-frames recording (no backend key) is the video backend.
+        legacy = _recorded()
+        legacy.pop("backend", None)
+        self.assertTrue(convert_fmv.recorded_matches_source(
+            legacy, _facts(), "ffmpeg version test"))
+
+
 class InstallationGuardTest(unittest.TestCase):
     def test_inside_directory(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

@@ -3419,6 +3419,12 @@ Dictionary JCGameBridge::fmv_manifest_summary(const String &metadata_json) {
     summary["video_size"] = static_cast<int64_t>(manifest.video_size);
     summary["video_content_hash"] = static_cast<int64_t>(manifest.video_content_hash);
     summary["ffmpeg_version"] = string_from_view(manifest.ffmpeg_version);
+    summary["backend"] = string_from_view(manifest.backend);
+    Array frame_hashes;
+    for (const std::uint64_t frame_hash : manifest.frame_hashes) {
+        frame_hashes.push_back(static_cast<int64_t>(frame_hash));
+    }
+    summary["frame_hashes"] = frame_hashes;
     Array tracks;
     for (const just_godot::JCFmvAudioTrack &track : manifest.audio_tracks) {
         Dictionary row;

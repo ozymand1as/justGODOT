@@ -4,24 +4,45 @@ step 10, M11; docs/decoding-reference.md section 5.12).
 
 Converts ONE source .bik into the canonical converted-movie layout:
 
-    <output-dir>/{video.webm, audio-<track>.wav (EVERY source track),
+    <output-dir>/{video.webm|video.ogv, audio-<track>.wav (EVERY source track),
                   metadata.json}
+
+With --frames the video file is replaced by a codec-free JPEG sequence
+(see below): <output-dir>/{frames/%05d.jpg, audio-<track>.wav, metadata.json}.
+
+Backends (W14.24):
+  * Theora (video.ogv) is PREFERRED when this FFmpeg has a Theora encoder
+    (`ffmpeg -encoders | grep theora`): Godot 4.4's VideoStreamPlayer decodes
+    Theora only.
+  * VP8/WebM (video.webm) is the fallback when no Theora encoder exists.
+  * --frames writes no video container at all: every decoded frame becomes
+    frames/%05d.jpg (zero-based), so playback needs no video codec. The
+    frames keep the source's decoded size (frame_width x frame_height, no
+    scaling) and the authored frame rate (every decoded frame is written
+    once: -fps_mode passthrough). Frame i is due at
+    wall_start + i * fps_den / fps_num, i.e. the same mission-clock timing
+    as the video backends.
 
 The original installation is READ-ONLY: this script only reads the source
 file; all output goes under the (untracked) build tree. The default output
 directory is <repo>/build/import/video/<source-hash>/, where <source-hash>
 is the repository's canonical FNV-1a-64 hash of the source bytes (same
 encoding as src/assets/fmv_manifest.cpp), rendered as 16 lowercase hex
-digits.
+digits. One output directory holds ONE backend at a time: metadata.json
+records which one, and running the other mode re-converts and rewrites it.
 
 metadata.json is the pure-C++ FMV manifest (schema version 1, see
 src/assets/fmv_manifest.hpp): source path + content hash, frame
 width/height/count, authored fps as a rational num/den (2997/100 for the
 M01 movies), the FULL audio-track mapping (every source audio stream index
 -> one output wav name; never "first stream only"), the video + per-track
-output sizes and content hashes, and the FFmpeg toolchain version. The
-C++ seam parses this file back (jc_parse_fmv_manifest_json); keep the key
-set and formats in sync with that contract.
+output sizes and content hashes, and the FFmpeg toolchain version. A frames
+conversion additionally records `backend: "frames"`, `video_output_name:
+"frames/%05d.jpg"`, the aggregate `video_size`/`video_content_hash` over the
+frame bytes in order and `frame_hashes` (one canonical hash per frame, in
+frame order). The C++ seam parses this file back
+(jc_parse_fmv_manifest_json); keep the key set and formats in sync with
+that contract.
 
 Determinism: the metadata.json layout is deterministic (fixed key order,
 derived duration, no timestamps), and an existing output directory whose
@@ -34,19 +55,19 @@ encoder re-converts instead of reusing stale bytes. Caveat: this FFmpeg
 build's libvpx encoder is not bit-exact across independent re-encodes
 (verified over repeated runs; x264 is, but departs from the video.ogv|webm
 target and libtheora is not built), so deleting an output directory and
-re-converting the same source may yield byte-different video.webm. The manifest always records the hashes
-of the actual outputs, and the pure C++ seam (src/assets/fmv_manifest.cpp)
-hashes whatever bytes it is given — conversion freshness is a toolchain
-property, not a seam property.
+re-converting the same source may yield byte-different video.webm. The
+manifest always records the hashes of the actual outputs, and the pure C++
+seam (src/assets/fmv_manifest.cpp) hashes whatever bytes it is given —
+conversion freshness is a toolchain property, not a seam property.
 
 Provenance (docs/implementation-plan.md section 1.3): frame size/count,
 authored fps and the audio-track list are DECODED facts probed from the
-shipped .bik; the container/codec choices, bitrate and hash scheme are
-NATIVE tooling policy recorded in the manifest.
+shipped .bik; the container/codec choices, bitrate, JPEG quality and hash
+scheme are NATIVE tooling policy recorded in the manifest.
 
 Usage:
     python3 tools/convert_fmv.py --source PATH/TO/M01Outro.bik
-                                 [--output-dir DIR]
+                                 [--output-dir DIR] [--frames]
                                  [--ffmpeg PATH] [--ffprobe PATH]
                                  [--video-bitrate KBS]
 
@@ -59,9 +80,19 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+# --- converted layout constants (W14.24) ----------------------------------------
+
+# Codec-free frame sequence: zero-based JPEG names under the output directory.
+# The same pattern is the manifest's video_output_name for backend "frames"
+# and is documented in docs/development.md + godot/scripts/movie_layer.gd.
+FRAME_PATTERN = "frames/%05d.jpg"
+# Fixed JPEG quality (FFmpeg mjpeg qscale, 2 = best practical). Native policy.
+FRAME_JPEG_QUALITY = 2
 
 # --- canonical FNV-1a-64 (same encoding as src/assets/fmv_manifest.cpp) --------
 
@@ -72,7 +103,17 @@ MASK64 = 0xFFFFFFFFFFFFFFFF
 
 def fnv1a64(data: bytes) -> int:
     """Canonical repository hash over whole bytes. Deterministic."""
-    hash_value = FNV_OFFSET_BASIS
+    return fnv1a64_update(FNV_OFFSET_BASIS, data)
+
+
+def fnv1a64_update(state: int, data: bytes) -> int:
+    """Streaming FNV-1a-64: continues a hash over more bytes.
+
+    fnv1a64(part_a + part_b) == fnv1a64_update(fnv1a64_update(basis, part_a),
+    part_b), so the aggregate video hash over a frame sequence equals the hash
+    of the concatenated frame bytes without holding them all in memory.
+    """
+    hash_value = state
     for byte in data:
         hash_value ^= byte
         hash_value = (hash_value * FNV_PRIME) & MASK64
@@ -146,6 +187,26 @@ def ffmpeg_version_line(ffmpeg: str) -> str:
     return result.stdout.splitlines()[0].strip()
 
 
+def has_theora_encoder(encoders_text: str) -> bool:
+    """True when `ffmpeg -encoders` output lists a Theora encoder.
+
+    Pure text check (the driver passes `ffmpeg -encoders` stdout) so the
+    preference rule is testable without FFmpeg. Godot 4.4 decodes Theora only,
+    so this is the preferred video backend when available.
+    """
+    for line in encoders_text.splitlines():
+        fields = line.split()
+        if len(fields) >= 2 and "theora" in fields[1].lower():
+            return True
+    return False
+
+
+def theora_encoder_available(ffmpeg: str) -> bool:
+    """Probes the FFmpeg build for a Theora encoder (`-encoders` listing)."""
+    result = run_tool([ffmpeg, "-hide_banner", "-encoders"])
+    return has_theora_encoder(result.stdout)
+
+
 # --- conversion -------------------------------------------------------------------
 
 
@@ -184,13 +245,26 @@ def probe_duration(source: Path, ffprobe: str) -> float | None:
     return float(duration) if duration else None
 
 
-def encode_video(ffmpeg: str, source: Path, output: Path, bitrate_kbs: int) -> None:
-    """VP8/WebM at the authored frame timing; video only (-an).
+def encode_video(ffmpeg: str, source: Path, output: Path, bitrate_kbs: int,
+                 theora: bool) -> None:
+    """Encodes the video stream at the authored frame timing; video only (-an).
 
-    Fixed encoder settings + -threads 1 for maximum reproducibility; note
-    the libvpx cross-run caveat in the module docstring — the driver keeps
-    intact outputs instead of re-encoding them.
+    Theora (`libtheora`, .ogv) when the FFmpeg build has that encoder: Godot
+    4.4's VideoStreamPlayer decodes Theora only, so it is the PREFERRED
+    backend. Otherwise VP8/WebM via `libvpx` (the fallback, labelled by the
+    player as unsupported). Fixed encoder settings + -threads 1 for maximum
+    reproducibility; note the libvpx cross-run caveat in the module docstring
+    — the driver keeps intact outputs instead of re-encoding them.
     """
+    if theora:
+        run_tool(
+            [ffmpeg, "-hide_banner", "-y", "-i", str(source),
+             "-map", "0:v:0", "-an",
+             "-c:v", "libtheora", "-q:v", "7",
+             "-pix_fmt", "yuv420p", "-threads", "1",
+             str(output)]
+        )
+        return
     run_tool(
         [ffmpeg, "-hide_banner", "-y", "-i", str(source),
          "-map", "0:v:0", "-an",
@@ -199,6 +273,40 @@ def encode_video(ffmpeg: str, source: Path, output: Path, bitrate_kbs: int) -> N
          "-pix_fmt", "yuv420p",
          str(output)]
     )
+
+
+def encode_frames(ffmpeg: str, source: Path, frames_dir: Path) -> None:
+    """Decodes every source frame to frames/%05d.jpg (zero-based), no codec.
+
+    No scaling: the JPEGs keep the source's decoded size. -fps_mode
+    passthrough writes each decoded frame exactly once (the authored frame
+    rate is presentation timing, not a filter), so the sequence length equals
+    the probed frame count.
+    """
+    if frames_dir.exists():
+        shutil.rmtree(frames_dir)
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    run_tool(
+        [ffmpeg, "-hide_banner", "-y", "-i", str(source),
+         "-map", "0:v:0", "-an",
+         "-fps_mode", "passthrough",
+         "-start_number", "0", "-q:v", str(FRAME_JPEG_QUALITY),
+         str(frames_dir / "%05d.jpg")]
+    )
+
+
+def verify_frame_sequence(frames_dir: Path, expected: int) -> list[Path]:
+    """The frame files in order; fails unless exactly `expected` exist with
+    the zero-based %05d.jpg names the manifest records."""
+    files = sorted(frames_dir.glob("*.jpg"))
+    if len(files) != expected:
+        raise RuntimeError(f"frame sequence has {len(files)} jpg files, "
+                           f"expected {expected}")
+    for index, path in enumerate(files):
+        if path.name != "%05d.jpg" % index:
+            raise RuntimeError(f"frame sequence is not contiguous at {path.name} "
+                               f"(expected {'%05d.jpg' % index})")
+    return files
 
 
 def encode_audio_track(ffmpeg: str, source: Path, audio_position: int,
@@ -233,6 +341,10 @@ def recorded_matches_source(recorded: dict, facts: dict,
         return False
     if toolchain is not None and recorded.get("ffmpeg_version") != toolchain:
         return False
+    # A recording from before the frames backend has no "backend" key: it is
+    # the video-container backend. One output directory holds one backend.
+    if recorded.get("backend", "video") != facts.get("backend", "video"):
+        return False
     for key in ("source_path", "source_hash", "frame_width", "frame_height",
                 "frame_count", "fps_num", "fps_den", "video_output_name"):
         if recorded.get(key) != facts[key]:
@@ -254,13 +366,41 @@ def outputs_intact(out_dir: Path, recorded: dict) -> bool:
     """True when every recorded output exists with its recorded size and
     content hash. An intact, source-matching recording is never re-encoded:
     the output directory is stable across runs (see the determinism note in
-    the module docstring)."""
-    entries = [(recorded.get("video_output_name"),
-                recorded.get("video_size"),
-                recorded.get("video_content_hash"))]
-    entries += [(track.get("output_name"), track.get("size"),
-                 track.get("content_hash"))
-                for track in recorded.get("audio_tracks", [])]
+    the module docstring). A frames recording is checked frame by frame
+    against its per-frame hashes, plus the aggregate size."""
+    if recorded.get("backend") == "frames":
+        pattern = recorded.get("video_output_name")
+        hashes = recorded.get("frame_hashes")
+        count = recorded.get("frame_count")
+        if (not isinstance(pattern, str) or not isinstance(hashes, list)
+                or not isinstance(count, int) or len(hashes) != count):
+            return False
+        total = 0
+        for index, expected in enumerate(hashes):
+            path = out_dir / (pattern % index)
+            if not path.exists():
+                return False
+            data = file_bytes(path)
+            total += len(data)
+            if format_hash(fnv1a64(data)) != expected:
+                return False
+        if total != recorded.get("video_size"):
+            return False
+    else:
+        entries = [(recorded.get("video_output_name"),
+                    recorded.get("video_size"),
+                    recorded.get("video_content_hash"))]
+        for name, size, content_hash in entries:
+            if not isinstance(name, str) or not isinstance(size, int):
+                return False
+            path = out_dir / name
+            if not path.exists() or path.stat().st_size != size:
+                return False
+            if format_hash(fnv1a64(file_bytes(path))) != content_hash:
+                return False
+    entries = [(track.get("output_name"), track.get("size"),
+                track.get("content_hash"))
+               for track in recorded.get("audio_tracks", [])]
     for name, size, content_hash in entries:
         if not isinstance(name, str) or not isinstance(size, int):
             return False
@@ -273,8 +413,13 @@ def outputs_intact(out_dir: Path, recorded: dict) -> bool:
 
 
 def convert(source: Path, out_dir: Path, ffmpeg: str, ffprobe: str,
-            bitrate_kbs: int, source_label: str) -> dict:
-    """Runs the full conversion and returns the metadata.json structure."""
+            bitrate_kbs: int, source_label: str, frames_mode: bool = False) -> dict:
+    """Runs the full conversion and returns the metadata.json structure.
+
+    frames_mode writes the codec-free JPEG sequence instead of a video
+    container (see the module docstring); audio is the same per-track wav
+    mapping in both modes.
+    """
     source_hash = fnv1a64(file_bytes(source))
     probe = probe_streams(ffprobe, source)
     vstream = video_stream(probe)
@@ -290,6 +435,12 @@ def convert(source: Path, out_dir: Path, ffmpeg: str, ffprobe: str,
     height = int(vstream["height"])
     frames = frame_count_for(source, ffprobe, vstream, fps)
 
+    # Theora is preferred when the FFmpeg build can encode it (Godot 4.4
+    # decodes Theora only); the frames backend needs no video encoder at all.
+    theora = False if frames_mode else theora_encoder_available(ffmpeg)
+    video_output_name = FRAME_PATTERN if frames_mode else (
+        "video.ogv" if theora else "video.webm")
+
     tracks = audio_streams(probe)
     facts: dict = {
         "source_path": source_label,
@@ -299,7 +450,8 @@ def convert(source: Path, out_dir: Path, ffmpeg: str, ffprobe: str,
         "frame_count": frames,
         "fps_num": fps_num,
         "fps_den": fps_den,
-        "video_output_name": "video.webm",
+        "video_output_name": video_output_name,
+        "backend": "frames" if frames_mode else "video",
         "audio_tracks": [
             {
                 "source_index": int(track["index"]),
@@ -344,15 +496,33 @@ def convert(source: Path, out_dir: Path, ffmpeg: str, ffprobe: str,
         "video_size": 0,
         "video_content_hash": "0x0000000000000000",
         "ffmpeg_version": ffmpeg_version_line(ffmpeg),
-        "audio_tracks": [],
     }
 
-    video_path = out_dir / metadata["video_output_name"]
-    encode_video(ffmpeg, source, video_path, bitrate_kbs)
-    video_bytes = file_bytes(video_path)
-    metadata["video_size"] = len(video_bytes)
-    metadata["video_content_hash"] = format_hash(fnv1a64(video_bytes))
+    if frames_mode:
+        # Per-frame hashes are the integrity record of the sequence; the
+        # aggregate hash covers the frame bytes in order (same FNV encoding).
+        metadata["backend"] = "frames"
+        metadata["frame_hashes"] = []
+        frames_dir = out_dir / "frames"
+        encode_frames(ffmpeg, source, frames_dir)
+        frame_files = verify_frame_sequence(frames_dir, frames)
+        aggregate = FNV_OFFSET_BASIS
+        total = 0
+        for frame_path in frame_files:
+            frame_bytes = file_bytes(frame_path)
+            total += len(frame_bytes)
+            aggregate = fnv1a64_update(aggregate, frame_bytes)
+            metadata["frame_hashes"].append(format_hash(fnv1a64(frame_bytes)))
+        metadata["video_size"] = total
+        metadata["video_content_hash"] = format_hash(aggregate)
+    else:
+        video_path = out_dir / metadata["video_output_name"]
+        encode_video(ffmpeg, source, video_path, bitrate_kbs, theora)
+        video_bytes = file_bytes(video_path)
+        metadata["video_size"] = len(video_bytes)
+        metadata["video_content_hash"] = format_hash(fnv1a64(video_bytes))
 
+    metadata["audio_tracks"] = []
     for position, track in enumerate(tracks):
         # EVERY source track gets its own wav, named by its source stream
         # index (audio-<track>.wav) — the full mapping, not first-only.
@@ -416,7 +586,12 @@ def main() -> int:
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--ffprobe", default="ffprobe")
     parser.add_argument("--video-bitrate", type=int, default=1500,
-                        help="VP8 video bitrate in kbit/s (default 1500)")
+                        help="VP8 video bitrate in kbit/s (default 1500; "
+                             "ignored with --frames and by the Theora backend)")
+    parser.add_argument("--frames", action="store_true",
+                        help="write the codec-free JPEG frame sequence "
+                             "(frames/%%05d.jpg + per-frame hashes) instead of "
+                             "a video container")
     args = parser.parse_args()
 
     source = args.source
@@ -444,18 +619,24 @@ def main() -> int:
 
     try:
         metadata = convert(source, out_dir, args.ffmpeg, args.ffprobe,
-                           args.video_bitrate, default_source_label(source))
+                           args.video_bitrate, default_source_label(source),
+                           args.frames)
     except (RuntimeError, OSError, KeyError, ValueError) as error:
         print(f"convert_fmv: {error}", file=sys.stderr)
         return 1
 
     print(f"convert_fmv: OK {out_dir}")
     print(f"  source: {metadata['source_path']} {metadata['source_hash']}")
+    backend = metadata.get("backend", "video")
+    print(f"  backend: {backend}")
     print(f"  video:  {metadata['frame_width']}x{metadata['frame_height']} "
           f"{metadata['frame_count']} frames @ {metadata['fps_num']}/"
           f"{metadata['fps_den']} = {metadata['duration_seconds']!r} s "
           f"-> {metadata['video_output_name']} "
           f"({metadata['video_size']} B, {metadata['video_content_hash']})")
+    if backend == "frames":
+        print(f"  frames: {len(metadata['frame_hashes'])} per-frame hashes "
+              f"({metadata['video_output_name']})")
     for track in metadata["audio_tracks"]:
         print(f"  audio:  track {track['source_index']} -> "
               f"{track['output_name']} {track['sample_rate']} Hz "

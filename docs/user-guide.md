@@ -58,11 +58,15 @@ output flag at the installation.
 Converted media is disposable and **untracked**: it lives under `build/`,
 which `.gitignore` excludes. Never commit it.
 
-- FMV: `build/import/video/<source-hash>/` with `video.webm`,
-  `audio-<track>.wav` (one per source track) and `metadata.json`.
+- FMV: `build/import/video/<source-hash>/` with `video.ogv` (Theora,
+  preferred when FFmpeg can encode it) or `video.webm`, `audio-<track>.wav`
+  (one per source track) and `metadata.json`. With `--frames` the video is
+  instead the codec-free sequence `frames/%05d.jpg` (zero-based, source
+  size and frame rate), so playback needs no video decoder.
   - `<source-hash>` is the 16-hex FNV-1a-64 hash of the source `.bik` bytes.
   - `metadata.json` records the schema version, the source facts, the output
-    sizes and content hashes, and the FFmpeg toolchain version.
+    sizes and content hashes, the FFmpeg toolchain version and, for the
+    frames backend, `backend: "frames"` plus one hash per frame.
   - Cache invalidation key: **source content hash + manifest schema version +
     FFmpeg toolchain version**. A changed source, a newer manifest schema or a
     different encoder re-converts; an intact up-to-date recording is never
@@ -88,6 +92,14 @@ Convert a mission's movies (A1M1 intro/outro):
 ```sh
 export JC_GAME_ROOT="/path/to/JustCause"
 python3 tools/convert_mission_fmv.py --mission A1M1
+```
+
+On an FFmpeg without a Theora encoder, pass `--frames` to
+`tools/convert_fmv.py` to write the codec-free JPEG sequence instead (the
+movie layer plays it without a video decoder):
+
+```sh
+python3 tools/convert_fmv.py --source "$JC_GAME_ROOT/PC/FMV/M01Intro.bik" --frames
 ```
 
 ## Diagnostics

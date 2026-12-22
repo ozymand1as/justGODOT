@@ -4437,3 +4437,55 @@ Legend for provenance of decisions:
   `git diff --check` clean.
 - Gate closed: `terrain.regrounding_unproven` moved to
   `docs/known-gaps-closed.txt`.
+
+### Wave E1 headless part — codec-free frame backend (W14.24, gate stays open)
+- `tools/convert_fmv.py --frames` decodes every source frame to the
+  zero-based JPEG sequence `frames/%05d.jpg` (`-fps_mode passthrough`, no
+  scaling: the frames keep the decoded 1280x720 size and the authored
+  2997/100 rate) and records in `metadata.json`: `backend: "frames"`,
+  `video_output_name: "frames/%05d.jpg"`, the aggregate
+  `video_size`/`video_content_hash` over the frame bytes in order and one
+  `frame_hashes` entry per frame. The per-frame hashes are FNV-1a-64 in the
+  repository encoding. Audio is unchanged: every source track becomes its
+  own `audio-<track>.wav`.
+- Theora is now the PREFERRED video-container backend when
+  `ffmpeg -encoders` lists a Theora encoder (`video.ogv`, Godot 4.4's only
+  shipped decoder); VP8 `video.webm` stays the fallback. This host has no
+  Theora encoder, so the fallback is what runs here.
+- `movie_layer.gd` frame backend: backend `frames` derives the directory and
+  `%05d` pattern from the manifest, maps the mission tick to a frame index
+  (`floor(elapsed * fps)`, clamped, monotonic), preloads a bounded window of
+  N=8 `ImageTexture`s and swaps one `TextureRect`'s texture; the window
+  slides with the presented frame, so resident textures never exceed N.
+  Skip input still ends the movie through `_end` -> `movie_finished` (the
+  mission owner forwards it to `movie_finish`); `wall_start` is still the
+  passed mission tick time.
+- `src/assets/fmv_manifest.{hpp,cpp}`: optional `backend` and
+  `frame_hashes` fields (strict schema, canonical hash, serializer, parser;
+  frames backend requires the `%05d.jpg` pattern and one non-zero hash per
+  frame). `JCGameBridge.fmv_manifest_summary` exposes both.
+- Conversions (ffmpeg 9.0.2, no Theora encoder, `JC_GAME_ROOT` set):
+  `M01Intro.bik` -> `build/import/video/9a3f47d9957ec5b3/`: 1280x720,
+  2470 frames, 2997/100 fps, 82.41574908241574 s, 158,761,218 B of JPEGs,
+  aggregate hash `0xd352687926c0368c`, 2470 frame hashes, 5 audio tracks;
+  `M01Outro.bik` -> `build/import/video/e5dbfbd6b8d4ec6e/`: 1563 frames,
+  52.152152152152155 s, 126,926,414 B, `0x3bf0621bd235d730`, 5 tracks.
+  A second `--frames` run reports "up-to-date (nothing re-encoded)".
+- Files: `tools/convert_fmv.py`, `tests/python/test_convert_fmv.py`,
+  `src/assets/fmv_manifest.hpp`, `src/assets/fmv_manifest.cpp`,
+  `src/extension/game_bridge.{hpp,cpp}`, `tests/cpp/test_fmv_manifest.cpp`,
+  `godot/scripts/movie_layer.gd`, `godot/tests/test_movie_layer.gd`,
+  `docs/user-guide.md`, `docs/development.md`,
+  `docs/native-policy-register.md`.
+- No simulation code changed: no hash-pin updates.
+- Verification: `cmake --build --preset debug`; `ctest --preset debug`
+  1359/1359; Godot headless `run_tests.gd` 314/314; `python3 -m unittest
+  tests/python/test_convert_fmv.py` 14 tests; hygiene 433 files 0/0;
+  clang-format 18.1.8 `-i` then `--dry-run --Werror` clean;
+  `git diff --check` clean.
+- Gate NOT closed: `fmv.webm_codec` stays in `docs/known-gaps.txt`. The
+  accept needs a desktop run with no codec warning, and the front end has no
+  production registration of converted movies under the mission's movie
+  subject yet (that subject mapping is native config,
+  `tools/convert_mission_fmv.py`). User run: convert with `--frames`,
+  register the manifest, start A1M1 on a desktop.
