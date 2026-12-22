@@ -4605,3 +4605,49 @@ Legend for provenance of decisions:
 - Open gap registry 11 -> 10, closed registry 17 -> 18. Gate closed:
   `frontend.settings_values` moved to `docs/known-gaps-closed.txt` with the
   settings model and its persistence tests as evidence.
+
+### Wave C6 desktop capture — 17-shader pixel probe (W14.16, gate closed)
+- `godot/scripts/shader_pixel_probe.gd`, `godot/tests/shader_pixels.gd` and
+  the `--shader-pixels[=DIR]` mode of `godot/scripts/game_root.gd` already
+  existed; this step ran the capture on the real GPU and recorded the hashes.
+- Driver: the Metal backend of Godot 4.4.stable crashes on
+  `Cubemap.create_from_images` (`newSliceRange.length(1) must be a multiple of
+  (6)`), so the capture ran with `--rendering-driver vulkan` (MoltenVK) on the
+  same Apple M1 Pro; cross-GPU variance is out of scope.
+- Command: `/Applications/Godot_mono.app/Contents/MacOS/Godot --path godot
+  --rendering-driver vulkan -- --shader-pixels` (exit 0; the window quits
+  itself after the capture).
+- 17/17 rendered at 256x256 RGBA8, 0 sanity failures. Every PNG hash was
+  re-derived in Python from the decoded RGBA bytes and matches
+  `build/shader_pixels/hashes.txt`:
+  - `jc_terrain_ps11.png f0112f7d54e02325`
+  - `jc_diffuse.png 920c82ce0f0dcbcd`
+  - `jc_diffuse_bump.png 596d8ccc632949cd`
+  - `jc_facade.png ead5e15002022325`
+  - `jc_facade_bump.png ead5e15002022325`
+  - `jc_window.png 1f47db144ae8ce15`
+  - `jc_chrome.png 75c1796eaa242325`
+  - `jc_carpaint.png 871e4b6cfb89df0d`
+  - `jc_specular.png a1e68b51054f6ffb`
+  - `jc_vegetation_bump.png 47e8f87c7ff5be81`
+  - `jc_vegetation_tex1a.png 61ff4af50e51f205`
+  - `jc_decal.png 49942d674a11d875`
+  - `jc_skinned.png 920c82ce0f0dcbcd`
+  - `jc_emissive.png 3a1637f6f63223cd`
+  - `jc_water.png 4d93f25d6ed23c87`
+  - `jc_shadow_mask.png a2b99aff04aa2325`
+  - `jc_terrain_detail_overlay.png 422fbf3961ef19bd`
+- Sanity: non-black and coverage >= 0.5 for all 17; the dominant channel is
+  blue for `jc_facade`/`jc_facade_bump`/`jc_chrome` (env cube), blue for
+  `jc_emissive` and red for `jc_water`.
+- Files: `docs/known-gaps.txt`, `docs/known-gaps-closed.txt`,
+  `docs/user-guide.md`, `tests/cpp/test_release_gate.cpp`, `WORKLOG.md`.
+- The release-gate test's arbitrary `gaps.size() >= 10` floor became a
+  non-empty check: the open registry legitimately reached 9 entries, and the
+  exact red-set equality below it is unchanged.
+- Verification: `cmake --build --preset debug`; `ctest --preset debug`
+  1359/1359; Godot headless `run_tests.gd` 335/335; hygiene 435 files 0/0;
+  `git diff --check` clean.
+- Open gap registry 10 -> 9, closed registry 18 -> 19. Gate closed:
+  `frontend.shader_pixels` moved to `docs/known-gaps-closed.txt` with the
+  pixel probe as evidence.

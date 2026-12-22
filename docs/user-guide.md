@@ -205,7 +205,7 @@ machine-readable list is [`known-gaps.txt`](known-gaps.txt): the release gate
 entry is stale, so a new gap cannot appear silently.
 
 - **Frontend parity is user-run.** Headless CI cannot present a frame, so the
-  frame-4230 gate, shader pixels and menu screenshots need a desktop GPU run.
+  frame-4230 gate and menu screenshots need a desktop GPU run.
 - **FMV codec.** Godot 4.4's video player decodes Theora `.ogv` only. The
   shipped converter writes VP8 `.webm`, so playback reports a labelled
   unsupported video stream (audio still loads). Re-encode to `.ogv` with a

@@ -414,9 +414,9 @@ std::vector<std::string> current_red_gates() {
     return {
         "ci.cross_platform_unverified", "fmv.webm_codec",
         "frontend.frame4230_psnr",      "frontend.menu_oracle_shots",
-        "frontend.shader_pixels",       "minimap.tile_bake",
-        "mission_vm.blocked_missions",  "mission_vm.unhandled_tokens",
-        "navigation.interior_ceiling",  "shadows.projected_mask",
+        "minimap.tile_bake",            "mission_vm.blocked_missions",
+        "mission_vm.unhandled_tokens",  "navigation.interior_ceiling",
+        "shadows.projected_mask",
     };
 }
 
@@ -430,7 +430,9 @@ TEST_CASE("release gate: the known-gaps allowlist is strict, unique and sorted",
         INFO(error);
     }
     REQUIRE(errors.empty());
-    REQUIRE(gaps.size() >= 10);
+    // No fixed count floor: the exact red-set equality below rejects a
+    // truncated allowlist, so this only guards the empty case.
+    REQUIRE_FALSE(gaps.empty());
 
     // Strictly ascending gate ids: no duplicate, no reordering that would make
     // a diff hide a changed entry.
