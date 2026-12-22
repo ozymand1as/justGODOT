@@ -316,6 +316,26 @@ const MissionTokenCoverageRow kBaseRows[] = {
                             "CSafeHouse enable 0xC9094354 / disable 0xCD4EC2FA "
                             "have no consumer in the reference mission runtime; "
                             "they stay counted with this reason"},
+    MissionTokenCoverageRow{"token.class.side_mission_type", kUnhandled, "unknown",
+                            "CSideMissionType (111 shipped roots in SIDEMISSIONS) "
+                            "has no consumer in the reference mission runtime "
+                            "(jcause remaster/gameplay/mission.cpp never decodes "
+                            "it; jcause/docs/asset-coverage.md lists it "
+                            "unhandled); its fields stay raw and any fired token "
+                            "stays counted"},
+    MissionTokenCoverageRow{"token.class.dropoff_manager", kUnhandled, "unknown",
+                            "CDropoffManager has no consumer in the reference "
+                            "mission runtime; its activate_*_dropoff and "
+                            "complete/fail lists stay raw and any fired token "
+                            "stays counted"},
+    MissionTokenCoverageRow{"token.class.garage", kUnhandled, "unknown",
+                            "CGarage has no consumer in the reference mission "
+                            "runtime; its fields stay raw and any fired token "
+                            "stays counted"},
+    MissionTokenCoverageRow{"token.class.named_point_finder", kUnhandled, "unknown",
+                            "CNamedPointFinder has no consumer in the reference "
+                            "mission runtime; its fields stay raw and any fired "
+                            "token stays counted"},
     // --- W12.2 global engine-event rows (routed, no mission-VM effect) ------
     MissionTokenCoverageRow{"token.global.wanted", kHandled, "global",
                             "engine wanted/heat requests (activate_wanted, "

@@ -548,6 +548,137 @@ MissionAcceptanceCensus jc_mission_acceptance_census(std::span<const MissionAcce
 
 // --- W12.4 playability sweep -------------------------------------------------
 
+namespace {
+
+// Activity-completion owners shipped by the activities, in fixed report
+// order. `decoded` records whether the reference decodes the class's
+// completion rule. Evidence: jcause/docs/asset-coverage.md lists
+// CSideMissionType (111 roots), CItemDropHandler (2) and CDropoffManager (1)
+// as unhandled classes; jcause/remaster/gameplay/mission.cpp decodes none of
+// them and has no airstrike/dropoff/side-mission completion path - its
+// refresh_current only completes a non-empty objective set
+// (`all_complete = !states_.empty()`). CGarage, CSafeHouse, CCheckPoint and
+// CNamedPointFinder have no decoded completion rule either. CGroupSpawner is
+// decoded as a token class but has no completion rule.
+struct ActivityMechanicClass {
+    std::string_view class_name;
+    std::string_view label;
+    bool decoded;
+};
+
+constexpr ActivityMechanicClass kActivityMechanicClasses[] = {
+    {"CDropoffManager", "dropoff_manager", false},
+    {"CSideMissionType", "side_mission_type", false},
+    {"CGarage", "garage", false},
+    {"CItemDropHandler", "item_drop_handler", false},
+    {"CSafeHouse", "safehouse", false},
+    {"CCheckPoint", "checkpoint", false},
+    {"CNamedPointFinder", "named_point_finder", false},
+    {"CGroupSpawner", "group_spawner", false},
+};
+
+// Counts authored side-mission lifecycle requests in one decoded token list.
+void count_activity_requests(const std::vector<std::string> &tokens, std::size_t &complete,
+                             std::size_t &fail) {
+    for (const std::string &token : tokens) {
+        if (jc_token_equals_ascii_ci(token, "complete_sidemission")) {
+            ++complete;
+        } else if (jc_token_equals_ascii_ci(token, "fail_sidemission")) {
+            ++fail;
+        }
+    }
+}
+
+} // namespace
+
+MissionActivityEvidence jc_mission_activity_evidence(const MissionDefinition &definition) {
+    MissionActivityEvidence evidence;
+    // Count the typed root classes (the object list is the same source the
+    // class census is built from during parsing, and also works for a
+    // hand-built definition).
+    std::map<std::string, std::size_t> class_counts;
+    for (const MissionObject &object : definition.objects) {
+        if (object.class_name.has_value()) {
+            ++class_counts[*object.class_name];
+        }
+    }
+    std::string mechanics;
+    for (const ActivityMechanicClass &row : kActivityMechanicClasses) {
+        const auto found = class_counts.find(std::string(row.class_name));
+        if (found == class_counts.end()) {
+            continue;
+        }
+        if (!mechanics.empty()) {
+            mechanics += ",";
+        }
+        mechanics += row.label;
+        evidence.managers += found->second;
+        evidence.decoded = evidence.decoded || row.decoded;
+    }
+    evidence.mechanic = mechanics.empty() ? "none" : mechanics;
+
+    // The decoded lists that can carry a side-mission lifecycle request. World
+    // producers (spawn/pickup/train motion lists) are not lifecycle requests
+    // and stay out of this count; every list here is one the mission reader
+    // types and the acceptance walk feeds.
+    auto scan = [&](const std::vector<std::string> &tokens) {
+        count_activity_requests(tokens, evidence.complete_requests, evidence.fail_requests);
+    };
+    for (const MissionObject &object : definition.objects) {
+        if (object.objective.has_value()) {
+            scan(object.objective->complete_tokens);
+            scan(object.objective->force_tokens);
+            scan(object.objective->next_tokens);
+        }
+        if (object.trigger.has_value()) {
+            scan(object.trigger->action_tokens);
+            scan(object.trigger->event_tokens);
+        }
+        if (object.timer.has_value()) {
+            scan(object.timer->listen_tokens);
+            scan(object.timer->fire_tokens);
+            scan(object.timer->start_by_name_tokens);
+        }
+        if (object.relay.has_value()) {
+            scan(object.relay->out_tokens);
+        }
+        if (object.music.has_value()) {
+            scan(object.music->stop_switch_tokens);
+        }
+        if (object.relation_control.has_value()) {
+            scan(object.relation_control->start_tokens);
+            scan(object.relation_control->assure_tokens);
+        }
+        if (object.faction_relation_setter.has_value()) {
+            scan(object.faction_relation_setter->start_tokens);
+            scan(object.faction_relation_setter->assure_tokens);
+        }
+        if (object.group_spawner.has_value()) {
+            scan(object.group_spawner->tokens);
+        }
+        if (object.item_drop.has_value()) {
+            scan(object.item_drop->tokens);
+        }
+        if (object.dialog.has_value()) {
+            scan(object.dialog->finish_tokens);
+            scan(object.dialog->stop_tokens);
+            scan(object.dialog->abort_tokens);
+            scan(object.dialog->action_tokens);
+        }
+        if (object.counter.has_value()) {
+            scan(object.counter->complete_events);
+        }
+        if (object.distance_trigger.has_value()) {
+            scan(object.distance_trigger->action_tokens);
+            scan(object.distance_trigger->reset_tokens);
+        }
+        if (object.action_icon.has_value()) {
+            scan(object.action_icon->action_tokens);
+        }
+    }
+    return evidence;
+}
+
 const char *jc_mission_sweep_verdict_name(MissionSweepVerdict verdict) noexcept {
     switch (verdict) {
     case MissionSweepVerdict::playable:
@@ -556,13 +687,15 @@ const char *jc_mission_sweep_verdict_name(MissionSweepVerdict verdict) noexcept 
         return "blocked";
     case MissionSweepVerdict::not_applicable:
         return "not_applicable";
+    case MissionSweepVerdict::activity_complete:
+        return "activity_complete";
     }
     return "unknown";
 }
 
 MissionSweepRecord jc_mission_sweep_record(const MissionAcceptanceRun &run,
-                                           const MissionSweepWorld &world,
-                                           MissionCategory category) {
+                                           const MissionSweepWorld &world, MissionCategory category,
+                                           const MissionActivityEvidence &activity) {
     MissionSweepRecord record;
     record.id = run.id;
     record.category = category;
@@ -572,6 +705,9 @@ MissionSweepRecord jc_mission_sweep_record(const MissionAcceptanceRun &run,
     record.world = world;
     record.missing_tokens = run.unhandled_tokens;
     record.missing_by_class = run.unhandled_by_class;
+    if (category == MissionCategory::activity) {
+        record.activity = activity;
+    }
 
     const bool applicable =
         category == MissionCategory::mission || category == MissionCategory::activity;
@@ -586,8 +722,19 @@ MissionSweepRecord jc_mission_sweep_record(const MissionAcceptanceRun &run,
     }
 
     const bool complete = run.status == MissionAcceptanceStatus::complete && world.assembled;
-    record.verdict = complete ? MissionSweepVerdict::playable : MissionSweepVerdict::blocked;
-    if (!complete) {
+    // An activity finishes through its own decoded mechanic, never through a
+    // faked objective: the mechanic must be decoded, the script must request
+    // completion, it must not also request failure, the world must assemble
+    // and every fed token must be understood. No shipped activity manager is
+    // decoded in the reference, so this stays false for the shipped set.
+    const bool activity_done = !complete && category == MissionCategory::activity &&
+                               world.assembled && run.objectives.empty() &&
+                               run.unhandled_tokens.empty() && activity.decoded &&
+                               activity.complete_requests > 0 && activity.fail_requests == 0;
+    record.verdict = complete ? MissionSweepVerdict::playable
+                              : (activity_done ? MissionSweepVerdict::activity_complete
+                                               : MissionSweepVerdict::blocked);
+    if (!complete && !activity_done) {
         switch (run.status) {
         case MissionAcceptanceStatus::failed:
             record.reasons.emplace_back("vm_failed");
@@ -651,6 +798,17 @@ MissionSweepCensus jc_mission_sweep_census(std::span<const MissionSweepRecord> r
             ++census.not_applicable;
             ++census.not_applicable_by_category[category];
             break;
+        case MissionSweepVerdict::activity_complete:
+            ++census.activity_complete;
+            ++census.activity_complete_by_category[category];
+            break;
+        }
+        if (record.verdict == MissionSweepVerdict::blocked &&
+            record.category == MissionCategory::activity) {
+            ++census.activity_mechanic_counts[record.activity.mechanic];
+            if (record.activity.decoded) {
+                ++census.activity_mechanic_decoded_counts[record.activity.mechanic];
+            }
         }
         if (record.vm_complete) {
             ++census.vm_complete;
@@ -672,6 +830,11 @@ MissionSweepCensus jc_mission_sweep_census(std::span<const MissionSweepRecord> r
         mix_u64(hash, static_cast<std::uint64_t>(record.status));
         mix_string(hash, record.stop);
         mix_u64(hash, static_cast<std::uint64_t>(record.verdict));
+        mix_string(hash, record.activity.mechanic);
+        mix_u64(hash, record.activity.decoded ? 1 : 0);
+        mix_u64(hash, record.activity.managers);
+        mix_u64(hash, record.activity.complete_requests);
+        mix_u64(hash, record.activity.fail_requests);
         mix_u64(hash, record.world.mapped ? 1 : 0);
         mix_u64(hash, record.world.resolved ? 1 : 0);
         mix_u64(hash, record.world.fallback ? 1 : 0);
@@ -711,6 +874,13 @@ std::string jc_mission_sweep_line(const MissionSweepRecord &record) {
         line += "(" + record.world.scene + ")";
     }
     line += record.world.assembled ? " assembled=1" : " assembled=0";
+    if (record.category == MissionCategory::activity) {
+        line += " activity=" + record.activity.mechanic;
+        line += record.activity.decoded ? " decoded=1" : " decoded=0";
+        line += " managers=" + std::to_string(record.activity.managers);
+        line += " complete_req=" + std::to_string(record.activity.complete_requests);
+        line += " fail_req=" + std::to_string(record.activity.fail_requests);
+    }
     line += " missing=" + std::to_string(record.missing_tokens.size());
     for (const auto &[token_class, count] : record.missing_by_class) {
         line += " " + token_class + "=" + std::to_string(count);

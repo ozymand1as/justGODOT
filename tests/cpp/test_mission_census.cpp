@@ -429,6 +429,92 @@ TEST_CASE("sweep: categories decide whether the mission definition applies",
     CHECK(jc_mission_sweep_line(global).find(" not_applicable ") != std::string::npos);
 }
 
+TEST_CASE("sweep: activity evidence names the owners and counts lifecycle requests",
+          "[mission][acceptance][W12]") {
+    MissionObject manager = make_object(0, "CDropoffManager", "CDropoffManager1");
+    MissionObject trigger = make_object(1, "CTrigger", "DropoffTrigger");
+    MissionTriggerFields trigger_fields;
+    trigger_fields.action_tokens = {"waiting_for_mission_complete", "complete_sidemission"};
+    trigger_fields.event_tokens = {"complete_sidemission", "fail_sidemission"};
+    trigger.trigger = std::move(trigger_fields);
+    const MissionDefinition definition = make_definition({manager, trigger});
+
+    const MissionActivityEvidence evidence = jc_mission_activity_evidence(definition);
+    CHECK(evidence.mechanic == "dropoff_manager");
+    CHECK_FALSE(evidence.decoded);
+    CHECK(evidence.managers == 1);
+    CHECK(evidence.complete_requests == 2);
+    CHECK(evidence.fail_requests == 1);
+
+    MissionAcceptanceRun run;
+    run.id = "SIDEMISSIONDROPOFF";
+    run.status = MissionAcceptanceStatus::playing;
+    run.completion = "stop: playing - no objectives added";
+    MissionSweepWorld world;
+    world.mapped = true;
+    world.assembled = true;
+    const MissionSweepRecord record =
+        jc_mission_sweep_record(run, world, MissionCategory::activity, evidence);
+    CHECK(record.verdict == MissionSweepVerdict::blocked);
+    CHECK(record.reasons == std::vector<std::string>{"activity_mechanic"});
+    CHECK(record.activity == evidence);
+    const std::string line = jc_mission_sweep_line(record);
+    CHECK(line.find(" activity=dropoff_manager decoded=0 ") != std::string::npos);
+    CHECK(line.find(" complete_req=2 fail_req=1 ") != std::string::npos);
+}
+
+TEST_CASE("sweep: only a decoded activity mechanic reports activity_complete",
+          "[mission][acceptance][W12]") {
+    MissionAcceptanceRun run;
+    run.id = "SYNTH_ACTIVITY";
+    run.status = MissionAcceptanceStatus::playing;
+    run.completion = "stop: playing - no objectives added";
+    MissionSweepWorld world;
+    world.mapped = true;
+    world.assembled = true;
+
+    MissionActivityEvidence decoded;
+    decoded.mechanic = "safehouse";
+    decoded.decoded = true;
+    decoded.managers = 1;
+    decoded.complete_requests = 1;
+    const MissionSweepRecord complete =
+        jc_mission_sweep_record(run, world, MissionCategory::activity, decoded);
+    CHECK(complete.verdict == MissionSweepVerdict::activity_complete);
+    CHECK(complete.reasons.empty());
+    CHECK(std::string(jc_mission_sweep_verdict_name(complete.verdict)) == "activity_complete");
+
+    // A competing fail request keeps it blocked: the static walk cannot pick
+    // the branch the player's state machine would.
+    MissionActivityEvidence competing = decoded;
+    competing.fail_requests = 1;
+    CHECK(jc_mission_sweep_record(run, world, MissionCategory::activity, competing).verdict ==
+          MissionSweepVerdict::blocked);
+
+    // An undecoded mechanic never completes, even with a complete request.
+    MissionActivityEvidence undecoded = decoded;
+    undecoded.decoded = false;
+    CHECK(jc_mission_sweep_record(run, world, MissionCategory::activity, undecoded).verdict ==
+          MissionSweepVerdict::blocked);
+
+    // A retained token keeps it blocked too: activity completion is not a
+    // reason to hide an unhandled token.
+    MissionAcceptanceRun missing = run;
+    missing.unhandled_tokens = {"mystery_event"};
+    missing.unhandled_by_class = {{"unknown", 1}};
+    CHECK(jc_mission_sweep_record(missing, world, MissionCategory::activity, decoded).verdict ==
+          MissionSweepVerdict::blocked);
+
+    const std::vector<MissionSweepRecord> records = {
+        complete, jc_mission_sweep_record(run, world, MissionCategory::activity, undecoded)};
+    const MissionSweepCensus census = jc_mission_sweep_census(records);
+    CHECK(census.activity_complete == 1);
+    CHECK(census.activity_complete_by_category.at("activity") == 1);
+    CHECK(census.blocked == 1);
+    CHECK(census.activity_mechanic_counts.at("safehouse") == 1);
+    CHECK(census.activity_mechanic_decoded_counts.empty());
+}
+
 TEST_CASE("sweep: a blocked mission names its exact missing token and class",
           "[mission][acceptance][W12]") {
     MissionAcceptanceRun run;
@@ -749,8 +835,9 @@ TEST_CASE("corpus: every shipped mission runs the acceptance route when JC_GAME_
         } else {
             world.detail = mapped.error().format(); // empty mission id is the only error
         }
-        sweep.push_back(
-            jc_mission_sweep_record(runs[index], world, jc_shipped_missions()[index].category));
+        const MissionActivityEvidence activity = jc_mission_activity_evidence(definitions[index]);
+        sweep.push_back(jc_mission_sweep_record(runs[index], world,
+                                                jc_shipped_missions()[index].category, activity));
     }
     for (const MissionSweepRecord &record : sweep) {
         std::printf("sweep %s\n", jc_mission_sweep_line(record).c_str());
@@ -774,11 +861,16 @@ TEST_CASE("corpus: every shipped mission runs the acceptance route when JC_GAME_
     };
     for (const auto &[category, entries] : sweep_census.entries_by_category) {
         std::printf("sweep category %-8s entries=%zu playable=%zu blocked=%zu "
-                    "not_applicable=%zu\n",
+                    "not_applicable=%zu activity_complete=%zu\n",
                     category.c_str(), entries,
                     category_count(sweep_census.playable_by_category, category),
                     category_count(sweep_census.blocked_by_category, category),
-                    category_count(sweep_census.not_applicable_by_category, category));
+                    category_count(sweep_census.not_applicable_by_category, category),
+                    category_count(sweep_census.activity_complete_by_category, category));
+    }
+    for (const auto &[mechanic, count] : sweep_census.activity_mechanic_counts) {
+        std::printf("sweep activity mechanic %-24s entries=%zu decoded=%zu\n", mechanic.c_str(),
+                    count, category_count(sweep_census.activity_mechanic_decoded_counts, mechanic));
     }
     for (const auto &[reason, count] : sweep_census.blocked_by_reason) {
         std::printf("sweep blocked reason %-20s %zu\n", reason.c_str(), count);
@@ -903,6 +995,56 @@ TEST_CASE("corpus: every shipped mission runs the acceptance route when JC_GAME_
     CHECK(sweep_census.entries_by_category.at("activity") == 123);
     CHECK(sweep_census.playable_by_category.at("activity") == 108);
     CHECK(sweep_census.blocked_by_category.at("activity") == 15);
+    // W14.20 follow-up: the 15 blocked activities keep their own named
+    // mechanic. No activity manager is decoded in the reference, so no
+    // record qualifies for activity_complete (a decoded mechanic plus an
+    // authored complete request, no fail request, no retained token and an
+    // assembled world). The mechanic table counts blocked activity entries
+    // only: 6 group-spawner, 6 named-point-finder+group-spawner,
+    // 1 side-mission type table, 1 dropoff manager, 1 garage logic.
+    CHECK(sweep_census.activity_complete == 0);
+    CHECK(sweep_census.activity_complete_by_category.empty());
+    CHECK(sweep_census.activity_mechanic_decoded_counts.empty());
+    CHECK(sweep_census.activity_mechanic_counts.at("group_spawner") == 6);
+    CHECK(sweep_census.activity_mechanic_counts.at("named_point_finder,group_spawner") == 6);
+    CHECK(sweep_census.activity_mechanic_counts.at("side_mission_type") == 1);
+    CHECK(sweep_census.activity_mechanic_counts.at("dropoff_manager") == 1);
+    CHECK(sweep_census.activity_mechanic_counts.at("garage") == 1);
+    {
+        std::size_t mechanic_total = 0;
+        for (const auto &[mechanic, count] : sweep_census.activity_mechanic_counts) {
+            (void)mechanic;
+            mechanic_total += count;
+        }
+        CHECK(mechanic_total == 15);
+    }
+    // The three activities with retained tokens: authored complete and fail
+    // requests are balanced, so the static walk cannot pick a completing
+    // branch even if a mechanic were decoded, and every token keeps its exact
+    // text.
+    for (const MissionSweepRecord &record : sweep) {
+        INFO(record.id);
+        if (record.id == "BENITOSIDEMAIRSTRIKE6") {
+            CHECK(record.activity.complete_requests == 0);
+            CHECK(record.activity.fail_requests == 0);
+            CHECK(record.missing_tokens ==
+                  std::vector<std::string>{"enable_teleport_button", "teleport_here",
+                                           "enable_teleport_button", "teleport_here"});
+        } else if (record.id == "SIDEMISSIONDROPOFF") {
+            CHECK(record.activity.complete_requests == 3);
+            CHECK(record.activity.fail_requests == 2);
+            CHECK(record.missing_tokens ==
+                  std::vector<std::string>{"waiting_for_mission_complete", "police_seize_dropoff",
+                                           "guerilla_exchange_dropoff", "guerilla_steal_dropoff",
+                                           "rioja_exchange_dropoff", "rioja_steal_dropoff",
+                                           "disable_emp_obj", "disable_emp_obj"});
+        } else if (record.id == "SIDEMISSIONHIJACKDROPOFFLOGIC") {
+            CHECK(record.activity.complete_requests == 6);
+            CHECK(record.activity.fail_requests == 6);
+            CHECK(record.missing_tokens ==
+                  std::vector<std::string>{"disable_sm_outcar_nag", "disable_sm_outcar_nag"});
+        }
+    }
     for (const char *category : {"area", "briefing", "global"}) {
         CHECK(sweep_census.not_applicable_by_category.at(category) ==
               sweep_census.entries_by_category.at(category));
@@ -925,8 +1067,11 @@ TEST_CASE("corpus: every shipped mission runs the acceptance route when JC_GAME_
     // sequences typed as sequencers); every sweep aggregate count is
     // unchanged. W14.20 moved it with the terminal-token walk mode and the
     // per-category verdicts (playable 123 -> 129, blocked 78 -> 15,
-    // not_applicable 57).
-    CHECK(sweep_census.report_hash == 0x66d9b40857884f3eull);
+    // not_applicable 57). W14.20 follow-up moved it again by mixing each
+    // record's activity evidence (owner list, decoded flag, complete/fail
+    // request counts) into the hash; every aggregate count is unchanged
+    // because no activity manager is decoded.
+    CHECK(sweep_census.report_hash == 0x43461e3906797f61ull);
     // The sweep census is deterministic over the same records.
     CHECK(jc_mission_sweep_census(sweep).report_hash == sweep_census.report_hash);
     // Every blocked entry carries at least one reason, every playable one

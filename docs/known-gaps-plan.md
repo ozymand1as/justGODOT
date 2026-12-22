@@ -449,6 +449,24 @@ Breakdown: 64 `vm_no_objectives`, 11 `vm_failed`, 3 `vm_objectives_active`,
 Accept: playable count rises with each cause documented; the sweep prints a
 per-category table; blocked entries still print exact `class:token` lists.
 
+**Follow-up evidence (W14.20, activity completion).** The 15 blocked entries
+are the reference's 15 objective-less activities (12 `*_airstrike_*.bl` plus
+`SIDEMISSIONS`, `SIDEMISSIONDROPOFF` and `SIDEMISSIONHIJACKDROPOFFLOGIC`). No
+activity-completion mechanic is decoded anywhere in the reference tree: its
+mission runtime completes only a non-empty objective set (`refresh_current`,
+`jcause/remaster/gameplay/mission.cpp:5991-6010`), the catalog classifies
+activities by name and derives a completion-free object kind
+(`mission_catalog.cpp:63-83`, `:84-96`), and `CSideMissionType`,
+`CDropoffManager`, `CGarage`, `CNamedPointFinder` and `CItemDropHandler` are
+all unhandled (`jcause/docs/asset-coverage.md:133,176,188,192,195`; side-mission/race
+scripts undecoded per `jcause/remaster/README.md:5378,5425`). The sweep now
+carries an `activity_complete` verdict gated on a decoded mechanic plus an
+authored complete request (no fail request, no retained token, assembled
+world); 0 of 123 activities qualify. The 14 retained tokens of the three
+activities that have any come from already-decoded fields (`CTrigger` action
+`0xF647677E`, `CTimerObject` fire `0x2B42CEE8`, `CTeleport` event
+`0x52A130EB`) and stay counted by exact text. Gate stays open.
+
 #### D4. `mission.level_hint_semantics`
 `0x6b7d9fdd` (level) is consumed as a hint only. Sweep: correlate the value
 across all 201 missions with scene/terrain/agent spawn heights; check the

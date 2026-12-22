@@ -250,13 +250,41 @@ struct MissionSweepWorld {
 
 // One mission's sweep evidence: the acceptance run joined with its world.
 enum class MissionSweepVerdict : std::uint8_t {
-    playable = 0,       // applicable, VM complete and the world assembles
-    blocked = 1,        // applicable, but a completion/assembly cause is listed
-    not_applicable = 2, // not a mission (area/briefing/global table)
+    playable = 0,          // applicable, VM complete and the world assembles
+    blocked = 1,           // applicable, but a completion/assembly cause is listed
+    not_applicable = 2,    // not a mission (area/briefing/global table)
+    activity_complete = 3, // activity finished through its own decoded mechanic
 };
 
-// Stable lowercase name ("playable", "blocked", "not_applicable").
+// Stable lowercase name ("playable", "blocked", "not_applicable",
+// "activity_complete").
 const char *jc_mission_sweep_verdict_name(MissionSweepVerdict verdict) noexcept;
+
+// Decoded activity-completion evidence (D3 follow-up, W14.20). An activity is
+// a side mission/race, not an objective mission: the reference has no objective
+// VM for a zero-objective activity either (jcause/remaster/gameplay/mission.cpp
+// refresh_current: `all_complete = !states_.empty()`), so completion belongs to
+// the activity's own world/session manager. This records which manager classes
+// the mission ships, whether any of their completion rules is decoded in the
+// reference, and how many complete/fail requests its decoded token lists
+// author. `mechanic` is a comma-joined class list in fixed table order
+// ("none" when no manager object ships).
+struct MissionActivityEvidence {
+    std::string mechanic = "none";
+    bool decoded = false;
+    std::size_t managers = 0;
+    std::size_t complete_requests = 0;
+    std::size_t fail_requests = 0;
+
+    friend bool operator==(const MissionActivityEvidence &lhs,
+                           const MissionActivityEvidence &rhs) = default;
+};
+
+// Scans one parsed mission for activity-completion evidence. Pure and
+// deterministic: the typed object list keeps authored order, the manager table
+// is fixed, and token lists keep authored order. A mission with no activity
+// manager object yields mechanic "none", decoded false, zero counts.
+MissionActivityEvidence jc_mission_activity_evidence(const MissionDefinition &definition);
 
 struct MissionSweepRecord {
     std::string id;
@@ -268,6 +296,10 @@ struct MissionSweepRecord {
     bool vm_complete = false;
     MissionSweepWorld world;
     MissionSweepVerdict verdict = MissionSweepVerdict::not_applicable;
+    // Activity entries only (neutral otherwise): the owning manager class
+    // list, whether its completion rule is decoded, and the authored
+    // complete/fail request counts. Reported even when blocked.
+    MissionActivityEvidence activity;
     // Every blocked reason, in fixed order (empty for a playable mission):
     // activity_mechanic / vm_failed / vm_outro / vm_no_objectives /
     // vm_objectives_active / vm_missing_tokens / world_unmapped /
@@ -290,16 +322,18 @@ struct MissionSweepRecord {
 //    reference's "has objectives" set); with none, the reference has no
 //    objective VM either and completion belongs to the activity's own
 //    world/session mechanic (safehouse capture, race finish, item pickup,
-//    checkpoint, airstrike/dropoff manager). No such mechanic is decoded in
-//    this VM, so it is blocked with `activity_mechanic` - never a faked
-//    objective.
+//    checkpoint, airstrike/dropoff manager). `activity_complete` is reported
+//    only when the evidence's owning mechanic is decoded AND its authored
+//    complete requests are present with no fail request; no shipped activity
+//    manager is decoded in the reference, so every shipped one stays blocked
+//    with `activity_mechanic` - never a faked objective.
 //  - area/briefing/global: not missions (location logic, briefing screens,
 //    global tables). The reference counts them as not playable (objectives=0
 //    for all 57), so they are `not_applicable`, never blocked. Their VM
 //    outcome and exact missing tokens are still reported.
 MissionSweepRecord jc_mission_sweep_record(const MissionAcceptanceRun &run,
-                                           const MissionSweepWorld &world,
-                                           MissionCategory category);
+                                           const MissionSweepWorld &world, MissionCategory category,
+                                           const MissionActivityEvidence &activity = {});
 
 // Aggregate over records in the caller's order (catalog order for the shipped
 // sweep: order is part of the report hash identity).
@@ -308,6 +342,7 @@ struct MissionSweepCensus {
     std::size_t playable = 0;
     std::size_t blocked = 0;
     std::size_t not_applicable = 0;
+    std::size_t activity_complete = 0;
     std::size_t vm_complete = 0;
     std::size_t world_mapped = 0;
     std::size_t world_resolved = 0;
@@ -318,23 +353,28 @@ struct MissionSweepCensus {
     std::map<std::string, std::size_t> playable_by_category;
     std::map<std::string, std::size_t> blocked_by_category;
     std::map<std::string, std::size_t> not_applicable_by_category;
+    std::map<std::string, std::size_t> activity_complete_by_category;
+    // Activity entries per owning mechanic list (e.g. "dropoff_manager") and
+    // whether the list is decoded; every shipped one is undecoded.
+    std::map<std::string, std::size_t> activity_mechanic_counts;
+    std::map<std::string, std::size_t> activity_mechanic_decoded_counts;
     // Missing token counts by report class over the blocked missions.
     std::map<std::string, std::size_t> blocked_by_class;
     // Blocked missions per reason (a mission counts once per reason it lists).
     std::map<std::string, std::size_t> blocked_by_reason;
     // Every missing token with its total count over the blocked missions.
     std::map<std::string, std::size_t> missing_token_counts;
-    // FNV-1a over each record's id, category, status, world fields, verdict
-    // and exact missing tokens/classes, in input order: the deterministic
-    // report hash.
+    // FNV-1a over each record's id, category, status, world fields, verdict,
+    // activity evidence and exact missing tokens/classes, in input order: the
+    // deterministic report hash.
     std::uint64_t report_hash = 0;
 };
 
 MissionSweepCensus jc_mission_sweep_census(std::span<const MissionSweepRecord> records);
 
 // Deterministic one-line summary of a record (the sweep report line): id,
-// category, verdict, VM status, world scene/fallback/assembly and missing
-// counts.
+// category, verdict, VM status, world scene/fallback/assembly, activity
+// evidence and missing counts.
 std::string jc_mission_sweep_line(const MissionSweepRecord &record);
 
 } // namespace just_godot::test

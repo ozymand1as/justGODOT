@@ -962,6 +962,49 @@ User answers + jcause investigation. Each resolution names its evidence.
     `tests/cpp/test_mission_reader.cpp`); never use it for scene selection or
     spawn tiering; no runtime consumer is decoded.
 
+14. **Objective-less activities stay blocked on their own managers (D3
+    follow-up, W14.20).** The reference has no activity-completion VM. Its
+    `refresh_current` completes only a non-empty objective set
+    (`all_complete = !states_.empty()`, `jcause/remaster/gameplay/mission.cpp
+    :5991-6010`); it classifies a `.bl` as an activity by name and derives an
+    object kind with no completion rule (`mission_catalog.cpp:63-83`,
+    `:84-96`); and it decodes none of the shipped activity managers -
+    `CSideMissionType` (111 roots), `CDropoffManager` (1), `CGarage` (2),
+    `CNamedPointFinder`, `CItemDropHandler` (2) -
+    `jcause/docs/asset-coverage.md:133,176,188,192,195` lists them unhandled,
+    and
+    `jcause/remaster/README.md:5378,5425` states that side-mission/race
+    scripts remain undecoded. The sweep therefore gains the
+    `activity_complete` verdict, but a record gets it only when a decoded
+    mechanic's authored complete request is present with no fail request, no
+    retained token and an assembled world. Zero of the 123 activities
+    qualify, so the 12 airstrike files, `SIDEMISSIONS`,
+    `SIDEMISSIONDROPOFF` and `SIDEMISSIONHIJACKDROPOFFLOGIC` stay blocked
+    with their named mechanic and `mission_vm.blocked_missions` stays open.
+
+    The fourteen tokens still retained by the three activities with missing
+    tokens come from already-decoded producer fields, not from undecoded
+    field ids. `BENITOSIDEMAIRSTRIKE6`: `CTrigger` action `0xF647677E` carries
+    `enable_teleport_button teleport_here`, and a `CTeleport` event
+    `0x52A130EB` nested under the same root carries `teleport_here` (the
+    nested object is not a typed root, so its event list is never fed).
+    `SIDEMISSIONDROPOFF`: `CTrigger` action `0xF647677E` carries
+    `waiting_for_mission_complete` plus five `*_dropoff` names, and
+    `CTimerObject` fire `0x2B42CEE8` carries `disable_emp_obj` (twice). Its
+    `CDropoffManager` root also carries `0x6BBFE335` = `fail_sidemission
+    complete_sidemission`; that class is untyped, so the walk never feeds it.
+    `SIDEMISSIONHIJACKDROPOFFLOGIC`: `CTrigger` action
+    `0xF647677E` carries `{GUID}::vehicleintrigger disable_sm_outcar_nag`
+    (the GUID event routes as an object event; the nag command has no
+    consumer). Each of those commands addresses a manager the reference does
+    not decode, so it stays retained with its exact text instead of being
+    marked handled by name alone. The twelve airstrike files retain none:
+    their walk only feeds `CGroupSpawner` enable/disable and one
+    `CTimerObject` fire (`enable_mission_wanted`), and no completion request
+    reaches the VM. `SIDEMISSIONS` is 111 `CSideMissionType` definition rows
+    (each names a side-mission `.bl` and an enable/disable token pair in
+    `0x39E82511` / `0x884ED8BB`); none carries a completion list.
+
 **Remaining unknowns (non-blocking, tracked in code/docs):** `.spg` kdtree
 bytes (opaque, retained and hashed; a labelled native grid answers spatial
 queries, B5 closed); guest static-

@@ -4357,6 +4357,66 @@ Legend for provenance of decisions:
 - Gate NOT closed: `mission_vm.blocked_missions` stays in
   `docs/known-gaps.txt`. Remaining blockers are the 15 objective-less
   activities (airstrike/dropoff world mechanics), not the mission VM.
+### Wave D3 follow-up — activity verdicts (W14.20)
+- Reference evidence (read-only jcause tree): no airstrike, dropoff or
+  side-mission completion mechanic is decoded anywhere.
+  `MissionRuntime::refresh_current` completes only a non-empty objective set
+  (`all_complete = !states_.empty()`, `remaster/gameplay/mission.cpp:5991-6010`);
+  the catalog classifies activities by shipped name and derives an object kind
+  with no completion rule (`mission_catalog.cpp:63-83`, `:84-96`;
+  `playable_count = objectives > 0`, `mission_catalog.hpp:118`);
+  `CSideMissionType` (111 roots), `CDropoffManager` (1), `CGarage` (2),
+  `CNamedPointFinder` and `CItemDropHandler` (2) are all unhandled classes
+  (`docs/asset-coverage.md:133,176,188,192,195`), and side-mission/race scripts
+  are explicitly undecoded (`remaster/README.md:5378,5425`). A whole-tree
+  search for airstrike/dropoff/sidemission completion code or tokens finds
+  only those asset-coverage rows.
+- The sweep record now carries activity evidence: the owning manager class
+  list in fixed table order, whether its completion rule is decoded, the
+  manager object count, and the complete/fail request counts from the decoded
+  token lists. `MissionSweepVerdict::activity_complete` is reported only for a
+  decoded mechanic with complete requests, no fail request, no retained token
+  and an assembled world; none of the 123 activities qualifies.
+- Per-category (entries/playable/blocked/not_applicable/activity_complete):
+  mission 21/21/0/0/0, activity 123/108/15/0/0, area 6/0/0/6/0, briefing
+  22/0/0/22/0, global 29/0/0/29/0. Blocked 15 -> 15.
+- Blocked activity mechanics (15, all `decoded=0`): `group_spawner` 6,
+  `named_point_finder,group_spawner` 6, `side_mission_type` 1,
+  `dropoff_manager` 1, `garage` 1. Authored complete requests 10, fail
+  requests 10: every activity with a complete request also has a fail
+  request, so the static walk could not pick a completing branch even if one
+  mechanic were decoded.
+- The 14 retained tokens (3 activities) are unchanged and come from
+  already-decoded fields: BENITOSIDEMAIRSTRIKE6 4 (`enable_teleport_button`
+  x2, `teleport_here` x2 from `CTrigger` action 0xF647677E; a nested
+  `CTeleport` event 0x52A130EB is never fed), SIDEMISSIONDROPOFF 8
+  (`waiting_for_mission_complete`, 5 `*_dropoff` names from 0xF647677E,
+  `disable_emp_obj` x2 from `CTimerObject` fire 0x2B42CEE8),
+  SIDEMISSIONHIJACKDROPOFFLOGIC 2 (`disable_sm_outcar_nag` x2 from 0xF647677E).
+- Deliberate pin updates: sweep report hash
+  0x66d9b40857884f3e -> 0x43461e3906797f61 (activity evidence mixed into each
+  record); new activity pins (activity_complete 0, empty decoded map, the five
+  mechanic rows, per-record requests/missing tokens); coverage named-unhandled
+  rows 6 -> 10 (CDropoffManager, CGarage, CSideMissionType, CNamedPointFinder).
+  Unchanged: playable 129, blocked 15, not_applicable 57, vm_complete 132,
+  world mapped/resolved/fallback/renderable 201/42/159/201, acceptance census
+  (complete 132, playing 69, failed 0, walk 17228, commands 2658,
+  unhandled 763).
+- Files: `tests/cpp/mission_acceptance_harness.hpp`,
+  `tests/cpp/mission_acceptance_harness.cpp`,
+  `tests/cpp/test_mission_census.cpp`, `tests/cpp/test_mission_support.cpp`,
+  `src/mission/token_coverage.cpp`, `docs/playability-plan.md`,
+  `docs/known-gaps-plan.md`.
+- Gate NOT closed: `mission_vm.blocked_missions` stays in
+  `docs/known-gaps.txt`. All 15 remaining entries are objective-less
+  activities whose managers the reference never decodes; there is no decoded
+  completion mechanic to implement.
+- Verification: `cmake --build --preset debug`; `ctest --preset debug`
+  1368/1368; corpus `[corpus]` 1678 assertions in 12 cases, two seeded runs
+  (`--rng-seed 20261222`) byte-identical; `[known-gaps]` 90 assertions in
+  4 cases; hygiene 438 files 0/0; clang-format `--dry-run --Werror` clean;
+  `git diff --check` clean.
+
 ### Wave D4 — close mission.level_hint_semantics by decision (W14.21)
 - Evidence sweep over all 201 shipped missions (read-only probe linking
   `jc_parse_mission` + `MissionCatalog::shipped()`): `0x6b7d9fdd` appears on

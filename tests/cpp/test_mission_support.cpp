@@ -220,12 +220,14 @@ TEST_CASE("coverage: the unhandled ceiling is the named no-consumer rows",
     const JCResult<MissionTokenCoverageAudit> audited = jc_audit_token_coverage();
     REQUIRE(audited.has_value());
     const MissionTokenCoverageAudit &audit = audited.value();
-    REQUIRE(audit.unhandled_named_count == 6U);
+    REQUIRE(audit.unhandled_named_count == 10U);
     REQUIRE(audit.unhandled_unnamed_count == 0U);
-    REQUIRE(audit.handled_count == audit.rows.size() - 6);
+    REQUIRE(audit.handled_count == audit.rows.size() - 10);
     const std::set<std::string> named_unhandled = {
-        "token.unmatched.unknown", "token.class.info_message", "token.class.bookmark",
-        "token.class.checkpoint",  "token.class.user_input",   "token.class.safehouse",
+        "token.unmatched.unknown",        "token.class.info_message",    "token.class.bookmark",
+        "token.class.checkpoint",         "token.class.user_input",      "token.class.safehouse",
+        "token.class.side_mission_type",  "token.class.dropoff_manager", "token.class.garage",
+        "token.class.named_point_finder",
     };
     std::size_t unhandled_rows = 0;
     for (const MissionTokenCoverageRow &row : audit.rows) {
