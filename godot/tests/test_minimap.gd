@@ -100,11 +100,17 @@ func test_apply_minimap_rotates_raster_arrow_and_needle() -> void:
 	frame["north"] = [-1.0, 0.0]
 	hud.apply_minimap(frame)
 	var raster := hud.elements["minimap"].get_node("MapClip/Raster") as TextureRect
-	expect_true(absf(raster.rotation - 1.5) < 0.0001, "the raster follows the map rotation")
-	expect_eq(raster.pivot_offset, raster.size * 0.5, "the raster rotates about its centre")
+	expect_true(absf(raster.rotation) < 0.0001, "the gradient strip stays in screen space")
+	expect_true(raster.material is CanvasItemMaterial, "the strip has a canvas material")
+	if raster.material is CanvasItemMaterial:
+		expect_eq((raster.material as CanvasItemMaterial).blend_mode,
+			CanvasItemMaterial.BLEND_MODE_ADD, "the strip is additive over the map")
+	var bake := hud.elements["minimap"].get_node("MapClip/Bake") as TextureRect
+	expect_true(absf(bake.rotation - 1.5) < 0.0001, "the map raster follows the map rotation")
+	expect_eq(bake.pivot_offset, bake.size * 0.5, "the map raster rotates about its centre")
 	var arrow := hud.elements["map_icon"] as Control
 	expect_eq(arrow.size, Vector2(20, 20), "arrow is 0.20 * minimap width")
-	expect_eq(arrow.position, Vector2(100 + 50 - 10, 20 + 40 - 10), "arrow is centred")
+	expect_eq(arrow.position, Vector2(100 + 50 - 10, 20 + 50 - 10), "arrow is centred on the map square")
 	expect_true(absf(arrow.rotation) < 0.0001, "heading-up keeps the arrow up")
 	var needle := hud.elements["compass"].get_node("Needle") as Control
 	expect_true(absf(needle.rotation - atan2(-1.0, 0.0)) < 0.0001, "needle follows the north vector")

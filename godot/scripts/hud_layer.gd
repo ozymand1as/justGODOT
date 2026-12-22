@@ -185,8 +185,10 @@ var _altitude_fill: ColorRect = null
 var _fade_rect: ColorRect = null
 var _placeholder: Texture2D = null
 ## W9.4 minimap render tree: the clipped map root under the minimap element,
-## its rotating raster, the icon layer and the compass needle.
+## its rotating map raster (the world-data bake when the bridge supplies one),
+## the additive HUD gradient strip, the icon layer and the compass needle.
 var _minimap_clip: Control = null
+var _minimap_bake: TextureRect = null
 var _minimap_raster: TextureRect = null
 var _minimap_icon_layer: Control = null
 var _minimap_icons: Array[TextureRect] = []
@@ -298,7 +300,22 @@ func _build_minimap_content(element: Control) -> void:
 	ocean.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	_minimap_clip.add_child(ocean)
 
+	# World-data bake raster (C5): the rotating map under the gradient strip.
+	# Empty until the bridge supplies a bake; the capture fills it.
+	_minimap_bake = TextureRect.new()
+	_minimap_bake.name = "Bake"
+	_minimap_bake.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_minimap_bake.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	_minimap_bake.stretch_mode = TextureRect.STRETCH_SCALE
+	_minimap_bake.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_minimap_clip.add_child(_minimap_bake)
+
 	_minimap_raster = _add_texture(_minimap_clip, "hud_minimap_raster.dds", "Raster")
+	# The 8x64 gradient strip is additive over the map (decoding-reference
+	# 6.4: blended additively at 1.0), never an opaque cover.
+	var additive := CanvasItemMaterial.new()
+	additive.blend_mode = CanvasItemMaterial.BLEND_MODE_ADD
+	_minimap_raster.material = additive
 
 	_minimap_icon_layer = Control.new()
 	_minimap_icon_layer.name = "IconLayer"
@@ -421,8 +438,11 @@ func apply_layout(viewport_size: Vector2i) -> void:
 	_place("minimap_raster", minimap_rect)
 	_place("map_icon", minimap_rect)
 	var compass_size := roundi(COMPASS_DISC_W_FACTOR * minimap_rect.size.x)
+	# The map square is rect-wide (72 px); the decoded rect is 72x77, so the
+	# compass sits at the square's bottom-right corner, not the rect's.
 	_place("compass", Rect2(
-		minimap_rect.position + minimap_rect.size - Vector2(compass_size, compass_size),
+		minimap_rect.position +
+			Vector2(minimap_rect.size.x - compass_size, minimap_rect.size.x - compass_size),
 		Vector2(compass_size, compass_size)))
 	_place("altimeter", _norm_rect(ALTITUDE_NORM, viewport))
 	# `decoded`: sequence fades are full-screen black overlays.
@@ -612,9 +632,17 @@ func apply_minimap(frame: Dictionary) -> void:
 	var rect: Dictionary = frame.get("minimap", {})
 	var map_position := Vector2(float(rect.get("x", 0.0)), float(rect.get("y", 0.0)))
 	var map_size := Vector2(float(rect.get("w", 0.0)), float(rect.get("h", 0.0)))
+	# The map raster rotates with the heading (heading-up); the HUD gradient
+	# strip stays in screen space (the oracle's bright band is horizontal even
+	# at this frame's 87-degree heading).
+	if _minimap_bake != null:
+		_minimap_bake.rotation = float(frame.get("rotation_rad", 0.0))
+		_minimap_bake.pivot_offset = _minimap_bake.size * 0.5
 	if _minimap_raster != null:
-		_minimap_raster.rotation = float(frame.get("rotation_rad", 0.0))
-		_minimap_raster.pivot_offset = _minimap_raster.size * 0.5
+		# The strip is a screen-space gradient over the square map.
+		_minimap_raster.rotation = 0.0
+		_minimap_raster.position = Vector2.ZERO
+		_minimap_raster.size = Vector2(map_size.x, map_size.x)
 	_sync_minimap_icons(frame.get("icons", []), map_position)
 	_apply_player_arrow(frame, map_position, map_size)
 	_apply_compass_needle(frame, map_size)
@@ -663,7 +691,8 @@ func _apply_player_arrow(frame: Dictionary, map_position: Vector2, map_size: Vec
 		return
 	var size_px := maxi(roundi(PLAYER_CHEVRON_W_FACTOR * map_size.x), 4)
 	arrow.size = Vector2(size_px, size_px)
-	arrow.position = map_position + map_size * 0.5 - arrow.size * 0.5
+	# The map is a square of side rect_w; centre on it, not on the 72x77 rect.
+	arrow.position = map_position + Vector2(map_size.x, map_size.x) * 0.5 - arrow.size * 0.5
 	arrow.pivot_offset = arrow.size * 0.5
 	arrow.rotation = float(frame.get("player_arrow_rotation_rad", 0.0))
 	arrow.visible = hud_visible

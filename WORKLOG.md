@@ -4153,6 +4153,15 @@ Legend for provenance of decisions:
   Measured against the oracle crop (72x77): HUD MAE 92.45 / p95 188; bake
   MAE 55.22 / p95 134. Both stay above the recorded tolerance, so the gate
   stays open.
+- Follow-up 2: the bake window now follows the camera's 2x2 tiles at the guest's
+  8 m/texel (not the whole island at 64 m), all decoded `jun<island>.rds` roads
+  load when no island is named, water uses the decoded ocean green, and the
+  HUD strip is additive/screen-space with a square map composition. New
+  `tools/minimap_oracle_compare.py` (crop + MAE/nearest-rank p95, self-test).
+  Best bake crop MAE 27.63 / p95 102 (HUD 32.43 / 92) in
+  `build/progress_shots/c5_20261222_164510/9`; tolerance MAE 24 / p95 48 is not
+  reached. The oracle base is the guest's runtime render-target bake (M79,
+  undecodable), so a height ramp cannot reproduce it; the gate stays open.
 
 ### Wave C6 headless part — shader pixel harness (W14.16, gate stays open)
 - New `godot/scripts/shader_pixel_probe.gd` renders each of the 17 shaders on a

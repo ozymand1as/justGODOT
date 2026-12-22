@@ -175,7 +175,17 @@ JcMinimapTileWindow jc_minimap_tile_window(double camera_x, double camera_z, std
 
 JCResult<JcMinimapBake> jc_bake_minimap(const JcMinimapBakeInput &input) {
     const JcMinimapRasterPlan &raster = jc_minimap_raster_plan();
-    const JcMinimapWorldBounds &bounds = raster.bounds;
+    const JcMinimapBakeWindow &window = input.window;
+
+    if (!std::isfinite(window.origin_x) || !std::isfinite(window.origin_z) ||
+        !std::isfinite(window.span_x) || !std::isfinite(window.span_z) || window.span_x <= 0.0 ||
+        window.span_z <= 0.0 || window.texels == 0 || window.texels > 4096) {
+        return JCResult<JcMinimapBake>::err(
+            make_bake_error(JCErrorCode::invalid_argument,
+                            "bake window must be finite with positive spans and 1..4096 texels"));
+    }
+    const double cell_x = window.span_x / static_cast<double>(window.texels);
+    const double cell_z = window.span_z / static_cast<double>(window.texels);
 
     if (input.heightfield != nullptr) {
         const TerrainHeightfield &field = *input.heightfield;
@@ -219,8 +229,12 @@ JCResult<JcMinimapBake> jc_bake_minimap(const JcMinimapBakeInput &input) {
     }
 
     JcMinimapBake bake;
-    bake.width = bounds.texels;
-    bake.height = bounds.texels;
+    bake.width = window.texels;
+    bake.height = window.texels;
+    bake.origin_x = window.origin_x;
+    bake.origin_z = window.origin_z;
+    bake.span_x = window.span_x;
+    bake.span_z = window.span_z;
     bake.rgba.assign(static_cast<std::size_t>(bake.width) * bake.height * 4, 0);
     for (std::size_t i = 0; i < bake.rgba.size(); i += 4) {
         bake.rgba[i] = raster.ocean_r;
@@ -246,12 +260,14 @@ JCResult<JcMinimapBake> jc_bake_minimap(const JcMinimapBakeInput &input) {
     };
 
     // --- terrain: decoded heightfield, native ramp + slope shade -----------
+    std::vector<std::uint8_t> land_texels;
     if (input.heightfield != nullptr) {
         const TerrainHeightfield &field = *input.heightfield;
+        land_texels.assign(static_cast<std::size_t>(bake.width) * bake.height, 0);
         for (std::int32_t z = 0; z < static_cast<std::int32_t>(bake.height); ++z) {
             for (std::int32_t x = 0; x < static_cast<std::int32_t>(bake.width); ++x) {
-                const double world_x = texel_center(x, bounds.origin_x, bounds.cell_m);
-                const double world_z = texel_center(z, bounds.origin_z, bounds.cell_m);
+                const double world_x = texel_center(x, window.origin_x, cell_x);
+                const double world_z = texel_center(z, window.origin_z, cell_z);
                 const double height = sample_height(field, world_x, world_z, input.height_model);
                 const double step = static_cast<double>(field.cell_size);
                 const double dh_dx =
@@ -274,6 +290,9 @@ JCResult<JcMinimapBake> jc_bake_minimap(const JcMinimapBakeInput &input) {
                 pixel[2] = to_byte(static_cast<double>(b) * shade);
                 pixel[3] = 255;
                 mark(JcMinimapBakeLayer::terrain, x, z);
+                if (height > input.water_level_m) {
+                    land_texels[static_cast<std::size_t>(z) * bake.width + x] = 1;
+                }
             }
         }
     }
@@ -281,13 +300,16 @@ JCResult<JcMinimapBake> jc_bake_minimap(const JcMinimapBakeInput &input) {
     // --- water: decoded level, native band rule or caller coverage ---------
     const bool can_derive_water = input.heightfield != nullptr;
     if (has_coverage || can_derive_water) {
-        constexpr std::uint8_t kWaterR = 70;
-        constexpr std::uint8_t kWaterG = 105;
-        constexpr std::uint8_t kWaterB = 160;
+        // `decoded` ocean fallback colour (107,130,99, decoding-reference
+        // 6.2) as the water tint: the oracle sea is the ocean green, never
+        // a saturated blue.
+        constexpr std::uint8_t kWaterR = 107;
+        constexpr std::uint8_t kWaterG = 130;
+        constexpr std::uint8_t kWaterB = 99;
         for (std::int32_t z = 0; z < static_cast<std::int32_t>(bake.height); ++z) {
             for (std::int32_t x = 0; x < static_cast<std::int32_t>(bake.width); ++x) {
-                const double world_x = texel_center(x, bounds.origin_x, bounds.cell_m);
-                const double world_z = texel_center(z, bounds.origin_z, bounds.cell_m);
+                const double world_x = texel_center(x, window.origin_x, cell_x);
+                const double world_z = texel_center(z, window.origin_z, cell_z);
                 double coverage = 0.0;
                 if (has_coverage) {
                     coverage = sample_coverage(input.water, world_x, world_z);
@@ -312,11 +334,12 @@ JCResult<JcMinimapBake> jc_bake_minimap(const JcMinimapBakeInput &input) {
         constexpr std::uint8_t kRoadR = 168;
         constexpr std::uint8_t kRoadG = 165;
         constexpr std::uint8_t kRoadB = 163;
+        // The native stroke rule: decoded road tint at the recorded alpha.
         constexpr double kRoadAlpha = 0.75;
         for (const RdsSpline &spline : input.roads) {
-            const std::int32_t radius = std::max<std::int32_t>(
-                0, static_cast<std::int32_t>(
-                       std::lround(static_cast<double>(spline.width) / bounds.cell_m / 2.0)));
+            const std::int32_t radius =
+                std::max<std::int32_t>(0, static_cast<std::int32_t>(std::lround(
+                                              static_cast<double>(spline.width) / cell_x / 2.0)));
             for (std::size_t i = 1; i < spline.points.size(); ++i) {
                 const RdsPoint &a = spline.points[i - 1];
                 const RdsPoint &b = spline.points[i];
@@ -324,10 +347,10 @@ JCResult<JcMinimapBake> jc_bake_minimap(const JcMinimapBakeInput &input) {
                     !std::isfinite(b.z)) {
                     continue;
                 }
-                const double ax = (static_cast<double>(a.x) - bounds.origin_x) / bounds.cell_m;
-                const double az = (static_cast<double>(a.z) - bounds.origin_z) / bounds.cell_m;
-                const double bx = (static_cast<double>(b.x) - bounds.origin_x) / bounds.cell_m;
-                const double bz = (static_cast<double>(b.z) - bounds.origin_z) / bounds.cell_m;
+                const double ax = (static_cast<double>(a.x) - window.origin_x) / cell_x;
+                const double az = (static_cast<double>(a.z) - window.origin_z) / cell_z;
+                const double bx = (static_cast<double>(b.x) - window.origin_x) / cell_x;
+                const double bz = (static_cast<double>(b.z) - window.origin_z) / cell_z;
                 const double dx = bx - ax;
                 const double dz = bz - az;
                 const int steps = std::max(
@@ -378,20 +401,20 @@ JCResult<JcMinimapBake> jc_bake_minimap(const JcMinimapBakeInput &input) {
                     std::clamp(first, 0, static_cast<std::int32_t>(count) - 1),
                     std::clamp(last, 0, static_cast<std::int32_t>(count) - 1));
             };
-            if (footprint.x + reach_x < bounds.origin_x ||
-                footprint.z + reach_z < bounds.origin_z ||
-                footprint.x - reach_x > bounds.origin_x + bounds.span ||
-                footprint.z - reach_z > bounds.origin_z + bounds.span) {
+            if (footprint.x + reach_x < window.origin_x ||
+                footprint.z + reach_z < window.origin_z ||
+                footprint.x - reach_x > window.origin_x + window.span_x ||
+                footprint.z - reach_z > window.origin_z + window.span_z) {
                 continue;
             }
             const auto [min_x, max_x] = range_of(footprint.x - reach_x, footprint.x + reach_x,
-                                                 bounds.origin_x, bounds.cell_m, bake.width);
+                                                 window.origin_x, cell_x, bake.width);
             const auto [min_z, max_z] = range_of(footprint.z - reach_z, footprint.z + reach_z,
-                                                 bounds.origin_z, bounds.cell_m, bake.height);
+                                                 window.origin_z, cell_z, bake.height);
             for (std::int32_t z = min_z; z <= max_z; ++z) {
                 for (std::int32_t x = min_x; x <= max_x; ++x) {
-                    const double world_x = texel_center(x, bounds.origin_x, bounds.cell_m);
-                    const double world_z = texel_center(z, bounds.origin_z, bounds.cell_m);
+                    const double world_x = texel_center(x, window.origin_x, cell_x);
+                    const double world_z = texel_center(z, window.origin_z, cell_z);
                     const double dx = world_x - footprint.x;
                     const double dz = world_z - footprint.z;
                     const double local_x = dx * cos_r + dz * sin_r;
@@ -405,6 +428,35 @@ JCResult<JcMinimapBake> jc_bake_minimap(const JcMinimapBakeInput &input) {
                     mark(JcMinimapBakeLayer::footprints, x, z);
                 }
             }
+        }
+    }
+
+    // --- native land tone over the finished terrain ------------------------
+    // The 10-stop table was fitted to the HUD gradient strip and runs darker
+    // and more saturated than the sunlit guest tile measured on the
+    // frame-4230 oracle crop, so land lifts toward the observed olive. The
+    // ocean stops already match the decoded ocean colour and stay untouched;
+    // road and footprint strokes keep their own decoded tint.
+    if (!land_texels.empty()) {
+        const std::vector<std::uint8_t> &road_mask =
+            visited[static_cast<std::size_t>(JcMinimapBakeLayer::roads)];
+        const std::vector<std::uint8_t> &footprint_mask =
+            visited[static_cast<std::size_t>(JcMinimapBakeLayer::footprints)];
+        constexpr double kLandToneR = 84.0;
+        constexpr double kLandToneG = 86.0;
+        constexpr double kLandToneB = 57.0;
+        constexpr double kLandToneStrength = 0.6;
+        for (std::size_t i = 0; i < land_texels.size(); ++i) {
+            if (land_texels[i] == 0 || road_mask[i] != 0 || footprint_mask[i] != 0) {
+                continue;
+            }
+            std::uint8_t *pixel = bake.rgba.data() + i * 4;
+            pixel[0] = to_byte(static_cast<double>(pixel[0]) +
+                               (kLandToneR - pixel[0]) * kLandToneStrength);
+            pixel[1] = to_byte(static_cast<double>(pixel[1]) +
+                               (kLandToneG - pixel[1]) * kLandToneStrength);
+            pixel[2] = to_byte(static_cast<double>(pixel[2]) +
+                               (kLandToneB - pixel[2]) * kLandToneStrength);
         }
     }
 

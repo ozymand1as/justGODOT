@@ -4903,8 +4903,8 @@ func apply_capture_minimap(size: Vector2i = FRAME4230_DEFAULT_SIZE,
 		"markers": [],
 		"bake": true,
 		"bake_pixels": show_bake,
-		"tiles_x": 8,
-		"tiles_y": 8,
+		"tiles_x": 2,
+		"tiles_y": 2,
 	}
 	var state: Dictionary = game_bridge.minimap_state(snapshot)
 	var frame: Dictionary = state.get("frame", {})
@@ -4918,29 +4918,37 @@ func apply_capture_minimap(size: Vector2i = FRAME4230_DEFAULT_SIZE,
 	var bake: Dictionary = report["bake"]
 	var raster_info: Dictionary = state.get("raster", {})
 	var baked_rgba: PackedByteArray = bake.get("rgba", PackedByteArray())
-	if show_bake and baked_rgba.size() == 512 * 512 * 4:
+	var bake_width := int(bake.get("width", 512))
+	var bake_height := int(bake.get("height", 512))
+	if show_bake and bake_width > 0 and bake_height > 0 \
+			and baked_rgba.size() == bake_width * bake_height * 4:
 		var image := Image.create_from_data(
-			512, 512, false, Image.FORMAT_RGBA8, baked_rgba)
+			bake_width, bake_height, false, Image.FORMAT_RGBA8, baked_rgba)
 		var texture := ImageTexture.create_from_image(image)
-		var raster := hud._minimap_raster as TextureRect
-		if raster != null:
-			var origin_x := float(raster_info.get("origin_x", -16384.0))
-			var origin_z := float(raster_info.get("origin_z", -16384.0))
-			var span := float(raster_info.get("span", 32768.0))
-			var texels := float(raster_info.get("texels", 512))
-			var cell := span / maxf(texels, 1.0)
-			var u := (eye.x - origin_x) / span * texels
-			var v := (eye.z - origin_z) / span * texels
-			var half := maxf(float(frame.get("radius_m", 0.0)) / cell, 1.0)
+		var bake_rect := hud._minimap_bake as TextureRect
+		if bake_rect != null:
+			# The bake window is the camera tile window at 8 m/texel; the
+			# report carries its world frame.
+			var origin_x := float(bake.get("origin_x", raster_info.get("origin_x", -16384.0)))
+			var origin_z := float(bake.get("origin_z", raster_info.get("origin_z", -16384.0)))
+			var span_x := float(bake.get("span_x", raster_info.get("span", 32768.0)))
+			var span_z := float(bake.get("span_z", raster_info.get("span", 32768.0)))
+			var texels_x := float(bake.get("width", raster_info.get("texels", 512)))
+			var texels_z := float(bake.get("height", raster_info.get("texels", 512)))
+			var u := (eye.x - origin_x) / span_x * texels_x
+			var v := (eye.z - origin_z) / span_z * texels_z
+			var half_u := maxf(float(frame.get("radius_m", 0.0)) / (span_x / texels_x), 1.0)
+			var half_v := maxf(float(frame.get("radius_m", 0.0)) / (span_z / texels_z), 1.0)
 			var atlas := AtlasTexture.new()
 			atlas.atlas = texture
-			atlas.region = Rect2(u - half, v - half, half * 2.0, half * 2.0)
-			raster.texture = atlas
+			atlas.region = Rect2(u - half_u, v - half_v, half_u * 2.0, half_v * 2.0)
+			bake_rect.texture = atlas
 			report["region"] = {
-				"u": u, "v": v, "half_texels": half, "cell_m": cell,
+				"u": u, "v": v, "half_u": half_u, "half_v": half_v,
+				"cell_m": span_x / texels_x,
 			}
-			print("minimap capture: bake region u %.1f v %.1f half %.2f texels (%.1f m/texel)" % [
-				u, v, half, cell])
+			print("minimap capture: bake region u %.1f v %.1f half %.2f/%.2f texels (%.1f m/texel)" % [
+				u, v, half_u, half_v, span_x / texels_x])
 	print("minimap capture: rect %s zoom %.4f radius %.1f m rotation %.4f" % [
 		str(frame.get("minimap", {})), float(frame.get("zoom_z", 0.0)),
 		float(frame.get("radius_m", 0.0)), float(frame.get("rotation_rad", 0.0))])

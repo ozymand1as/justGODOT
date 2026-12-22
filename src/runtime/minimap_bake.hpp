@@ -75,6 +75,19 @@ struct JcMinimapWaterCoverage {
     double span_z = 32768.0;
 };
 
+// The world window the bake raster covers. The default is the decoded PDA
+// grid (origin -16384, span 32768 m, 512 texels, 64 m per texel; decoding-
+// reference 6.1). The guest minimap base is 512^2 render-target tiles, one per
+// 4096 m cell (decoding-reference 6.2), i.e. 8 m per texel, so a caller that
+// wants the guest detail passes the camera tile window at that resolution.
+struct JcMinimapBakeWindow {
+    double origin_x = -16384.0;
+    double origin_z = -16384.0;
+    double span_x = 32768.0;
+    double span_z = 32768.0;
+    std::uint32_t texels = 512;
+};
+
 // Everything one bake consumes. Every source is optional: absent sources leave
 // their layer out (the layer row is still reported with zero coverage), never
 // fabricated.
@@ -92,6 +105,8 @@ struct JcMinimapBakeInput {
     std::span<const JcMinimapFootprint> footprints;
     // Decoded sea level (decoding-reference 5.5: sea c6.y = 70 world).
     double water_level_m = 70.0;
+    // World window of the raster (defaults to the decoded PDA grid).
+    JcMinimapBakeWindow window;
 };
 
 // Stable layer identity, bottom to top.
@@ -124,6 +139,11 @@ struct JcMinimapBakeLayerReport {
 struct JcMinimapBake {
     std::uint32_t width = 0;
     std::uint32_t height = 0;
+    // World window of the raster (the input window; echoed for the caller).
+    double origin_x = 0.0;
+    double origin_z = 0.0;
+    double span_x = 0.0;
+    double span_z = 0.0;
     std::vector<std::uint8_t> rgba;               // width * height * 4, row-major
     std::vector<JcMinimapBakeLayerReport> layers; // enum order, 4 rows
     std::uint64_t hash = 0;

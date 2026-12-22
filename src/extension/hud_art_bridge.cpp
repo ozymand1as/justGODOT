@@ -24,6 +24,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <utility>
@@ -951,6 +952,11 @@ Dictionary minimap_bake_dictionary(const just_godot::JcMinimapBake &bake,
     report["hash"] = static_cast<int64_t>(bake.hash);
     report["width"] = static_cast<int64_t>(bake.width);
     report["height"] = static_cast<int64_t>(bake.height);
+    report["origin_x"] = bake.origin_x;
+    report["origin_z"] = bake.origin_z;
+    report["span_x"] = bake.span_x;
+    report["span_z"] = bake.span_z;
+    report["cell_m"] = bake.span_x / static_cast<double>(bake.width);
     Array layers;
     for (const just_godot::JcMinimapBakeLayerReport &layer : bake.layers) {
         Dictionary row;
@@ -1050,18 +1056,51 @@ Dictionary jc_minimap_report(just_godot::JCGameContent *content, const Dictionar
                 }
             }
         }
-        just_godot::RdsFile roads;
+        // Roads: every decoded jun<island>.rds island network unless the
+        // snapshot names one island. The guest island switch is unknown
+        // (decoding-reference 6.4 draws all networks within reach), so the
+        // union over the archive index is the honest decoded set; identical
+        // splines shared by several networks are stamped once.
+        std::vector<just_godot::RdsSpline> roads;
         bool roads_present = false;
-        const std::string island = dict_string(snapshot, "island");
-        if (!island.empty()) {
-            const std::string road_name = "jun" + island + ".rds";
-            if (std::optional<std::vector<std::uint8_t>> bytes = read_entry(index, road_name);
-                bytes.has_value()) {
+        {
+            std::vector<std::string> road_names;
+            const std::string island = dict_string(snapshot, "island");
+            if (!island.empty()) {
+                road_names.push_back("jun" + island + ".rds");
+            } else {
+                for (const auto &entry : index.entries) {
+                    const std::string &name = entry.first;
+                    if (name.size() > 7 && name.compare(0, 3, "jun") == 0 &&
+                        name.compare(name.size() - 4, 4, ".rds") == 0) {
+                        road_names.push_back(name);
+                    }
+                }
+            }
+            std::set<std::string> seen_splines;
+            for (const std::string &road_name : road_names) {
+                std::optional<std::vector<std::uint8_t>> bytes = read_entry(index, road_name);
+                if (!bytes.has_value()) {
+                    continue;
+                }
                 just_godot::JCResult<just_godot::RdsFile> parsed =
                     just_godot::jc_parse_rds_file(span_of(*bytes), road_name);
-                if (parsed.has_value()) {
-                    roads = std::move(parsed).value();
-                    roads_present = true;
+                if (!parsed.has_value()) {
+                    continue;
+                }
+                roads_present = true;
+                for (just_godot::RdsSpline &spline : parsed.value().splines) {
+                    std::string key;
+                    key.resize(4 + spline.points.size() * sizeof(just_godot::RdsPoint));
+                    std::memcpy(key.data(), &spline.width, 4);
+                    if (!spline.points.empty()) {
+                        std::memcpy(key.data() + 4, spline.points.data(),
+                                    spline.points.size() * sizeof(just_godot::RdsPoint));
+                    }
+                    if (!seen_splines.insert(std::move(key)).second) {
+                        continue;
+                    }
+                    roads.push_back(std::move(spline));
                 }
             }
         }
@@ -1115,7 +1154,7 @@ Dictionary jc_minimap_report(just_godot::JCGameContent *content, const Dictionar
         }
         just_godot::JcMinimapBakeInput bake_input;
         bake_input.heightfield = heightfield_present ? &heightfield : nullptr;
-        bake_input.roads = std::span<const just_godot::RdsSpline>(roads.splines);
+        bake_input.roads = std::span<const just_godot::RdsSpline>(roads);
         bake_input.water = coverage;
         bake_input.footprints =
             std::span<const just_godot::JcMinimapFootprint>(footprints.data(), footprints.size());
@@ -1132,16 +1171,30 @@ Dictionary jc_minimap_report(just_godot::JCGameContent *content, const Dictionar
         } else {
             variant_xz(snapshot.get(StringName("player_position"), Variant()), camera_x, camera_z);
         }
+        // The bake window follows the camera tile window at the guest tile
+        // resolution: 512 tiles of 4096 m -> 8 m per texel. The tile count is
+        // capped at 2x2 (8192 m, 1024^2 RGBA) so the bake stays bounded; the
+        // minimap at the widest zoom (z=0.3, radius 764 m) never needs more.
         const std::uint32_t tiles_x =
-            static_cast<std::uint32_t>(std::clamp(dict_number(snapshot, "tiles_x", 8.0), 1.0, 8.0));
+            static_cast<std::uint32_t>(std::clamp(dict_number(snapshot, "tiles_x", 2.0), 1.0, 2.0));
         const std::uint32_t tiles_y =
-            static_cast<std::uint32_t>(std::clamp(dict_number(snapshot, "tiles_y", 8.0), 1.0, 8.0));
+            static_cast<std::uint32_t>(std::clamp(dict_number(snapshot, "tiles_y", 2.0), 1.0, 2.0));
+        const just_godot::JcMinimapTileWindow window =
+            just_godot::jc_minimap_tile_window(camera_x, camera_z, tiles_x, tiles_y);
+        const just_godot::JcMinimapWorldBounds &map_bounds =
+            just_godot::jc_minimap_raster_plan().bounds;
+        constexpr std::uint32_t kGuestTileTexels = 512;
+        constexpr std::uint32_t kTexelsPerDecodedCell =
+            kGuestTileTexels / static_cast<std::uint32_t>(just_godot::kJcMinimapTileTexels);
+        bake_input.window.origin_x = map_bounds.origin_x + window.x * map_bounds.cell_m;
+        bake_input.window.origin_z = map_bounds.origin_z + window.y * map_bounds.cell_m;
+        bake_input.window.span_x = window.w * map_bounds.cell_m;
+        bake_input.window.span_z = window.h * map_bounds.cell_m;
+        bake_input.window.texels = static_cast<std::uint32_t>(window.w) * kTexelsPerDecodedCell;
 
         just_godot::JCResult<just_godot::JcMinimapBake> baked =
             just_godot::jc_bake_minimap(bake_input);
         if (baked.has_value()) {
-            const just_godot::JcMinimapTileWindow window =
-                just_godot::jc_minimap_tile_window(camera_x, camera_z, tiles_x, tiles_y);
             bake_report = minimap_bake_dictionary(baked.value(), window,
                                                   dict_bool(snapshot, "bake_pixels", false));
             bake_report["heightfield"] = heightfield_present ? "present" : "missing";
@@ -1150,6 +1203,7 @@ Dictionary jc_minimap_report(just_godot::JCGameContent *content, const Dictionar
                                        ? "coverage"
                                        : (heightfield_present ? "heightfield" : "missing");
             bake_report["footprint_count"] = static_cast<int64_t>(footprints.size());
+            bake_report["road_spline_count"] = static_cast<int64_t>(roads.size());
         } else {
             bake_report["enabled"] = true;
             bake_report["hash"] = static_cast<int64_t>(0);

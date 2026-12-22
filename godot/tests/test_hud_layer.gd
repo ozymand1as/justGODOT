@@ -62,9 +62,10 @@ func test_decoded_layout_rects() -> void:
 	expect_eq(hud.elements["minimap"].size, Vector2(72, 77), "minimap w/h at 640x480")
 	expect_eq(hud.elements["altimeter"].position, Vector2(533, 7), "altimeter x/y")
 	expect_eq(hud.elements["altimeter"].size, Vector2(9, 56), "altimeter w/h")
-	# Compass disc = 0.222 * minimap width, inscribed bottom-right.
+	# Compass disc = 0.222 * minimap width, inscribed at the map square's
+	# bottom-right (the square is rect-wide; the 72x77 rect is taller).
 	expect_eq(hud.elements["compass"].size, Vector2(16, 16), "compass disc diameter")
-	expect_eq(hud.elements["compass"].position, Vector2(615, 66), "compass inscribed at the corner")
+	expect_eq(hud.elements["compass"].position, Vector2(615, 61), "compass inscribed at the square corner")
 	hud.free()
 
 
