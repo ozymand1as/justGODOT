@@ -4489,3 +4489,33 @@ Legend for provenance of decisions:
   subject yet (that subject mapping is native config,
   `tools/convert_mission_fmv.py`). User run: convert with `--frames`,
   register the manifest, start A1M1 on a desktop.
+
+### Wave E2 headless part — FMV playback probe (W14.25, gate closed)
+- `godot/tests/test_movie_layer.gd` gains
+  `test_converted_movie_playback_probe`: it discovers the untracked
+  `build/import/video/<source-hash>/` conversions, picks the shortest
+  frames-backend movie and skips with a labelled reason when none exists
+  (CI stays green on an empty checkout). Against the real assets it asserts:
+  the manifest parses with `backend: "frames"` and one hash per frame, the
+  on-disk frame count matches, the tick -> frame mapping is monotonic and
+  clamped to the last frame (past the end, and 0 for negative/non-finite),
+  every audio track loads as an `AudioStreamWAV`, and the layer reports
+  `playing` then finishes naturally on its 120 Hz clock. The existing
+  mission-state invariant is re-asserted over real playback with the
+  `SpyTiming` helper: only pure FMV helpers are called, never
+  `process_token`/`movie_finish`.
+- Probe on this host (M01Outro, 1563 frames, 5 tracks): PASS. Visual
+  correctness ("it looks right") stays user-run; the probe covers the
+  headless data/state contract only.
+- `tests/cpp/test_release_gate.cpp`: `fmv.playback_frontend_unverified`
+  leaves the current red set (the full gap registry entry stays).
+- Files: `godot/tests/test_movie_layer.gd`,
+  `tests/cpp/test_release_gate.cpp`, `docs/known-gaps.txt`,
+  `docs/known-gaps-closed.txt`.
+- No simulation code changed: no hash-pin updates.
+- Verification: `cmake --build --preset debug`; `ctest --preset debug`
+  1359/1359; Godot headless `run_tests.gd` 315/315 (was 314/314); hygiene
+  433 files 0/0; clang-format 18.1.8 `-i` then `--dry-run --Werror` clean;
+  `git diff --check` clean.
+- Gate closed: `fmv.playback_frontend_unverified` moved to
+  `docs/known-gaps-closed.txt` with the probe as evidence.

@@ -414,7 +414,6 @@ std::vector<std::string> current_red_gates() {
     return {
         "audio.frontend_unverified",
         "ci.cross_platform_unverified",
-        "fmv.playback_frontend_unverified",
         "fmv.webm_codec",
         "frontend.frame4230_psnr",
         "frontend.menu_oracle_shots",
