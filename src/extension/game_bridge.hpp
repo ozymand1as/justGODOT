@@ -788,7 +788,10 @@ public:
     // position (Vector3, world_3d voices only). Returns
     // {disposition: "ok"|"miss"|"error", voice_id, sound_name, bus,
     // dimension, rate, channels, frames, duration_ticks, stream, player,
-    // error}. "miss" is an out_of_range resolution failure (never a crash).
+    // poll, error}. "miss" is an out_of_range resolution failure (never a
+    // crash). `poll` is the audio_poll() result of the flush this play ran
+    // (empty on miss/error), so the caller can read its started/queued/
+    // skipped/retired counts.
     Dictionary audio_play(const Dictionary &request);
 
     // Flushes AudioDirector events emitted since the previous call into the

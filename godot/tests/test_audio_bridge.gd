@@ -98,6 +98,35 @@ func _make_roots() -> Array:
 	return [audio_root, world_root]
 
 
+## The main scene's Audio node shape (godot/scenes/main.tscn): a plain Node
+## with Music/Sfx/Dialogue children the bridge reuses instead of creating.
+func _make_scene_roots() -> Array:
+	var audio_root := Node.new()
+	audio_root.name = "Audio"
+	for player_name: String in ["Music", "Sfx", "Dialogue"]:
+		var player := AudioStreamPlayer.new()
+		player.name = player_name
+		audio_root.add_child(player)
+	var world_root := Node3D.new()
+	if scene_tree != null:
+		scene_tree.root.add_child(audio_root)
+		scene_tree.root.add_child(world_root)
+	return [audio_root, world_root]
+
+
+## Busy-waits on the dummy audio driver (it mixes in its own thread) until the
+## player's playback position passes `above`, or the deadline expires. Returns
+## the last observed position. Deterministic in outcome: a bounded liveness
+## check, never an exact position.
+func _wait_position_above(player: AudioStreamPlayer, above: float, timeout_ms: int) -> float:
+	var deadline := Time.get_ticks_msec() + timeout_ms
+	var position := player.get_playback_position()
+	while position <= above and Time.get_ticks_msec() < deadline:
+		OS.delay_msec(10)
+		position = player.get_playback_position()
+	return position
+
+
 func test_inject_and_play_builds_audio_stream_wav() -> void:
 	var bridge := _bridge_or_skip()
 	if bridge == null:
@@ -261,3 +290,219 @@ func test_malformed_bank_bytes_are_rejected() -> void:
 	var census: Dictionary = bridge.audio_bank_census()
 	expect_eq(int(census.get("sab_banks", -1)), 0, "nothing was stored")
 	expect_eq(int(census.get("sob_files", -1)), 0, "nothing was stored")
+
+
+# --- E3 frontend probe (docs/known-gaps-plan.md "E3. audio.frontend_unverified"):
+# real bridge routing on the headless dummy audio driver, not a parallel mock.
+
+func test_audio_bus_layout_probe() -> void:
+	var bridge := _bridge_or_skip()
+	if bridge == null:
+		return
+	var roots: Array = _make_scene_roots()
+	var attached: Dictionary = bridge.audio_attach(roots[0], roots[1])
+	expect_eq(attached.get("disposition", ""), "ok", "audio roots attach")
+	expect_eq(int(attached.get("two_d", 0)), 4, "one 2D player per bus channel")
+	expect_eq(int(attached.get("three_d", 0)), 16, "the bounded 3D pool")
+	expect_eq(String(AudioServer.get_bus_name(0)), "Master", "Master is the root bus")
+	var sfx_index: int = AudioServer.get_bus_index("SFX")
+	var music_index: int = AudioServer.get_bus_index("Music")
+	var dialogue_index: int = AudioServer.get_bus_index("Dialogue")
+	expect_true(sfx_index >= 0 and music_index >= 0 and dialogue_index >= 0,
+		"SFX/Music/Dialogue buses exist after attach")
+	expect_true(sfx_index < music_index and music_index < dialogue_index,
+		"the category buses keep the plan's Master/SFX/Music/Dialogue order")
+	for index: int in [sfx_index, music_index, dialogue_index]:
+		if index >= 0:
+			var send := String(AudioServer.get_bus_send(index))
+			expect_true(send.is_empty() or send == "Master",
+				"every category bus sends to the Master root (an empty send is Master)")
+	var routed := {"Master": "Master", "Sfx": "SFX", "Music": "Music", "Dialogue": "Dialogue"}
+	for node_name: String in routed:
+		var player := roots[0].get_node_or_null(NodePath(node_name)) as AudioStreamPlayer
+		expect_true(player != null, "the %s player exists" % node_name)
+		if player != null:
+			expect_eq(String(player.bus), routed[node_name], "the %s player is on its bus" % node_name)
+	expect_eq(roots[1].get_child_count(), 16, "sixteen AudioStreamPlayer3D nodes under the world root")
+	roots[0].queue_free()
+	roots[1].queue_free()
+
+
+func test_audio_resolved_clip_starts_player_on_its_bus() -> void:
+	var bridge := _bridge_or_skip()
+	if bridge == null:
+		return
+	var roots: Array = _make_roots()
+	bridge.audio_attach(roots[0], roots[1])
+	bridge.audio_inject_bank("test.sab", _make_sab(70, 1, 22050, 44100))
+
+	var sfx: Dictionary = bridge.audio_play(
+		{"bank_slot": 70, "sample_index": 0, "bus": "sfx", "dimension": "ui_2d"})
+	expect_eq(sfx.get("disposition", ""), "ok", "sfx clip plays")
+	expect_eq(sfx.get("bus", ""), "SFX", "sfx routes to the SFX bus")
+	var sfx_player := sfx.get("player", null) as AudioStreamPlayer
+	expect_true(sfx_player != null, "the 2D SFX player is assigned")
+	if sfx_player != null:
+		expect_eq(String(sfx_player.bus), "SFX", "the player sits on the SFX bus")
+		expect_eq(sfx_player.stream, sfx.get("stream", null), "the player carries the resolved stream")
+		expect_true(sfx_player.playing, "the player is playing")
+	expect_eq(int(sfx.get("poll", {}).get("started", 0)), 1, "the play poll started one voice")
+
+	var music: Dictionary = bridge.audio_play({"bank_slot": 70, "sample_index": 0, "bus": "music"})
+	expect_eq(music.get("bus", ""), "Music", "music routes to the Music bus")
+	var music_player := roots[0].get_node_or_null(^"Music") as AudioStreamPlayer
+	expect_true(music_player != null, "the scene Music player is reused")
+	if music_player != null:
+		expect_eq(String(music_player.bus), "Music", "the Music player sits on the Music bus")
+		expect_true(music_player.playing, "music is playing")
+
+	var dialogue: Dictionary = bridge.audio_play(
+		{"bank_slot": 70, "sample_index": 0, "bus": "dialogue"})
+	expect_eq(dialogue.get("bus", ""), "Dialogue", "dialogue routes to the Dialogue bus")
+	var dialogue_player := roots[0].get_node_or_null(^"Dialogue") as AudioStreamPlayer
+	expect_true(dialogue_player != null, "the scene Dialogue player is reused")
+	if dialogue_player != null:
+		expect_eq(String(dialogue_player.bus), "Dialogue", "the Dialogue player is on its bus")
+		expect_true(dialogue_player.playing, "dialogue is playing")
+
+	var world: Dictionary = bridge.audio_play({"bank_slot": 70, "sample_index": 0, "bus": "sfx"})
+	expect_eq(world.get("dimension", ""), "world_3d", "sfx defaults to the 3D dimension")
+	var world_player := world.get("player", null) as AudioStreamPlayer3D
+	expect_true(world_player != null, "a 3D pool player is assigned")
+	if world_player != null:
+		expect_eq(String(world_player.bus), "SFX", "the 3D player sits on the SFX bus")
+		expect_true(world_player.playing, "the 3D player is playing")
+	bridge.audio_stop_all()
+	roots[0].queue_free()
+	roots[1].queue_free()
+
+
+func test_audio_playback_position_advances_while_playing() -> void:
+	var bridge := _bridge_or_skip()
+	if bridge == null:
+		return
+	var roots: Array = _make_roots()
+	bridge.audio_attach(roots[0], roots[1])
+	# Four seconds of mono PCM: long enough that the player cannot finish
+	# during the bounded wait.
+	bridge.audio_inject_bank("test.sab", _make_sab(71, 1, 22050, 22050 * 2 * 4))
+	var played: Dictionary = bridge.audio_play(
+		{"bank_slot": 71, "sample_index": 0, "bus": "sfx", "dimension": "ui_2d"})
+	expect_eq(played.get("disposition", ""), "ok", "long clip plays")
+	var player := played.get("player", null) as AudioStreamPlayer
+	expect_true(player != null, "the 2D player is assigned")
+	if player != null:
+		expect_true(player.playing, "the player reports playing")
+		var first := _wait_position_above(player, 0.0, 3000)
+		expect_true(first > 0.0, "playback_position advances past zero on the dummy driver")
+		var second := _wait_position_above(player, first, 3000)
+		expect_true(second > first, "playback_position keeps advancing while playing")
+		expect_true(player.playing, "the player is still playing after the advance")
+	bridge.audio_stop_all()
+	roots[0].queue_free()
+	roots[1].queue_free()
+
+
+func test_audio_music_replacement_retires_previous_voice() -> void:
+	var bridge := _bridge_or_skip()
+	if bridge == null:
+		return
+	var roots: Array = _make_roots()
+	bridge.audio_attach(roots[0], roots[1])
+	bridge.audio_inject_bank("first.sab", _make_sab(72, 1, 22050, 22050 * 2 * 4))
+	bridge.audio_inject_bank("second.sab", _make_sab(73, 1, 11025, 11025 * 2 * 4))
+
+	var first: Dictionary = bridge.audio_play({"bank_slot": 72, "sample_index": 0, "bus": "music"})
+	expect_eq(first.get("disposition", ""), "ok", "first music track starts")
+	var music_player := roots[0].get_node_or_null(^"Music") as AudioStreamPlayer
+	expect_true(music_player != null, "the Music player exists")
+	if music_player == null:
+		return
+	var first_position := _wait_position_above(music_player, 0.0, 3000)
+	expect_true(first_position > 0.0, "the first track advances before the switch")
+	var second: Dictionary = bridge.audio_play({"bank_slot": 73, "sample_index": 0, "bus": "music"})
+	expect_eq(second.get("disposition", ""), "ok", "the replacement track starts")
+	expect_ne(int(second.get("voice_id", 0)), int(first.get("voice_id", 0)),
+		"the replacement allocates a new voice id")
+	expect_eq(int(second.get("poll", {}).get("started", 0)), 1,
+		"the replacement poll started exactly one voice")
+	expect_eq(int(bridge.audio_state().get("players", {}).get("music", 0)), 1,
+		"one active music player after the switch")
+	expect_ne(music_player.stream, first.get("stream", null),
+		"the previous track no longer owns the Music player")
+	expect_eq(music_player.stream, second.get("stream", null),
+		"the Music player carries the replacement track")
+	expect_true(music_player.playing, "the Music player keeps playing after the switch")
+	# No player in the scene still carries the retired stream: the previous
+	# voice was retired, not layered on a second player.
+	var retired_stream: Variant = first.get("stream", null)
+	var still_assigned := 0
+	for child: Node in roots[0].get_children():
+		if child is AudioStreamPlayer and (child as AudioStreamPlayer).stream == retired_stream:
+			still_assigned += 1
+	expect_eq(still_assigned, 0, "the retired music stream is assigned to no player")
+	bridge.audio_stop_all()
+	roots[0].queue_free()
+	roots[1].queue_free()
+
+
+func test_audio_missing_clip_is_a_structured_miss() -> void:
+	var bridge := _bridge_or_skip()
+	if bridge == null:
+		return
+	var roots: Array = _make_roots()
+	bridge.audio_attach(roots[0], roots[1])
+	bridge.audio_inject_bank("test.sab", _make_sab(74, 1, 22050, 128))
+	var before: Dictionary = bridge.audio_state()
+
+	var missing: Dictionary = bridge.audio_play({"bank_slot": 999, "sample_index": 0})
+	expect_eq(missing.get("disposition", ""), "miss", "a missing bank slot is a structured miss")
+	expect_eq(missing.get("error", {}).get("code", ""), "out_of_range", "the miss names out_of_range")
+	expect_eq(int(missing.get("voice_id", -1)), 0, "a miss allocates no voice")
+	expect_eq(missing.get("player", null), null, "a miss starts no player")
+	expect_eq(missing.get("stream", null), null, "a miss builds no stream")
+	expect_true((missing.get("poll", {}) as Dictionary).is_empty(),
+		"a miss emits no player event to poll")
+
+	var after: Dictionary = bridge.audio_state()
+	expect_eq(int(after.get("director", {}).get("voices", -1)),
+		int(before.get("director", {}).get("voices", 0)), "the miss leaves the voice count unchanged")
+	expect_eq(int(after.get("director", {}).get("play_count", -1)),
+		int(before.get("director", {}).get("play_count", 0)), "the miss is not counted as a play")
+	expect_eq(int(after.get("cache", {}).get("size", -1)),
+		int(before.get("cache", {}).get("size", 0)), "the miss is never cached")
+	var polled: Dictionary = bridge.audio_poll()
+	expect_eq(int(polled.get("skipped", -1)), 0, "the miss leaves no dangling skip event")
+	expect_eq(int(polled.get("lost", -1)), 0, "no events are lost")
+	roots[0].queue_free()
+	roots[1].queue_free()
+
+
+func test_audio_unstartable_voice_is_a_counted_skip() -> void:
+	var bridge := _bridge_or_skip()
+	if bridge == null:
+		return
+	# 2D root only: the 3D pool is absent, so a resolved world voice has no
+	# player to start on and the poll must count it as skipped.
+	var audio_root := Node.new()
+	if scene_tree != null:
+		scene_tree.root.add_child(audio_root)
+	var attached: Dictionary = bridge.audio_attach(audio_root, null)
+	expect_eq(attached.get("disposition", ""), "ok", "the 2D-only binding attaches")
+	expect_eq(int(attached.get("three_d", -1)), 0, "no 3D pool in this binding")
+	bridge.audio_inject_bank("test.sab", _make_sab(75, 1, 22050, 128))
+
+	var played: Dictionary = bridge.audio_play({"bank_slot": 75, "sample_index": 0, "bus": "sfx"})
+	expect_eq(played.get("disposition", ""), "ok", "the director accepts the voice")
+	expect_eq(played.get("dimension", ""), "world_3d", "the voice targets the 3D dimension")
+	expect_eq(played.get("player", null), null, "there is no 3D player to start it on")
+	expect_true(played.get("stream", null) is AudioStreamWAV, "the clip itself resolved")
+	var poll: Dictionary = played.get("poll", {})
+	expect_eq(int(poll.get("started", -1)), 0, "nothing started")
+	expect_eq(int(poll.get("skipped", -1)), 1, "the unstartable voice is a counted skip")
+	var state: Dictionary = bridge.audio_state()
+	expect_eq(int(state.get("director", {}).get("voices", 0)), 1,
+		"the director still holds the voice")
+	expect_eq(int(state.get("players", {}).get("three_d", -1)), 0, "no 3D player exists")
+	bridge.audio_stop_all()
+	audio_root.queue_free()

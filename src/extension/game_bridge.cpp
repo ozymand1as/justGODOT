@@ -5116,6 +5116,7 @@ Dictionary JCGameBridge::audio_play(const Dictionary &request) {
     result["duration_ticks"] = static_cast<int64_t>(0);
     result["stream"] = Variant();
     result["player"] = Variant();
+    result["poll"] = Dictionary();
 
     just_godot::JCAudioPlayRequest play;
     const Variant name_value = request.get(StringName("name"), Variant());
@@ -5189,8 +5190,9 @@ Dictionary JCGameBridge::audio_play(const Dictionary &request) {
     // Flush this play's events (and any queued behind them) immediately so the
     // returned player is the live one. The stream is read back from the
     // assigned player, so the clip cache sees exactly one lookup per started
-    // voice.
-    audio_poll();
+    // voice. The poll result rides along so callers can see skipped/queued/
+    // retired counts for this play.
+    result["poll"] = audio_poll();
     bool assigned = false;
     for (const auto &entry : audio_2d_active_) {
         if (entry.second == voice.voice_id) {

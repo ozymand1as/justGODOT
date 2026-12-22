@@ -4519,3 +4519,43 @@ Legend for provenance of decisions:
   `git diff --check` clean.
 - Gate closed: `fmv.playback_frontend_unverified` moved to
   `docs/known-gaps-closed.txt` with the probe as evidence.
+
+### Wave E3 headless part — audio frontend probe (W14.26, gate closed)
+- `godot/tests/test_audio_bridge.gd` gains six probe tests over the real
+  bridge routing on Godot's dummy audio driver (the `--headless` default), not
+  a parallel mock:
+  `test_audio_bus_layout_probe` (the AudioServer carries Master/SFX/Music/
+  Dialogue in that order, each category bus sends to the Master root, the
+  main scene's Music/Sfx/Dialogue players are reused on their buses, and the
+  3D pool has 16 players), `test_audio_resolved_clip_starts_player_on_its_bus`
+  (a resolved CSW2 clip starts 2D players on SFX/Music/Dialogue and a 3D pool
+  player on SFX, all playing), `test_audio_playback_position_advances_while_playing`
+  (a bounded real-time wait proves `playback_position` passes zero and keeps
+  advancing while `playing`), `test_audio_music_replacement_retires_previous_voice`
+  (the second music start allocates a new voice, leaves one active Music
+  player carrying the new stream, and no player carries the retired stream),
+  `test_audio_missing_clip_is_a_structured_miss` (an unknown bank slot is
+  `miss`/`out_of_range`, allocates no voice/player/stream, is never cached and
+  leaves no dangling poll event) and `test_audio_unstartable_voice_is_a_counted_skip`
+  (a resolved world voice with no 3D pool starts no player and the poll counts
+  it as `skipped: 1`).
+- `src/extension/game_bridge.cpp`/`.hpp`: `audio_play` now returns the
+  `audio_poll` result of its immediate flush as `poll` (empty on miss/error),
+  so a caller can read the started/queued/skipped/retired counts. No playback
+  behavior changed.
+- Honest limit: a missing clip is rejected by the audio director before any
+  player event exists, so it can never reach the poll's `skipped` counter; the
+  probe pins the structured miss for it and pins `skipped` with a resolved
+  voice that has no player. Audible parity ("it sounds right") stays user-run.
+- `tests/cpp/test_release_gate.cpp`: `audio.frontend_unverified` leaves the
+  current red set (the full gap registry entry stays).
+- Files: `godot/tests/test_audio_bridge.gd`, `src/extension/game_bridge.cpp`,
+  `src/extension/game_bridge.hpp`, `tests/cpp/test_release_gate.cpp`,
+  `docs/known-gaps.txt`, `docs/known-gaps-closed.txt`.
+- No simulation code changed: no hash-pin updates.
+- Verification: `cmake --build --preset debug`; `ctest --preset debug`
+  1359/1359; Godot headless `run_tests.gd` 321/321 (was 315/315); hygiene
+  433 files 0/0; clang-format 18.1.8 `-i` then `--dry-run --Werror` clean;
+  `git diff --check` clean.
+- Gate closed: `audio.frontend_unverified` moved to
+  `docs/known-gaps-closed.txt` with the probe as evidence.
