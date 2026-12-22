@@ -4395,3 +4395,45 @@ Legend for provenance of decisions:
 - Gate NOT closed: `navigation.interior_ceiling` stays in
   `docs/known-gaps.txt`. The accept needs one interior mission routing end
   to end; no route exists over the single-level collision/planner yet.
+
+### Wave D6 — static-placement Y rule measured (W14.23, gate closed)
+- New opt-in corpus case `tests/cpp/test_terrain_regrounding.cpp` (in
+  `jc_mission_assembly_tests`): every catalog mission maps through W1.2
+  (`jc_nearest_scene` over one shared `.blo` index; the full
+  `jc_map_mission_world` is pinned by the neighbouring assembly case), the
+  scenes are de-duplicated, and every top-level `.blo` record whose `.lod`
+  chain resolves to a parsed `.rbm` is measured against the assembled
+  GlobalHeights heightfield (`jc_build_terrain_plan_from_archive`, Drawn
+  slot = kDrawnU16, the authored-placement fit of decision §7.2). The
+  residual is authored Y minus terrain height at (x, z); a second residual
+  uses the model's world-space minimum Y (bounding-box bottom).
+  `jun<island>.rds` control points are measured the same way.
+- Corpus: 42/201 missions resolve to 39 unique scenes (159 labelled
+  fallbacks), 18 scenes are stub `.blo` entries shorter than the 9-byte
+  header (reported, never fabricated), 743 placed instances in the rest,
+  408 within 2 m; 99 are building-sized (world vertical extent at least
+  5 m) and 63 of those are within 2 m. Five scenes are ground contact
+  (median within 2 m and at least 90% of instances within 2 m); one scene
+  (the gorge) has 26 stacked instances (same footprint, more than 2 m
+  apart in Y). Roads: 31 networks, 28,365 sampled control points, 22,564
+  within 2 m, median of the per-network medians 0.0007 m.
+- Rule: keep authored. A scene would be a re-ground candidate only when
+  its drift is a rigid offset (p95 minus p05 within 2 m) with no stacks;
+  none is, because the residual is a mixture of ground-based placements,
+  roof/street attachments and multi-level interiors. No switch is
+  invented, per decision §7.2. Pinned by
+  `choose_static_placement_y_rule(...) == keep_authored` plus per-scene
+  pins: beach 56/56 within 2 m (median -0.212), airport 136/136,
+  military base 13/18 (median 0.054), gorge median -15.58 with 26 stacked,
+  broadcast centre +14.03 (roof-mounted turrets/jumbotron).
+- Files: `tests/cpp/test_terrain_regrounding.cpp`, `tests/cpp/CMakeLists.txt`,
+  `tests/cpp/test_release_gate.cpp` (the red set loses the gate),
+  `docs/known-gaps.txt`, `docs/known-gaps-closed.txt`.
+- No hash-pin updates: no simulation code changed.
+- Verification: `cmake --build --preset debug`; `ctest --preset debug`
+  1357/1357; regrounding corpus `[regrounding]` 58 assertions in 1 case;
+  `[release][known-gaps]` 106 assertions in 4 cases; hygiene 433 files
+  0/0; clang-format 18.1.8 `-i` then `--dry-run --Werror` clean;
+  `git diff --check` clean.
+- Gate closed: `terrain.regrounding_unproven` moved to
+  `docs/known-gaps-closed.txt`.

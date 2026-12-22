@@ -921,6 +921,9 @@ add_executable(jc_mission_assembly_tests
     test_mission_world_assembly.cpp
     # W14.22: the interior evidence sweep (gate navigation.interior_ceiling).
     test_interior_nav.cpp
+    # W14.23: the static-placement Y residual distribution (gate
+    # terrain.regrounding_unproven).
+    test_terrain_regrounding.cpp
     ${CMAKE_SOURCE_DIR}/src/extension/game_bridge.cpp
     # W6.4: JCGameBridge::load_*/decode_* build the AI Resources (ai_bridge).
     ${CMAKE_SOURCE_DIR}/src/extension/ai_bridge.cpp

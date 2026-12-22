@@ -425,7 +425,6 @@ std::vector<std::string> current_red_gates() {
         "mission_vm.unhandled_tokens",
         "navigation.interior_ceiling",
         "shadows.projected_mask",
-        "terrain.regrounding_unproven",
     };
 }
 
