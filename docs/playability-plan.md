@@ -934,11 +934,37 @@ User answers + jcause investigation. Each resolution names its evidence.
     8.589 degrees. Which object the camera-chain `+0x20` vector belongs to is
     a separate question, not part of this gate. Closed in
     `docs/known-gaps-closed.txt`.
+13. **`mission.level` is editor grouping metadata, retained as a hint
+    (D4, W14.21).** A read-only sweep of all 201 shipped missions (parsed
+    through `jc_parse_mission`) finds `0x6b7d9fdd` on 1,273 of 23,844 objects
+    (5.3%) across 163 missions, with 23 distinct string values. Most values
+    are the owning class's editor name (`CParticleResource1` on all 269
+    `CParticleResource` objects, `CGuiMapIcon1` on 115 of 116 `CGuiMapIcon`,
+    `CCreationMsg1` on 135 of 139 `CCreationMsg`, `CSideMissionType1` on 58
+    objects); the rest are mission-scoped group names
+    (`InGame1-Roadblock_01`, `Ladder_arc_3m`, `A2M06_ShowConvoy`,
+    `a3m19_missile`, `give_health_50`). It selects no world: the same value
+    spans unrelated scenes (`CCreationMsg1` in 8 scenes,
+    `InGame1-Roadblock_01` in 2). It selects no spawn tier: in A3M17 the four
+    `Ladder_arc_3m` agent spawns span y 76.3..113.0 while the ten unlevelled
+    spawns span 76.9..88.4. The reference consumes it only as a hint: the
+    first trigger level, else the first objective level, becomes
+    `mission.level` (`jcause/remaster/gameplay/mission.cpp:1151`, `:1190`);
+    the catalog stores it as `level_hint` (`mission_catalog.cpp:352`) and
+    prints it (`:621-622`); the spawn report prints it (`mission.cpp:2622`);
+    and the field is documented on `MissionMapIcon` (`mission.hpp:265`) and
+    `MissionAgentSpawn` (`:659`). The same hashed id is the particle resource
+    class (`particle_catalog.cpp:16`, `particle_catalog.hpp:9`; this repo
+    `src/assets/particle_reader.hpp:28`), so it is a generic editor name
+    string, not a map level. Decision: keep it as the retained hint
+    `MissionObject::level` (already parsed and pinned in
+    `tests/cpp/test_mission_reader.cpp`); never use it for scene selection or
+    spawn tiering; no runtime consumer is decoded.
 
 **Remaining unknowns (non-blocking, tracked in code/docs):** interior /
 multi-level navigation ceiling (next-steps step 13); `.spg` kdtree bytes
 (opaque, retained and hashed; a labelled native grid answers spatial queries,
-B5 closed); `mission.level` semantics beyond hint; guest static-
+B5 closed); guest static-
 placement re-grounding (moot under rule §7.2); ROI screen rects (APPROX,
 frontend-confirmable).
 

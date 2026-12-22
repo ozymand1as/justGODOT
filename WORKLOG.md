@@ -4322,3 +4322,41 @@ Legend for provenance of decisions:
 - Gate NOT closed: `mission_vm.blocked_missions` stays in
   `docs/known-gaps.txt`. Remaining blockers are the 15 objective-less
   activities (airstrike/dropoff world mechanics), not the mission VM.
+### Wave D4 — close mission.level_hint_semantics by decision (W14.21)
+- Evidence sweep over all 201 shipped missions (read-only probe linking
+  `jc_parse_mission` + `MissionCatalog::shipped()`): `0x6b7d9fdd` appears on
+  1,273 of 23,844 objects (5.3%) in 163 missions, with 23 distinct string
+  values. 38 missions carry none; per-mission distinct counts are 1 (62), 2
+  (79), 3 (11), 4 (10), 5 (1).
+- Values are editor names, not map levels. Most are `<owning class>1`
+  (`CParticleResource1` on 269/269 `CParticleResource`, `CGuiMapIcon1` on
+  115/116 `CGuiMapIcon`, `CCreationMsg1` on 135/139 `CCreationMsg`,
+  `CSideMissionType1` on 58 objects, `CFactionRelationSetter1` on 64, ...);
+  the rest are mission-scoped group names (`InGame1-Roadblock_01`,
+  `Ladder_arc_3m`, `A2M06_ShowConvoy`, `a3m19_missile`, `give_health_50`).
+- Correlations checked: (a) scene - the same value spans unrelated scenes
+  (`CCreationMsg1` in 8 mapped scenes, `InGame1-Roadblock_01` in 2), so it is
+  not a scene selector; (b) agent spawn heights - in A3M17 the four
+  `Ladder_arc_3m` spawns span y 76.3..113.0 and the ten unlevelled spawns
+  76.9..88.4 (overlap), and A1M1's 31 `InGame1-Roadblock_01` spawns span
+  70.6..121.3, so it is not a spawn tier; (c) class - 44 classes carry it and
+  the same id is the particle resource class (`particle_catalog.cpp:16`),
+  so it is a generic editor name string.
+- Reference consumers checked: the only uses are hint storage/printing -
+  `mission.level` from the first trigger level else first objective level
+  (`jcause/remaster/gameplay/mission.cpp:1151`, `:1190`), `level_hint` in
+  the catalog (`mission_catalog.cpp:352`, printed `:621-622`), the spawn
+  report (`mission.cpp:2622`), and the documented fields
+  (`mission.hpp:265`, `:659`). No selector exists in the reference.
+- Decision recorded as item 13 of `docs/playability-plan.md` §7: keep
+  `MissionObject::level` as a retained hint; never use it for scene
+  selection or spawn tiering; no runtime consumer is decoded.
+- Removed from `docs/known-gaps.txt`, added to `docs/known-gaps-closed.txt`
+  (evidence: `docs/playability-plan.md`); the release-gate red set in
+  `tests/cpp/test_release_gate.cpp` lost the entry. Open list: 15 -> 14;
+  closed registry: 13 -> 14. Registry union still 28.
+- Verification: `cmake --build --preset debug`; `ctest --preset debug`
+  1355/1355; mission corpus with `JC_GAME_ROOT` `[corpus]` 1660 assertions in
+  12 cases; `[known-gaps]` 108 assertions in 4 cases; hygiene 431 files 0/0;
+  clang-format 18.1.8 `-i` then `--dry-run --Werror` clean; `git diff --check`
+  clean.
